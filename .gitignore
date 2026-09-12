@@ -1,0 +1,35 @@
+# Local Haas binary, plugin bundle, and persistent runtime state
+/.haas/
+
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Dependency environments (Bun normally uses its shared cache)
+.venv/
+node_modules/
+
+# Test, lint, and coverage output
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage/
+
+# Local configuration and secrets; keep example configuration trackable
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# OS-generated files
+.DS_Store
+
+# Local project notes and agent instructions
+/AGENTS.md

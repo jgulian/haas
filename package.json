@@ -1,0 +1,18 @@
+{
+  "name": "haas-opencode",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "bun install --lockfile-only --frozen-lockfile && bun run build && uv run python scripts/install_opencode.py",
+    "build": "bun run scripts/build.ts",
+    "test": "bun run build && bun test",
+    "typecheck": "bun run scripts/typecheck.ts",
+    "format": "uv run python scripts/format.py"
+  },
+  "dependencies": {
+    "@opencode-ai/plugin": "1.18.30",
+    "@types/bun": "1.4.2",
+    "typescript": "5.8.2"
+  },
+  "packageManager": "bun@1.4.2"
+}

@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "noUncheckedSideEffectImports": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "types": ["bun"],
+    "typeRoots": ["./.haas/types"]
+  },
+  "include": ["third_party/opencode/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts"]
+}
