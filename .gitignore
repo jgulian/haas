@@ -33,3 +33,6 @@ coverage/
 
 # Local project notes and agent instructions
 /AGENTS.md
+
+/benchmark/usage_data/created/sourcing/
+.env

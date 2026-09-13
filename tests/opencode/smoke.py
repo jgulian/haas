@@ -6,18 +6,22 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
-from urllib.request import Request, urlopen
+import time
+import requests
+import uvicorn
+from pydantic import HttpUrl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from third_party.opencode.server import serve
-
-
-def request(url, body):
-    with urlopen(
-        Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"}),
-        timeout=90,
-    ) as response:
-        return json.load(response)
+from src.harness_worker.harnesses.opencode import (
+    OpenCodeConfig,
+    OpenCodeHarness,
+    OpenCodeRuntime,
+)
+from concurrent.futures import ThreadPoolExecutor
+from src.coordinator.api import create_app
+from src.coordinator.database import MemoryDatabase, Session
+from src.coordinator.discovery import RegistrationDiscovery, Worker
+from src.coordinator.routers.llm import LLMConfig
 
 
 def smoke():
@@ -33,10 +37,9 @@ def smoke():
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if self.path == "/metadata":
-                    calls.append((self.path, body))
+            def do_GET(self):
+                if self.path.endswith("/metadata"):
+                    calls.append((self.path, {}))
                     return self.reply(
                         {
                             "directory": str(remote),
@@ -46,7 +49,12 @@ def smoke():
                             "date": "Mon Jan 01 2024",
                         }
                     )
-                if self.path == "/execute":
+                return self.reply({"error": "Unknown endpoint"}, 404)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path.endswith("/tools"):
+                    body = body["tool_data"]
                     calls.append((self.path, body))
                     if body["tool"] != "read" or body["args"] != {
                         "filePath": str(remote / "hello.txt")
@@ -55,8 +63,12 @@ def smoke():
                     return self.reply({"output": (remote / "hello.txt").read_text()})
                 if self.path != "/v1/chat/completions":
                     return self.reply({"error": "Unknown endpoint"}, 404)
+                assert body["model"] in {"haas-test", "haas-test-small"}, body
                 model_requests.append(body)
                 messages = body["messages"]
+                assert all(
+                    t["function"]["name"] != "task" for t in body.get("tools", [])
+                ), "Subagent tool must be disabled"
                 has_tools = bool(body.get("tools"))
                 has_result = any(message["role"] == "tool" for message in messages)
                 if has_tools and not has_result:
@@ -109,35 +121,95 @@ def smoke():
         thread = threading.Thread(target=gateway.serve_forever, daemon=True)
         thread.start()
         base = f"http://127.0.0.1:{gateway.server_port}"
+        database = MemoryDatabase()
+        discovery = RegistrationDiscovery()
+        executor_id = discovery.register(Worker(role="executor", url=HttpUrl(base)))
+        application = create_app(
+            database,
+            discovery,
+            LLMConfig(f"{base}/v1", None),
+        )
+        identities = []
+
+        @application.middleware("http")
+        async def capture_identity(request, call_next):
+            if request.url.path.endswith("/chat/completions"):
+                identities.append(request.headers.get("X-HaaS-Session-ID"))
+            return await call_next(request)
+
+        config = uvicorn.Config(
+            application, host="127.0.0.1", port=0, log_level="error"
+        )
+        coordinator_socket = config.bind_socket()
+        server = uvicorn.Server(config)
+        coordinator_thread = threading.Thread(
+            target=server.run, kwargs={"sockets": [coordinator_socket]}, daemon=True
+        )
+        coordinator_thread.start()
+        deadline = time.monotonic() + 10
+        while not server.started:
+            if time.monotonic() > deadline:
+                raise RuntimeError("Coordinator failed to start")
+            time.sleep(0.01)
+        coordinator_url = f"http://127.0.0.1:{coordinator_socket.getsockname()[1]}"
         try:
-            with serve(
-                executor_url=f"{base}/execute",
-                metadata_url=f"{base}/metadata",
-                llm_base_url=f"{base}/v1",
-                model="haas-test",
-                port=0,
+            project = Path(__file__).resolve().parents[2]
+            settings = OpenCodeConfig(
+                coordinator_url=coordinator_url,
                 state_dir=root / "state",
-            ) as (url, process):
-                session = request(f"{url}/session", {})
-                response = request(
-                    f"{url}/session/{session['id']}/message",
-                    {
-                        "parts": [
-                            {
-                                "type": "text",
-                                "text": "Read hello.txt from the execution workspace.",
-                            }
-                        ],
-                    },
+                binary=project / ".haas/bin/opencode",
+                plugin=project / ".haas/build/plugin.js",
+            )
+            runtime = OpenCodeRuntime(settings)
+            harness = OpenCodeHarness(runtime)
+            try:
+                harness.start()
+                process = runtime.process
+                assert process is not None
+                for _ in range(2):
+                    session_id = str(
+                        database.add_session(
+                            Session(
+                                "harness", executor_id, "haas-test", "haas-test-small"
+                            )
+                        )
+                    )
+                    harness.create_session(session_id)
+                harness.create_session("1")  # Repeated workspace PUT is idempotent.
+                # Native IDs are inspected only to invoke OpenCode's compaction API.
+                response = requests.get(f"{runtime.url}/session", timeout=10)
+                response.raise_for_status()
+                remote_ids = {
+                    s["metadata"]["haas_session_id"]: s["id"] for s in response.json()
+                }
+
+                def run(session_id):
+                    return list(
+                        harness.send_message(
+                            session_id, "Read hello.txt from the execution workspace."
+                        )
+                    )
+
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(run, ["1", "2"]))
+                for session_id, events in zip(["1", "2"], results):
+                    assert events[-1].type == "done", events
+                    assert all(event.session_id == session_id for event in events), (
+                        events
+                    )
+                    assert not any(event.type == "error" for event in events), events
+                    assert "Smoke test complete" in str(events), events
+
+                executions = [body for path, body in calls if path.endswith("/tools")]
+                assert len(executions) == 2, executions
+                assert {path for path, _ in calls if path.endswith("/tools")} == {
+                    "/sessions/1/tools",
+                    "/sessions/2/tools",
+                }
+                assert set(identities) == {"1", "2"}, identities
+                assert any(not body.get("tools") for body in model_requests), (
+                    "Title call missing"
                 )
-                assert not response["info"].get("error"), response
-                assert any(
-                    part.get("text") == "Smoke test complete"
-                    for part in response["parts"]
-                ), response
-                executions = [body for path, body in calls if path == "/execute"]
-                assert len(executions) == 1, executions
-                assert executions[0]["session_id"] == session["id"]
                 assert executions[0]["call_id"] == "call_smoke_read"
                 assert executions[0]["message_id"]
                 agent_requests = [body for body in model_requests if body.get("tools")]
@@ -157,13 +229,33 @@ def smoke():
                     for body in agent_requests
                     for m in body["messages"]
                 )
+                # Explicit compaction also needs a session header.
+                before = len(model_requests)
+                summarized = requests.post(
+                    f"{runtime.url}/session/{remote_ids['2']}/summarize",
+                    json={"providerID": "haas", "modelID": "main"},
+                    timeout=60,
+                )
+                summarized.raise_for_status()
+                assert len(model_requests) > before, "Compaction did not call the model"
+                assert identities[-1] == "2", identities
+                assert None not in identities
+                harness.delete_session("1")
+                assert process.poll() is None
+                assert run("2")[-1].type == "done"
+                harness.delete_session("2")
+            finally:
+                harness.stop()
             assert process.poll() is not None
         finally:
+            server.should_exit = True
+            coordinator_thread.join(timeout=10)
+            coordinator_socket.close()
             gateway.shutdown()
             gateway.server_close()
             thread.join()
     print(
-        "PASS: real OpenCode loaded the plugin, replaced metadata, forwarded an identified read, and consumed its result."
+        "PASS: one OpenCode runtime streamed two sessions, forwarded tools, deleted sessions independently, and shut down."
     )
 
 

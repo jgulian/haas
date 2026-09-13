@@ -32,7 +32,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     res.writeHead(status, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify(
-        req.url === "/metadata"
+        req.url === "/internal/metadata"
           ? remote
           : { output: "remote result", title: "Read", metadata: { lines: 1 } },
       ),
@@ -49,22 +49,54 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
-  const previous = [process.env.HAAS_METADATA_URL, process.env.HAAS_EXECUTOR_URL];
-  process.env.HAAS_METADATA_URL = `${base}/metadata`;
-  process.env.HAAS_EXECUTOR_URL = `${base}/execute`;
+  const previous = process.env.HAAS_COORDINATOR_URL;
+  process.env.HAAS_COORDINATOR_URL = base;
   cleanups.push(() => {
-    for (const [index, name] of ["HAAS_METADATA_URL", "HAAS_EXECUTOR_URL"].entries()) {
-      if (previous[index] === undefined) delete process.env[name];
-      else process.env[name] = previous[index];
-    }
+    if (previous === undefined) delete process.env.HAAS_COORDINATOR_URL;
+    else process.env.HAAS_COORDINATOR_URL = previous;
   });
-  const plugin = await HaasPlugin({} as Parameters<typeof HaasPlugin>[0], {});
+  const plugin = await HaasPlugin(
+    {
+      client: {
+        session: {
+          async get({ path }: { path: { id: string } }) {
+            if (path.id === "child") return { data: { parentID: "session-2" } };
+            if (path.id === "missing") return { data: {} };
+            return { data: { metadata: { haas_session_id: path.id.replace("session-", "") } } };
+          },
+        },
+      },
+    } as unknown as Parameters<typeof HaasPlugin>[0],
+    {},
+  );
+  const headers = plugin["chat.headers"];
+  assert.ok(headers);
+  const outputs = await Promise.all(
+    ["session-1", "session-2"].map(async (sessionID) => {
+      const output = { headers: { existing: "preserved" } as Record<string, string> };
+      await headers({ sessionID } as Parameters<typeof headers>[0], output);
+      return output.headers;
+    }),
+  );
+  assert.deepEqual(outputs, [
+    { existing: "preserved", "X-HaaS-Session-ID": "1" },
+    { existing: "preserved", "X-HaaS-Session-ID": "2" },
+  ]);
+  const childOutput = { headers: {} as Record<string, string> };
+  await assert.rejects(
+    headers({ sessionID: "child" } as Parameters<typeof headers>[0], childOutput),
+    /coordinator-assigned identity/,
+  );
+  await assert.rejects(
+    headers({ sessionID: "missing" } as Parameters<typeof headers>[0], childOutput),
+    /coordinator-assigned identity/,
+  );
   const transform = plugin["experimental.chat.system.transform"];
   assert.ok(transform && plugin.tool);
   const input = { sessionID: "session-1", model: {} as Parameters<typeof transform>[0]["model"] };
   const output = { system: [host] };
   await transform(input, output);
-  assert.equal(requests[0].body.session_id, "session-1");
+  assert.equal(requests[0].body.session_id, "1");
   assert.equal(requests[0].body.metadata?.directory, "/host");
   assert.match(output.system[0], /Working directory: \/remote\/\$&/);
   assert.match(output.system[0], /Is directory a git repo: yes/);
@@ -88,7 +120,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     assert.ok(typeof result !== "string");
     assert.equal(result.output, "remote result");
     assert.deepEqual(requests.at(-1)?.body, {
-      session_id: "session-1",
+      session_id: "1",
       message_id: "message-2",
       call_id: "call-3",
       tool: name,

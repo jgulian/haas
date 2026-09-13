@@ -5,7 +5,7 @@ description = "A service for managing and scaling harnesses."
 requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.141.1",
-    "python-multipart>=0.0.32",
+    "requests>=2.34.2",
     "uvicorn>=0.52.4",
 ]
 

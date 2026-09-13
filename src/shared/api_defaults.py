@@ -13,6 +13,17 @@ STREAM_RESPONSE: dict[int | str, dict[str, Any]] = {
 }
 
 
+PROXY_RESPONSE: dict[int | str, dict[str, Any]] = {
+    200: {
+        "description": "Upstream JSON response or server-sent event stream, forwarded unchanged.",
+        "content": {
+            "application/json": {"schema": {"type": "object"}},
+            "text/event-stream": {"schema": {"type": "string"}},
+        },
+    }
+}
+
+
 def app(title: str) -> FastAPI:
     return FastAPI(
         title=title,
