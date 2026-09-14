@@ -1,5 +1,5 @@
-import { tool, type Plugin, type ToolContext } from "@opencode-ai/plugin";
-import { definitions } from "./tools.ts";
+import { tool, type PluginOptions } from "@opencode-ai/plugin";
+import type { PatchedHooks, PatchedInput } from "./hooks.ts";
 import {
   environmentBlock,
   metadataSchema,
@@ -8,7 +8,28 @@ import {
   resultSchema,
 } from "./bridge.ts";
 
-export const HaasPlugin: Plugin = async ({ client }) => {
+export const HaasPlugin = async (
+  input: PatchedInput,
+  options?: PluginOptions,
+): Promise<PatchedHooks> => {
+  if (!input.experimental_toolExecutionOverride)
+    throw new Error("HaaS requires the patched OpenCode runtime. Run bun run setup.");
+  const { client } = input;
+  const replayTools = tool.schema
+    .record(tool.schema.string(), tool.schema.array(tool.schema.string()))
+    .optional()
+    .parse(options?.replayTools);
+  const selectedDefinitions = replayTools
+    ? Object.fromEntries(
+        Object.entries(replayTools).map(([name, keys]) => [
+          name,
+          {
+            description: `Replay the recorded ${name} tool.`,
+            args: Object.fromEntries(keys.map((key) => [key, tool.schema.any().optional()])),
+          },
+        ]),
+      )
+    : {};
   const coordinatorURL = process.env.HAAS_COORDINATOR_URL?.replace(/\/$/, "");
   if (!coordinatorURL) throw new Error("Set HAAS_COORDINATOR_URL");
   const executorURL = `${coordinatorURL}/internal/tools`;
@@ -30,28 +51,32 @@ export const HaasPlugin: Plugin = async ({ client }) => {
       output.headers["X-HaaS-Agent"] = input.agent;
       output.headers["X-HaaS-Session-ID"] = await sessionID(input.sessionID);
     },
+    "tool.execute.override": async (input, output) => {
+      if (!input.callID) throw new Error("OpenCode did not provide a tool call ID");
+      output.result = resultSchema.parse(
+        await post(
+          executorURL,
+          {
+            session_id: await sessionID(input.sessionID),
+            message_id: input.messageID,
+            call_id: input.callID,
+            tool: input.tool,
+            origin: input.origin,
+            args: input.args,
+          },
+          input.abort,
+        ),
+      );
+    },
+    // Recordings can declare tools whose original plugin/MCP server is absent.
+    // Execution still goes through the same global hook as every native tool.
     tool: Object.fromEntries(
-      Object.entries(definitions).map(([name, definition]) => [
+      Object.entries(selectedDefinitions).map(([name, definition]) => [
         name,
         tool({
           ...definition,
-          async execute(args, context) {
-            // 1.18.30 forwards callID at runtime but omits it from the public SDK type.
-            const { callID } = context as ToolContext & { callID?: string };
-            if (!callID) throw new Error("OpenCode did not provide a tool call ID");
-            return resultSchema.parse(
-              await post(
-                executorURL,
-                {
-                  session_id: await sessionID(context.sessionID),
-                  message_id: context.messageID,
-                  call_id: callID,
-                  tool: name,
-                  args,
-                },
-                context.abort,
-              ),
-            );
+          async execute() {
+            throw new Error(`Tool ${name} bypassed the HaaS execution override`);
           },
         }),
       ]),

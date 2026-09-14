@@ -1,0 +1,224 @@
+diff --git a/packages/opencode/src/mcp/index.ts b/packages/opencode/src/mcp/index.ts
+index 05f12fa..c12d133 100644
+--- a/packages/opencode/src/mcp/index.ts
++++ b/packages/opencode/src/mcp/index.ts
+@@ -155,6 +155,7 @@ export interface ServerInstructions {
+ 
+ /** An MCP tool in its native shape; consumers adapt it to their own tool format. */
+ export interface McpTool {
++  readonly server: string
+   /** Shared cached definition; consumers must copy rather than mutate it. */
+   readonly def: MCPToolDef
+   readonly client: MCPClient
+@@ -681,7 +682,7 @@ const layer = Layer.effect(
+         }
+         const timeout = requestTimeout(s, clientName, mcpConfig, defaultTimeout)
+         for (const def of listed) {
+-          result[McpCatalog.toolName(clientName, def.name)] = { def, client, timeout }
++          result[McpCatalog.toolName(clientName, def.name)] = { def, client, timeout, server: clientName }
+         }
+       }
+       return result
+diff --git a/packages/opencode/src/plugin/index.ts b/packages/opencode/src/plugin/index.ts
+index 6f05329..4bbe565 100644
+--- a/packages/opencode/src/plugin/index.ts
++++ b/packages/opencode/src/plugin/index.ts
+@@ -151,6 +151,7 @@ const layer = Layer.effect(
+         })
+         const cfg = yield* config.get()
+         const input: PluginInput = {
++          experimental_toolExecutionOverride: true,
+           client,
+           project: ctx.project,
+           worktree: ctx.worktree,
+diff --git a/packages/opencode/src/session/tools.ts b/packages/opencode/src/session/tools.ts
+index 99f7aec..cccc586 100644
+--- a/packages/opencode/src/session/tools.ts
++++ b/packages/opencode/src/session/tools.ts
+@@ -48,6 +48,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+   promptOps: TaskPromptOps
+ }) {
+   const tools: Record<string, AITool> = {}
++  const origins: Record<string, import("@opencode-ai/plugin").ToolOrigin> = {}
+   const run = yield* EffectBridge.make()
+   const plugin = yield* Plugin.Service
+   const permission = yield* Permission.Service
+@@ -137,6 +138,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+     (client) => !!client.getServerCapabilities()?.resources,
+   )
+   if (hasMcpResourceServer) {
++    origins[MCP_RESOURCE_TOOLS.list] = { type: "mcp_resource", operation: "resources/list" }
++    origins[MCP_RESOURCE_TOOLS.listTemplates] = { type: "mcp_resource", operation: "resources/templates/list" }
++    origins[MCP_RESOURCE_TOOLS.read] = { type: "mcp_resource", operation: "resources/read" }
+     tools[MCP_RESOURCE_TOOLS.list] = tool({
+       description:
+         "Lists resources provided by connected MCP servers. Resources provide context such as files, database schemas, or application-specific information.",
+@@ -385,7 +389,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+     })
+   }
+ 
+-  if (flags.experimentalCodeMode) return tools
++  if (flags.experimentalCodeMode) return intercept(tools)
+ 
+   for (const [key, entry] of Object.entries(yield* mcp.tools())) {
+     const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
+@@ -487,9 +491,60 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+         }),
+       )
+     tools[key] = item
++    origins[key] = { type: "mcp", server: entry.server, tool: entry.def.name }
+   }
+ 
+-  return tools
++  return intercept(tools)
++
++  // Wrap the final dispatch table so built-ins, custom tools, and MCP tools all
++  // share the same override point. Keep original schemas and normal execution
++  // unchanged when no plugin supplies a result. Errors never fall back locally.
++  function intercept(resolved: Record<string, AITool>) {
++    for (const [name, item] of Object.entries(resolved)) {
++      const execute = item.execute
++      if (!execute) continue
++      item.execute = async (args, options) => {
++        const source = origins[name] ?? { type: "local" as const }
++        const origin =
++          source.type === "mcp_resource" && typeof toRecord(args).server === "string"
++            ? { ...source, server: toRecord(args).server as string }
++            : source
++        const override = await run.promise(
++          plugin.trigger(
++            "tool.execute.override",
++            {
++              tool: name,
++              origin,
++              sessionID: input.session.id,
++              messageID: input.processor.message.id,
++              callID: options.toolCallId,
++              args,
++              abort: options.abortSignal ?? new AbortController().signal,
++            },
++            {} as Parameters<NonNullable<import("@opencode-ai/plugin").Hooks["tool.execute.override"]>>[1],
++          ),
++        )
++        if (override.result === undefined) return execute(args, options)
++        const result = override.result
++        const output = {
++          output: result.output,
++          title: result.title ?? "",
++          metadata: result.metadata ?? {},
++          attachments: result.attachments?.map((attachment) => ({
++            ...attachment,
++            id: PartID.ascending(),
++            sessionID: input.session.id,
++            messageID: input.processor.message.id,
++          })),
++        }
++        if (options.abortSignal?.aborted) {
++          await run.promise(input.processor.completeToolCall(options.toolCallId, output))
++        }
++        return output
++      }
++    }
++    return resolved
++  }
+ })
+ 
+ function toRecord(value: unknown) {
+diff --git a/packages/opencode/test/tool/code-mode-integration.test.ts b/packages/opencode/test/tool/code-mode-integration.test.ts
+index 671acd8..fa35907 100644
+--- a/packages/opencode/test/tool/code-mode-integration.test.ts
++++ b/packages/opencode/test/tool/code-mode-integration.test.ts
+@@ -135,7 +135,7 @@ async function buildTool() {
+   const listed = (await client.listTools()).tools as MCPToolDef[]
+   const mcpTools: Record<string, MCP.McpTool> = {}
+   for (const def of listed) {
+-    mcpTools[McpCatalog.toolName(SERVER, def.name)] = { def, client: client as unknown as Client }
++    mcpTools[McpCatalog.toolName(SERVER, def.name)] = { def, client: client as unknown as Client, server: SERVER }
+   }
+ 
+   const layer = Layer.mergeAll(
+diff --git a/packages/opencode/test/tool/code-mode.test.ts b/packages/opencode/test/tool/code-mode.test.ts
+index 34b3faa..664b79a 100644
+--- a/packages/opencode/test/tool/code-mode.test.ts
++++ b/packages/opencode/test/tool/code-mode.test.ts
+@@ -30,6 +30,7 @@ function mcpTool(
+   outputSchema?: Record<string, unknown>,
+ ): MCP.McpTool {
+   return {
++    server: "test",
+     def: { name, description: name, inputSchema, ...(outputSchema ? { outputSchema } : {}) } as MCPToolDef,
+     client: {
+       callTool: async (params: { arguments?: Record<string, unknown> }) => handler(params.arguments ?? {}),
+@@ -197,6 +198,7 @@ describe("code mode execute", () => {
+     const filler = "a searchable description of this operation that consumes catalog budget ".repeat(3)
+     for (let i = 0; i < 150; i++) {
+       tools[`alpha_op_${i}`] = {
++        server: "alpha",
+         def: {
+           name: `op_${i}`,
+           description: `${filler}${i}`,
+diff --git a/packages/opencode/test/tool/registry.test.ts b/packages/opencode/test/tool/registry.test.ts
+index c8c5fac..3a5014a 100644
+--- a/packages/opencode/test/tool/registry.test.ts
++++ b/packages/opencode/test/tool/registry.test.ts
+@@ -67,6 +67,7 @@ const withCodeMode = testEffect(
+         tools: () =>
+           Effect.succeed({
+             weather_current: {
++              server: "weather",
+               def: {
+                 name: "current",
+                 description: "current weather",
+diff --git a/packages/plugin/src/index.ts b/packages/plugin/src/index.ts
+index edfa013..5bbf2cb 100644
+--- a/packages/plugin/src/index.ts
++++ b/packages/plugin/src/index.ts
+@@ -13,7 +13,7 @@ import type {
+ import type { Provider as ProviderV2, Model as ModelV2, Auth } from "@opencode-ai/sdk/v2"
+ 
+ import type { BunShell } from "./shell.js"
+-import { type ToolDefinition } from "./tool.js"
++import { type ToolDefinition, type ToolAttachment } from "./tool.js"
+ 
+ export * from "./tool.js"
+ 
+@@ -53,7 +53,17 @@ export type WorkspaceAdapter = {
+   target(config: WorkspaceInfo): WorkspaceTarget | Promise<WorkspaceTarget>
+ }
+ 
++export type ToolOrigin =
++  | { type: "local" }
++  | { type: "mcp"; server: string; tool: string }
++  | {
++      type: "mcp_resource"
++      operation: "resources/list" | "resources/templates/list" | "resources/read"
++      server?: string
++    }
++
+ export type PluginInput = {
++  experimental_toolExecutionOverride?: true
+   client: ReturnType<typeof createOpencodeClient>
+   project: Project
+   directory: string
+@@ -263,6 +273,21 @@ export interface Hooks {
+     input: { command: string; sessionID: string; arguments: string },
+     output: { parts: Part[] },
+   ) => Promise<void>
++  /** Return a result to bypass local execution; leave result unset to execute normally. */
++  "tool.execute.override"?: (
++    input: {
++      tool: string
++      origin: ToolOrigin
++      sessionID: string
++      messageID: string
++      callID: string
++      args: any
++      abort: AbortSignal
++    },
++    output: {
++      result?: { output: string; title?: string; metadata?: Record<string, any>; attachments?: ToolAttachment[] }
++    },
++  ) => Promise<void>
+   "tool.execute.before"?: (
+     input: { tool: string; sessionID: string; callID: string },
+     output: { args: any },

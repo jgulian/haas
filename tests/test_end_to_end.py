@@ -8,8 +8,7 @@ import asyncio
 from contextlib import aclosing
 import pytest
 from pydantic import HttpUrl
-from src.replay import CallTool, Reply, ToolSuccess
-from src.replay.steps import Step
+from src.replay import CallTool, Text, Step, ToolSuccess
 from src.sdk import Client, MockOptions
 from tests.environment import HaasEnvironment
 
@@ -41,22 +40,26 @@ async def test_multiple_turns(haas_environment: HaasEnvironment, session_count: 
                 replies.append(f"Finished inspecting {marker}.")
                 for item in range(tools_per_turn):
                     steps.append(
-                        CallTool(
-                            name="read",
-                            arguments={
-                                "filePath": f"/workspace/{marker}/file-{item}.txt"
-                            },
-                            result=ToolSuccess(
-                                f"Fictional contents for {marker}, file {item}."
-                            ),
+                        Step(
+                            parts=[
+                                CallTool(
+                                    name="read",
+                                    arguments={
+                                        "filePath": f"/workspace/{marker}/file-{item}.txt"
+                                    },
+                                    result=ToolSuccess(
+                                        f"Fictional contents for {marker}, file {item}."
+                                    ),
+                                )
+                            ]
                         )
                     )
-                steps.append(Reply(text=replies[-1]))
+                steps.append(Step(parts=[Text(text=replies[-1])]))
             replay = mock.add_session(
                 session.id,
                 {
                     "build": steps,
-                    "title": [Reply(text=f"Inspect worker {worker}")],
+                    "title": [Step(parts=[Text(text=f"Inspect worker {worker}")])],
                 },
             )
 

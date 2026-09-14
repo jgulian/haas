@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { afterEach, test } from "bun:test";
 import { HaasPlugin } from "../../../.haas/build/plugin.js";
-import type { ToolContext } from "@opencode-ai/plugin";
+import type { OverrideInput, OverrideOutput } from "../../../third_party/opencode/hooks.ts";
 
 const host =
   "Instructions before\n<env>\n  Working directory: /host\n  Workspace root folder: /host\n  Is directory a git repo: no\n  Platform: darwin\n  Today's date: Fri Sep 11 2026\n</env>\nInstructions after";
@@ -57,6 +57,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   });
   const plugin = await HaasPlugin(
     {
+      experimental_toolExecutionOverride: true,
       client: {
         session: {
           async get({ path }: { path: { id: string } }) {
@@ -104,26 +105,31 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   assert.ok(output.system[0].startsWith("Instructions before\n"));
   assert.ok(output.system[0].endsWith("\nInstructions after"));
 
-  const context: ToolContext & { callID?: string } = {
+  const context: OverrideInput = {
+    tool: "read",
+    origin: { type: "local" },
+    args: { example: "unchanged" },
     sessionID: "session-1",
     messageID: "message-2",
     callID: "call-3",
     abort: new AbortController().signal,
-    agent: "build",
-    directory: "/host",
-    worktree: "/host",
-    metadata() {},
-    async ask() {},
   };
-  for (const [name, definition] of Object.entries(plugin.tool)) {
-    const result = await definition.execute({ example: "unchanged" }, context);
-    assert.ok(typeof result !== "string");
-    assert.equal(result.output, "remote result");
+  const override = plugin["tool.execute.override"];
+  assert.deepEqual(plugin.tool, {});
+  for (const name of ["read", "question", "todowrite", "custom", "mcp_example"]) {
+    const output: OverrideOutput = {};
+    const origin: OverrideInput["origin"] =
+      name === "mcp_example"
+        ? { type: "mcp", server: "server-with.dots", tool: "original/tool.name" }
+        : { type: "local" };
+    await override({ ...context, tool: name, origin }, output);
+    assert.equal(output.result?.output, "remote result");
     assert.deepEqual(requests.at(-1)?.body, {
       session_id: "1",
       message_id: "message-2",
       call_id: "call-3",
       tool: name,
+      origin,
       args: { example: "unchanged" },
     });
   }
@@ -133,21 +139,25 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   await transform(input, auxiliary);
   assert.deepEqual(auxiliary.system, ["Summarize this conversation."]);
   assert.equal(requests.length, count);
-  const missingCallID = { ...context, callID: undefined };
-  await assert.rejects(plugin.tool.read.execute({}, missingCallID), /call ID/);
+  const missingCallID = { ...context, callID: "" };
+  await assert.rejects(override(missingCallID, {}), /call ID/);
   await assert.rejects(
     transform(input, { system: ["<env>\nUnknown format\n</env>"] }),
     /Unrecognized/,
   );
 
   status = 503;
-  await assert.rejects(plugin.tool.read.execute({}, context), /HTTP 503/);
+  await assert.rejects(override(context, {}), /HTTP 503/);
   const unchanged = { system: [host] };
   await assert.rejects(transform(input, unchanged), /HTTP 503/);
   assert.deepEqual(unchanged.system, [host]);
   const controller = new AbortController();
   controller.abort();
-  await assert.rejects(plugin.tool.read.execute({}, { ...context, abort: controller.signal }), {
+  await assert.rejects(override({ ...context, abort: controller.signal }, {}), {
     name: "AbortError",
   });
+});
+
+test("plugin rejects an unpatched runtime", async () => {
+  await assert.rejects(HaasPlugin({} as Parameters<typeof HaasPlugin>[0]), /patched OpenCode/);
 });

@@ -1,4 +1,4 @@
-"""Public replay steps and explicit tool outcomes."""
+"""One model response is a step containing ordered reasoning, text, and tools."""
 
 from dataclasses import dataclass
 from typing import Any
@@ -22,14 +22,18 @@ class CallTool:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Reply:
+class Text:
     text: str
 
 
 @dataclass(frozen=True, kw_only=True)
-class ModelResponse:
+class Reasoning:
     text: str
-    tool_calls: list[CallTool]
 
 
-Step = CallTool | Reply | ModelResponse
+Part = Text | Reasoning | CallTool
+
+
+@dataclass(frozen=True, kw_only=True)
+class Step:
+    parts: list[Part]

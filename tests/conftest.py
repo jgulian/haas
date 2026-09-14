@@ -30,8 +30,16 @@ def mock_llm() -> Iterator[MockLLMServer]:
 
 
 @pytest.fixture
+def harness_plugin(pytestconfig: pytest.Config) -> Path:
+    return pytestconfig.rootpath / ".haas/build/plugin.js"
+
+
+@pytest.fixture
 def haas_environment(
-    tmp_path: Path, mock_llm: MockLLMServer, pytestconfig: pytest.Config
+    tmp_path: Path,
+    mock_llm: MockLLMServer,
+    pytestconfig: pytest.Config,
+    harness_plugin: Path,
 ) -> Iterator[HaasEnvironment]:
     """Run real coordinator/executor/harness APIs and OpenCode against a mock LLM.
 
@@ -59,7 +67,7 @@ def haas_environment(
                 OpenCodeConfig(
                     state_dir=tmp_path / "opencode",
                     binary=project / ".haas/bin/opencode",
-                    plugin=project / ".haas/build/plugin.js",
+                    plugin=harness_plugin,
                     coordinator_url=coordinator_url,
                 )
             )

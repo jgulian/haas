@@ -5,7 +5,8 @@ from typing import Annotated, Any
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
-from .llm import MockLLM, ReplayMismatch
+from .llm import MockLLM, ReplayMismatch, ToolCall
+from .steps import Text, Reasoning
 
 
 class ChatRequest(BaseModel):
@@ -29,7 +30,7 @@ def create_app(mock: MockLLM) -> FastAPI:
         except KeyError:
             raise HTTPException(404, "Unknown replay session") from None
         try:
-            index, completion = replay.take(agent, body.model_dump())
+            index, step = replay.take(agent, body.model_dump())
         except ReplayMismatch as error:
             raise HTTPException(409, str(error)) from error
 
@@ -47,10 +48,21 @@ def create_app(mock: MockLLM) -> FastAPI:
                     "arguments": json.dumps(call.arguments),
                 },
             }
-            for call in completion.tool_calls
+            for call in step.parts
+            if isinstance(call, ToolCall)
         ]
         finish = "tool_calls" if calls else "stop"
-        message: dict[str, Any] = {"role": "assistant", "content": completion.text}
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(
+                part.text for part in step.parts if isinstance(part, Text)
+            ),
+        }
+        reasoning = "".join(
+            part.text for part in step.parts if isinstance(part, Reasoning)
+        )
+        if reasoning:
+            message["reasoning_content"] = reasoning
         if calls:
             message["tool_calls"] = calls
         if not body.stream:
@@ -79,16 +91,21 @@ def create_app(mock: MockLLM) -> FastAPI:
         async def stream():
             try:
                 yield chunk({"role": "assistant"})
-                for offset in range(0, len(completion.text), 64):
-                    yield chunk({"content": completion.text[offset : offset + 64]})
-                if calls:
-                    yield chunk(
-                        {
-                            "tool_calls": [
-                                {"index": i, **call} for i, call in enumerate(calls)
-                            ]
-                        }
-                    )
+                tool_index = 0
+                for part in step.parts:
+                    if isinstance(part, ToolCall):
+                        yield chunk(
+                            {"tool_calls": [{"index": tool_index, **calls[tool_index]}]}
+                        )
+                        tool_index += 1
+                    else:
+                        field = (
+                            "reasoning_content"
+                            if isinstance(part, Reasoning)
+                            else "content"
+                        )
+                        for offset in range(0, len(part.text), 64):
+                            yield chunk({field: part.text[offset : offset + 64]})
                 yield chunk({}, finish)
                 yield "data: [DONE]\n\n"
                 replay.complete(index)

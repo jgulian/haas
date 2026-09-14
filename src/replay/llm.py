@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
-from .steps import CallTool, Reply, Step, ToolSuccess, ToolFailure, ModelResponse
+from .steps import CallTool, Text, Reasoning, Step, ToolSuccess, ToolFailure
 
 
 @dataclass(frozen=True)
@@ -15,9 +15,8 @@ class ToolCall:
 
 
 @dataclass(frozen=True)
-class Completion:
-    text: str = ""
-    tool_calls: tuple[ToolCall, ...] = ()
+class ResponseStep:
+    parts: tuple[Text | Reasoning | ToolCall, ...]
 
 
 @dataclass(frozen=True)
@@ -47,7 +46,7 @@ class LLMReplay:
         self._errors: list[str] = []
         self._lock = Lock()
 
-    def take(self, agent: str, body: dict[str, Any]) -> tuple[int, Completion]:
+    def take(self, agent: str, body: dict[str, Any]) -> tuple[int, ResponseStep]:
         """Consume the next expectation for this agent; mismatches fail the run."""
         with self._lock:
             self._requests.append({**deepcopy(body), "agent": agent})
@@ -77,16 +76,15 @@ class LLMReplay:
 
             self._claimed.add(index)
             step = self._completions[index][1]
-            if isinstance(step, Reply):
-                return index, Completion(text=step.text)
-            calls = step.tool_calls if isinstance(step, ModelResponse) else [step]
-            text = step.text if isinstance(step, ModelResponse) else ""
-            tool_calls = []
-            for position, call in enumerate(calls):
-                call_id = f"call_replay_{index}_{position}"
-                self._pending[call_id] = (index, call)
-                tool_calls.append(ToolCall(call.name, call.arguments, call_id))
-            return index, Completion(text=text, tool_calls=tuple(tool_calls))
+            parts: list[Text | Reasoning | ToolCall] = []
+            for position, part in enumerate(step.parts):
+                if isinstance(part, CallTool):
+                    call_id = f"call_replay_{index}_{position}"
+                    self._pending[call_id] = (index, part)
+                    parts.append(ToolCall(part.name, part.arguments, call_id))
+                else:
+                    parts.append(part)
+            return index, ResponseStep(parts=tuple(parts))
 
     def execute_tool(self, data: dict[str, Any]) -> ToolSuccess | ToolFailure:
         with self._lock:

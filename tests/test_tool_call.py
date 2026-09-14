@@ -7,8 +7,7 @@ No shell commands or file operations execute: the replay server supplies results
 import asyncio
 import pytest
 from pydantic import HttpUrl
-from src.replay import CallTool, Reply, ToolSuccess
-from src.replay.steps import Step
+from src.replay import CallTool, Text, Step, ToolSuccess
 from src.sdk import Client, MockOptions
 from tests.environment import HaasEnvironment
 
@@ -54,17 +53,25 @@ async def test_long_tool_sequence(
                         },
                     )
                 steps.append(
-                    CallTool(
-                        name=name, arguments=arguments, result=ToolSuccess(outputs[-1])
+                    Step(
+                        parts=[
+                            CallTool(
+                                name=name,
+                                arguments=arguments,
+                                result=ToolSuccess(outputs[-1]),
+                            )
+                        ]
                     )
                 )
             expected = f"Completed all {tool_count} operations for worker {worker}."
-            steps.append(Reply(text=expected))
+            steps.append(Step(parts=[Text(text=expected)]))
             replay = mock.add_session(
                 session.id,
                 {
                     "build": steps,
-                    "title": [Reply(text=f"Long task for worker {worker}")],
+                    "title": [
+                        Step(parts=[Text(text=f"Long task for worker {worker}")])
+                    ],
                 },
             )
 

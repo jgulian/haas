@@ -115,6 +115,7 @@ class CallbackTests(unittest.TestCase):
                     "session_id": "unknown",
                     "message_id": "m",
                     "call_id": "c",
+                    "origin": {"type": "local"},
                     "tool": "read",
                     "args": {},
                 },
@@ -129,6 +130,7 @@ class CallbackTests(unittest.TestCase):
                 "session_id": str(index),
                 "message_id": "m",
                 "call_id": "c",
+                "origin": {"type": "local"},
                 "tool": "read",
                 "args": {"filePath": "hello"},
             }
@@ -198,6 +200,7 @@ class CallbackTests(unittest.TestCase):
                     "session_id": "1",
                     "message_id": "m",
                     "call_id": "c",
+                    "origin": {"type": "local"},
                     "tool": "bash",
                     "args": {"command": "echo hello"},
                 },

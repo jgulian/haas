@@ -6,13 +6,13 @@
 
 Future features
  * Subagents
+ * Image attachments
  * Custom Tools
- * Docker execution environment
+   * Code submission
+   * MCPs
  * Analytics
  * LLM Provider Multiplexing
- * AWS Execution Environments
-   * Cost analysis
-   * Tool call predictor
+ * Live tool call prediction and scaling
  * Codex
    * Parallel Tool Calls
    * Long running processes / tool calls. 

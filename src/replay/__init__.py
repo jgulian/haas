@@ -2,17 +2,21 @@
 
 from .llm import LLMReplay, MockLLM, Progress, ReplayMismatch
 from .server import MockLLMServer
-from .steps import CallTool, Reply, ToolSuccess, ToolFailure, ModelResponse
+from .opencode import Recording, load_opencode
+from .steps import CallTool, Step, Text, Reasoning, ToolSuccess, ToolFailure
 
 __all__ = [
+    "Recording",
+    "load_opencode",
     "LLMReplay",
     "MockLLM",
     "MockLLMServer",
     "Progress",
     "ReplayMismatch",
-    "ModelResponse",
+    "Step",
+    "Text",
+    "Reasoning",
     "CallTool",
-    "Reply",
     "ToolSuccess",
     "ToolFailure",
 ]

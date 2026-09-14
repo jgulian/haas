@@ -78,10 +78,32 @@ class MetadataRequest(BaseModel):
     metadata: WorkspaceMetadata
 
 
+class LocalToolOrigin(BaseModel):
+    type: Literal["local"] = "local"
+
+
+class MCPToolOrigin(BaseModel):
+    type: Literal["mcp"] = "mcp"
+    server: str = Field(min_length=1)
+    tool: str = Field(min_length=1)
+
+
+class MCPResourceOrigin(BaseModel):
+    type: Literal["mcp_resource"] = "mcp_resource"
+    operation: Literal["resources/list", "resources/templates/list", "resources/read"]
+    server: str | None = None
+
+
+ToolOrigin = Annotated[
+    LocalToolOrigin | MCPToolOrigin | MCPResourceOrigin, Field(discriminator="type")
+]
+
+
 class ToolCall(BaseModel):
     session_id: str
     message_id: str
     call_id: str
+    origin: ToolOrigin
     tool: str
     args: dict[str, Any]
 
