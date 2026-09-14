@@ -27,6 +27,7 @@ export const HaasPlugin: Plugin = async ({ client }) => {
   }
   return {
     "chat.headers": async (input, output) => {
+      output.headers["X-HaaS-Agent"] = input.agent;
       output.headers["X-HaaS-Session-ID"] = await sessionID(input.sessionID);
     },
     tool: Object.fromEntries(

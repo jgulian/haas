@@ -11,7 +11,9 @@ from src.coordinator.database import MemoryDatabase, Session
 from src.coordinator.discovery import RegistrationDiscovery, Worker, WorkerDiscovery
 from fastapi.testclient import TestClient
 from src.coordinator.api import create_app as coordinator_app
-from src.executor_worker.api import create_app as executor_app
+from src.executor_worker.api import create_app as create_executor_app
+from src.executor_worker.sessions import ExecutorSessions
+from src.shared.models import WorkspaceCreate
 from src.harness_worker.api import create_app as create_harness_app
 from src.harness_worker.harnesses.base import Harness
 
@@ -28,42 +30,15 @@ def coordinator_test_app():
     )
 
 
+def executor_app():
+    return create_executor_app(Mock(spec=ExecutorSessions))
+
+
 def harness_app():
     return create_harness_app(Mock(spec=Harness))
 
 
 class APIContractTests(unittest.TestCase):
-    def test_remaining_endpoints_are_explicit_stubs(self):
-        cases = [
-            (
-                coordinator_test_app,
-                "POST",
-                "/sessions/s/messages",
-                {"json": {"message": "hello"}},
-            ),
-            (coordinator_test_app, "DELETE", "/sessions/s", {}),
-            (
-                executor_app,
-                "PUT",
-                "/workspaces/s",
-                {"json": {"repository_url": "https://github.com/example/project.git"}},
-            ),
-            (
-                executor_app,
-                "POST",
-                "/sessions/s/tools",
-                {"json": {"tool_data": {"arbitrary": "payload"}}},
-            ),
-        ]
-        for factory, method, path, kwargs in cases:
-            with (
-                self.subTest(service=factory.__module__, path=path),
-                TestClient(factory()) as client,
-            ):
-                response = client.request(method, path, **kwargs)
-                self.assertEqual(response.status_code, 501)
-                self.assertIn("not implemented", response.json()["detail"])
-
     def test_session_creation_selects_models_for_each_session(self):
         database = MemoryDatabase()
         discovery = RegistrationDiscovery()
@@ -75,7 +50,11 @@ class APIContractTests(unittest.TestCase):
             for payload, expected in [
                 ({"model": "model-a"}, {"main": "model-a", "small": "model-a"}),
                 (
-                    {"model": "model-b", "small_model": "model-c"},
+                    {
+                        "model": "model-b",
+                        "small_model": "model-c",
+                        "executor": {"type": "mock", "address": "http://target"},
+                    },
                     {"main": "model-b", "small": "model-c"},
                 ),
             ]:
@@ -87,7 +66,8 @@ class APIContractTests(unittest.TestCase):
                 self.assertEqual(session.model, expected["main"])
                 self.assertEqual(session.small_model, expected["small"])
                 self.assertEqual(
-                    put.call_args_list[0].kwargs["json"], {"repository_url": None}
+                    put.call_args_list[0].kwargs["json"],
+                    WorkspaceCreate.model_validate(payload).model_dump(mode="json"),
                 )
                 for alias, provider_model in expected.items():
                     upstream = Mock(
@@ -98,7 +78,10 @@ class APIContractTests(unittest.TestCase):
                         response = client.post(
                             "/internal/llm/v1/chat/completions",
                             json={"model": alias, "messages": []},
-                            headers={"X-HaaS-Session-ID": session_id},
+                            headers={
+                                "X-HaaS-Agent": "build",
+                                "X-HaaS-Session-ID": session_id,
+                            },
                         )
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(
@@ -178,7 +161,10 @@ class APIContractTests(unittest.TestCase):
         def put(url, **kwargs):
             calls.append(url)
             if url.startswith("http://executor/"):
-                self.assertEqual(kwargs["json"], {"repository_url": repository_url})
+                self.assertEqual(
+                    kwargs["json"],
+                    WorkspaceCreate(repository_url=repository_url).model_dump(),
+                )
             else:
                 self.assertNotIn("json", kwargs)
             return worker_response(url)
@@ -257,11 +243,11 @@ class APIContractTests(unittest.TestCase):
                     )
                 self.assertEqual(response.status_code, 201)
                 self.assertEqual(
-                    put.call_args_list[0].kwargs["json"], {"repository_url": None}
+                    put.call_args_list[0].kwargs["json"], WorkspaceCreate().model_dump()
                 )
 
         with TestClient(executor_app()) as client:
-            self.assertEqual(client.put("/workspaces/s", json={}).status_code, 501)
+            self.assertEqual(client.put("/workspaces/s", json={}).status_code, 204)
 
     def test_setup_resolves_opaque_discovery_ids(self):
         database = MemoryDatabase()
@@ -368,9 +354,9 @@ class APIContractTests(unittest.TestCase):
 
     def test_openapi_describes_json_streams_and_success_shapes(self):
         for factory, count in [
-            (coordinator_test_app, 7),
-            (executor_app, 3),
-            (harness_app, 3),
+            (coordinator_test_app, 8),
+            (executor_app, 4),
+            (harness_app, 4),
         ]:
             with TestClient(factory()) as client:
                 self.assertEqual(client.get("/docs").status_code, 200)
@@ -388,12 +374,15 @@ class APIContractTests(unittest.TestCase):
                         if path in (
                             "/internal/tools",
                             "/internal/llm/v1/chat/completions",
+                            "/sessions/{session_id}/tools",
                         ):
                             self.assertEqual(
                                 set(operation["responses"]["200"]["content"]),
                                 {"application/json", "text/event-stream"},
                             )
-                        elif path.endswith(("/messages", "/tools")):
+                        elif path.endswith("/messages"):
+                            self.assertIn("202", operation["responses"])
+                        elif path.endswith(("/events", "/tools")):
                             self.assertEqual(
                                 set(operation["responses"]["200"]["content"]),
                                 {"text/event-stream"},

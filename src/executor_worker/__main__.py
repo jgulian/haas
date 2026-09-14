@@ -1,9 +1,12 @@
-"""Run the executor_worker API skeleton."""
+"""Run the executor worker with per-session backends."""
 
 import argparse
+from pathlib import Path
 import uvicorn
 import requests
 from .api import create_app
+from .config import ExecutorConfig
+from .sessions import ExecutorSessions
 
 
 def main():
@@ -14,8 +17,17 @@ def main():
         required=True,
         help="Register once with this coordinator",
     )
+    parser.add_argument(
+        "--workspaces-dir",
+        help="Parent directory for separate per-session workspaces",
+        type=Path,
+        default=Path(__file__).resolve().parents[2] / ".haas" / "workspaces",
+    )
     args = parser.parse_args()
-    config = uvicorn.Config(create_app(), host="127.0.0.1", port=args.port)
+
+    sessions = ExecutorSessions(ExecutorConfig(workspaces_dir=args.workspaces_dir))
+    application = create_app(sessions)
+    config = uvicorn.Config(application, host="127.0.0.1", port=args.port)
     with config.bind_socket() as sock:
         url = f"http://127.0.0.1:{sock.getsockname()[1]}"
         response = requests.post(

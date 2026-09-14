@@ -7,7 +7,7 @@ export const definitions: Record<string, Omit<ToolDefinition, "execute">> = {
     description: "Run a shell command in the execution workspace.",
     args: {
       command: s.string(),
-      description: s.string(),
+      description: s.string().optional(),
       workdir: s.string().optional(),
       timeout: s.number().positive().optional().describe("Timeout in milliseconds"),
     },

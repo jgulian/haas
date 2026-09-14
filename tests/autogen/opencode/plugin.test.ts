@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { afterEach, test } from "bun:test";
-import { HaasPlugin } from "../../.haas/build/plugin.js";
+import { HaasPlugin } from "../../../.haas/build/plugin.js";
 import type { ToolContext } from "@opencode-ai/plugin";
 
 const host =
@@ -74,13 +74,13 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   const outputs = await Promise.all(
     ["session-1", "session-2"].map(async (sessionID) => {
       const output = { headers: { existing: "preserved" } as Record<string, string> };
-      await headers({ sessionID } as Parameters<typeof headers>[0], output);
+      await headers({ sessionID, agent: "compaction" } as Parameters<typeof headers>[0], output);
       return output.headers;
     }),
   );
   assert.deepEqual(outputs, [
-    { existing: "preserved", "X-HaaS-Session-ID": "1" },
-    { existing: "preserved", "X-HaaS-Session-ID": "2" },
+    { existing: "preserved", "X-HaaS-Agent": "compaction", "X-HaaS-Session-ID": "1" },
+    { existing: "preserved", "X-HaaS-Agent": "compaction", "X-HaaS-Session-ID": "2" },
   ]);
   const childOutput = { headers: {} as Record<string, string> };
   await assert.rejects(

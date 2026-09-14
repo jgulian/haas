@@ -11,7 +11,7 @@ import requests
 import uvicorn
 from pydantic import HttpUrl
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from src.harness_worker.harnesses.opencode import (
     OpenCodeConfig,
     OpenCodeHarness,
@@ -19,9 +19,12 @@ from src.harness_worker.harnesses.opencode import (
 )
 from concurrent.futures import ThreadPoolExecutor
 from src.coordinator.api import create_app
-from src.coordinator.database import MemoryDatabase, Session
+from src.coordinator.database import MemoryDatabase
 from src.coordinator.discovery import RegistrationDiscovery, Worker
 from src.coordinator.routers.llm import LLMConfig
+from src.harness_worker.api import create_app as harness_app
+from src.harness_worker.harnesses.base import HarnessEvent
+from src.shared.server import serve
 
 
 def smoke():
@@ -36,6 +39,16 @@ def smoke():
         class Gateway(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:
                 pass
+
+            def do_PUT(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(204)
+                self.end_headers()
+
+            def do_DELETE(self):
+                calls.append((self.path, {"deleted": True}))
+                self.send_response(204)
+                self.end_headers()
 
             def do_GET(self):
                 if self.path.endswith("/metadata"):
@@ -123,7 +136,7 @@ def smoke():
         base = f"http://127.0.0.1:{gateway.server_port}"
         database = MemoryDatabase()
         discovery = RegistrationDiscovery()
-        executor_id = discovery.register(Worker(role="executor", url=HttpUrl(base)))
+        discovery.register(Worker(role="executor", url=HttpUrl(base)))
         application = create_app(
             database,
             discovery,
@@ -153,7 +166,7 @@ def smoke():
             time.sleep(0.01)
         coordinator_url = f"http://127.0.0.1:{coordinator_socket.getsockname()[1]}"
         try:
-            project = Path(__file__).resolve().parents[2]
+            project = Path(__file__).resolve().parents[3]
             settings = OpenCodeConfig(
                 coordinator_url=coordinator_url,
                 state_dir=root / "state",
@@ -166,84 +179,132 @@ def smoke():
                 harness.start()
                 process = runtime.process
                 assert process is not None
-                for _ in range(2):
-                    session_id = str(
-                        database.add_session(
-                            Session(
-                                "harness", executor_id, "haas-test", "haas-test-small"
-                            )
+                with serve(harness_app(harness)) as harness_url:
+                    discovery.register(Worker(role="harness", url=HttpUrl(harness_url)))
+                    for _ in range(2):
+                        created = requests.post(
+                            f"{coordinator_url}/sessions",
+                            json={
+                                "model": "haas-test",
+                                "small_model": "haas-test-small",
+                            },
+                            timeout=30,
                         )
-                    )
-                    harness.create_session(session_id)
-                harness.create_session("1")  # Repeated workspace PUT is idempotent.
-                # Native IDs are inspected only to invoke OpenCode's compaction API.
-                response = requests.get(f"{runtime.url}/session", timeout=10)
-                response.raise_for_status()
-                remote_ids = {
-                    s["metadata"]["haas_session_id"]: s["id"] for s in response.json()
-                }
+                        created.raise_for_status()
+                    harness.create_session("1")  # Repeated workspace PUT is idempotent.
+                    # Native IDs are inspected only to invoke OpenCode's compaction API.
+                    response = requests.get(f"{runtime.url}/session", timeout=10)
+                    response.raise_for_status()
+                    remote_ids = {
+                        s["metadata"]["haas_session_id"]: s["id"]
+                        for s in response.json()
+                    }
 
-                def run(session_id):
-                    return list(
-                        harness.send_message(
-                            session_id, "Read hello.txt from the execution workspace."
+                    cursors = {"1": 0, "2": 0}
+
+                    def run(session_id):
+                        requests.post(
+                            f"{coordinator_url}/sessions/{session_id}/messages",
+                            json={
+                                "message": "Read hello.txt from the execution workspace."
+                            },
+                            timeout=60,
+                        ).raise_for_status()
+                        with requests.get(
+                            f"{coordinator_url}/sessions/{session_id}/events",
+                            params={"after": cursors[session_id]},
+                            stream=True,
+                            timeout=60,
+                        ) as response:
+                            response.raise_for_status()
+                            result = []
+                            for line in response.iter_lines():
+                                if line.startswith(b"data: "):
+                                    data = json.loads(line[6:])
+                                    cursors[session_id] = data.pop("id")
+                                    event = HarnessEvent(**data)
+                                    result.append(event)
+                                    if event.type in ("turn.done", "error"):
+                                        return result
+                            raise AssertionError("Missing turn completion")
+
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        results = list(pool.map(run, ["1", "2"]))
+                    for session_id, events in zip(["1", "2"], results):
+                        assert events[-1].type == "turn.done", events
+                        assert all(
+                            event.session_id == session_id for event in events
+                        ), events
+                        assert not any(event.type == "error" for event in events), (
+                            events
                         )
-                    )
+                        assert "Smoke test complete" in str(events), events
 
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    results = list(pool.map(run, ["1", "2"]))
-                for session_id, events in zip(["1", "2"], results):
-                    assert events[-1].type == "done", events
-                    assert all(event.session_id == session_id for event in events), (
-                        events
+                    executions = [
+                        body for path, body in calls if path.endswith("/tools")
+                    ]
+                    assert len(executions) == 2, executions
+                    assert {path for path, _ in calls if path.endswith("/tools")} == {
+                        "/sessions/1/tools",
+                        "/sessions/2/tools",
+                    }
+                    assert set(identities) == {"1", "2"}, identities
+                    assert any(not body.get("tools") for body in model_requests), (
+                        "Title call missing"
                     )
-                    assert not any(event.type == "error" for event in events), events
-                    assert "Smoke test complete" in str(events), events
-
-                executions = [body for path, body in calls if path.endswith("/tools")]
-                assert len(executions) == 2, executions
-                assert {path for path, _ in calls if path.endswith("/tools")} == {
-                    "/sessions/1/tools",
-                    "/sessions/2/tools",
-                }
-                assert set(identities) == {"1", "2"}, identities
-                assert any(not body.get("tools") for body in model_requests), (
-                    "Title call missing"
-                )
-                assert executions[0]["call_id"] == "call_smoke_read"
-                assert executions[0]["message_id"]
-                agent_requests = [body for body in model_requests if body.get("tools")]
-                assert len(agent_requests) >= 2, model_requests
-                for body in agent_requests:
-                    system = "\n".join(
-                        m["content"] for m in body["messages"] if m["role"] == "system"
+                    assert executions[0]["call_id"] == "call_smoke_read"
+                    assert executions[0]["message_id"]
+                    agent_requests = [
+                        body for body in model_requests if body.get("tools")
+                    ]
+                    assert len(agent_requests) >= 2, model_requests
+                    for body in agent_requests:
+                        system = "\n".join(
+                            m["content"]
+                            for m in body["messages"]
+                            if m["role"] == "system"
+                        )
+                        assert f"Working directory: {remote}" in system, system
+                        assert (
+                            "haas-test-platform" in system
+                            and "Mon Jan 01 2024" in system
+                        ), system
+                        assert str(root / "state" / "harness") not in system, system
+                    assert any(
+                        m["role"] == "tool"
+                        and "hello from the remote executor" in str(m["content"])
+                        for body in agent_requests
+                        for m in body["messages"]
                     )
-                    assert f"Working directory: {remote}" in system, system
+                    # Explicit compaction also needs a session header.
+                    before = len(model_requests)
+                    summarized = requests.post(
+                        f"{runtime.url}/session/{remote_ids['2']}/summarize",
+                        json={"providerID": "haas", "modelID": "main"},
+                        timeout=60,
+                    )
+                    summarized.raise_for_status()
+                    assert len(model_requests) > before, (
+                        "Compaction did not call the model"
+                    )
+                    assert identities[-1] == "2", identities
+                    assert None not in identities
+                    requests.delete(
+                        f"{coordinator_url}/sessions/1", timeout=30
+                    ).raise_for_status()
+                    assert process.poll() is None
+                    assert run("2")[-1].type == "turn.done"
+                    requests.delete(
+                        f"{coordinator_url}/sessions/2", timeout=30
+                    ).raise_for_status()
+                    assert database.sessions == {}
+                    assert {path for path, body in calls if body.get("deleted")} == {
+                        "/workspaces/1",
+                        "/workspaces/2",
+                    }
                     assert (
-                        "haas-test-platform" in system and "Mon Jan 01 2024" in system
-                    ), system
-                    assert str(root / "state" / "harness") not in system, system
-                assert any(
-                    m["role"] == "tool"
-                    and "hello from the remote executor" in str(m["content"])
-                    for body in agent_requests
-                    for m in body["messages"]
-                )
-                # Explicit compaction also needs a session header.
-                before = len(model_requests)
-                summarized = requests.post(
-                    f"{runtime.url}/session/{remote_ids['2']}/summarize",
-                    json={"providerID": "haas", "modelID": "main"},
-                    timeout=60,
-                )
-                summarized.raise_for_status()
-                assert len(model_requests) > before, "Compaction did not call the model"
-                assert identities[-1] == "2", identities
-                assert None not in identities
-                harness.delete_session("1")
-                assert process.poll() is None
-                assert run("2")[-1].type == "done"
-                harness.delete_session("2")
+                        requests.get(f"{runtime.url}/session", timeout=10).json() == []
+                    )
             finally:
                 harness.stop()
             assert process.poll() is not None

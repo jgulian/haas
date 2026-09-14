@@ -29,3 +29,7 @@ class MemoryDatabase(Database):
     def get_session(self, session_id: int) -> Session:
         with self._lock:
             return self.sessions[session_id]
+
+    def delete_session(self, session_id: int) -> None:
+        with self._lock:
+            del self.sessions[session_id]

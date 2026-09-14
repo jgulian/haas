@@ -15,3 +15,8 @@ class Database(ABC):
     def get_session(self, session_id: int) -> "Session":
         """Look up a coordinator-assigned ID; raise KeyError when unknown."""
         raise NotImplementedError
+
+    @abstractmethod
+    def delete_session(self, session_id: int) -> None:
+        """Remove a session record; raise KeyError when unknown."""
+        raise NotImplementedError

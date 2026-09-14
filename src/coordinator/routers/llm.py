@@ -29,6 +29,7 @@ def create_router(database: Database, config: LLMConfig):
     def completions(
         body: dict[str, Any],
         session_id: Annotated[str, Header(alias="X-HaaS-Session-ID")],
+        agent: Annotated[str, Header(alias="X-HaaS-Agent", min_length=1)],
     ):
         # Validate callback identity before contacting the provider.
         _, session = resolve_session(database, session_id)
@@ -38,7 +39,7 @@ def create_router(database: Database, config: LLMConfig):
             raise HTTPException(400, "Model must be main or small")
         provider_body = {**body, "model": models[requested_model]}
 
-        headers = {}
+        headers = {"X-HaaS-Session-ID": session_id, "X-HaaS-Agent": agent}
         if config.api_key is not None:
             headers["Authorization"] = f"Bearer {config.api_key}"
 

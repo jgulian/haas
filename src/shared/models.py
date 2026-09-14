@@ -1,10 +1,33 @@
 """Request and response shapes for the API skeleton."""
 
-from typing import Any
-from pydantic import BaseModel, Field
+from typing import Annotated, Any, Literal
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+
+
+class BwrapOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["bwrap"] = "bwrap"
+
+
+class MockOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["mock"] = "mock"
+    address: HttpUrl
+
+
+class DockerOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    type: Literal["docker"] = "docker"
+    image_hash: str = Field(min_length=1)
+
+
+ExecutorOptions = Annotated[
+    BwrapOptions | MockOptions | DockerOptions, Field(discriminator="type")
+]
 
 
 class WorkspaceCreate(BaseModel):
+    executor: ExecutorOptions = Field(default_factory=BwrapOptions)
     repository_url: str | None = Field(
         default=None,
         min_length=1,
@@ -13,6 +36,7 @@ class WorkspaceCreate(BaseModel):
 
 
 class SessionCreate(BaseModel):
+    executor: ExecutorOptions = Field(default_factory=BwrapOptions)
     repository_url: str | None = Field(
         default=None,
         min_length=1,
@@ -60,3 +84,10 @@ class ToolCall(BaseModel):
     call_id: str
     tool: str
     args: dict[str, Any]
+
+
+class SessionEvent(BaseModel):
+    id: int = Field(ge=1)
+    type: str
+    session_id: str
+    data: dict[str, Any]

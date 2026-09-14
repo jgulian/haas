@@ -58,6 +58,7 @@ class CallbackTests(unittest.TestCase):
                 "/internal/llm/v1/chat/completions",
                 json=body,
                 headers={
+                    "X-HaaS-Agent": "compaction",
                     "X-HaaS-Session-ID": "2",
                     "Authorization": "Bearer worker-placeholder",
                 },
@@ -68,7 +69,11 @@ class CallbackTests(unittest.TestCase):
         )
         self.assertEqual(
             post.call_args.kwargs["headers"],
-            {"Authorization": "Bearer provider-secret"},
+            {
+                "Authorization": "Bearer provider-secret",
+                "X-HaaS-Session-ID": "2",
+                "X-HaaS-Agent": "compaction",
+            },
         )
         self.assertEqual(post.call_args.args[0], "http://provider/v1/chat/completions")
         self.assertTrue(post.call_args.kwargs["stream"])
@@ -79,7 +84,7 @@ class CallbackTests(unittest.TestCase):
             result = self.client.post(
                 "/internal/llm/v1/chat/completions",
                 json={"model": "small"},
-                headers={"X-HaaS-Session-ID": "1"},
+                headers={"X-HaaS-Agent": "build", "X-HaaS-Session-ID": "1"},
             )
             self.assertEqual(result.status_code, 200)
             self.assertEqual(post.call_args.kwargs["json"]["model"], "provider-small")
@@ -87,7 +92,7 @@ class CallbackTests(unittest.TestCase):
             result = self.client.post(
                 "/internal/llm/v1/chat/completions",
                 json={"model": "custom"},
-                headers={"X-HaaS-Session-ID": "1"},
+                headers={"X-HaaS-Agent": "build", "X-HaaS-Session-ID": "1"},
             )
             self.assertEqual(result.status_code, 400)
             post.assert_not_called()
@@ -96,7 +101,7 @@ class CallbackTests(unittest.TestCase):
         with patch("requests.post") as post, patch("requests.get") as get:
             for headers, status in [
                 ({}, 422),
-                ({"X-HaaS-Session-ID": "unknown"}, 404),
+                ({"X-HaaS-Agent": "build", "X-HaaS-Session-ID": "unknown"}, 404),
             ]:
                 result = self.client.post(
                     "/internal/llm/v1/chat/completions",
@@ -170,7 +175,7 @@ class CallbackTests(unittest.TestCase):
             result = self.client.post(
                 "/internal/llm/v1/chat/completions",
                 json={"model": "main"},
-                headers={"X-HaaS-Session-ID": "1"},
+                headers={"X-HaaS-Agent": "build", "X-HaaS-Session-ID": "1"},
             )
         self.assertEqual(result.status_code, 429)
         self.assertEqual(result.json(), {"error": "rate limited"})
@@ -179,7 +184,7 @@ class CallbackTests(unittest.TestCase):
             result = self.client.post(
                 "/internal/llm/v1/chat/completions",
                 json={"model": "main"},
-                headers={"X-HaaS-Session-ID": "1"},
+                headers={"X-HaaS-Agent": "build", "X-HaaS-Session-ID": "1"},
             )
         self.assertEqual(result.status_code, 502)
 
