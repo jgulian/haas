@@ -3,11 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "setup": "bun install --lockfile-only --frozen-lockfile && bun run build && uv run python third_party/opencode/build.py",
-    "build": "bun run scripts/build.ts",
+    "setup": "bun install --lockfile-only --frozen-lockfile && bun run build && python3 third_party/opencode/build.py",
+    "build": "bun run third_party/opencode/scripts/build.ts",
     "test": "bun run build && bun test",
-    "typecheck": "bun run scripts/typecheck.ts",
-    "format": "uv run python scripts/format.py"
+    "typecheck": "bun run third_party/opencode/scripts/typecheck.ts",
+    "format": "bun run third_party/opencode/scripts/format.ts"
   },
   "dependencies": {
     "@opencode-ai/plugin": "1.18.30",

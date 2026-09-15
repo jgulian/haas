@@ -12,5 +12,5 @@
     "types": ["bun"],
     "typeRoots": ["./.haas/types"]
   },
-  "include": ["third_party/opencode/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts"]
+  "include": ["third_party/opencode/**/*.ts"]
 }

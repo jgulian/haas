@@ -1,38 +1,28 @@
-# Local Haas binary, plugin bundle, and persistent runtime state
+# Generated OpenCode builds, dependencies, and local runtime files
 /.haas/
-
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Dependency environments (Bun normally uses its shared cache)
-.venv/
 node_modules/
 
-# Test, lint, and coverage output
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.coverage
-.coverage.*
-htmlcov/
+# Python build-helper cache
+__pycache__/
+*.py[oc]
+
+# Test and formatter output
 coverage/
 
-# Local configuration and secrets; keep example configuration trackable
+# Local configuration; example files may be committed
 .env
 .env.*
 !.env.example
 !.env.*.example
 
-# OS-generated files
+# Local project notes and OS files
+/AGENTS.md
 .DS_Store
 
-# Local project notes and agent instructions
-/AGENTS.md
-
+# Existing benchmark source workspaces
 /benchmark/usage_data/created/sourcing/
-.env
+
+
+# Added by cargo
+
+/target
