@@ -1,0 +1,343 @@
+use haas::harness::HarnessType;
+use std::sync::Arc;
+
+use anyhow::Result;
+use haas::database::*;
+use serde_json::json;
+use tokio::sync::Barrier;
+
+fn new_thread(native_id: &str) -> NewThread {
+    NewThread {
+        harness_type: HarnessType::OpenCode,
+        harness_thread_id: native_id.into(),
+    }
+}
+
+fn new_session(workspace_id: &str) -> NewSession {
+    NewSession {
+        workspace: WorkspaceRecord {
+            id: workspace_id.into(),
+            state: WorkspaceState::Live,
+        },
+        first_thread: new_thread("native-first"),
+    }
+}
+
+#[tokio::test]
+async fn handles_and_records_survive_reopening() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("sessions.sqlite");
+    let session_id;
+    let thread_id;
+    {
+        let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
+        let session = database.create_session(new_session("workspace")).await?;
+        session_id = session.id().to_owned();
+        let initial = session.threads().await?;
+        assert_eq!(initial.len(), 1);
+        assert_eq!(
+            initial[0].record().await?.unwrap().status,
+            ThreadStatus::Active
+        );
+        initial[0].set_status(ThreadStatus::Inactive).await?;
+
+        let thread = session.add_thread(new_thread("native-second")).await?;
+        thread_id = thread.id().to_owned();
+        thread
+            .append_events(vec![json!({"type": "text", "text": "hello"})])
+            .await?;
+        thread.set_status(ThreadStatus::Failed).await?;
+        let workspace = session.workspace().await?.unwrap();
+        workspace
+            .set_state(WorkspaceState::Swapped {
+                path: "snapshots/workspace".into(),
+            })
+            .await?;
+        workspace.buffer_tool_call(ToolCall).await?;
+    }
+
+    let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
+    let session = database.session(&session_id).await?.unwrap();
+    let threads = session.threads().await?;
+    assert_eq!(threads.len(), 2);
+    assert_eq!(
+        threads[0].record().await?.unwrap().status,
+        ThreadStatus::Inactive
+    );
+    let thread = database.thread(&thread_id).await?.unwrap();
+    let record = thread.record().await?.unwrap();
+    assert_eq!(record.session_id, session_id);
+    assert_eq!(record.harness_type, HarnessType::OpenCode);
+    assert_eq!(record.harness_thread_id, "native-second");
+    assert_eq!(record.status, ThreadStatus::Failed);
+    assert_eq!(
+        thread.events(0, 10).await?[0].data,
+        json!({"type": "text", "text": "hello"})
+    );
+    let workspace = session.workspace().await?.unwrap();
+    assert_eq!(
+        workspace.record().await?.unwrap().state,
+        WorkspaceState::Swapped {
+            path: "snapshots/workspace".into()
+        }
+    );
+    assert_eq!(workspace.buffered_tool_calls(0, 10).await?[0].cursor, 1);
+    let another = database.create_session(new_session("another")).await?;
+    assert_ne!(another.id(), session_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_creation_rolls_back_all_records() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("sessions.sqlite");
+    let store = SqliteStore::open(&path).await?;
+    // Force failure on the final insert, after the workspace and session inserts.
+    let inspection = rusqlite::Connection::open(&path)?;
+    inspection.execute_batch("CREATE TRIGGER reject_thread BEFORE INSERT ON threads BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")?;
+    assert!(
+        store
+            .create_session(new_session("workspace"))
+            .await
+            .is_err()
+    );
+    assert!(store.get_workspace("workspace").await?.is_none());
+    for table in ["sessions", "threads", "workspaces"] {
+        let count: i64 =
+            inspection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(count, 0);
+    }
+    inspection.execute_batch("DROP TRIGGER reject_thread;")?;
+    let session = store.create_session(new_session("workspace")).await?;
+    assert!(
+        store
+            .create_session(new_session("workspace"))
+            .await
+            .is_err()
+    );
+    assert_eq!(store.list_threads(&session.id).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_batches_are_atomic_and_sessions_are_isolated() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("sessions.sqlite");
+    let first = SqliteStore::open(&path).await?;
+    let second = SqliteStore::open(&path).await?;
+    let a = first.create_session(new_session("a")).await?;
+    let b = second.create_session(new_session("b")).await?;
+    let thread = first.list_threads(&a.id).await?.remove(0).id;
+    let other_thread = second.list_threads(&b.id).await?.remove(0).id;
+    let barrier = Arc::new(Barrier::new(11));
+    let mut tasks = Vec::new();
+    for batch in 0..10 {
+        let store = if batch % 2 == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        let thread = thread.clone();
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            store
+                .append_events(
+                    &thread,
+                    (0..5)
+                        .map(|item| json!({"batch": batch, "item": item}))
+                        .collect(),
+                )
+                .await
+        }));
+    }
+    barrier.wait().await;
+    for task in tasks {
+        let committed = task.await??;
+        assert_eq!(committed.len(), 5);
+        for pair in committed.windows(2) {
+            assert_eq!(pair[1].cursor, pair[0].cursor + 1);
+        }
+    }
+    let events = first.read_events(&thread, 0, 100).await?;
+    assert_eq!(events.len(), 50);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event.cursor, index as u64 + 1);
+        assert_eq!(event.thread_id, thread);
+    }
+    for batch in events.chunks_exact(5) {
+        for (index, event) in batch.iter().enumerate() {
+            assert_eq!(event.data["batch"], batch[0].data["batch"]);
+            assert_eq!(event.data["item"], index);
+        }
+    }
+    let page = second.read_events(&thread, 7, 3).await?;
+    assert_eq!(
+        page.iter().map(|event| event.cursor).collect::<Vec<_>>(),
+        [8, 9, 10]
+    );
+    assert!(first.read_events(&thread, 0, 0).await?.is_empty());
+    assert!(first.read_events(&thread, u64::MAX, 100).await?.is_empty());
+    assert!(first.append_events(&thread, vec![]).await?.is_empty());
+    assert!(second.read_events(&other_thread, 0, 100).await?.is_empty());
+    assert_eq!(
+        second
+            .append_events(&other_thread, vec![json!("independent")])
+            .await?[0]
+            .cursor,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_buffer_requires_swapped_state_and_preserves_order() -> Result<()> {
+    let store = SqliteStore::open(":memory:").await?;
+    store.create_session(new_session("workspace")).await?;
+    assert!(store.buffer_tool_call("workspace", ToolCall).await.is_err());
+    store
+        .set_workspace_state(
+            "workspace",
+            WorkspaceState::Swapped {
+                path: "snapshot".into(),
+            },
+        )
+        .await?;
+    for expected in 1..=3 {
+        assert_eq!(
+            store.buffer_tool_call("workspace", ToolCall).await?.cursor,
+            expected
+        );
+    }
+    let page = store.read_buffered_tool_calls("workspace", 1, 1).await?;
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].cursor, 2);
+    assert_eq!(page[0].workspace_id, "workspace");
+    assert!(
+        store
+            .read_buffered_tool_calls("workspace", u64::MAX, 10)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        store
+            .read_buffered_tool_calls("workspace", 0, 0)
+            .await?
+            .is_empty()
+    );
+    store
+        .set_workspace_state("workspace", WorkspaceState::Live)
+        .await?;
+    assert_eq!(
+        store.get_workspace("workspace").await?.unwrap().state,
+        WorkspaceState::Live
+    );
+    assert!(store.buffer_tool_call("workspace", ToolCall).await.is_err());
+    assert_eq!(
+        store
+            .read_buffered_tool_calls("workspace", 0, 10)
+            .await?
+            .len(),
+        3
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_records_do_not_silently_succeed() -> Result<()> {
+    let store = SqliteStore::open(":memory:").await?;
+    assert!(store.get_session("missing").await?.is_none());
+    assert!(store.get_thread("missing").await?.is_none());
+    assert!(store.get_workspace("missing").await?.is_none());
+    assert!(
+        store
+            .add_thread("missing", new_thread("native"))
+            .await
+            .is_err()
+    );
+    assert!(store.list_threads("missing").await.is_err());
+    assert!(
+        store
+            .set_thread_status("missing", ThreadStatus::Failed)
+            .await
+            .is_err()
+    );
+    assert!(store.append_events("missing", vec![]).await.is_err());
+    assert!(store.read_events("missing", 0, 0).await.is_err());
+    assert!(
+        store
+            .set_workspace_state("missing", WorkspaceState::Live)
+            .await
+            .is_err()
+    );
+    assert!(store.buffer_tool_call("missing", ToolCall).await.is_err());
+    assert!(
+        store
+            .read_buffered_tool_calls("missing", 0, 0)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_event_batch_leaves_no_partial_events() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("sessions.sqlite");
+    let store = SqliteStore::open(&path).await?;
+    let session = store.create_session(new_session("workspace")).await?;
+    let thread = store.list_threads(&session.id).await?.remove(0).id;
+    store
+        .append_events(&thread, vec![json!("original")])
+        .await?;
+
+    let inspection = rusqlite::Connection::open(&path)?;
+    inspection.execute_batch("CREATE TRIGGER reject_event BEFORE INSERT ON events WHEN NEW.cursor = 3 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")?;
+    assert!(
+        store
+            .append_events(&thread, vec![json!("partial"), json!("failure")])
+            .await
+            .is_err()
+    );
+    let events = store.read_events(&thread, 0, 10).await?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].data, json!("original"));
+
+    inspection.execute_batch("DROP TRIGGER reject_event;")?;
+    let committed = store.append_events(&thread, vec![json!("retry")]).await?;
+    assert_eq!(committed[0].cursor, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn compaction_notification_preserves_prior_history() -> Result<()> {
+    use haas::harness::event::Event;
+    let store = SqliteStore::open(":memory:").await?;
+    let session = store.create_session(new_session("workspace")).await?;
+    let thread = store.list_threads(&session.id).await?.remove(0).id;
+    let compacted = Event::Compacted;
+    store
+        .append_events(
+            &thread,
+            vec![
+                json!({"old":"history"}),
+                serde_json::to_value(&compacted)?,
+                json!({"new":"message"}),
+            ],
+        )
+        .await?;
+
+    let events = store.read_events(&thread, 0, 10).await?;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].data, json!({"old":"history"}));
+    assert_eq!(
+        serde_json::from_value::<Event>(events[1].data.clone())?,
+        compacted
+    );
+    let later = store.read_events(&thread, events[1].cursor, 10).await?;
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].data, json!({"new":"message"}));
+    Ok(())
+}

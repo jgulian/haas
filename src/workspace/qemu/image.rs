@@ -1,0 +1,137 @@
+//! Prepare a verified Alpine qcow2 base, cloud-init seed and SSH identity.
+use super::*;
+
+const URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2";
+const SHA512: &str = "8d756f6fc7653daa4fb4e2e213d8a66007bcb1e5a846e28891af62c47b90685c694486c2746099ad99e9e8f5278db76b69d11dfe1e9361aa4c8406df16929a9c";
+
+#[derive(Debug)]
+pub struct Image {
+    pub disk: PathBuf,
+    pub seed: PathBuf,
+    pub identity_file: PathBuf,
+}
+
+impl Image {
+    pub fn ssh(&self) -> SshConfig {
+        SshConfig {
+            identity_file: Some(self.identity_file.clone()),
+            ..Default::default()
+        }
+    }
+}
+
+/// Creates a new directory; never overwrites an existing image or identity.
+/// Requires curl, sha512sum, qemu-img, ssh-keygen and cloud-localds on PATH.
+pub async fn alpine(directory: impl AsRef<Path>) -> Result<Image> {
+    let destination = directory.as_ref();
+    ensure!(!destination.exists(), "image destination already exists");
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = tokio::fs::canonicalize(parent)
+        .await
+        .context("image parent must exist")?;
+
+    let destination = parent.join(
+        destination
+            .file_name()
+            .context("image destination needs a name")?,
+    );
+    let staging = tempfile::Builder::new()
+        .prefix(".qemu-image-")
+        .tempdir_in(&parent)?;
+
+    let directory = staging.path().to_path_buf();
+
+    let download = directory.join("download.partial");
+    checked(
+        Command::new("curl")
+            .args(["--fail", "--location", "--retry", "2", "--output"])
+            .arg(&download)
+            .arg(URL),
+    )
+    .await?;
+
+    let hash = Command::new("sha512sum").arg(&download).output().await?;
+    ensure!(
+        hash.status.success()
+            && String::from_utf8_lossy(&hash.stdout)
+                .split_whitespace()
+                .next()
+                == Some(SHA512),
+        "Alpine image checksum mismatch"
+    );
+
+    let disk = directory.join("base.qcow2");
+    tokio::fs::rename(download, &disk).await?;
+    checked(
+        Command::new("qemu-img")
+            .args(["resize", "-f", "qcow2"])
+            .arg(&disk)
+            .arg("16G"),
+    )
+    .await?;
+
+    let identity_file = directory.join("id_ed25519");
+    checked(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&identity_file),
+    )
+    .await?;
+
+    let public = tokio::fs::read_to_string(identity_file.with_extension("pub")).await?;
+    let data = format!(
+        r#"#cloud-config
+users:
+  - name: haas
+    shell: /bin/sh
+    lock_passwd: false
+    hashed_passwd: '*'
+    ssh_authorized_keys:
+      - {public_key}
+ssh_pwauth: false
+ssh_genkeytypes: [ed25519]
+disable_root: true
+write_files:
+  - path: /etc/doas.d/haas.conf
+    permissions: '0600'
+    content: |
+      permit nopass haas as root
+"#,
+        public_key = public.trim(),
+    );
+
+    tokio::fs::write(directory.join("user-data"), data).await?;
+    tokio::fs::write(
+        directory.join("meta-data"),
+        "instance-id: haas-qemu\nlocal-hostname: haas-vm\n",
+    )
+    .await?;
+
+    let seed = directory.join("seed.img");
+    checked(
+        Command::new("cloud-localds")
+            .arg(&seed)
+            .arg(directory.join("user-data"))
+            .arg(directory.join("meta-data")),
+    )
+    .await?;
+    tokio::fs::set_permissions(&disk, std::os::unix::fs::PermissionsExt::from_mode(0o444)).await?;
+
+    for entry in std::fs::read_dir(&directory)? {
+        sync_file(entry?.path()).await?;
+    }
+
+    sync_file(&directory).await?;
+
+    publish(&directory, &destination)?;
+    sync_file(&parent).await?;
+
+    Ok(Image {
+        disk: destination.join("base.qcow2"),
+        seed: destination.join("seed.img"),
+        identity_file: destination.join("id_ed25519"),
+    })
+}
