@@ -263,7 +263,7 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         Arc::new(workspaces.clone()),
     )
     .await?;
-    let mut manager = SessionManager::new(
+    let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
@@ -368,7 +368,7 @@ async fn persistence_failure_cleans_up_allocations() -> Result<()> {
         Arc::new(workspaces.clone()),
     )
     .await?;
-    let mut manager = SessionManager::new(
+    let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
@@ -424,7 +424,7 @@ async fn real_opencode_turn_persists_events() -> Result<()> {
         Arc::new(workspaces.clone()),
     )
     .await?;
-    let mut manager = SessionManager::new(
+    let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
@@ -483,7 +483,7 @@ async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> 
         Arc::new(workspaces.clone()),
     )
     .await?;
-    let mut manager = SessionManager::new(
+    let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
@@ -571,7 +571,7 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
                 ..Default::default()
             };
             let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-            let mut manager = SessionManager::new(
+            let manager = SessionManager::new(
                 database,
                 HashMap::from([(
                     HarnessType::OpenCode,
@@ -622,7 +622,7 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
         Arc::new(workspaces.clone()),
     )
     .await?;
-    let mut manager = SessionManager::new(
+    let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
@@ -691,7 +691,7 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
         Arc::new(workspaces.clone()),
     )
     .await?;
-    let mut manager = SessionManager::new(
+    let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,

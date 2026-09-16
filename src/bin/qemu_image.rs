@@ -6,7 +6,7 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.is_empty() || args[0] == "--help" {
         println!(
-            "Usage: cargo run --bin qemu-image -- NEW_DIRECTORY\nBuild Alpine qcow2, cloud-init seed, and SSH key. Parent directory must exist."
+            "Usage: cargo run --bin qemu-image -- NEW_DIRECTORY\nBuild Alpine qcow2, metadata.json, cloud-init seed, and SSH key. Parent directory must exist."
         );
         return Ok(());
     }

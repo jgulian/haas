@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 pub type ThreadId = String;
 pub use crate::database::EventCursor;
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct EventBatch {
     /// Acknowledge this cursor only after processing the entire batch.
     pub cursor: EventCursor,

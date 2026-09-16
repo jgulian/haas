@@ -36,6 +36,10 @@ impl Default for QemuBuilder {
 }
 
 impl QemuBuilder {
+    pub(crate) fn disk_path(&self) -> Result<&Path> {
+        self.disk.as_deref().context("disk is required")
+    }
+
     pub fn memory_mib(mut self, value: u32) -> Self {
         self.config.memory_mib = value;
 

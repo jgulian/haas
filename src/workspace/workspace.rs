@@ -1,10 +1,10 @@
 use std::{path::PathBuf, time::Duration};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::tools::{ToolCall, ToolOutput};
 
-use super::qemu::{Qemu, QemuBuilder};
+use super::qemu::{Qemu, QemuBuilder, image::ImageMetadata};
 
 /// Host-side startup settings shared by a local manager's workspaces.
 #[derive(Clone, Debug)]
@@ -31,12 +31,14 @@ pub struct WorkspaceData {
 /// One ready QEMU VM. Dropping it kills QEMU; teardown also waits for exit.
 pub struct Workspace {
     vm: Qemu,
+    image: ImageMetadata,
 }
 
 impl Workspace {
     /// Start QEMU and extract the archive into /workspace before returning.
     /// Requires host scp and guest tar, SFTP support, and passwordless doas.
     pub async fn setup(config: WorkspaceConfig, data: WorkspaceData) -> Result<Self> {
+        let image = ImageMetadata::read(config.qemu.disk_path()?).await?;
         let archive = tokio::fs::canonicalize(&data.archive)
             .await
             .context("Find workspace archive")?;
@@ -44,6 +46,7 @@ impl Workspace {
 
         let initialized = async {
             vm.wait_until_ready(config.ready_timeout).await?;
+            super::metadata::wait_for_git(&vm, config.ready_timeout).await?;
 
             let output = vm
                 .exec(
@@ -75,12 +78,15 @@ impl Workspace {
             return Err(error);
         }
 
-        Ok(Self { vm })
+        Ok(Self { vm, image })
     }
 
-    /// Tool execution will be implemented separately.
-    pub async fn execute(&self, _tool: ToolCall) -> Result<ToolOutput> {
-        bail!("Workspace tool execution is not implemented yet")
+    pub async fn execute(&self, tool: ToolCall) -> Result<ToolOutput> {
+        super::execution::execute(&self.vm, tool).await
+    }
+
+    pub async fn metadata(&self) -> Result<super::manager::WorkspaceMetadata> {
+        super::metadata::read(&self.vm, &self.image).await
     }
 
     pub async fn teardown(self) -> Result<()> {

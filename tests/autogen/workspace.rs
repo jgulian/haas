@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::Result;
 use haas::{
-    tools::{Bash, ToolCall},
+    tools::{
+        Bash, ReadFile, ToolCall, WriteFile, bash::BashOptions, read_file::ReadFileOptions,
+        write_file::WriteFileOptions,
+    },
     workspace::{
         LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
         manager::WorkspaceManager,
@@ -15,6 +18,25 @@ fn bash(command: &str) -> ToolCall {
         command: command.into(),
         options: Default::default(),
     })
+}
+
+#[tokio::test]
+async fn image_metadata_comes_from_the_sidecar() -> Result<()> {
+    use haas::workspace::qemu::image::ImageMetadata;
+
+    let root = tempfile::tempdir()?;
+    let disk = root.path().join("base.qcow2");
+    assert!(ImageMetadata::read(&disk).await.is_err());
+
+    std::fs::write(
+        root.path().join("metadata.json"),
+        r#"{"platform":"guest-platform"}"#,
+    )?;
+    assert_eq!(ImageMetadata::read(&disk).await?.platform, "guest-platform");
+
+    std::fs::write(root.path().join("metadata.json"), r#"{"platform":""}"#)?;
+    assert!(ImageMetadata::read(&disk).await.is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -80,15 +102,158 @@ async fn real_local_workspaces() -> Result<()> {
         assert!(root.path().join(id).join("vm/disk.qcow2").is_file());
     }
 
-    let error = manager.execute(&first.id, bash("true")).await.unwrap_err();
-    assert!(error.to_string().contains("not implemented"));
+    assert_eq!(
+        manager.execute(&first.id, bash("pwd")).await?.output.trim(),
+        "/workspace"
+    );
+    let failure = manager
+        .execute(&first.id, bash("printf failure >&2; exit 7"))
+        .await?;
+    assert_eq!(failure.exit_code, Some(7));
+    assert_eq!(failure.output, "failure");
+
+    let metadata = manager.metadata(&first.id).await?;
+    assert!(!metadata.is_git_repo);
+    assert_eq!(metadata.platform, "linux");
+    assert_eq!(metadata.worktree, "/workspace");
+    assert!(
+        manager
+            .execute(&first.id, bash("git init -q ."))
+            .await?
+            .exit_code
+            == Some(0)
+    );
+    let metadata = manager.metadata(&first.id).await?;
+    assert!(metadata.is_git_repo);
+    assert_eq!(metadata.worktree, "/workspace");
+    assert!(!manager.metadata(&second.id).await?.is_git_repo);
+    assert!(
+        manager
+            .execute(&first.id, bash("rm -rf .git && git init -q nested-repo"))
+            .await?
+            .exit_code
+            == Some(0)
+    );
+    assert!(!manager.metadata(&first.id).await?.is_git_repo);
+
+    let path = PathBuf::from("nested ' $(false)/file.txt");
+    let content = "hello\n".repeat(30_000) + "EOF\n$(false)\n'\0end";
+    manager
+        .execute(
+            &first.id,
+            ToolCall::WriteFile(WriteFile {
+                path: path.clone(),
+                content: content.clone(),
+                options: WriteFileOptions {
+                    create_parents: true,
+                    append: false,
+                },
+            }),
+        )
+        .await?;
+    assert_eq!(
+        manager
+            .execute(
+                &first.id,
+                ToolCall::ReadFile(ReadFile {
+                    path: path.clone(),
+                    options: Default::default(),
+                })
+            )
+            .await?
+            .output,
+        content
+    );
+
+    let read = ToolCall::ReadFile(ReadFile {
+        path: "hello.txt".into(),
+        options: ReadFileOptions {
+            offset: 1,
+            limit: Some(1),
+        },
+    });
+    assert_eq!(
+        manager.execute(&first.id, read.clone()).await?.output,
+        "second\n"
+    );
+    assert_eq!(manager.execute(&second.id, read).await?.output, "second\n");
+    assert!(
+        manager
+            .execute(
+                &second.id,
+                ToolCall::ReadFile(ReadFile {
+                    path: path.clone(),
+                    options: Default::default(),
+                })
+            )
+            .await
+            .is_err()
+    );
+
+    manager
+        .execute(
+            &first.id,
+            ToolCall::WriteFile(WriteFile {
+                path: path.clone(),
+                content: "replacement".into(),
+                options: Default::default(),
+            }),
+        )
+        .await?;
+    manager
+        .execute(
+            &first.id,
+            ToolCall::WriteFile(WriteFile {
+                path: path.clone(),
+                content: " appended".into(),
+                options: WriteFileOptions {
+                    append: true,
+                    create_parents: false,
+                },
+            }),
+        )
+        .await?;
+    assert_eq!(
+        manager
+            .execute(
+                &first.id,
+                ToolCall::ReadFile(ReadFile {
+                    path,
+                    options: Default::default(),
+                })
+            )
+            .await?
+            .output,
+        "replacement appended"
+    );
+
+    let error = manager
+        .execute(
+            &first.id,
+            ToolCall::Bash(Bash {
+                command: "sleep 2".into(),
+                options: BashOptions {
+                    timeout: Some(Duration::from_millis(100)),
+                    ..Default::default()
+                },
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("timeout"));
 
     manager.stop_workspace(&first.id).await?;
+    assert!(manager.metadata(&first.id).await.is_err());
     manager.stop_workspace(&first.id).await?;
     assert!(manager.execute(&first.id, bash("true")).await.is_err());
 
-    let error = manager.execute(&second.id, bash("true")).await.unwrap_err();
-    assert!(error.to_string().contains("not implemented"));
+    assert_eq!(
+        manager
+            .execute(&second.id, bash("printf alive"))
+            .await?
+            .output,
+        "alive"
+    );
     manager.stop_workspace(&second.id).await?;
 
     Ok(())

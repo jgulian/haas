@@ -4,6 +4,31 @@ use super::*;
 const URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2";
 const SHA512: &str = "8d756f6fc7653daa4fb4e2e213d8a66007bcb1e5a846e28891af62c47b90685c694486c2746099ad99e9e8f5278db76b69d11dfe1e9361aa4c8406df16929a9c";
 
+/// Static guest information stored beside the source qcow2 as metadata.json.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImageMetadata {
+    pub platform: String,
+}
+
+impl ImageMetadata {
+    pub async fn read(disk: &Path) -> Result<Self> {
+        let path = disk
+            .parent()
+            .context("Image disk needs a parent directory")?
+            .join("metadata.json");
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("Read image metadata: {}", path.display()))?;
+        let metadata: Self = serde_json::from_slice(&bytes).context("Parse image metadata")?;
+        ensure!(
+            !metadata.platform.is_empty(),
+            "Image platform cannot be empty"
+        );
+
+        Ok(metadata)
+    }
+}
+
 #[derive(Debug)]
 pub struct Image {
     pub disk: PathBuf,
@@ -92,6 +117,8 @@ users:
     ssh_authorized_keys:
       - {public_key}
 ssh_pwauth: false
+packages:
+  - git
 ssh_genkeytypes: [ed25519]
 disable_root: true
 write_files:
@@ -104,6 +131,13 @@ write_files:
     );
 
     tokio::fs::write(directory.join("user-data"), data).await?;
+    tokio::fs::write(
+        directory.join("metadata.json"),
+        serde_json::to_vec_pretty(&ImageMetadata {
+            platform: "linux".into(),
+        })?,
+    )
+    .await?;
     tokio::fs::write(
         directory.join("meta-data"),
         "instance-id: haas-qemu\nlocal-hostname: haas-vm\n",

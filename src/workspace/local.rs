@@ -16,7 +16,10 @@ use crate::{
     tools::{ToolCall, ToolOutput},
 };
 
-use super::{Workspace, WorkspaceConfig, WorkspaceData, manager::WorkspaceManager};
+use super::{
+    Workspace, WorkspaceConfig, WorkspaceData,
+    manager::{WorkspaceManager, WorkspaceMetadata},
+};
 
 /// Process-local routing. Each workspace has its own execution/teardown lock.
 /// Dropping the manager releases its VMs. Workspace directories are retained
@@ -94,6 +97,23 @@ impl WorkspaceManager for LocalWorkspaceManager {
             .as_ref()
             .context("Workspace has stopped")?
             .execute(tool)
+            .await
+    }
+
+    async fn metadata(&self, id: &str) -> Result<WorkspaceMetadata> {
+        let workspace = self
+            .workspaces
+            .lock()
+            .await
+            .get(id)
+            .cloned()
+            .context("Unknown workspace")?;
+        let guard = workspace.lock().await;
+
+        guard
+            .as_ref()
+            .context("Workspace has stopped")?
+            .metadata()
             .await
     }
 

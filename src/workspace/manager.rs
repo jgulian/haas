@@ -26,7 +26,7 @@ pub trait WorkspaceManager: Send + Sync {
     async fn stop_workspace(&self, id: &str) -> Result<()>;
 }
 
-/// Model-visible environment supplied by the workspace, not the harness host.
+/// Model-visible workspace environment; date follows the current host UTC clock.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceMetadata {
     pub directory: String,

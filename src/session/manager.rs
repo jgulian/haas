@@ -8,13 +8,13 @@ use crate::{
     workspace::manager::WorkspaceManager,
 };
 use anyhow::{Context, Result, ensure};
-use tokio::{task::JoinHandle, time::timeout};
+use tokio::{sync::Mutex, task::JoinHandle, time::timeout};
 
 pub struct SessionManager<W: WorkspaceManager> {
     database: Database,
     harness_managers: HashMap<HarnessType, Box<dyn HarnessManager>>,
     workspace_manager: W,
-    collectors: HashMap<String, JoinHandle<Result<()>>>,
+    collectors: Mutex<HashMap<String, JoinHandle<Result<()>>>>,
 }
 
 impl<W: WorkspaceManager> SessionManager<W> {
@@ -27,12 +27,12 @@ impl<W: WorkspaceManager> SessionManager<W> {
             database,
             harness_managers,
             workspace_manager,
-            collectors: HashMap::new(),
+            collectors: Mutex::new(HashMap::new()),
         }
     }
 
     pub async fn start_session(
-        &mut self,
+        &self,
         harness_type: HarnessType,
         data: W::Data,
     ) -> Result<SessionId> {
@@ -101,7 +101,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
             }
         };
 
-        self.collectors.insert(
+        self.collectors.lock().await.insert(
             thread.id().to_owned(),
             tokio::spawn(events::persist(thread, stream)),
         );
@@ -109,7 +109,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
         Ok(session.id().to_owned())
     }
 
-    pub async fn stop_session(&mut self, session_id: &str) -> Result<()> {
+    pub async fn stop_session(&self, session_id: &str) -> Result<()> {
         let session = self
             .database
             .session(session_id)
@@ -121,7 +121,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
         for thread in session.threads().await? {
             let record = thread.record().await?.context("Thread not found")?;
             if record.status == ThreadStatus::Inactive {
-                self.collectors.remove(thread.id());
+                self.collectors.lock().await.remove(thread.id());
                 continue;
             }
 
@@ -131,17 +131,25 @@ impl<W: WorkspaceManager> SessionManager<W> {
                 .context("Unknown harness type")?;
             harness.stop_thread(&record.harness_thread_id).await?;
 
-            if let Some(collector) = self.collectors.get_mut(thread.id()) {
-                // OpenCode's session.deleted event closes the live stream after being persisted.
-                let result = timeout(Duration::from_secs(10), collector)
-                    .await
-                    .context("Timed out draining harness events")?;
-                self.collectors.remove(thread.id());
-                if let Err(error) = result
-                    .map_err(anyhow::Error::from)
-                    .and_then(|result| result)
-                {
-                    ingestion_error = Some(error);
+            let collector = self.collectors.lock().await.remove(thread.id());
+            if let Some(mut collector) = collector {
+                // Do not hold the registry lock while waiting for this thread to finish.
+                match timeout(Duration::from_secs(10), &mut collector).await {
+                    Ok(result) => {
+                        if let Err(error) = result
+                            .map_err(anyhow::Error::from)
+                            .and_then(|result| result)
+                        {
+                            ingestion_error = Some(error);
+                        }
+                    }
+                    Err(error) => {
+                        collector.abort();
+                        thread.set_status(ThreadStatus::Failed).await?;
+                        ingestion_error = Some(
+                            anyhow::Error::from(error).context("Timed out draining harness events"),
+                        );
+                    }
                 }
             }
 
@@ -171,6 +179,8 @@ impl<W: WorkspaceManager> SessionManager<W> {
         );
         ensure!(
             self.collectors
+                .lock()
+                .await
                 .get(thread_id)
                 .is_some_and(|task| !task.is_finished()),
             "Thread has no running event collector"
@@ -203,7 +213,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
 
 impl<W: WorkspaceManager> Drop for SessionManager<W> {
     fn drop(&mut self) {
-        for collector in self.collectors.values() {
+        for collector in self.collectors.get_mut().values() {
             collector.abort();
         }
     }

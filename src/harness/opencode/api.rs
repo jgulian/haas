@@ -1,6 +1,9 @@
 use crate::{
     database::{Database, ThreadStatus, WorkspaceState},
-    tools::{Bash, ReadFile, ToolCall, WriteFile, bash::BashOptions, read_file::ReadFileOptions},
+    tools::{
+        Bash, ReadFile, ToolCall, WriteFile, bash::BashOptions, read_file::ReadFileOptions,
+        write_file::WriteFileOptions,
+    },
     workspace::manager::WorkspaceManager,
 };
 use anyhow::{Context, Result, ensure};
@@ -172,7 +175,10 @@ fn translate(name: &str, args: Value) -> Result<ToolCall> {
             ToolCall::WriteFile(WriteFile {
                 path: args.file_path,
                 content: args.content,
-                options: Default::default(),
+                options: WriteFileOptions {
+                    create_parents: true,
+                    ..Default::default()
+                },
             })
         }
         _ => anyhow::bail!("Unsupported tool: {name}"),

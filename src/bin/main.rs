@@ -9,8 +9,12 @@ use haas::{
         manager::HarnessManager,
         opencode::{OpenCode, OpenCodeConfig},
     },
-    session::manager::SessionManager,
-    workspace::{WorkspaceConfig, local::LocalWorkspaceManager},
+    session::{api, manager::SessionManager},
+    workspace::{
+        WorkspaceConfig,
+        local::LocalWorkspaceManager,
+        qemu::{Qemu, SshConfig},
+    },
 };
 use tokio::net::TcpListener;
 
@@ -23,9 +27,22 @@ async fn main() -> Result<()> {
     let database = Database::new(Arc::new(
         SqliteStore::open(state_dir.join("haas.sqlite")).await?,
     ));
+    let image =
+        PathBuf::from(std::env::var("HAAS_QEMU_IMAGE").unwrap_or_else(|_| ".haas/alpine".into()));
+    let accelerator = std::env::var("HAAS_QEMU_ACCELERATOR").unwrap_or_else(|_| "kvm".into());
     let workspaces = Arc::new(LocalWorkspaceManager::new(
         state_dir.join("workspaces"),
-        WorkspaceConfig::default(),
+        WorkspaceConfig {
+            qemu: Qemu::builder()
+                .disk(image.join("base.qcow2"))
+                .seed(image.join("seed.img"))
+                .ssh(SshConfig {
+                    identity_file: Some(image.join("id_ed25519")),
+                    ..Default::default()
+                })
+                .accelerator(accelerator),
+            ..Default::default()
+        },
     )?);
     let port: u16 = std::env::var("HAAS_PORT")
         .unwrap_or_else(|_| "8787".into())
@@ -50,7 +67,8 @@ async fn main() -> Result<()> {
         HarnessType::OpenCode,
         Box::new(opencode) as Box<dyn HarnessManager>,
     )]);
-    let sessions = SessionManager::new(database, harnesses, workspaces);
+    let sessions = Arc::new(SessionManager::new(database.clone(), harnesses, workspaces));
+    app = app.merge(api::router(sessions.clone(), database, 64 * 1024 * 1024));
 
     println!("HaaS listening on {service_url}");
     let result = axum::serve(listener, app)

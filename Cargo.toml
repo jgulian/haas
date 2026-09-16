@@ -49,3 +49,11 @@ path = "tests/autogen/workspace.rs"
 [[test]]
 name = "callbacks"
 path = "tests/autogen/callbacks.rs"
+
+[[test]]
+name = "api"
+path = "tests/autogen/api.rs"
+
+[features]
+# Same-host experiment only: the caller must retain TAP, proxy, and kernel network state.
+experimental-tap-hibernate = []

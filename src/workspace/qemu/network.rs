@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-/// Additional externally owned data NIC. Checkpointing is not supported with it.
+/// Additional externally owned data NIC. Checkpointing is disabled by default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TapConfig {
     pub interface: String,

@@ -121,7 +121,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         assert_eq!(calls.len(), 3);
         assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::ReadFile(read) if id=="a" && read.options.offset==2 && read.options.limit==Some(5))));
         assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::Bash(bash) if id=="b" && bash.options.timeout==Some(Duration::from_millis(1500)) && bash.options.cwd.as_deref()==Some(Path::new("/workspace/sub")))));
-        assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::WriteFile(write) if id=="a" && write.content=="hello")));
+        assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::WriteFile(write) if id=="a" && write.content=="hello" && write.options.create_parents && !write.options.append)));
     }
     let metadata = client
         .post(format!("{}/internal/metadata", server.url()))
@@ -296,7 +296,7 @@ async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
             .await?,
         "outer route"
     );
-    let mut manager = SessionManager::new(
+    let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,

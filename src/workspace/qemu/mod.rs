@@ -185,14 +185,42 @@ impl Qemu {
     }
 
     pub async fn exec(&self, command: impl AsRef<str>) -> Result<CommandOutput> {
+        self.exec_with_input(command, &[], None).await
+    }
+
+    /// Send stdin while draining output. Timeout stops SSH, but may leave the guest process running.
+    pub async fn exec_with_input(
+        &self,
+        command: impl AsRef<str>,
+        input: &[u8],
+        duration: Option<Duration>,
+    ) -> Result<CommandOutput> {
         let _operation = self.inner.operations.lock().await;
         let mut cmd = self.ssh_command("ssh");
         cmd.arg(format!("{}@127.0.0.1", self.inner.config.ssh.user))
-            .arg(command.as_ref());
+            .arg(command.as_ref())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        let output = timeout(OP_TIMEOUT, cmd.output())
-            .await
-            .context("SSH command timeout (remote process may still run)")??;
+        let output = timeout(duration.unwrap_or(OP_TIMEOUT), async {
+            let mut child = cmd.spawn().context("Start SSH command")?;
+            let mut stdin = child.stdin.take().context("SSH stdin is missing")?;
+            let (written, output) = tokio::join!(
+                async move { stdin.write_all(input).await },
+                child.wait_with_output(),
+            );
+            let output = output?;
+
+            // A rejected command may close stdin early; preserve its stderr/exit code.
+            if output.status.success() {
+                written.context("Write SSH stdin")?;
+            }
+
+            Ok::<_, anyhow::Error>(output)
+        })
+        .await
+        .context("SSH command timeout (remote process may still run)")??;
 
         Ok(CommandOutput {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -278,7 +306,8 @@ impl Qemu {
 
     async fn capture(&self, path: PathBuf, destroy: bool) -> Result<Checkpoint> {
         ensure!(
-            self.inner.config.tap.is_none(),
+            self.inner.config.tap.is_none()
+                || (destroy && cfg!(feature = "experimental-tap-hibernate")),
             "checkpointing with an external TAP is unsupported"
         );
         let _operation = self.inner.operations.lock().await;
@@ -522,7 +551,9 @@ async fn launch(
 ) -> Result<Qemu> {
     validate(&config)?;
     ensure!(
-        restore_version.is_none() || config.tap.is_none(),
+        restore_version.is_none()
+            || config.tap.is_none()
+            || cfg!(feature = "experimental-tap-hibernate"),
         "restoring with an external TAP is unsupported"
     );
 
