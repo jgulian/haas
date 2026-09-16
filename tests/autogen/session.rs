@@ -35,6 +35,7 @@ struct Server {
     url: String,
     task: JoinHandle<()>,
 }
+
 impl Server {
     async fn new(router: Router) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -45,6 +46,7 @@ impl Server {
         Ok(Self { url, task })
     }
 }
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.task.abort();
@@ -56,15 +58,18 @@ struct Workspaces {
     fail_cleanup: bool,
     stopped: Arc<Mutex<Vec<String>>>,
 }
+
 #[async_trait]
 impl WorkspaceManager for Workspaces {
     type Data = String;
+
     async fn create_workspace(&self, id: String) -> Result<WorkspaceRecord> {
         Ok(WorkspaceRecord {
             id,
             state: WorkspaceState::Live,
         })
     }
+
     async fn execute(
         &self,
         _id: &str,
@@ -72,6 +77,7 @@ impl WorkspaceManager for Workspaces {
     ) -> Result<haas::tools::ToolOutput> {
         anyhow::bail!("Tools are outside this test")
     }
+
     async fn metadata(&self, _: &str) -> Result<haas::workspace::manager::WorkspaceMetadata> {
         Ok(haas::workspace::manager::WorkspaceMetadata {
             directory: "/workspace".into(),
@@ -95,6 +101,7 @@ struct Fake {
     next: Arc<AtomicUsize>,
     live: Arc<Mutex<HashSet<String>>>,
 }
+
 impl Fake {
     fn new() -> Self {
         Self {
@@ -103,11 +110,13 @@ impl Fake {
             live: Default::default(),
         }
     }
+
     fn event(&self, kind: &str, properties: Value) {
         let _ = self
             .bus
             .send(json!({"type": kind, "properties": properties}));
     }
+
     fn router(&self) -> Router {
         Router::new()
             .route("/event", get(subscribe))
@@ -121,11 +130,13 @@ impl Fake {
             .with_state(self.clone())
     }
 }
+
 async fn create(State(fake): State<Fake>) -> Json<Value> {
     let id = format!("native-{}", fake.next.fetch_add(1, Ordering::SeqCst));
     fake.live.lock().unwrap().insert(id.clone());
     Json(json!({"id": id}))
 }
+
 async fn lookup(State(fake): State<Fake>, ApiPath(id): ApiPath<String>) -> StatusCode {
     if fake.live.lock().unwrap().contains(&id) {
         StatusCode::OK
@@ -133,11 +144,13 @@ async fn lookup(State(fake): State<Fake>, ApiPath(id): ApiPath<String>) -> Statu
         StatusCode::NOT_FOUND
     }
 }
+
 async fn remove(State(fake): State<Fake>, ApiPath(id): ApiPath<String>) -> StatusCode {
     fake.live.lock().unwrap().remove(&id);
     fake.event("session.deleted", json!({"info": {"id": id}}));
     StatusCode::NO_CONTENT
 }
+
 async fn subscribe(
     State(fake): State<Fake>,
 ) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
@@ -151,6 +164,7 @@ async fn subscribe(
     });
     Sse::new(ready.chain(rest))
 }
+
 async fn send(
     State(fake): State<Fake>,
     ApiPath(id): ApiPath<String>,
@@ -514,6 +528,7 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
         fail_cleanup: bool,
         stopped: Arc<AtomicUsize>,
     }
+
     #[async_trait]
     impl HarnessManager for FailingHarness {
         fn decoder(&self, _: &str) -> Box<dyn haas::harness::manager::EventDecoder> {
@@ -526,15 +541,18 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
             }
             Ok("native".into())
         }
+
         async fn stop_thread(&self, id: &str) -> Result<()> {
             assert_eq!(id, "native");
             self.stopped.fetch_add(1, Ordering::SeqCst);
             anyhow::ensure!(!self.fail_cleanup, "thread cleanup injected failure");
             Ok(())
         }
+
         async fn send(&self, _: &str, _: &str) -> Result<()> {
             unreachable!()
         }
+
         async fn events(&self, _: &str) -> Result<RawEventStream> {
             Err(std::io::Error::other("injected setup failure").into())
         }

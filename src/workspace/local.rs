@@ -62,6 +62,7 @@ impl WorkspaceManager for LocalWorkspaceManager {
         let (id, directory) = self.allocate_directory()?;
         let mut config = self.config.clone();
         config.qemu = config.qemu.work_dir(directory.join("vm"));
+
         let archive = directory.join("workspace.tar.gz");
         tokio::fs::copy(&data.archive, &archive)
             .await
@@ -101,6 +102,7 @@ impl WorkspaceManager for LocalWorkspaceManager {
         let Some(workspace) = workspace else {
             return Ok(());
         };
+
         let mut guard = workspace.lock().await;
 
         if let Some(workspace) = guard.take() {

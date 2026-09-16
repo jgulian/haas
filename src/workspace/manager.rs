@@ -39,15 +39,19 @@ pub struct WorkspaceMetadata {
 #[async_trait]
 impl<W: WorkspaceManager> WorkspaceManager for std::sync::Arc<W> {
     type Data = W::Data;
+
     async fn create_workspace(&self, data: Self::Data) -> Result<WorkspaceRecord> {
         (**self).create_workspace(data).await
     }
+
     async fn execute(&self, id: &str, tool: ToolCall) -> Result<ToolOutput> {
         (**self).execute(id, tool).await
     }
+
     async fn metadata(&self, id: &str) -> Result<WorkspaceMetadata> {
         (**self).metadata(id).await
     }
+
     async fn stop_workspace(&self, id: &str) -> Result<()> {
         (**self).stop_workspace(id).await
     }

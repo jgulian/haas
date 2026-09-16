@@ -1,4 +1,5 @@
 use haas::workspace::qemu::{IcountConfig, Qemu};
+
 #[tokio::test]
 async fn rejects_invalid_configuration_before_launch() {
     assert!(Qemu::builder().memory_mib(0).spawn().await.is_err());

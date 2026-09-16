@@ -27,15 +27,18 @@ struct RecordingWorkspace {
     calls: Mutex<Vec<(String, ToolCall)>>,
     metadata: Mutex<Vec<String>>,
 }
+
 #[async_trait]
 impl WorkspaceManager for RecordingWorkspace {
     type Data = String;
+
     async fn create_workspace(&self, id: String) -> Result<WorkspaceRecord> {
         Ok(WorkspaceRecord {
             id,
             state: WorkspaceState::Live,
         })
     }
+
     async fn execute(&self, id: &str, tool: ToolCall) -> Result<ToolOutput> {
         self.calls.lock().unwrap().push((id.into(), tool.clone()));
         if matches!(&tool, ToolCall::ReadFile(read) if read.path == Path::new("/fail")) {
@@ -50,6 +53,7 @@ impl WorkspaceManager for RecordingWorkspace {
             },
         })
     }
+
     async fn metadata(&self, id: &str) -> Result<WorkspaceMetadata> {
         self.metadata.lock().unwrap().push(id.into());
         Ok(WorkspaceMetadata {
@@ -60,6 +64,7 @@ impl WorkspaceManager for RecordingWorkspace {
             date: "2026-09-15".into(),
         })
     }
+
     async fn stop_workspace(&self, _: &str) -> Result<()> {
         Ok(())
     }
@@ -79,6 +84,7 @@ async fn session(database: &Database, id: &str) -> Result<haas::database::Sessio
         })
         .await
 }
+
 fn request(session: &str, tool: &str, args: Value) -> Value {
     json!({"session_id":session,"message_id":"message","call_id":"call","origin":{"type":"local"},"tool":tool,"args":args})
 }
@@ -189,6 +195,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
 #[ignore = "requires patched .haas/bin/opencode and .haas/build/plugin.js; no paid model calls"]
 async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
     use axum::{Json, Router, http::HeaderMap, routing::post};
+
     async fn completion(
         headers: HeaderMap,
         Json(body): Json<Value>,
@@ -247,6 +254,7 @@ async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
     });
     // Abort the fake model even if an assertion or request fails.
     struct Guard(tokio::task::JoinHandle<()>);
+
     impl Drop for Guard {
         fn drop(&mut self) {
             self.0.abort();
@@ -353,6 +361,7 @@ struct Server {
     url: String,
     task: tokio::task::JoinHandle<()>,
 }
+
 impl Server {
     async fn new(app: axum::Router) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -362,10 +371,12 @@ impl Server {
         });
         Ok(Self { url, task })
     }
+
     fn url(&self) -> &str {
         &self.url
     }
 }
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.task.abort();

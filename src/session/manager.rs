@@ -82,6 +82,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
                     .context("Mark failed session binding")?;
                 return Err(error.context("Bind harness session identity"));
             }
+
             Ok::<_, anyhow::Error>((session, thread, stream))
         }
         .await;
@@ -99,10 +100,12 @@ impl<W: WorkspaceManager> SessionManager<W> {
                 .await);
             }
         };
+
         self.collectors.insert(
             thread.id().to_owned(),
             tokio::spawn(events::persist(thread, stream)),
         );
+
         Ok(session.id().to_owned())
     }
 
@@ -114,12 +117,14 @@ impl<W: WorkspaceManager> SessionManager<W> {
             .context("Session not found")?;
         let workspaces = &self.workspace_manager;
         let mut ingestion_error = None;
+
         for thread in session.threads().await? {
             let record = thread.record().await?.context("Thread not found")?;
             if record.status == ThreadStatus::Inactive {
                 self.collectors.remove(thread.id());
                 continue;
             }
+
             let harness = self
                 .harness_managers
                 .get(&record.harness_type)
@@ -139,16 +144,20 @@ impl<W: WorkspaceManager> SessionManager<W> {
                     ingestion_error = Some(error);
                 }
             }
+
             if thread.record().await?.context("Thread not found")?.status != ThreadStatus::Failed {
                 thread.set_status(ThreadStatus::Inactive).await?;
             }
         }
+
         let record = session.record().await?.context("Session not found")?;
         workspaces.stop_workspace(&record.workspace_id).await?;
+
         // Retain the session, threads, and events as history. Workspace stop is idempotent.
         if let Some(error) = ingestion_error {
             return Err(error);
         }
+
         Ok(())
     }
 

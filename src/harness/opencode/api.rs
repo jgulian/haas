@@ -206,5 +206,6 @@ async fn workspace_id(database: &Database, session_id: &str) -> Result<String> {
             == WorkspaceState::Live,
         "Workspace is not live"
     );
+
     Ok(workspace.id().to_owned())
 }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 pub type SessionId = String;
+
 /// Database identity; distinct from the harness's native thread ID.
 pub type ThreadId = String;
 pub type WorkspaceId = String;

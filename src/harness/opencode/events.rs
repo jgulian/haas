@@ -27,6 +27,7 @@ pub(super) async fn subscribe(
     .await??
     .error_for_status()?;
     let mut stream = response.bytes_stream().eventsource();
+
     // OpenCode registers its listener before sending this readiness event.
     let connected = timeout(Duration::from_secs(30), stream.next())
         .await?
@@ -39,6 +40,7 @@ pub(super) async fn subscribe(
 
     let (sender, receiver) = mpsc::channel(64);
     let thread_id = thread_id.to_owned();
+
     tokio::spawn(async move {
         let result: Result<()> = async {
             loop {
@@ -51,9 +53,11 @@ pub(super) async fn subscribe(
                     event["type"] != "server.instance.disposed",
                     "OpenCode instance disposed"
                 );
+
                 if session_id(&event) != Some(thread_id.as_str()) {
                     continue;
                 }
+
                 let stopped = event["type"] == "session.deleted";
                 if sender.send(Ok(event)).await.is_err() {
                     return Ok(());
@@ -64,12 +68,14 @@ pub(super) async fn subscribe(
             }
         }
         .await;
+
         if let Err(error) = result {
             let _ = sender
                 .send(Err(anyhow!("OpenCode events: {error:#}")))
                 .await;
         }
     });
+
     Ok(receiver)
 }
 
@@ -97,7 +103,9 @@ impl Decoder {
         if session_id(event) != Some(thread_id) {
             return Ok(vec![]);
         }
+
         let mut events = Vec::new();
+
         match event["type"].as_str() {
             Some("message.updated") => {
                 let info = &p["info"];
@@ -107,6 +115,7 @@ impl Decoder {
                     Some("assistant") => Role::Assistant,
                     _ => return Err(anyhow!("Unknown OpenCode message role")),
                 };
+
                 if self.messages.insert(message_id.clone()) {
                     events.push(Event::MessageStarted {
                         message_id: message_id.clone(),
@@ -114,6 +123,7 @@ impl Decoder {
                         phase: None,
                     });
                 }
+
                 if info["time"]["completed"].is_number() && self.finished.insert(message_id.clone())
                 {
                     events.push(Event::MessageFinished {

@@ -18,6 +18,7 @@ impl Database {
 
     pub async fn create_session(&self, session: NewSession) -> Result<Session> {
         let record = self.store.create_session(session).await?;
+
         Ok(Session {
             database: self.clone(),
             id: record.id,
@@ -63,6 +64,7 @@ impl Session {
 
     pub async fn add_thread(&self, thread: NewThread) -> Result<Thread> {
         let record = self.database.store.add_thread(&self.id, thread).await?;
+
         Ok(Thread {
             database: self.database.clone(),
             id: record.id,
@@ -71,6 +73,7 @@ impl Session {
 
     pub async fn threads(&self) -> Result<Vec<Thread>> {
         let records = self.database.store.list_threads(&self.id).await?;
+
         Ok(records
             .into_iter()
             .map(|record| Thread {
@@ -84,6 +87,7 @@ impl Session {
         let Some(record) = self.record().await? else {
             return Ok(None);
         };
+
         self.database.workspace(&record.workspace_id).await
     }
 }

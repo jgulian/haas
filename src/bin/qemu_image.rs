@@ -1,5 +1,6 @@
 use anyhow::{Result, ensure};
 use haas::workspace::qemu::image;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -9,6 +10,7 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+
     ensure!(args.len() == 1, "expected one output directory");
     eprintln!(
         "Preparing Alpine image in {}",
@@ -22,5 +24,6 @@ async fn main() -> Result<()> {
         image.seed.display(),
         image.identity_file.display()
     );
+
     Ok(())
 }
