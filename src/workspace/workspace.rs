@@ -4,19 +4,22 @@ use anyhow::{Context, Result, ensure};
 
 use crate::tools::{ToolCall, ToolOutput};
 
-use super::qemu::{Qemu, QemuBuilder, image::ImageMetadata};
+use super::{
+    qemu::{Qemu, QemuBuilder, image::ImageMetadata},
+    vm::Vm,
+};
 
 /// Host-side startup settings shared by a local manager's workspaces.
 #[derive(Clone, Debug)]
-pub struct WorkspaceConfig {
-    pub qemu: QemuBuilder,
+pub struct WorkspaceConfig<C = QemuBuilder> {
+    pub vm: C,
     pub ready_timeout: Duration,
 }
 
-impl Default for WorkspaceConfig {
+impl<C: Default> Default for WorkspaceConfig<C> {
     fn default() -> Self {
         Self {
-            qemu: Qemu::builder(),
+            vm: C::default(),
             ready_timeout: Duration::from_secs(240),
         }
     }
@@ -28,9 +31,9 @@ pub struct WorkspaceData {
     pub archive: PathBuf,
 }
 
-/// One ready QEMU VM. Dropping it kills QEMU; teardown also waits for exit.
-pub struct Workspace {
-    vm: Qemu,
+/// One initialized VM. QEMU remains the default implementation.
+pub struct Workspace<V: Vm = Qemu> {
+    vm: V,
     image: ImageMetadata,
 }
 
@@ -38,15 +41,29 @@ impl Workspace {
     /// Start QEMU and extract the archive into /workspace before returning.
     /// Requires host scp and guest tar, SFTP support, and passwordless doas.
     pub async fn setup(config: WorkspaceConfig, data: WorkspaceData) -> Result<Self> {
-        let image = ImageMetadata::read(config.qemu.disk_path()?).await?;
+        let image = ImageMetadata::read(config.vm.disk_path()?).await?;
         let archive = tokio::fs::canonicalize(&data.archive)
             .await
             .context("Find workspace archive")?;
-        let vm = config.qemu.spawn().await?;
+        let vm = config.vm.spawn().await?;
+
+        Self::from_vm(vm, image, WorkspaceData { archive }, config.ready_timeout).await
+    }
+}
+
+impl<V: Vm> Workspace<V> {
+    /// Initialize through the same VM interface for real and scripted guests.
+    pub async fn from_vm(
+        vm: V,
+        image: ImageMetadata,
+        data: WorkspaceData,
+        ready_timeout: Duration,
+    ) -> Result<Self> {
+        let archive = data.archive;
 
         let initialized = async {
-            vm.wait_until_ready(config.ready_timeout).await?;
-            super::metadata::wait_for_git(&vm, config.ready_timeout).await?;
+            vm.wait_until_ready(ready_timeout).await?;
+            super::metadata::wait_for_git(&vm, ready_timeout).await?;
 
             let output = vm
                 .exec(

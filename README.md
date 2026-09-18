@@ -5,7 +5,7 @@
 > of Harnesses?
 
 Future features
- * Subagents
+ * Subagents (And supporting consistent-multi-"thread" environments)
  * Image attachments
  * Custom Tools
    * Code submission
@@ -18,3 +18,4 @@ Future features
    * Long running processes / tool calls. 
    * Steering
  * Auth 
+ * Tinker export / integration

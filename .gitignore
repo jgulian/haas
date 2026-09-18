@@ -5,6 +5,11 @@ node_modules/
 # Python build-helper cache
 __pycache__/
 *.py[oc]
+*.egg-info/
+/sdk/python/build/
+/sdk/python/dist/
+.pytest_cache/
+.ruff_cache/
 
 # Test and formatter output
 coverage/
@@ -17,6 +22,7 @@ coverage/
 
 # Local project notes and OS files
 AGENTS.md
+/docs/autogen/
 .DS_Store
 
 # Existing benchmark source workspaces
@@ -30,3 +36,8 @@ AGENTS.md
 # Local HTTP/TAP experiment
 /experiments/http-tap-cc67e2/
 /tests/autogen/network_tap/
+
+# uv workspace and downloaded/derived benchmark artifacts
+/.venv/
+/benchmark/data/
+/benchmark/reports/

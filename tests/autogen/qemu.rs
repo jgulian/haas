@@ -76,7 +76,10 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
     // Existing destinations must be rejected without disturbing the source.
     assert!(vm.persist(&checkpoint).await.is_err());
     eprintln!("restoring while original continues running");
-    let restored = Qemu::restore(&checkpoint).await?;
+    let restore_dir = checkpoints.path().join("restored-runtime");
+    let restored =
+        <Qemu as haas::workspace::vm::Vm>::restore(checkpoint.as_ref(), &restore_dir).await?;
+    assert_eq!(restored.runtime_path(), restore_dir.canonicalize()?);
     assert_ne!(restored.ssh_port(), vm.ssh_port());
     restored.wait_until_ready(Duration::from_secs(120)).await?;
 
@@ -108,7 +111,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
         .hibernate(checkpoints.path().join("second.vmckpt"))
         .await?;
 
-    let resumed = Qemu::restore(next).await?;
+    let resumed = Qemu::restore(next, checkpoints.path().join("resumed-runtime")).await?;
     resumed.wait_until_ready(Duration::from_secs(120)).await?;
     assert_eq!(
         resumed

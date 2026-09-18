@@ -2,6 +2,7 @@ mod builder;
 mod helpers;
 pub mod image;
 pub mod network;
+pub mod offline;
 
 #[cfg(test)]
 #[path = "../../../tests/autogen/qemu_protocol.rs"]
@@ -442,13 +443,14 @@ impl Qemu {
         Ok(Checkpoint { path })
     }
 
-    pub async fn restore(checkpoint: impl AsRef<Path>) -> Result<Self> {
+    /// Restore into a new manager-owned runtime directory; the parent must exist.
+    pub async fn restore(checkpoint: impl AsRef<Path>, work_dir: impl AsRef<Path>) -> Result<Self> {
         let path = tokio::fs::canonicalize(checkpoint).await?;
 
         let mut manifest: Manifest =
             serde_json::from_slice(&tokio::fs::read(path.join("manifest.json")).await?)?;
         ensure!(manifest.version == 1, "unsupported checkpoint format");
-        let work = runtime_dir()?;
+        let work = RuntimeDirectory::create(work_dir.as_ref())?;
         copy_sync(path.join("disk.qcow2"), work.path().join("disk.qcow2")).await?;
 
         if manifest.seed {

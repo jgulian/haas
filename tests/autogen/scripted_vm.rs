@@ -1,0 +1,319 @@
+use std::time::Duration;
+
+use anyhow::Result;
+use haas::{
+    tools::{Bash, ToolCall},
+    workspace::{
+        LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
+        manager::WorkspaceManager,
+        scripted::{Request, Response, Scenario, ScriptedVm, Sequence, Step},
+        vm::Vm,
+    },
+};
+
+fn exec(command: &str, stdout: &str) -> Step {
+    Step {
+        request: Request::Exec {
+            command: command.into(),
+            stdin: vec![],
+            timeout: None,
+        },
+        result: Response::Output {
+            stdout: stdout.into(),
+            stderr: String::new(),
+            exit_code: 0,
+        },
+    }
+}
+
+fn scenario(steps: Vec<Step>) -> Scenario {
+    Scenario {
+        version: 1,
+        files: Default::default(),
+        platform: "scripted-linux".into(),
+        sequences: vec![Sequence {
+            name: "main".into(),
+            steps,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn exact_matching_does_not_advance_on_mismatch() -> Result<()> {
+    let mut step = exec("write", "done");
+    step.request = Request::Exec {
+        command: "write".into(),
+        stdin: vec![0, 255],
+        timeout: Some(Duration::from_millis(13)),
+    };
+    let vm = ScriptedVm::new(scenario(vec![step]))?;
+    assert!(vm.exec("write").await.is_err());
+    assert!(vm.exec_with_input("write", &[0, 255], None).await.is_err());
+    assert!(
+        vm.exec_with_input("wrong", &[0, 255], Some(Duration::from_millis(13)))
+            .await
+            .is_err()
+    );
+    assert!(vm.assert_finished().await.is_err());
+    assert_eq!(
+        vm.exec_with_input("write", &[0, 255], Some(Duration::from_millis(13)))
+            .await?
+            .stdout,
+        "done"
+    );
+    vm.assert_finished().await?;
+    assert!(vm.exec("write").await.is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sequences_interleave_and_ambiguous_matches_fail() -> Result<()> {
+    let mut fixture = scenario(vec![exec("a", ""), exec("b", "")]);
+    fixture.sequences.push(Sequence {
+        name: "other".into(),
+        steps: vec![exec("c", "")],
+    });
+    let vm = ScriptedVm::new(fixture.clone())?;
+    assert!(vm.exec("b").await.is_err());
+    vm.exec("a").await?;
+    vm.exec("c").await?;
+    vm.exec("b").await?;
+    vm.assert_finished().await?;
+
+    fixture.sequences[1].steps[0] = exec("a", "");
+    let vm = ScriptedVm::new(fixture)?;
+    assert!(
+        vm.exec("a")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Ambiguous")
+    );
+    assert!(
+        vm.exec("a")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Ambiguous")
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_failure_and_injected_error_are_distinct_consumed_results() -> Result<()> {
+    let mut failed = exec("false", "");
+    failed.result = Response::Output {
+        stdout: String::new(),
+        stderr: "failure".into(),
+        exit_code: 7,
+    };
+    let mut broken = exec("disconnect", "");
+    broken.result = Response::Error {
+        message: "connection lost".into(),
+    };
+    let vm = ScriptedVm::new(scenario(vec![failed, broken]))?;
+    assert_eq!(vm.exec("false").await?.exit_code, 7);
+    assert!(
+        vm.exec("disconnect")
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("connection lost")
+    );
+    vm.assert_finished().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_calls_consume_each_step_once() -> Result<()> {
+    let vm = ScriptedVm::new(scenario(vec![exec("once", "ok")]))?;
+    let (a, b) = tokio::join!(vm.exec("once"), vm.exec("once"));
+    assert_ne!(a.is_ok(), b.is_ok());
+    vm.assert_finished().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_matches_contents_and_destination() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("input");
+    std::fs::write(&source, [0, 255])?;
+    let vm = ScriptedVm::new(scenario(vec![Step {
+        request: Request::Upload {
+            destination: "/input".into(),
+            content: vec![0, 255],
+        },
+        result: Response::Uploaded,
+    }]))?;
+    assert!(vm.scp_to(&source, "/wrong").await.is_err());
+    std::fs::write(&source, [0])?;
+    assert!(vm.scp_to(&source, "/input").await.is_err());
+    std::fs::write(&source, [0, 255])?;
+    vm.scp_to(&source, "/input").await?;
+    vm.assert_finished().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn json_loading_roundtrip_and_validation() -> Result<()> {
+    let json = include_str!("fixtures/scripted_vm.json");
+    let fixture = Scenario::from_json(json)?;
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("scenario.json");
+    std::fs::write(&path, fixture.to_json()?)?;
+    let vm = ScriptedVm::new(Scenario::load(&path).await?)?;
+    assert_eq!(vm.exec("echo hello").await?.stdout, "hello\n");
+    vm.assert_finished().await?;
+    assert!(Scenario::from_json(&json.replace("\"version\": 1", "\"version\": 2")).is_err());
+    assert!(Scenario::from_json(&json.replace("\"command\"", "\"typo\"")).is_err());
+    let mut invalid = fixture.clone();
+    invalid.sequences.push(invalid.sequences[0].clone());
+    assert!(ScriptedVm::new(invalid).is_err());
+    let mut invalid = fixture;
+    invalid.sequences[0].steps[0].result = Response::Uploaded;
+    assert!(
+        ScriptedVm::spawn(invalid, &root.path().join("invalid"))
+            .await
+            .is_err()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = root.path().join("input.tar.gz");
+    // The fake verifies bytes; it does not run tar or emulate a filesystem.
+    std::fs::write(&archive, b"archive fixture")?;
+    let steps = vec![
+        exec("command -v git", "/usr/bin/git\n"),
+        exec(
+            "doas -n mkdir -p /workspace /workspace-input && doas -n chown \"$(id -u):$(id -g)\" /workspace /workspace-input",
+            "",
+        ),
+        Step {
+            request: Request::Upload {
+                destination: "/workspace-input/workspace.tar.gz".into(),
+                content: b"archive fixture".to_vec(),
+            },
+            result: Response::Uploaded,
+        },
+        exec(
+            "tar -xzf /workspace-input/workspace.tar.gz -C /workspace",
+            "",
+        ),
+        exec("cd '/workspace' && sh -c 'hello'", "hello from VM"),
+        exec(
+            "LC_ALL=C git -C /workspace rev-parse --show-toplevel",
+            "/workspace\n",
+        ),
+    ];
+    let manager = LocalWorkspaceManager::<ScriptedVm>::new(
+        root.path().join("work"),
+        WorkspaceConfig {
+            vm: scenario(steps),
+            ready_timeout: Duration::from_secs(30),
+        },
+    )?;
+    let first = manager
+        .create_workspace(WorkspaceData {
+            archive: archive.clone(),
+        })
+        .await?;
+    let second = manager.create_workspace(WorkspaceData { archive }).await?;
+    assert_ne!(first.id, second.id);
+    let tool = || {
+        ToolCall::Bash(Bash {
+            command: "hello".into(),
+            options: Default::default(),
+        })
+    };
+    assert_eq!(
+        manager.execute(&first.id, tool()).await?.output,
+        "hello from VM"
+    );
+    assert!(manager.execute(&first.id, tool()).await.is_err());
+    assert_eq!(
+        manager.execute(&second.id, tool()).await?.output,
+        "hello from VM"
+    );
+    let metadata = manager.metadata(&second.id).await?;
+    assert_eq!(metadata.platform, "scripted-linux");
+    assert!(metadata.is_git_repo);
+    manager.stop_workspace(&first.id).await?;
+    manager.stop_workspace(&first.id).await?;
+    assert!(manager.execute(&first.id, tool()).await.is_err());
+    manager.stop_workspace(&second.id).await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoints_preserve_cursors_and_offline_files() -> Result<()> {
+    use haas::workspace::vm::OfflineDisk;
+    use std::path::Path;
+
+    let root = tempfile::tempdir()?;
+    let checkpoint = root.path().join("saved");
+    let mut fixture = scenario(vec![exec("first", "1"), exec("second", "2")]);
+    fixture
+        .files
+        .insert("/workspace/data".into(), vec![0, 255, 10]);
+    let vm = ScriptedVm::new(fixture)?;
+    vm.exec("first").await?;
+    vm.persist(&checkpoint).await?;
+    assert!(vm.persist(&checkpoint).await.is_err());
+    vm.exec("second").await?;
+    vm.assert_finished().await?;
+
+    let disk = ScriptedVm::open_offline_disk(&checkpoint).await?;
+    assert_eq!(
+        disk.read_file(Path::new("/workspace/data")).await?,
+        [0, 255, 10]
+    );
+    assert!(disk.read_file(Path::new("/missing")).await.is_err());
+    assert!(disk.read_file(Path::new("relative")).await.is_err());
+
+    let restored = ScriptedVm::restore(&checkpoint, &root.path().join("restored")).await?;
+    assert!(restored.exec("first").await.is_err());
+    let hibernated = root.path().join("hibernated");
+    restored.hibernate(&hibernated).await?;
+    let resumed = ScriptedVm::restore(&hibernated, &root.path().join("resumed")).await?;
+    assert_eq!(resumed.exec("second").await?.stdout, "2");
+    resumed.assert_finished().await?;
+    assert!(
+        ScriptedVm::restore(&checkpoint, &root.path().join("resumed"))
+            .await
+            .is_err()
+    );
+
+    // A fresh restore still starts at the saved cursor, not the last consumer's cursor.
+    let independent = ScriptedVm::restore(&checkpoint, &root.path().join("independent")).await?;
+    assert_eq!(independent.exec("second").await?.stdout, "2");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_checkpoint_cursors_are_rejected_before_creating_runtime() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let checkpoint = root.path().join("saved");
+    let vm = ScriptedVm::new(scenario(vec![exec("one", "")]))?;
+    vm.hibernate(&checkpoint).await?;
+    let file = checkpoint.join("scripted.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    saved["positions"] = serde_json::json!([2]);
+    std::fs::write(&file, serde_json::to_vec(&saved)?)?;
+    let runtime = root.path().join("runtime");
+    assert!(ScriptedVm::restore(&checkpoint, &runtime).await.is_err());
+    assert!(!runtime.exists());
+    assert!(ScriptedVm::open_offline_disk(&checkpoint).await.is_err());
+
+    Ok(())
+}

@@ -5,7 +5,7 @@ use anyhow::Result;
 use haas::harness::{manager::HarnessManager, opencode::OpenCode};
 use haas::{
     database::{Database, SqliteStore},
-    workspace::{LocalWorkspaceManager, WorkspaceConfig},
+    workspace::{LocalWorkspaceManager, WorkspaceConfig, qemu::Qemu},
 };
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{
@@ -101,7 +101,7 @@ async fn start(
     real: bool,
 ) -> Result<(OpenCode, opencode_support::Server)> {
     let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-    let workspaces = Arc::new(LocalWorkspaceManager::new(
+    let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
         directory.join("workspaces"),
         WorkspaceConfig::default(),
     )?);

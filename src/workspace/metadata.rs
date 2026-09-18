@@ -3,13 +3,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
-use super::{
-    manager::WorkspaceMetadata,
-    qemu::{Qemu, image::ImageMetadata},
-};
+use super::{manager::WorkspaceMetadata, qemu::image::ImageMetadata, vm::Vm};
 
 /// Cloud-init can still be installing Git when SSH first accepts connections.
-pub(super) async fn wait_for_git(vm: &Qemu, duration: Duration) -> Result<()> {
+pub(super) async fn wait_for_git(vm: &impl Vm, duration: Duration) -> Result<()> {
     tokio::time::timeout(duration, async {
         loop {
             if vm.exec("command -v git").await?.success() {
@@ -23,7 +20,7 @@ pub(super) async fn wait_for_git(vm: &Qemu, duration: Duration) -> Result<()> {
     .context("Guest Git provisioning timed out; install Git in the image")?
 }
 
-pub(super) async fn read(vm: &Qemu, image: &ImageMetadata) -> Result<WorkspaceMetadata> {
+pub(super) async fn read(vm: &impl Vm, image: &ImageMetadata) -> Result<WorkspaceMetadata> {
     let git = vm
         .exec("LC_ALL=C git -C /workspace rev-parse --show-toplevel")
         .await?;

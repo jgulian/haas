@@ -19,20 +19,22 @@ use crate::{
 use super::{
     Workspace, WorkspaceConfig, WorkspaceData,
     manager::{WorkspaceManager, WorkspaceMetadata},
+    qemu::Qemu,
+    vm::Vm,
 };
 
 /// Process-local routing. Each workspace has its own execution/teardown lock.
 /// Dropping the manager releases its VMs. Workspace directories are retained
 /// under the supplied root after exit, including on setup failure.
-pub struct LocalWorkspaceManager {
-    config: WorkspaceConfig,
-    workspaces: Mutex<HashMap<String, Arc<Mutex<Option<Workspace>>>>>,
+pub struct LocalWorkspaceManager<V: Vm = Qemu> {
+    config: WorkspaceConfig<V::Config>,
+    workspaces: Mutex<HashMap<String, Arc<Mutex<Option<Workspace<V>>>>>>,
     work_dir: PathBuf,
     next_id: AtomicU64,
 }
 
-impl LocalWorkspaceManager {
-    pub fn new(work_dir: impl AsRef<Path>, config: WorkspaceConfig) -> Result<Self> {
+impl<V: Vm> LocalWorkspaceManager<V> {
+    pub fn new(work_dir: impl AsRef<Path>, config: WorkspaceConfig<V::Config>) -> Result<Self> {
         std::fs::create_dir_all(&work_dir)?;
 
         Ok(Self {
@@ -58,19 +60,24 @@ impl LocalWorkspaceManager {
 }
 
 #[async_trait]
-impl WorkspaceManager for LocalWorkspaceManager {
+impl<V: Vm> WorkspaceManager for LocalWorkspaceManager<V> {
     type Data = WorkspaceData;
 
     async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         let (id, directory) = self.allocate_directory()?;
-        let mut config = self.config.clone();
-        config.qemu = config.qemu.work_dir(directory.join("vm"));
 
         let archive = directory.join("workspace.tar.gz");
         tokio::fs::copy(&data.archive, &archive)
             .await
             .context("Copy workspace archive")?;
-        let workspace = Workspace::setup(config, WorkspaceData { archive }).await?;
+        let (vm, image) = V::spawn(self.config.vm.clone(), &directory.join("vm")).await?;
+        let workspace = Workspace::from_vm(
+            vm,
+            image,
+            WorkspaceData { archive },
+            self.config.ready_timeout,
+        )
+        .await?;
 
         self.workspaces
             .lock()

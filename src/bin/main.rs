@@ -30,10 +30,10 @@ async fn main() -> Result<()> {
     let image =
         PathBuf::from(std::env::var("HAAS_QEMU_IMAGE").unwrap_or_else(|_| ".haas/alpine".into()));
     let accelerator = std::env::var("HAAS_QEMU_ACCELERATOR").unwrap_or_else(|_| "kvm".into());
-    let workspaces = Arc::new(LocalWorkspaceManager::new(
+    let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
         state_dir.join("workspaces"),
         WorkspaceConfig {
-            qemu: Qemu::builder()
+            vm: Qemu::builder()
                 .disk(image.join("base.qcow2"))
                 .seed(image.join("seed.img"))
                 .ssh(SshConfig {
@@ -48,8 +48,19 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|_| "8787".into())
         .parse()
         .context("Invalid HAAS_PORT")?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let service_url = format!("http://{}", listener.local_addr()?);
+    let host: std::net::Ipv4Addr = std::env::var("HAAS_HOST")
+        .unwrap_or_else(|_| "127.0.0.1".into())
+        .parse()
+        .context("Invalid HAAS_HOST")?;
+    let listener = TcpListener::bind((host, port)).await?;
+    let address = listener.local_addr()?;
+    // OpenCode is in this process's network namespace, even with a wildcard bind.
+    let callback_host = if host.is_unspecified() {
+        std::net::Ipv4Addr::LOCALHOST
+    } else {
+        host
+    };
+    let service_url = format!("http://{callback_host}:{}", address.port());
     let mut app = Router::new();
     let opencode = OpenCode::new(
         OpenCodeConfig {
@@ -70,7 +81,7 @@ async fn main() -> Result<()> {
     let sessions = Arc::new(SessionManager::new(database.clone(), harnesses, workspaces));
     app = app.merge(api::router(sessions.clone(), database, 64 * 1024 * 1024));
 
-    println!("HaaS listening on {service_url}");
+    println!("HaaS listening on http://{address}");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             if let Err(error) = tokio::signal::ctrl_c().await {

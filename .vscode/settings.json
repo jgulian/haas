@@ -5,5 +5,10 @@
   "rust-analyzer.cargo.extraEnv": {
     "RUSTUP_TOOLCHAIN": "nightly"
   },
-  "rust-analyzer.procMacro.server": "/home/jgulian/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/libexec/rust-analyzer-proc-macro-srv"
+  "rust-analyzer.procMacro.server": "/home/jgulian/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu/libexec/rust-analyzer-proc-macro-srv",
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+  "python.analysis.extraPaths": [
+    "${workspaceFolder}/benchmark/src",
+    "${workspaceFolder}/sdk/python/src"
+  ]
 }

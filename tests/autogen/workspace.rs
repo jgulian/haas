@@ -42,7 +42,7 @@ async fn image_metadata_comes_from_the_sidecar() -> Result<()> {
 #[tokio::test]
 async fn unknown_workspaces_and_failed_setup() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let manager = LocalWorkspaceManager::new(root.path(), WorkspaceConfig::default())?;
+    let manager = LocalWorkspaceManager::<Qemu>::new(root.path(), WorkspaceConfig::default())?;
     manager.stop_workspace("missing").await?;
     assert!(manager.execute("missing", bash("true")).await.is_err());
     let directory = tempfile::tempdir()?;
@@ -63,10 +63,10 @@ async fn unknown_workspaces_and_failed_setup() -> Result<()> {
 async fn real_local_workspaces() -> Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let root = tempfile::tempdir()?;
-    let manager = LocalWorkspaceManager::new(
+    let manager = LocalWorkspaceManager::<Qemu>::new(
         root.path(),
         WorkspaceConfig {
-            qemu: Qemu::builder()
+            vm: Qemu::builder()
                 .disk(image.join("base.qcow2"))
                 .seed(image.join("seed.img"))
                 .ssh(SshConfig {
@@ -258,3 +258,6 @@ async fn real_local_workspaces() -> Result<()> {
 
     Ok(())
 }
+
+#[path = "scripted_vm.rs"]
+mod scripted_vm;

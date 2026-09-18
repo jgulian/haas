@@ -1,0 +1,19 @@
+# Only build inputs enter the context; exclude recordings, credentials and caches.
+**
+!Cargo.toml
+!Cargo.lock
+!package.json
+!bun.lock
+!tsconfig.json
+!src/
+!src/**
+!third_party/
+!third_party/opencode/
+!third_party/opencode/**
+!infra/
+!infra/docker/
+!infra/docker/Dockerfile
+**/AGENTS.md
+**/__pycache__/
+**/*.pyc
+**/node_modules/

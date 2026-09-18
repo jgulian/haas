@@ -139,6 +139,11 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
     for (body, status) in [
         (mcp, 501),
         (request(a.id(), "edit", json!({})), 501),
+        (request(a.id(), "glob", json!({})), 501),
+        (request(a.id(), "grep", json!({})), 501),
+        (request(a.id(), "apply_patch", json!({})), 501),
+        (request(a.id(), "webfetch", json!({})), 501),
+        (request(a.id(), "lsp", json!({})), 501),
         (request(a.id(), "read", json!({})), 400),
         (request("missing", "read", json!({"filePath":"file"})), 502),
         (request(a.id(), "read", json!({"filePath":"/fail"})), 502),

@@ -2,7 +2,7 @@ use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
-use super::qemu::Qemu;
+use super::vm::Vm;
 use crate::tools::{ToolCall, ToolOutput};
 
 pub(super) struct Command {
@@ -11,11 +11,11 @@ pub(super) struct Command {
     pub timeout: Option<Duration>,
 }
 
-pub(super) async fn execute(vm: &Qemu, tool: ToolCall) -> Result<ToolOutput> {
+pub(super) async fn execute(vm: &impl Vm, tool: ToolCall) -> Result<ToolOutput> {
     let is_shell = matches!(&tool, ToolCall::Bash(_));
     let command = prepare(tool)?;
     let result = vm
-        .exec_with_input(command.command, command.input.as_bytes(), command.timeout)
+        .exec_with_input(&command.command, command.input.as_bytes(), command.timeout)
         .await?;
 
     if !is_shell {

@@ -129,10 +129,10 @@ impl Environment {
 
         let database_path = directory.path().join("haas.sqlite");
         let database = Database::new(Arc::new(SqliteStore::open(&database_path).await?));
-        let workspaces = Arc::new(LocalWorkspaceManager::new(
+        let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
             directory.path().join("workspaces"),
             WorkspaceConfig {
-                qemu: Qemu::builder()
+                vm: Qemu::builder()
                     .disk(image.join("base.qcow2"))
                     .seed(image.join("seed.img"))
                     .ssh(SshConfig {
