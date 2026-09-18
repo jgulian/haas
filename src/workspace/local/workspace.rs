@@ -1,10 +1,11 @@
-use std::{path::PathBuf, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
 use crate::tools::{ToolCall, ToolOutput};
 
-use super::{
+use crate::workspace::{
+    manager::{WorkspaceData, WorkspaceMetadata},
     qemu::{Qemu, QemuBuilder, image::ImageMetadata},
     vm::Vm,
 };
@@ -25,41 +26,24 @@ impl<C: Default> Default for WorkspaceConfig<C> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct WorkspaceData {
-    /// Host tar.gz path, extracted by the guest tar command as the SSH user.
-    pub archive: PathBuf,
-}
-
 /// One initialized VM. QEMU remains the default implementation.
 pub struct Workspace<V: Vm = Qemu> {
     vm: V,
     image: ImageMetadata,
 }
 
-impl Workspace {
-    /// Start QEMU and extract the archive into /workspace before returning.
-    /// Requires host scp and guest tar, SFTP support, and passwordless doas.
-    pub async fn setup(config: WorkspaceConfig, data: WorkspaceData) -> Result<Self> {
-        let image = ImageMetadata::read(config.vm.disk_path()?).await?;
+impl<V: Vm> Workspace<V> {
+    /// Start a VM in manager-owned storage and initialize the guest workspace.
+    pub async fn setup(
+        config: WorkspaceConfig<V::Config>,
+        data: WorkspaceData,
+        work_dir: &Path,
+    ) -> Result<Self> {
         let archive = tokio::fs::canonicalize(&data.archive)
             .await
             .context("Find workspace archive")?;
-        let vm = config.vm.spawn().await?;
-
-        Self::from_vm(vm, image, WorkspaceData { archive }, config.ready_timeout).await
-    }
-}
-
-impl<V: Vm> Workspace<V> {
-    /// Initialize through the same VM interface for real and scripted guests.
-    pub async fn from_vm(
-        vm: V,
-        image: ImageMetadata,
-        data: WorkspaceData,
-        ready_timeout: Duration,
-    ) -> Result<Self> {
-        let archive = data.archive;
+        let (vm, image) = V::spawn(config.vm, work_dir).await?;
+        let ready_timeout = config.ready_timeout;
 
         let initialized = async {
             vm.wait_until_ready(ready_timeout).await?;
@@ -98,11 +82,37 @@ impl<V: Vm> Workspace<V> {
         Ok(Self { vm, image })
     }
 
+    /// Save and terminate this VM, returning metadata needed to restore the workspace.
+    pub async fn hibernate(self, path: &Path) -> Result<ImageMetadata> {
+        self.vm.hibernate(path).await?;
+
+        Ok(self.image)
+    }
+
+    /// Restore saved execution state without repeating workspace initialization.
+    pub async fn restore(
+        checkpoint: &Path,
+        work_dir: &Path,
+        image: ImageMetadata,
+        ready_timeout: Duration,
+    ) -> Result<Self> {
+        let vm = V::restore(checkpoint, work_dir).await?;
+
+        if let Err(error) = vm.wait_until_ready(ready_timeout).await {
+            vm.kill()
+                .await
+                .context("Clean up VM after failed restore readiness")?;
+            return Err(error);
+        }
+
+        Ok(Self { vm, image })
+    }
+
     pub async fn execute(&self, tool: ToolCall) -> Result<ToolOutput> {
         super::execution::execute(&self.vm, tool).await
     }
 
-    pub async fn metadata(&self) -> Result<super::manager::WorkspaceMetadata> {
+    pub async fn metadata(&self) -> Result<WorkspaceMetadata> {
         super::metadata::read(&self.vm, &self.image).await
     }
 
@@ -110,3 +120,7 @@ impl<V: Vm> Workspace<V> {
         self.vm.kill().await
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/autogen/workspace_hibernation.rs"]
+mod hibernation_tests;

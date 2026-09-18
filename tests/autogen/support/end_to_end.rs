@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -15,8 +15,11 @@ use haas::{
     },
     session::{api, manager::SessionManager},
     workspace::{
-        LocalWorkspaceManager, WorkspaceConfig,
-        qemu::{Qemu, SshConfig},
+        LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
+        manager::WorkspaceManager,
+        qemu::{Accelerator, Qemu, SshConfig},
+        remote::proxy::ProxyWorkspaceManager,
+        vm::Vm,
     },
 };
 use serde_json::{Value, json};
@@ -76,17 +79,16 @@ async fn completion(
     ([("content-type", "text/event-stream")], stream)
 }
 
-pub type Workspaces = LocalWorkspaceManager;
-
-pub struct Environment {
+pub struct Environment<V: Vm = Qemu> {
     pub service_url: String,
     pub database: Database,
     pub database_path: PathBuf,
-    pub workspaces: Arc<Workspaces>,
+    pub workspaces: Arc<LocalWorkspaceManager<V>>,
     pub model: Arc<Model>,
     pub archive: PathBuf,
     pub harness_url: String,
     _server: Server,
+    _workspace_server: Option<Server>,
     _directory: TempDir,
 }
 
@@ -100,17 +102,55 @@ impl Drop for Server {
 
 impl Environment {
     pub async fn start(steps: Vec<Step>) -> Result<Self> {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let image = PathBuf::from(
             std::env::var("HAAS_QEMU_IMAGE")
                 .context("Set HAAS_QEMU_IMAGE to the prepared Alpine image directory")?,
         );
+        Self::start_with(steps, |_| {
+            Ok(WorkspaceConfig {
+                vm: Qemu::builder()
+                    .disk(image.join("base.qcow2"))
+                    .seed(image.join("seed.img"))
+                    .ssh(SshConfig {
+                        identity_file: Some(image.join("id_ed25519")),
+                        ..Default::default()
+                    })
+                    .accelerator(Accelerator::Tcg),
+                ..Default::default()
+            })
+        })
+        .await
+    }
+}
+
+impl<V: Vm + 'static> Environment<V> {
+    pub async fn start_with(
+        steps: Vec<Step>,
+        configure: impl FnOnce(&Path) -> Result<WorkspaceConfig<V::Config>>,
+    ) -> Result<Self> {
+        Self::start_configured(steps, configure, false).await
+    }
+
+    #[allow(dead_code)] // This helper is shared by local-only test binaries too.
+    pub async fn start_remote(
+        steps: Vec<Step>,
+        configure: impl FnOnce(&Path) -> Result<WorkspaceConfig<V::Config>>,
+    ) -> Result<Self> {
+        Self::start_configured(steps, configure, true).await
+    }
+
+    async fn start_configured(
+        steps: Vec<Step>,
+        configure: impl FnOnce(&Path) -> Result<WorkspaceConfig<V::Config>>,
+        remote: bool,
+    ) -> Result<Self> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let directory = tempfile::tempdir()?;
         let harness_directory = directory.path().join("harness");
         let source = directory.path().join("source");
         std::fs::create_dir(&harness_directory)?;
         std::fs::create_dir(&source)?;
-        std::fs::write(source.join("input.txt"), "Hello from QEMU\n")?;
+        std::fs::write(source.join("input.txt"), "Hello from workspace\n")?;
 
         let archive = directory.path().join("workspace.tar.gz");
         let archived = tokio::process::Command::new("tar")
@@ -127,22 +167,31 @@ impl Environment {
             String::from_utf8_lossy(&archived.stderr)
         );
 
+        let config = configure(&archive)?;
+
         let database_path = directory.path().join("haas.sqlite");
         let database = Database::new(Arc::new(SqliteStore::open(&database_path).await?));
-        let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
+        let workspaces = Arc::new(LocalWorkspaceManager::<V>::new(
             directory.path().join("workspaces"),
-            WorkspaceConfig {
-                vm: Qemu::builder()
-                    .disk(image.join("base.qcow2"))
-                    .seed(image.join("seed.img"))
-                    .ssh(SshConfig {
-                        identity_file: Some(image.join("id_ed25519")),
-                        ..Default::default()
-                    })
-                    .accelerator("tcg"),
-                ..Default::default()
-            },
+            config,
         )?);
+
+        let (manager, workspace_server): (Arc<dyn WorkspaceManager<Data = WorkspaceData>>, _) =
+            if remote {
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let url = format!("http://{}", listener.local_addr()?);
+                let app =
+                    haas::workspace::remote::api::router(workspaces.clone(), 64 * 1024 * 1024);
+                let server = Server(tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap();
+                }));
+                (
+                    Arc::new(ProxyWorkspaceManager::new(url.parse()?)?),
+                    Some(server),
+                )
+            } else {
+                (workspaces.clone(), None)
+            };
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let service_url = format!("http://{}", listener.local_addr()?);
@@ -175,7 +224,7 @@ impl Environment {
             },
             &mut app,
             database.clone(),
-            workspaces.clone(),
+            manager.clone(),
         )
         .await?;
         let harness_url = harness.server_url().to_owned();
@@ -185,7 +234,7 @@ impl Environment {
                 HarnessType::OpenCode,
                 Box::new(harness) as Box<dyn HarnessManager>,
             )]),
-            workspaces.clone(),
+            manager,
         ));
         app = app.merge(api::router(sessions, database.clone(), 64 * 1024 * 1024));
         let server = Server(tokio::spawn(async move {
@@ -201,6 +250,7 @@ impl Environment {
             archive,
             harness_url,
             _server: server,
+            _workspace_server: workspace_server,
             _directory: directory,
         })
     }

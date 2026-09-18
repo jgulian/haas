@@ -1,8 +1,10 @@
-import "./editor.ts";
-import ts from "typescript@5.8.2";
+import { dependencies, root } from "./dependencies.ts";
+import type TypeScript from "typescript";
 import { resolve } from "node:path";
 
-const root = resolve(import.meta.dir, "../../..");
+const { default: ts }: { default: typeof TypeScript } = await import(
+  Bun.resolveSync("typescript", dependencies)
+);
 const config = ts.readConfigFile(resolve(root, "tsconfig.json"), ts.sys.readFile);
 const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, root);
 const program = ts.createProgram(parsed.fileNames, parsed.options);

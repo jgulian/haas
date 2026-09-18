@@ -4,8 +4,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use eventsource_stream::Eventsource;
-use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::Value;
 use tokio::{sync::mpsc, time::timeout};
@@ -15,24 +13,28 @@ use crate::harness::{
     manager::{EventDecoder, RawEventStream},
 };
 
+use super::sse::SseReader;
+
 pub(super) async fn subscribe(
     client: &Client,
     base: &str,
     thread_id: &str,
 ) -> Result<RawEventStream> {
-    let response = timeout(
-        Duration::from_secs(30),
-        client.get(format!("{base}/event")).send(),
-    )
-    .await??
-    .error_for_status()?;
-    let mut stream = response.bytes_stream().eventsource();
+    // Include connection and application readiness in one timeout budget.
+    let (mut stream, connected) = timeout(Duration::from_secs(30), async {
+        let response = client
+            .get(format!("{base}/event"))
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut stream = SseReader::new(response)?;
 
-    // OpenCode registers its listener before sending this readiness event.
-    let connected = timeout(Duration::from_secs(30), stream.next())
-        .await?
-        .context("OpenCode event stream ended before readiness")??;
-    let connected: Value = serde_json::from_str(&connected.data)?;
+        // OpenCode registers its listener before sending this readiness event.
+        let connected: Value = serde_json::from_str(&stream.next().await?)?;
+        Ok::<_, anyhow::Error>((stream, connected))
+    })
+    .await??;
     ensure!(
         connected["type"] == "server.connected",
         "Missing OpenCode event readiness"
@@ -46,9 +48,9 @@ pub(super) async fn subscribe(
             loop {
                 let next = tokio::select! {
                     _ = sender.closed() => return Ok(()),
-                    next = stream.next() => next.context("OpenCode event stream disconnected")??,
+                    next = stream.next() => next?,
                 };
-                let event: Value = serde_json::from_str(&next.data)?;
+                let event: Value = serde_json::from_str(&next)?;
                 ensure!(
                     event["type"] != "server.instance.disposed",
                     "OpenCode instance disposed"

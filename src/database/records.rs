@@ -1,6 +1,7 @@
 use crate::harness::HarnessType;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub type SessionId = String;
@@ -54,14 +55,14 @@ pub struct EventRecord {
     pub data: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceRecord {
     /// Identity supplied by the workspace manager.
     pub id: WorkspaceId,
     pub state: WorkspaceState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkspaceState {
     Live,
     Swapped { path: PathBuf },

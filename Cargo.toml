@@ -27,7 +27,7 @@ path = "tests/autogen/database.rs"
 axum = "0.8.9"
 anyhow = "1"
 async-trait = "0.1.92"
-eventsource-stream = "0.2.3"
+bytes = "1"
 futures-util = "0.3.34"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
@@ -36,6 +36,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "time", "sync", "fs", "signal"] }
+clap = { version = "4", features = ["derive", "env"] }
 
 
 [[test]]
@@ -57,3 +58,23 @@ path = "tests/autogen/api.rs"
 [features]
 # Same-host experiment only: the caller must retain TAP, proxy, and kernel network state.
 experimental-tap-hibernate = []
+
+[[test]]
+name = "scripted_end_to_end"
+path = "tests/autogen/scripted_end_to_end.rs"
+
+[[bin]]
+name = "qemu-profile"
+path = "src/bin/qemu_profile.rs"
+
+[[bin]]
+name = "workspace-server"
+path = "src/bin/workspace_server.rs"
+
+[[test]]
+name = "workspace_proxy"
+path = "tests/autogen/workspace_proxy.rs"
+
+[[test]]
+name = "server_cli"
+path = "tests/autogen/server_cli.rs"

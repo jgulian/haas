@@ -7,17 +7,23 @@ import pytest
 from haas import Haas
 from support.llm import Step, Text, ToolCall, ToolResult, UserMessage
 from support.turns import replay, send_turn, workspace_round_trip
+from support.vm import round_trip
+
+BACKENDS = [
+    pytest.param("scripted", marks=[pytest.mark.containers, pytest.mark.scripted]),
+    pytest.param("qemu", marks=[pytest.mark.containers, pytest.mark.qemu]),
+]
+TOKENS = ("alpha-session-value", "beta-session-value")
 
 
-@pytest.mark.containers
-@pytest.mark.qemu
-def test_session_executes_tool_and_replays_history(qemu_environment):
-    client = Haas(base_url=qemu_environment.url)
+@pytest.mark.parametrize("workspace_environment", BACKENDS, indirect=True)
+def test_session_executes_tool_and_replays_history(workspace_environment):
+    client = Haas(base_url=workspace_environment.url)
     session = None
     stream = None
     try:
-        session = client.sessions.create(archive=qemu_environment.archive)
-        model = qemu_environment.model
+        session = client.sessions.create(archive=workspace_environment.archive)
+        model = workspace_environment.model
         model.program(
             session.id,
             {
@@ -38,7 +44,9 @@ def test_session_executes_tool_and_replays_history(qemu_environment):
                     ),
                     Step(
                         expect=(
-                            ToolResult(call_id="call_read", contains="Hello from QEMU"),
+                            ToolResult(
+                                call_id="call_read", contains="Hello from workspace"
+                            ),
                         ),
                         parts=(Text(text="Finished reading the file."),),
                     ),
@@ -75,7 +83,8 @@ def test_session_executes_tool_and_replays_history(qemu_environment):
         ]
         assert len(requests) == 2
         assert any(
-            message["role"] == "tool" and "Hello from QEMU" in str(message["content"])
+            message["role"] == "tool"
+            and "Hello from workspace" in str(message["content"])
             for message in requests[1]["body"]["messages"]
         )
 
@@ -97,14 +106,14 @@ def test_session_executes_tool_and_replays_history(qemu_environment):
             client.close()
 
 
-@pytest.mark.containers
-@pytest.mark.qemu
-def test_two_turns_preserve_workspace_and_conversation(qemu_environment):
-    client = Haas(base_url=qemu_environment.url)
+@pytest.mark.parametrize("workspace_environment", BACKENDS, indirect=True)
+@pytest.mark.parametrize("workspace_tools", [round_trip("two-turn-value")])
+def test_two_turns_preserve_workspace_and_conversation(workspace_environment):
+    client = Haas(base_url=workspace_environment.url)
     session = None
     try:
-        session = client.sessions.create(archive=qemu_environment.archive)
-        model = qemu_environment.model
+        session = client.sessions.create(archive=workspace_environment.archive)
+        model = workspace_environment.model
         model.program(session.id, workspace_round_trip("two-turn-value"))
 
         first = send_turn(session, "Store two-turn-value", "Stored two-turn-value.")
@@ -154,19 +163,21 @@ def test_two_turns_preserve_workspace_and_conversation(qemu_environment):
             client.close()
 
 
-@pytest.mark.containers
-@pytest.mark.qemu
-def test_concurrent_sessions_keep_workspaces_and_events_isolated(qemu_environment):
-    client = Haas(base_url=qemu_environment.url)
+@pytest.mark.parametrize("workspace_environment", BACKENDS, indirect=True)
+@pytest.mark.parametrize(
+    "workspace_tools", [{token: round_trip(token) for token in TOKENS}]
+)
+def test_concurrent_sessions_keep_workspaces_and_events_isolated(workspace_environment):
+    client = Haas(base_url=workspace_environment.url)
     rendezvous = Barrier(2)
-    tokens = ("alpha-session-value", "beta-session-value")
+    tokens = TOKENS
 
     def run_session(token):
         session = None
         try:
             rendezvous.wait(timeout=30)
-            session = client.sessions.create(archive=qemu_environment.archive)
-            model = qemu_environment.model
+            session = client.sessions.create(archive=workspace_environment.archive)
+            model = workspace_environment.model
             model.program(session.id, workspace_round_trip(token))
             rendezvous.wait(timeout=300)
 

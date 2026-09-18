@@ -65,7 +65,7 @@ impl WorkspaceManager for RecordingWorkspace {
         })
     }
 
-    async fn stop_workspace(&self, _: &str) -> Result<()> {
+    async fn close_workspace(&self, _: &str) -> Result<()> {
         Ok(())
     }
 }

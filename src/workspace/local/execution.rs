@@ -2,8 +2,8 @@ use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
-use super::vm::Vm;
 use crate::tools::{ToolCall, ToolOutput};
+use crate::workspace::vm::Vm;
 
 pub(super) struct Command {
     pub command: String,
@@ -118,5 +118,5 @@ fn quote(text: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/autogen/workspace_execution.rs"]
+#[path = "../../../tests/autogen/workspace_execution.rs"]
 mod tests;

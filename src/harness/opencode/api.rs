@@ -18,13 +18,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-struct AppState<W: WorkspaceManager> {
+struct AppState<W: WorkspaceManager + ?Sized> {
     database: Database,
     workspaces: Arc<W>,
 }
 
 /// Routes contributed to the application's single HTTP server.
-pub fn router<W: WorkspaceManager + 'static>(database: Database, workspaces: Arc<W>) -> Router {
+pub fn router<W: WorkspaceManager + ?Sized + 'static>(
+    database: Database,
+    workspaces: Arc<W>,
+) -> Router {
     Router::new()
         .route("/internal/tools", post(execute::<W>))
         .route("/internal/metadata", post(metadata::<W>))
@@ -56,7 +59,7 @@ fn failure(status: StatusCode, error: impl std::fmt::Display) -> Response {
     (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
-async fn execute<W: WorkspaceManager>(
+async fn execute<W: WorkspaceManager + ?Sized>(
     State(state): State<Arc<AppState<W>>>,
     Json(request): Json<ToolRequest>,
 ) -> Response {
@@ -106,7 +109,7 @@ struct MetadataRequest {
     session_id: String,
 }
 
-async fn metadata<W: WorkspaceManager>(
+async fn metadata<W: WorkspaceManager + ?Sized>(
     State(state): State<Arc<AppState<W>>>,
     Json(request): Json<MetadataRequest>,
 ) -> Response {

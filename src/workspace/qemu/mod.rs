@@ -1,8 +1,10 @@
+mod accelerator;
 mod builder;
 mod helpers;
 pub mod image;
 pub mod network;
 pub mod offline;
+mod vm;
 
 #[cfg(test)]
 #[path = "../../../tests/autogen/qemu_protocol.rs"]
@@ -17,7 +19,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -26,6 +27,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+pub use accelerator::Accelerator;
 pub use builder::QemuBuilder;
 use helpers::{copy_sync, sync_file};
 pub use network::TapConfig;
@@ -62,7 +64,7 @@ struct Config {
     cpus: u16,
     ssh: SshConfig,
     icount: Option<IcountConfig>,
-    accelerator: String,
+    accelerator: Accelerator,
     machine: String,
     cpu: String,
     #[serde(default)]
@@ -79,10 +81,6 @@ fn validate(config: &Config) -> Result<()> {
         "memory and CPU count must be positive"
     );
     ensure!(
-        ["kvm", "tcg"].contains(&config.accelerator.as_str()),
-        "accelerator must be kvm or tcg"
-    );
-    ensure!(
         !config.ssh.user.is_empty()
             && config
                 .ssh
@@ -92,7 +90,10 @@ fn validate(config: &Config) -> Result<()> {
         "invalid SSH user"
     );
     if let Some(icount) = &config.icount {
-        ensure!(config.accelerator == "tcg", "icount requires TCG");
+        ensure!(
+            config.accelerator == Accelerator::Tcg,
+            "icount requires TCG"
+        );
         ensure!(icount.shift <= 10, "icount shift must be 0..=10");
     }
 
@@ -582,7 +583,7 @@ async fn launch(
             "-cpu",
             &config.cpu,
             "-accel",
-            &config.accelerator,
+            config.accelerator.as_str(),
         ])
         .args([
             "-m",
@@ -696,7 +697,6 @@ async fn qmp_request(path: PathBuf, command: &str, arguments: Value) -> Result<V
 
 struct RuntimeDirectory {
     path: PathBuf,
-    _temporary: Option<TempDir>,
 }
 
 impl RuntimeDirectory {
@@ -709,18 +709,8 @@ impl RuntimeDirectory {
 
         Ok(Self {
             path: std::fs::canonicalize(path)?,
-            _temporary: None,
         })
     }
-}
-
-fn runtime_dir() -> Result<RuntimeDirectory> {
-    let temporary = tempfile::Builder::new().prefix("haas-qemu-").tempdir()?;
-
-    Ok(RuntimeDirectory {
-        path: temporary.path().to_owned(),
-        _temporary: Some(temporary),
-    })
 }
 
 fn shell_path(path: &Path) -> Result<String> {

@@ -1,23 +1,27 @@
-use anyhow::{Result, ensure};
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::Parser;
 use haas::workspace::qemu::image;
+
+#[derive(Parser)]
+#[command(
+    name = "qemu-image",
+    version,
+    about = "Build Alpine qcow2, metadata, cloud-init seed, and SSH key"
+)]
+struct Options {
+    /// New output directory; its parent must exist.
+    #[arg(value_name = "NEW_DIRECTORY")]
+    output: PathBuf,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.is_empty() || args[0] == "--help" {
-        println!(
-            "Usage: cargo run --bin qemu-image -- NEW_DIRECTORY\nBuild Alpine qcow2, metadata.json, cloud-init seed, and SSH key. Parent directory must exist."
-        );
-        return Ok(());
-    }
+    let options = Options::parse();
+    eprintln!("Preparing Alpine image in {}", options.output.display());
 
-    ensure!(args.len() == 1, "expected one output directory");
-    eprintln!(
-        "Preparing Alpine image in {}",
-        std::path::Path::new(&args[0]).display()
-    );
-
-    let image = image::alpine(&args[0]).await?;
+    let image = image::alpine(&options.output).await?;
     println!(
         "disk: {}\nseed: {}\nSSH key: {}",
         image.disk.display(),

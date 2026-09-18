@@ -26,6 +26,8 @@ pub mod api;
 
 mod events;
 
+mod sse;
+
 pub struct OpenCode {
     // Tokio terminates the process when this owned handle is dropped.
     _process: Child,
@@ -49,7 +51,7 @@ struct CreatedSession {
 
 impl OpenCode {
     /// Launch the harness and register its routes on the caller's application.
-    pub async fn new<W: WorkspaceManager + 'static>(
+    pub async fn new<W: WorkspaceManager + ?Sized + 'static>(
         config: OpenCodeConfig,
         app: &mut Router,
         database: Database,

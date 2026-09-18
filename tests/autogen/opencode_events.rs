@@ -1,4 +1,5 @@
 use super::*;
+use bytes::Bytes;
 use serde_json::json;
 
 #[test]
@@ -103,5 +104,131 @@ fn compaction_notification_does_not_claim_to_replace_context() -> Result<()> {
         serde_json::to_value(&events[0])?,
         json!({"type":"compacted"})
     );
+    Ok(())
+}
+
+// Feed individual bytes to exercise SSE framing across arbitrary HTTP chunks.
+async fn event_server(
+    status: axum::http::StatusCode,
+    body: &'static str,
+) -> Result<(String, tokio::task::JoinHandle<()>)> {
+    use axum::{Router, body::Body, routing::get};
+    use std::convert::Infallible;
+
+    let app = Router::new().route(
+        "/event",
+        get(move || async move {
+            let chunks = futures_util::stream::iter(
+                body.as_bytes()
+                    .iter()
+                    .map(|byte| Ok::<_, Infallible>(Bytes::copy_from_slice(&[*byte]))),
+            );
+
+            (
+                status,
+                [("content-type", "text/event-stream")],
+                Body::from_stream(chunks),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    Ok((url, server))
+}
+
+#[tokio::test]
+async fn subscription_handles_fragmented_events_and_reports_disconnect() -> Result<()> {
+    let body = concat!(
+        ": heartbeat\r\n\r\n",
+        "data: {\"type\":\"server.connected\"}\r\n\r\n",
+        "data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"other\"}}\n\n",
+        "data: {\"type\":\"session.status\",\n",
+        "data: \"properties\":{\"sessionID\":\"a\",\"label\":\"café\"}}\n\n",
+    );
+    let (url, server) = event_server(axum::http::StatusCode::OK, body).await?;
+    let result = timeout(Duration::from_secs(3), async {
+        let mut events = subscribe(&Client::new(), &url, "a").await?;
+        let event = events.recv().await.context("Missing event")??;
+        assert_eq!(event["properties"]["label"], "café");
+        assert!(events.recv().await.context("Missing disconnect")?.is_err());
+        assert!(events.recv().await.is_none());
+
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    server.abort();
+
+    result??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn subscription_requires_application_readiness_and_success_status() -> Result<()> {
+    for (status, body) in [
+        (axum::http::StatusCode::OK, "data: {\"type\":\"wrong\"}\n\n"),
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "data: {\"type\":\"server.connected\"}\n\n",
+        ),
+    ] {
+        let (url, server) = event_server(status, body).await?;
+        let result = timeout(Duration::from_secs(3), subscribe(&Client::new(), &url, "a")).await;
+        server.abort();
+        assert!(result?.is_err());
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropping_subscription_closes_pending_http_body() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await?;
+        let mut headers = Vec::new();
+
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await?);
+        }
+
+        socket
+            .write_all(
+                concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n",
+                    "Connection: close\r\n\r\n",
+                    "data: {\"type\":\"server.connected\"}\n\n",
+                )
+                .as_bytes(),
+            )
+            .await?;
+
+        // Leave the response open: dropping the receiver must cancel the read.
+        let mut byte = [0];
+        assert_eq!(socket.read(&mut byte).await?, 0);
+        Ok::<_, anyhow::Error>(())
+    });
+    let result = timeout(Duration::from_secs(3), async {
+        let events = subscribe(&Client::new(), &url, "a").await?;
+        drop(events);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+
+    if result.is_err() || result.as_ref().is_ok_and(|result| result.is_err()) {
+        server.abort();
+    }
+    result??;
+
+    let mut server = server;
+    let closed = timeout(Duration::from_secs(3), &mut server).await;
+    server.abort();
+    closed???;
     Ok(())
 }

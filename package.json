@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "setup": "bun install --lockfile-only --frozen-lockfile && bun run build && python3 third_party/opencode/build.py",
+    "setup": "bun run build && python3 third_party/opencode/build.py",
     "build": "bun run third_party/opencode/scripts/build.ts",
     "test": "bun run build && bun test",
     "typecheck": "bun run third_party/opencode/scripts/typecheck.ts",

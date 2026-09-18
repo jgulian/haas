@@ -1,6 +1,9 @@
 #[path = "autogen/support/end_to_end.rs"]
 mod support;
 
+#[path = "autogen/support/scripted.rs"]
+mod scripted;
+
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
@@ -12,7 +15,7 @@ use haas::{
     harness::manager::EventBatch,
     session::api::SessionCreated,
     tools::{ReadFile, ToolCall},
-    workspace::manager::WorkspaceManager,
+    workspace::{manager::WorkspaceManager, scripted::ScriptedVm, vm::Vm},
 };
 use serde_json::json;
 use support::{Environment, Step};
@@ -22,22 +25,65 @@ use support::{Environment, Step};
 #[tokio::test]
 #[ignore = "requires patched OpenCode, compiled plugin, QEMU, and HAAS_QEMU_IMAGE; no paid LLM calls"]
 async fn one_session_executes_tools_and_persists_events() -> Result<()> {
-    let env = Environment::start(vec![
+    exercise(Environment::start(model_steps()).await?).await
+}
+
+/// Real OpenCode and HTTP/database paths, with scripted VM operations and a mock LLM.
+/// No QEMU or guest image required.
+#[tokio::test]
+#[ignore = "requires patched OpenCode and compiled plugin; no QEMU or paid LLM calls"]
+async fn scripted_session_executes_tools_and_persists_events() -> Result<()> {
+    let env = Environment::<ScriptedVm>::start_with(model_steps(), |archive| {
+        scripted::workspace(
+            archive,
+            vec![
+                scripted::exec(
+                    "cd '/workspace' && sh -c 'cat input.txt'",
+                    b"",
+                    "Hello from workspace\n",
+                ),
+                scripted::exec(
+                    "mkdir -p '/workspace/results' && cat > '/workspace/results/output.txt'",
+                    b"Hello from workspace, written through OpenCode!\n",
+                    "",
+                ),
+                scripted::exec(
+                    "sed -n '1,2000p' < '/workspace/results/output.txt'",
+                    b"",
+                    "Hello from workspace, written through OpenCode!\n",
+                ),
+                scripted::exec(
+                    "cat < '/workspace/results/output.txt'",
+                    b"",
+                    "Hello from workspace, written through OpenCode!\n",
+                ),
+            ],
+            5, // One explicit metadata read plus four model requests.
+        )
+    })
+    .await?;
+    exercise(env).await
+}
+
+fn model_steps() -> Vec<Step> {
+    vec![
         Step::Tool {
             name: "bash",
             args: json!({"command": "cat input.txt", "description": "Read the input file", "workdir": "/workspace"}),
         },
         Step::Tool {
             name: "write",
-            args: json!({"filePath": "/workspace/results/output.txt", "content": "Hello from QEMU, written through OpenCode!\n"}),
+            args: json!({"filePath": "/workspace/results/output.txt", "content": "Hello from workspace, written through OpenCode!\n"}),
         },
         Step::Tool {
             name: "read",
             args: json!({"filePath": "/workspace/results/output.txt"}),
         },
         Step::Text("Finished writing and reading the file."),
-    ]).await?;
+    ]
+}
 
+async fn exercise<V: Vm + 'static>(env: Environment<V>) -> Result<()> {
     let client = reqwest::Client::new();
     let created = client
         .post(format!("{}/sessions?harness=opencode", env.service_url))
@@ -140,9 +186,13 @@ async fn one_session_executes_tools_and_persists_events() -> Result<()> {
         assert_eq!(requests.len(), 4);
         assert!(requests.iter().all(|(id, _)| id == &session_id));
         for (request, call_id, expected) in [
-            (1, "call_0", "Hello from QEMU"),
+            (1, "call_0", "Hello from workspace"),
             (2, "call_1", ""),
-            (3, "call_2", "Hello from QEMU, written through OpenCode!"),
+            (
+                3,
+                "call_2",
+                "Hello from workspace, written through OpenCode!",
+            ),
         ] {
             let result = requests[request].1["messages"]
                 .as_array()
@@ -163,7 +213,7 @@ async fn one_session_executes_tools_and_persists_events() -> Result<()> {
             .execute(&workspace_id, read.clone())
             .await?
             .output,
-        "Hello from QEMU, written through OpenCode!\n"
+        "Hello from workspace, written through OpenCode!\n"
     );
 
     assert_eq!(

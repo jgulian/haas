@@ -1,15 +1,21 @@
-use haas::workspace::qemu::{IcountConfig, Qemu};
+use haas::workspace::qemu::{Accelerator, IcountConfig, Qemu};
 
 #[tokio::test]
 async fn rejects_invalid_configuration_before_launch() {
-    assert!(Qemu::builder().memory_mib(0).spawn().await.is_err());
+    assert!(
+        Qemu::builder()
+            .memory_mib(0)
+            .spawn("/unused-invalid-vm")
+            .await
+            .is_err()
+    );
     assert!(
         Qemu::builder()
             .icount(IcountConfig {
                 shift: 11,
                 sleep: false
             })
-            .spawn()
+            .spawn("/unused-invalid-vm")
             .await
             .is_err()
     );
@@ -19,11 +25,33 @@ async fn rejects_invalid_configuration_before_launch() {
                 shift: 0,
                 sleep: false
             })
-            .accelerator("kvm")
-            .spawn()
+            .accelerator(Accelerator::Kvm)
+            .spawn("/unused-invalid-vm")
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn startup_requires_a_new_directory_under_an_existing_parent() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let existing = root.path().join("existing");
+    std::fs::create_dir(&existing)?;
+    std::fs::write(existing.join("keep"), b"retained")?;
+    let builder = Qemu::builder().disk(root.path().join("base.qcow2"));
+
+    // Directory validation happens before invoking qemu-img or starting QEMU.
+    assert!(builder.clone().spawn(&existing).await.is_err());
+    assert_eq!(std::fs::read(existing.join("keep"))?, b"retained");
+    assert!(
+        builder
+            .spawn(root.path().join("missing/runtime"))
+            .await
+            .is_err()
+    );
+    assert!(!root.path().join("missing").exists());
+
+    Ok(())
 }
 
 /// Run explicitly with HAAS_QEMU_IMAGE set to the qemu-image output directory.
@@ -42,7 +70,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
             identity_file: Some(image.join("id_ed25519")),
             ..Default::default()
         })
-        .accelerator("tcg");
+        .accelerator(Accelerator::Tcg);
     if std::env::var_os("HAAS_QEMU_ICOUNT").is_some() {
         let cpus = std::env::var("HAAS_QEMU_CPUS")
             .unwrap_or_else(|_| "2".into())
@@ -53,7 +81,9 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
         });
     }
 
-    let vm = builder.spawn().await?;
+    let vm = builder
+        .spawn(checkpoints.path().join("initial-runtime"))
+        .await?;
     eprintln!("original booting on {}", vm.ssh_port());
     vm.wait_until_ready(Duration::from_secs(240)).await?;
 

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 use super::{
-    Config, IcountConfig, Qemu, RuntimeDirectory, SshConfig, TapConfig, checked, launch,
-    runtime_dir, validate,
+    Accelerator, Config, IcountConfig, Qemu, RuntimeDirectory, SshConfig, TapConfig, checked,
+    launch, validate,
 };
 
 #[derive(Clone, Debug)]
@@ -12,7 +12,6 @@ pub struct QemuBuilder {
     config: Config,
     disk: Option<PathBuf>,
     seed: Option<PathBuf>,
-    work_dir: Option<PathBuf>,
 }
 
 impl Default for QemuBuilder {
@@ -23,14 +22,13 @@ impl Default for QemuBuilder {
                 cpus: 2,
                 ssh: SshConfig::default(),
                 icount: None,
-                accelerator: "kvm".into(),
+                accelerator: Accelerator::Kvm,
                 machine: "q35".into(),
                 cpu: "qemu64".into(),
                 tap: None,
             },
             disk: None,
             seed: None,
-            work_dir: None,
         }
     }
 }
@@ -74,21 +72,13 @@ impl QemuBuilder {
     /// Instruction counting requires software emulation; selects TCG automatically.
     pub fn icount(mut self, value: IcountConfig) -> Self {
         self.config.icount = Some(value);
-        self.config.accelerator = "tcg".into();
+        self.config.accelerator = Accelerator::Tcg;
 
         self
     }
 
-    pub fn accelerator(mut self, value: impl Into<String>) -> Self {
-        self.config.accelerator = value.into();
-
-        self
-    }
-
-    /// Use a new directory for VM disks, sockets, and logs. Retained after exit.
-    /// The parent directory must exist; the target must not exist.
-    pub fn work_dir(mut self, path: impl AsRef<Path>) -> Self {
-        self.work_dir = Some(path.as_ref().to_owned());
+    pub fn accelerator(mut self, value: Accelerator) -> Self {
+        self.config.accelerator = value;
 
         self
     }
@@ -100,14 +90,12 @@ impl QemuBuilder {
         self
     }
 
-    pub async fn spawn(self) -> Result<Qemu> {
+    /// The caller owns storage: parent must exist, target must be new, and files are retained.
+    pub async fn spawn(self, work_dir: impl AsRef<Path>) -> Result<Qemu> {
         validate(&self.config)?;
 
         let disk = self.disk.context("disk is required")?;
-        let work = match self.work_dir {
-            Some(path) => RuntimeDirectory::create(&path)?,
-            None => runtime_dir()?,
-        };
+        let work = RuntimeDirectory::create(work_dir.as_ref())?;
 
         checked(
             Command::new("qemu-img")

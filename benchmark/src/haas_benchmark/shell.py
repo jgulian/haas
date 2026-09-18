@@ -112,6 +112,12 @@ def decompose(source: str, shell: str | None = None) -> ShellAnalysis:
                 if isinstance(child, AstNode):
                     visit(child, ancestors + (kind,))
 
+    if all(
+        not line.strip() or line.lstrip().startswith("#")
+        for line in source.splitlines()
+    ):
+        return result
+
     try:
         for root in bashlex.parse(source):
             visit(root)
@@ -120,6 +126,7 @@ def decompose(source: str, shell: str | None = None) -> ShellAnalysis:
         NotImplementedError,
         ValueError,
         RecursionError,
+        AttributeError,
     ) as error:
         result["status"] = "parse_error"
         result["error"] = str(error)

@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use tokio::process::Command;
 
-use super::{manager::WorkspaceMetadata, qemu::image::ImageMetadata, vm::Vm};
+use crate::workspace::{manager::WorkspaceMetadata, qemu::image::ImageMetadata, vm::Vm};
 
 /// Cloud-init can still be installing Git when SSH first accepts connections.
 pub(super) async fn wait_for_git(vm: &impl Vm, duration: Duration) -> Result<()> {

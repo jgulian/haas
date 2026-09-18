@@ -101,7 +101,7 @@ impl WorkspaceManager for Workspaces {
         anyhow::bail!("No tools in this API fixture")
     }
 
-    async fn stop_workspace(&self, _: &str) -> Result<()> {
+    async fn close_workspace(&self, _: &str) -> Result<()> {
         Ok(())
     }
 }

@@ -1,9 +1,5 @@
-// Import once to populate Bun's shared cache without creating node_modules.
-import "@opencode-ai/plugin";
-import "./editor.ts";
+import { dependencies, root } from "./dependencies.ts";
 import { resolve } from "node:path";
-
-const root = resolve(import.meta.dir, "../../..");
 
 const result = await Bun.build({
   entrypoints: [resolve(root, "third_party/opencode/plugin.ts")],
@@ -12,11 +8,11 @@ const result = await Bun.build({
   format: "esm",
   plugins: [
     {
-      name: "shared-cache",
+      name: "local-dependencies",
       setup(build) {
-        // Bun's runtime supports cache resolution; its bundler needs this adapter.
+        // Resolve from the locked dependency tree under .haas.
         build.onResolve({ filter: /^[^./]/ }, (args) => ({
-          path: Bun.resolveSync(args.path, args.resolveDir),
+          path: Bun.resolveSync(args.path, dependencies),
         }));
       },
     },

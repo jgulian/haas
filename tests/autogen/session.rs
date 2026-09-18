@@ -88,7 +88,7 @@ impl WorkspaceManager for Workspaces {
         })
     }
 
-    async fn stop_workspace(&self, id: &str) -> Result<()> {
+    async fn close_workspace(&self, id: &str) -> Result<()> {
         self.stopped.lock().unwrap().push(id.to_owned());
         anyhow::ensure!(!self.fail_cleanup, "workspace cleanup injected failure");
         Ok(())

@@ -86,3 +86,9 @@ def test_shell_argv_and_literal_argv():
     assert [c["executable"] for c in result["commands"]] == ["cat", "sort"]
     assert result["shell"] == "bash"
     assert decompose_command(["echo", "|"])["operators"] == []
+
+
+def test_comment_only_shell_is_empty():
+    result = decompose("# no-op\n\n# another comment")
+    assert result["status"] == "parsed"
+    assert result["commands"] == []

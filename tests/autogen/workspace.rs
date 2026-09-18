@@ -9,7 +9,7 @@ use haas::{
     workspace::{
         LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
         manager::WorkspaceManager,
-        qemu::{Qemu, SshConfig},
+        qemu::{Accelerator, Qemu, SshConfig},
     },
 };
 
@@ -43,7 +43,7 @@ async fn image_metadata_comes_from_the_sidecar() -> Result<()> {
 async fn unknown_workspaces_and_failed_setup() -> Result<()> {
     let root = tempfile::tempdir()?;
     let manager = LocalWorkspaceManager::<Qemu>::new(root.path(), WorkspaceConfig::default())?;
-    manager.stop_workspace("missing").await?;
+    manager.close_workspace("missing").await?;
     assert!(manager.execute("missing", bash("true")).await.is_err());
     let directory = tempfile::tempdir()?;
     assert!(
@@ -73,7 +73,7 @@ async fn real_local_workspaces() -> Result<()> {
                     identity_file: Some(image.join("id_ed25519")),
                     ..Default::default()
                 })
-                .accelerator("tcg"),
+                .accelerator(Accelerator::Tcg),
             ..Default::default()
         },
     )?;
@@ -242,9 +242,9 @@ async fn real_local_workspaces() -> Result<()> {
         .unwrap_err();
     assert!(error.to_string().contains("timeout"));
 
-    manager.stop_workspace(&first.id).await?;
+    manager.close_workspace(&first.id).await?;
     assert!(manager.metadata(&first.id).await.is_err());
-    manager.stop_workspace(&first.id).await?;
+    manager.close_workspace(&first.id).await?;
     assert!(manager.execute(&first.id, bash("true")).await.is_err());
 
     assert_eq!(
@@ -254,7 +254,7 @@ async fn real_local_workspaces() -> Result<()> {
             .output,
         "alive"
     );
-    manager.stop_workspace(&second.id).await?;
+    manager.close_workspace(&second.id).await?;
 
     Ok(())
 }

@@ -159,7 +159,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
         }
 
         let record = session.record().await?.context("Session not found")?;
-        workspaces.stop_workspace(&record.workspace_id).await?;
+        workspaces.close_workspace(&record.workspace_id).await?;
 
         // Retain the session, threads, and events as history. Workspace stop is idempotent.
         if let Some(error) = ingestion_error {
@@ -233,7 +233,7 @@ async fn cleanup_setup<W: WorkspaceManager>(
             failures.push(format!("thread cleanup failed: {cleanup:#}"));
         }
     }
-    if let Err(cleanup) = workspaces.stop_workspace(workspace_id).await {
+    if let Err(cleanup) = workspaces.close_workspace(workspace_id).await {
         failures.push(format!("workspace cleanup failed: {cleanup:#}"));
     }
 

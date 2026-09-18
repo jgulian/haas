@@ -10,7 +10,13 @@
     "strict": true,
     "skipLibCheck": true,
     "types": ["bun"],
-    "typeRoots": ["./.haas/types"]
+    "typeRoots": ["./.haas/dependencies/node_modules/@types"],
+    "paths": {
+      "*": ["./.haas/dependencies/node_modules/*"],
+      "@opencode-ai/plugin": [
+        "./.haas/dependencies/node_modules/@opencode-ai/plugin/dist/index.d.ts"
+      ]
+    }
   },
   "include": ["third_party/opencode/**/*.ts"]
 }

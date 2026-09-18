@@ -246,10 +246,20 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
     let metadata = manager.metadata(&second.id).await?;
     assert_eq!(metadata.platform, "scripted-linux");
     assert!(metadata.is_git_repo);
-    manager.stop_workspace(&first.id).await?;
-    manager.stop_workspace(&first.id).await?;
+    let directory = manager.workspace_directory(&first.id).await?;
+    assert!(directory.join("vm").is_dir());
+    manager.close_workspace(&first.id).await?;
+    manager.close_workspace(&first.id).await?;
+    assert!(manager.workspace_directory(&first.id).await.is_err());
+    assert_eq!(
+        std::fs::read(directory.join("workspace.tar.gz"))?,
+        b"archive fixture"
+    );
     assert!(manager.execute(&first.id, tool()).await.is_err());
-    manager.stop_workspace(&second.id).await?;
+    manager.close_workspace(&second.id).await?;
+    drop(manager);
+    assert!(directory.join("vm").is_dir());
+    assert!(directory.join("workspace.tar.gz").is_file());
 
     Ok(())
 }

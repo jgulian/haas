@@ -1,13 +1,22 @@
+use std::path::PathBuf;
+
 use anyhow::Result;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     database::WorkspaceRecord,
     tools::{ToolCall, ToolOutput},
 };
 
-/// Routes workspace operations locally or, eventually, to another server.
-/// A future remote manager must discover available workers, balance new workspace
+#[derive(Clone, Debug)]
+pub struct WorkspaceData {
+    /// Host tar.gz path, extracted by the guest tar command as the SSH user.
+    pub archive: PathBuf,
+}
+
+/// Routes workspace operations locally or to a configured workspace server.
+/// A future worker-pool manager must discover available workers, balance new workspace
 /// allocations across them, and route later operations to the assigned worker.
 #[async_trait]
 pub trait WorkspaceManager: Send + Sync {
@@ -22,12 +31,12 @@ pub trait WorkspaceManager: Send + Sync {
         anyhow::bail!("Workspace metadata is not implemented yet")
     }
 
-    /// Stopping an already stopped workspace succeeds.
-    async fn stop_workspace(&self, id: &str) -> Result<()>;
+    /// Remove the workspace from the working set, retaining its files. Repeated close succeeds.
+    async fn close_workspace(&self, id: &str) -> Result<()>;
 }
 
 /// Model-visible workspace environment; date follows the current host UTC clock.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceMetadata {
     pub directory: String,
     pub worktree: String,
@@ -37,7 +46,7 @@ pub struct WorkspaceMetadata {
 }
 
 #[async_trait]
-impl<W: WorkspaceManager> WorkspaceManager for std::sync::Arc<W> {
+impl<W: WorkspaceManager + ?Sized> WorkspaceManager for std::sync::Arc<W> {
     type Data = W::Data;
 
     async fn create_workspace(&self, data: Self::Data) -> Result<WorkspaceRecord> {
@@ -52,7 +61,7 @@ impl<W: WorkspaceManager> WorkspaceManager for std::sync::Arc<W> {
         (**self).metadata(id).await
     }
 
-    async fn stop_workspace(&self, id: &str) -> Result<()> {
-        (**self).stop_workspace(id).await
+    async fn close_workspace(&self, id: &str) -> Result<()> {
+        (**self).close_workspace(id).await
     }
 }

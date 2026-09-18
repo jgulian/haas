@@ -1,8 +1,11 @@
+mod server_options;
+
 use haas::harness::HarnessType;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use axum::Router;
+use clap::Parser;
 use haas::{
     database::{Database, SqliteStore},
     harness::{
@@ -10,48 +13,75 @@ use haas::{
         opencode::{OpenCode, OpenCodeConfig},
     },
     session::{api, manager::SessionManager},
-    workspace::{
-        WorkspaceConfig,
-        local::LocalWorkspaceManager,
-        qemu::{Qemu, SshConfig},
-    },
+    workspace::{WorkspaceData, manager::WorkspaceManager, remote::proxy::ProxyWorkspaceManager},
 };
+use server_options::LocalWorkspaceOptions;
 use tokio::net::TcpListener;
+
+#[derive(Parser)]
+#[command(about = "Run the Haas session and harness server")]
+struct Options {
+    #[arg(long, env = "HAAS_HOST", default_value = "127.0.0.1")]
+    host: std::net::Ipv4Addr,
+
+    #[arg(long, env = "HAAS_PORT", default_value_t = 8787)]
+    port: u16,
+
+    #[arg(long, env = "HAAS_STATE_DIR", default_value = ".haas/state")]
+    state_dir: PathBuf,
+
+    /// Forward workspace operations to this server instead of running local VMs.
+    #[arg(long, env = "HAAS_WORKSPACE_URL", conflicts_with_all = ["qemu_image", "qemu_accelerator"])]
+    workspace_url: Option<reqwest::Url>,
+
+    #[arg(long, default_value = ".haas/bin/opencode")]
+    opencode_binary: PathBuf,
+
+    #[arg(long, default_value = ".haas/build/plugin.js")]
+    opencode_plugin: PathBuf,
+
+    #[command(flatten)]
+    local: LocalWorkspaceOptions,
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let state_dir = PathBuf::from(".haas/state");
-    let harness_dir = state_dir.join("opencode");
+    let options = Options::parse();
+    let workspaces: Arc<dyn WorkspaceManager<Data = WorkspaceData>> = match options.workspace_url {
+        Some(ref url) => Arc::new(ProxyWorkspaceManager::new(url.clone())?),
+        None => {
+            options
+                .local
+                .into_config()
+                .create(&options.state_dir.join("workspaces"))
+                .await?
+        }
+    };
+    serve(
+        options.state_dir,
+        options.host,
+        options.port,
+        options.opencode_binary,
+        options.opencode_plugin,
+        workspaces,
+    )
+    .await
+}
 
+async fn serve(
+    state_dir: PathBuf,
+    host: std::net::Ipv4Addr,
+    port: u16,
+    opencode_binary: PathBuf,
+    opencode_plugin: PathBuf,
+    workspaces: Arc<dyn WorkspaceManager<Data = WorkspaceData>>,
+) -> Result<()> {
+    let harness_dir = state_dir.join("opencode");
     tokio::fs::create_dir_all(&harness_dir).await?;
     let database = Database::new(Arc::new(
         SqliteStore::open(state_dir.join("haas.sqlite")).await?,
     ));
-    let image =
-        PathBuf::from(std::env::var("HAAS_QEMU_IMAGE").unwrap_or_else(|_| ".haas/alpine".into()));
-    let accelerator = std::env::var("HAAS_QEMU_ACCELERATOR").unwrap_or_else(|_| "kvm".into());
-    let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
-        state_dir.join("workspaces"),
-        WorkspaceConfig {
-            vm: Qemu::builder()
-                .disk(image.join("base.qcow2"))
-                .seed(image.join("seed.img"))
-                .ssh(SshConfig {
-                    identity_file: Some(image.join("id_ed25519")),
-                    ..Default::default()
-                })
-                .accelerator(accelerator),
-            ..Default::default()
-        },
-    )?);
-    let port: u16 = std::env::var("HAAS_PORT")
-        .unwrap_or_else(|_| "8787".into())
-        .parse()
-        .context("Invalid HAAS_PORT")?;
-    let host: std::net::Ipv4Addr = std::env::var("HAAS_HOST")
-        .unwrap_or_else(|_| "127.0.0.1".into())
-        .parse()
-        .context("Invalid HAAS_HOST")?;
+
     let listener = TcpListener::bind((host, port)).await?;
     let address = listener.local_addr()?;
     // OpenCode is in this process's network namespace, even with a wildcard bind.
@@ -64,9 +94,9 @@ async fn main() -> Result<()> {
     let mut app = Router::new();
     let opencode = OpenCode::new(
         OpenCodeConfig {
-            binary: ".haas/bin/opencode".into(),
+            binary: opencode_binary,
             directory: harness_dir,
-            plugin: ".haas/build/plugin.js".into(),
+            plugin: opencode_plugin,
             service_url: service_url.parse()?,
         },
         &mut app,
