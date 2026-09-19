@@ -72,11 +72,14 @@ impl WorkspaceManager for RecordingWorkspace {
 
 async fn session(database: &Database, id: &str) -> Result<haas::database::Session> {
     database
+        .create_workspace(WorkspaceRecord {
+            id: id.into(),
+            state: WorkspaceState::Live,
+        })
+        .await?;
+    database
         .create_session(NewSession {
-            workspace: WorkspaceRecord {
-                id: id.into(),
-                state: WorkspaceState::Live,
-            },
+            workspace_id: id.into(),
             first_thread: NewThread {
                 harness_type: HarnessType::OpenCode,
                 harness_thread_id: format!("native-{id}"),
@@ -119,10 +122,22 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
     {
         let calls = workspaces.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
-        assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::ReadFile(read) if id=="a" && read.options.offset==2 && read.options.limit==Some(5))));
+        assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::ReadFile(read) if id=="a" && read.options.offset==haas::tools::FileOffset::Start(2) && read.options.limit==Some(5))));
         assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::Bash(bash) if id=="b" && bash.options.timeout==Some(Duration::from_millis(1500)) && bash.options.cwd.as_deref()==Some(Path::new("/workspace/sub")))));
         assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::WriteFile(write) if id=="a" && write.content=="hello" && write.options.create_parents && !write.options.append)));
     }
+    let native = request(a.id(), "todowrite", json!({"todos": []}));
+    client
+        .post(&tools)
+        .json(&native)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        workspaces.calls.lock().unwrap().last(),
+        Some(&("a".into(), ToolCall::Noop))
+    );
+
     let metadata = client
         .post(format!("{}/internal/metadata", server.url()))
         .json(&json!({"session_id":b.id(),"metadata":{}}))
@@ -274,6 +289,13 @@ async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
         )?,
     )?;
     let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+    database
+        .create_workspace(WorkspaceRecord {
+            id: "workspace".into(),
+            state: WorkspaceState::Live,
+        })
+        .await?;
+
     let workspaces = Arc::new(RecordingWorkspace::default());
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -347,7 +369,7 @@ async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "workspace");
         assert!(
-            matches!(&calls[0].1,ToolCall::ReadFile(read) if read.path==Path::new("/workspace/hello.txt") && read.options.offset==1 && read.options.limit==Some(3))
+            matches!(&calls[0].1,ToolCall::ReadFile(read) if read.path==Path::new("/workspace/hello.txt") && read.options.offset==haas::tools::FileOffset::Start(1) && read.options.limit==Some(3))
         );
     }
     assert!(!workspaces.metadata.lock().unwrap().is_empty());

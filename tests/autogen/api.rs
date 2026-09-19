@@ -1,3 +1,6 @@
+#[path = "support/sse.rs"]
+mod sse;
+
 use std::{
     collections::HashMap,
     sync::{
@@ -9,7 +12,6 @@ use std::{
 
 use anyhow::Result;
 use async_trait::async_trait;
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
@@ -77,6 +79,7 @@ impl HarnessManager for Harness {
 
 #[derive(Default)]
 struct Workspaces {
+    database: Option<Database>,
     next: AtomicUsize,
     create_barrier: Option<Barrier>,
 }
@@ -91,10 +94,16 @@ impl WorkspaceManager for Workspaces {
             barrier.wait().await;
         }
 
-        Ok(WorkspaceRecord {
+        let record = WorkspaceRecord {
             id: self.next.fetch_add(1, Ordering::SeqCst).to_string(),
             state: WorkspaceState::Live,
-        })
+        };
+        self.database
+            .as_ref()
+            .unwrap()
+            .create_workspace(record.clone())
+            .await?;
+        Ok(record)
     }
 
     async fn execute(&self, _: &str, _: ToolCall) -> Result<ToolOutput> {
@@ -112,8 +121,9 @@ struct Server {
 }
 
 impl Server {
-    async fn new(workspaces: Workspaces) -> Result<Self> {
+    async fn new(mut workspaces: Workspaces) -> Result<Self> {
         let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+        workspaces.database = Some(database.clone());
         let manager = Arc::new(SessionManager::new(
             database.clone(),
             HashMap::from([(
@@ -164,7 +174,7 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
             .to_str()?
             .starts_with("text/event-stream")
     );
-    let mut events = response.bytes_stream().eventsource();
+    let mut events = Box::pin(sse::events(response));
     for text in ["first", "second"] {
         assert_eq!(
             client
@@ -205,7 +215,7 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    let mut resumed = response.bytes_stream().eventsource();
+    let mut resumed = Box::pin(sse::events(response));
     let second = tokio::time::timeout(Duration::from_secs(5), resumed.next())
         .await?
         .unwrap()?;
@@ -343,7 +353,7 @@ async fn event_conversion_failure_is_reported_and_closes_the_stream() -> Result<
         .send()
         .await?
         .error_for_status()?;
-    let mut events = response.bytes_stream().eventsource();
+    let mut events = Box::pin(sse::events(response));
     let error = tokio::time::timeout(Duration::from_secs(5), events.next())
         .await?
         .unwrap()?;

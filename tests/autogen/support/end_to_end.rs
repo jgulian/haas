@@ -172,6 +172,7 @@ impl<V: Vm + 'static> Environment<V> {
         let database_path = directory.path().join("haas.sqlite");
         let database = Database::new(Arc::new(SqliteStore::open(&database_path).await?));
         let workspaces = Arc::new(LocalWorkspaceManager::<V>::new(
+            database.clone(),
             directory.path().join("workspaces"),
             config,
         )?);

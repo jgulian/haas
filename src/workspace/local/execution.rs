@@ -2,7 +2,7 @@ use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::tools::{ToolCall, ToolOutput};
+use crate::tools::{FileOffset, ToolCall, ToolOutput};
 use crate::workspace::vm::Vm;
 
 pub(super) struct Command {
@@ -12,6 +12,13 @@ pub(super) struct Command {
 }
 
 pub(super) async fn execute(vm: &impl Vm, tool: ToolCall) -> Result<ToolOutput> {
+    if matches!(tool, ToolCall::Noop) {
+        return Ok(ToolOutput {
+            output: String::new(),
+            exit_code: None,
+        });
+    }
+
     let is_shell = matches!(&tool, ToolCall::Bash(_));
     let command = prepare(tool)?;
     let result = vm
@@ -41,6 +48,7 @@ pub(super) fn prepare(tool: ToolCall) -> Result<Command> {
     };
 
     prepared.command = match tool {
+        ToolCall::Noop => anyhow::bail!("Noop has no guest command"),
         ToolCall::Bash(bash) => {
             let cwd = guest_path(
                 bash.options
@@ -65,27 +73,38 @@ pub(super) fn prepare(tool: ToolCall) -> Result<Command> {
         }
         ToolCall::ReadFile(read) => {
             let path = guest_path(&read.path)?;
-            if read.options.offset == 0 && read.options.limit.is_none() {
-                format!("cat < {path}")
-            } else {
-                let start = read
-                    .options
-                    .offset
-                    .checked_add(1)
-                    .context("Read offset is too large")?;
-                let range = match read.options.limit {
-                    Some(0) => String::new(),
-                    Some(limit) => {
-                        let end = read
-                            .options
-                            .offset
-                            .checked_add(limit)
-                            .context("Read range is too large")?;
-                        format!("{start},{end}p")
+            match read.options.offset {
+                FileOffset::End(offset) => {
+                    let count = if offset < 0 && read.options.limit != Some(0) {
+                        offset.unsigned_abs()
+                    } else {
+                        0
+                    };
+                    match read.options.limit {
+                        Some(limit) if limit > 0 && limit < count => {
+                            // Open the file outside the pipeline so open failures propagate.
+                            format!("{{ tail -n {count} | head -n {limit}; }} < {path}")
+                        }
+                        _ => format!("tail -n {count} < {path}"),
                     }
-                    None => format!("{start},$p"),
-                };
-                format!("sed -n '{}' < {path}", range)
+                }
+                FileOffset::Start(0) if read.options.limit.is_none() => {
+                    format!("cat < {path}")
+                }
+                FileOffset::Start(offset) => {
+                    let start = offset.checked_add(1).context("Read offset is too large")?;
+                    let range = match read.options.limit {
+                        Some(0) => String::new(),
+                        Some(limit) => {
+                            let end = offset
+                                .checked_add(limit)
+                                .context("Read range is too large")?;
+                            format!("{start},{end}p")
+                        }
+                        None => format!("{start},$p"),
+                    };
+                    format!("sed -n '{}' < {path}", range)
+                }
             }
         }
         ToolCall::WriteFile(write) => {

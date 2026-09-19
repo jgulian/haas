@@ -1,3 +1,6 @@
+#[path = "autogen/support/sse.rs"]
+mod sse;
+
 #[path = "autogen/support/end_to_end.rs"]
 mod support;
 
@@ -7,7 +10,6 @@ mod scripted;
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore, ThreadStatus},
@@ -135,7 +137,7 @@ async fn exercise<V: Vm + 'static>(env: Environment<V>) -> Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    let mut listener = response.bytes_stream().eventsource();
+    let mut listener = Box::pin(sse::events(response));
     let accepted = client.post(format!("{}/threads/{}/messages", env.service_url, thread.id()))
         .json(&json!({"message":"Read input.txt using bash, write a greeting into results/output.txt, then read it back."}))
         .send().await?;

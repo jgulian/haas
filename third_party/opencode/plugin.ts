@@ -15,6 +15,9 @@ export const HaasPlugin = async (
   if (!input.experimental_toolExecutionOverride)
     throw new Error("HaaS requires the patched OpenCode runtime. Run bun run setup.");
   const { client } = input;
+  const harnessTools = new Set(
+    tool.schema.array(tool.schema.string()).default([]).parse(options?.harnessTools),
+  );
   const replayTools = tool.schema
     .record(tool.schema.string(), tool.schema.array(tool.schema.string()))
     .optional()
@@ -53,7 +56,8 @@ export const HaasPlugin = async (
     },
     "tool.execute.override": async (input, output) => {
       if (!input.callID) throw new Error("OpenCode did not provide a tool call ID");
-      output.result = resultSchema.parse(
+      const executeInHarness = input.origin.type === "local" && harnessTools.has(input.tool);
+      const result = resultSchema.parse(
         await post(
           executorURL,
           {
@@ -67,6 +71,10 @@ export const HaasPlugin = async (
           input.abort,
         ),
       );
+      // No result means the patched dispatcher calls the original implementation.
+      // Await the workspace acknowledgement first; failures must stop execution.
+      if (executeInHarness) delete output.result;
+      else output.result = result;
     },
     // Recordings can declare tools whose original plugin/MCP server is absent.
     // Execution still goes through the same global hook as every native tool.

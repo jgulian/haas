@@ -1,8 +1,8 @@
 use crate::{
     database::{Database, ThreadStatus, WorkspaceState},
     tools::{
-        Bash, ReadFile, ToolCall, WriteFile, bash::BashOptions, read_file::ReadFileOptions,
-        write_file::WriteFileOptions,
+        Bash, FileOffset, ReadFile, ToolCall, WriteFile, bash::BashOptions,
+        read_file::ReadFileOptions, write_file::WriteFileOptions,
     },
     workspace::manager::WorkspaceManager,
 };
@@ -78,7 +78,10 @@ async fn execute<W: WorkspaceManager + ?Sized>(
         );
     }
 
-    if !matches!(request.tool.as_str(), "bash" | "read" | "write") {
+    if !matches!(
+        request.tool.as_str(),
+        "bash" | "read" | "write" | "todowrite"
+    ) {
         return failure(
             StatusCode::NOT_IMPLEMENTED,
             format!("Unsupported tool: {}", request.tool),
@@ -148,6 +151,7 @@ struct OpenCodeWriteArgs {
 
 fn translate(name: &str, args: Value) -> Result<ToolCall> {
     Ok(match name {
+        "todowrite" => ToolCall::Noop,
         "bash" => {
             let args: OpenCodeBashArgs = serde_json::from_value(args)?;
 
@@ -167,7 +171,7 @@ fn translate(name: &str, args: Value) -> Result<ToolCall> {
                 path: args.file_path,
                 options: ReadFileOptions {
                     // OpenCode treats omitted/zero offsets as line 1; our offset is zero-based.
-                    offset: args.offset.unwrap_or(1).saturating_sub(1),
+                    offset: FileOffset::Start(args.offset.unwrap_or(1).saturating_sub(1)),
                     limit: args.limit.or(Some(2000)),
                 },
             })

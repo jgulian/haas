@@ -102,6 +102,7 @@ async fn start(
 ) -> Result<(OpenCode, opencode_support::Server)> {
     let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
     let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
+        database.clone(),
         directory.join("workspaces"),
         WorkspaceConfig::default(),
     )?);

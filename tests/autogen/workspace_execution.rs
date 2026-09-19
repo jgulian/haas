@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, io::Write, process::Stdio};
 
 use super::*;
 use crate::tools::{
-    Bash, ReadFile, WriteFile, bash::BashOptions, read_file::ReadFileOptions,
+    Bash, FileOffset, ReadFile, WriteFile, bash::BashOptions, read_file::ReadFileOptions,
     write_file::WriteFileOptions,
 };
 
@@ -41,7 +41,7 @@ fn files_preserve_content_and_quote_paths() -> Result<()> {
     let result = run(ToolCall::ReadFile(ReadFile {
         path: path.clone(),
         options: ReadFileOptions {
-            offset: 1,
+            offset: FileOffset::Start(1),
             limit: Some(2),
         },
     }))?;
@@ -51,7 +51,7 @@ fn files_preserve_content_and_quote_paths() -> Result<()> {
     let result = run(ToolCall::ReadFile(ReadFile {
         path: path.clone(),
         options: ReadFileOptions {
-            offset: 0,
+            offset: FileOffset::Start(0),
             limit: Some(0),
         },
     }))?;
@@ -77,6 +77,130 @@ fn files_preserve_content_and_quote_paths() -> Result<()> {
         options: Default::default(),
     }))?;
     assert_eq!(std::fs::metadata(&path)?.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn read_offsets_select_forward_and_preserve_line_endings() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("file ' with spaces");
+    let cases = [
+        (FileOffset::Start(0), None, "one\r\ntwø\nthree\nfour"),
+        (FileOffset::Start(1), Some(2), "twø\nthree\n"),
+        (FileOffset::Start(20), None, ""),
+        (FileOffset::End(-2), None, "three\nfour"),
+        (FileOffset::End(-3), Some(2), "twø\nthree\n"),
+        (FileOffset::End(-20), Some(1), "one\r\n"),
+        (FileOffset::End(isize::MIN), Some(1), "one\r\n"),
+        (FileOffset::End(-20), None, "one\r\ntwø\nthree\nfour"),
+        (FileOffset::End(isize::MIN), None, "one\r\ntwø\nthree\nfour"),
+        (FileOffset::End(-1), Some(10), "four"),
+        (FileOffset::End(-2), Some(0), ""),
+        (FileOffset::End(0), None, ""),
+        (FileOffset::End(1), Some(2), ""),
+        (FileOffset::End(isize::MAX), None, ""),
+    ];
+
+    std::fs::write(&path, "one\r\ntwø\nthree\nfour")?;
+    for (offset, limit, expected) in cases {
+        let result = run(ToolCall::ReadFile(ReadFile {
+            path: path.clone(),
+            options: ReadFileOptions { offset, limit },
+        }))?;
+        assert!(result.status.success(), "{offset:?}: {:?}", result.stderr);
+        assert_eq!(result.stdout, expected.as_bytes(), "{offset:?}, {limit:?}");
+    }
+
+    for (content, expected) in [("", ""), ("one\ntwo\n", "two\n"), ("one\n\n", "\n")] {
+        std::fs::write(&path, content)?;
+        let result = run(ToolCall::ReadFile(ReadFile {
+            path: path.clone(),
+            options: ReadFileOptions {
+                offset: FileOffset::End(-1),
+                limit: None,
+            },
+        }))?;
+        assert!(result.status.success());
+        assert_eq!(result.stdout, expected.as_bytes());
+    }
+
+    Ok(())
+}
+
+#[test]
+fn end_reads_still_report_missing_files() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for (offset, limit) in [
+        (FileOffset::End(0), None),
+        (FileOffset::End(-3), Some(0)),
+        (FileOffset::End(-3), Some(1)),
+    ] {
+        let result = run(ToolCall::ReadFile(ReadFile {
+            path: root.path().join("missing"),
+            options: ReadFileOptions { offset, limit },
+        }))?;
+        assert!(!result.status.success());
+    }
+    Ok(())
+}
+
+#[test]
+fn read_offset_json_is_tagged_and_defaults_to_start() -> Result<()> {
+    let read: ReadFile = serde_json::from_value(serde_json::json!({"path": "file"}))?;
+    assert_eq!(read.options.offset, FileOffset::Start(0));
+
+    for (offset, json) in [
+        (FileOffset::Start(12), serde_json::json!({"start": 12})),
+        (FileOffset::End(-12), serde_json::json!({"end": -12})),
+    ] {
+        assert_eq!(serde_json::to_value(offset)?, json);
+        assert_eq!(serde_json::from_value::<FileOffset>(json)?, offset);
+    }
+    assert!(serde_json::from_value::<FileOffset>(serde_json::json!({"start": -1})).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn end_read_preserves_scripted_output_and_failures() -> Result<()> {
+    use crate::workspace::scripted::{Scenario, ScriptedVm};
+
+    let scenario = serde_json::json!({
+        "version": 1,
+        "platform": "linux",
+        "sequences": [{
+            "name": "read",
+            "steps": [
+                {
+                    "request": {"type": "exec", "command": "tail -n 3 < '/workspace/file'"},
+                    "result": {"type": "output", "stdout": "two\r\nthree\nfour", "exit_code": 0}
+                },
+                {
+                    "request": {"type": "exec", "command": "tail -n 3 < '/workspace/file'"},
+                    "result": {"type": "output", "stdout": "partial\n", "stderr": "read failed", "exit_code": 1}
+                }
+            ]
+        }]
+    });
+    let vm = ScriptedVm::new(Scenario::from_json(&scenario.to_string())?)?;
+    let read = ToolCall::ReadFile(ReadFile {
+        path: "file".into(),
+        options: ReadFileOptions {
+            offset: FileOffset::End(-3),
+            limit: None,
+        },
+    });
+
+    let output = execute(&vm, read.clone()).await?;
+    assert_eq!(output.output, "two\r\nthree\nfour");
+    assert_eq!(output.exit_code, Some(0));
+    assert!(
+        execute(&vm, read)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("read failed")
+    );
+    vm.assert_finished().await?;
     Ok(())
 }
 

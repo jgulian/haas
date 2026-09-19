@@ -60,7 +60,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
             let session = self
                 .database
                 .create_session(NewSession {
-                    workspace,
+                    workspace_id: workspace.id,
                     first_thread: NewThread {
                         harness_type,
                         harness_thread_id: id.clone(),

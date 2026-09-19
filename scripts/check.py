@@ -108,7 +108,9 @@ def main():
                 "--ignored",
             ]
         )
-        run(["cargo", "build", "--locked", "--bin", "main"])
+        run(
+            ["cargo", "build", "--locked", "--bin", "main", "--bin", "workspace-server"]
+        )
         run(
             [
                 *PYTEST,

@@ -53,8 +53,9 @@ impl Drop for Server {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Workspaces {
+    database: Database,
     fail_cleanup: bool,
     stopped: Arc<Mutex<Vec<String>>>,
 }
@@ -64,10 +65,12 @@ impl WorkspaceManager for Workspaces {
     type Data = String;
 
     async fn create_workspace(&self, id: String) -> Result<WorkspaceRecord> {
-        Ok(WorkspaceRecord {
+        let record = WorkspaceRecord {
             id,
             state: WorkspaceState::Live,
-        })
+        };
+        self.database.create_workspace(record.clone()).await?;
+        Ok(record)
     }
 
     async fn execute(
@@ -254,7 +257,11 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
     let database = Database::new(Arc::new(
         SqliteStore::open(directory.path().join("db")).await?,
     ));
-    let workspaces = Workspaces::default();
+    let workspaces = Workspaces {
+        database: database.clone(),
+        fail_cleanup: false,
+        stopped: Default::default(),
+    };
     let (harness, _plugin_server) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),
@@ -359,7 +366,11 @@ async fn persistence_failure_cleans_up_allocations() -> Result<()> {
     connection.execute_batch(
         "CREATE TRIGGER fail BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT,'fail'); END;",
     )?;
-    let workspaces = Workspaces::default();
+    let workspaces = Workspaces {
+        database: database.clone(),
+        fail_cleanup: false,
+        stopped: Default::default(),
+    };
     let (harness, _plugin_server) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),
@@ -384,7 +395,7 @@ async fn persistence_failure_cleans_up_allocations() -> Result<()> {
     );
     assert!(fake.live.lock().unwrap().is_empty());
     assert_eq!(workspaces.stopped.lock().unwrap().as_slice(), ["a"]);
-    assert!(database.workspace("a").await?.is_none());
+    assert!(database.workspace("a").await?.is_some());
     Ok(())
 }
 
@@ -415,7 +426,11 @@ async fn real_opencode_turn_persists_events() -> Result<()> {
     )?;
 
     let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-    let workspaces = Workspaces::default();
+    let workspaces = Workspaces {
+        database: database.clone(),
+        fail_cleanup: false,
+        stopped: Default::default(),
+    };
     let (harness, _plugin_server) = opencode_support::start(
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".haas/bin/opencode"),
         directory.path(),
@@ -474,7 +489,11 @@ async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> 
 
     let path = directory.path().join("db");
     let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
-    let workspaces = Workspaces::default();
+    let workspaces = Workspaces {
+        database: database.clone(),
+        fail_cleanup: false,
+        stopped: Default::default(),
+    };
     let (harness, _plugin_server) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),
@@ -566,11 +585,12 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
                 fail_cleanup,
                 stopped: stopped.clone(),
             };
-            let workspaces = Workspaces {
-                fail_cleanup,
-                ..Default::default()
-            };
             let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+            let workspaces = Workspaces {
+                database: database.clone(),
+                fail_cleanup,
+                stopped: Default::default(),
+            };
             let manager = SessionManager::new(
                 database,
                 HashMap::from([(
@@ -613,7 +633,11 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
     let server = Server::new(fake.router()).await?;
 
     let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-    let workspaces = Workspaces::default();
+    let workspaces = Workspaces {
+        database: database.clone(),
+        fail_cleanup: false,
+        stopped: Default::default(),
+    };
     let (harness, _plugin_server) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),
@@ -682,7 +706,11 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
     let server = Server::new(fake.router()).await?;
 
     let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-    let workspaces = Workspaces::default();
+    let workspaces = Workspaces {
+        database: database.clone(),
+        fail_cleanup: false,
+        stopped: Default::default(),
+    };
     let (harness, _plugin_server) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),

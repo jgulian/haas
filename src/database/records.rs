@@ -21,7 +21,7 @@ pub struct SessionRecord {
 /// The initial thread is required so a session cannot start without one.
 #[derive(Debug, Clone)]
 pub struct NewSession {
-    pub workspace: WorkspaceRecord,
+    pub workspace_id: WorkspaceId,
     pub first_thread: NewThread,
 }
 
@@ -77,4 +77,14 @@ pub struct BufferedToolCall {
     pub workspace_id: WorkspaceId,
     pub cursor: WriteCursor,
     pub call: ToolCall,
+}
+
+/// A tool's identity is (workspace_id, number); numbering starts at one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceToolCall {
+    pub workspace_id: WorkspaceId,
+    pub number: u64,
+    pub call: crate::tools::ToolCall,
+    /// Reserved for future commit tracking; new calls remain staged (false).
+    pub committed: bool,
 }

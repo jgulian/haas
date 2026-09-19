@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -16,19 +16,18 @@ use crate::workspace::{
 pub struct LocalConfig {
     pub image: PathBuf,
     pub accelerator: Accelerator,
-    pub scenario: Option<PathBuf>,
+    pub scenario: Option<Scenario>,
 }
 
 impl LocalConfig {
     pub async fn create(
         self,
         root: &Path,
+        database: crate::database::Database,
     ) -> Result<Arc<dyn WorkspaceManager<Data = WorkspaceData>>> {
-        if let Some(path) = self.scenario {
-            let scenario = Scenario::load(path)
-                .await
-                .context("Load scripted VM scenario")?;
+        if let Some(scenario) = self.scenario {
             return Ok(Arc::new(LocalWorkspaceManager::<ScriptedVm>::new(
+                database,
                 root,
                 WorkspaceConfig {
                     vm: scenario,
@@ -49,6 +48,8 @@ impl LocalConfig {
                 .accelerator(self.accelerator),
             ..Default::default()
         };
-        Ok(Arc::new(LocalWorkspaceManager::<Qemu>::new(root, config)?))
+        Ok(Arc::new(LocalWorkspaceManager::<Qemu>::new(
+            database, root, config,
+        )?))
     }
 }

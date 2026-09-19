@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::{
-    database::{WorkspaceRecord, WorkspaceState},
+    database::{Database, WorkspaceRecord, WorkspaceState},
     tools::{ToolCall, ToolOutput},
 };
 
@@ -30,15 +30,21 @@ pub struct LocalWorkspaceManager<V: Vm = Qemu> {
     workspaces: Mutex<HashMap<String, Arc<WorkspaceEntry<V>>>>,
     work_dir: PathBuf,
     next_id: AtomicU64,
+    database: Database,
 }
 
 struct WorkspaceEntry<V: Vm> {
     directory: PathBuf,
     workspace: Mutex<Option<Workspace<V>>>,
+    database: crate::database::Workspace,
 }
 
 impl<V: Vm + 'static> LocalWorkspaceManager<V> {
-    pub fn new(work_dir: impl AsRef<Path>, config: WorkspaceConfig<V::Config>) -> Result<Self> {
+    pub fn new(
+        database: Database,
+        work_dir: impl AsRef<Path>,
+        config: WorkspaceConfig<V::Config>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&work_dir)?;
 
         Ok(Self {
@@ -46,6 +52,7 @@ impl<V: Vm + 'static> LocalWorkspaceManager<V> {
             workspaces: Mutex::new(HashMap::new()),
             work_dir: std::fs::canonicalize(work_dir)?,
             next_id: AtomicU64::new(1),
+            database,
         })
     }
 
@@ -82,6 +89,11 @@ impl<V: Vm + 'static> WorkspaceManager for LocalWorkspaceManager<V> {
 
     async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         let (id, directory) = self.allocate_directory()?;
+        let record = WorkspaceRecord {
+            id: id.clone(),
+            state: WorkspaceState::Live,
+        };
+        let database_workspace = self.database.create_workspace(record.clone()).await?;
         let archive = directory.join("workspace.tar.gz");
         tokio::fs::copy(&data.archive, &archive)
             .await
@@ -95,24 +107,25 @@ impl<V: Vm + 'static> WorkspaceManager for LocalWorkspaceManager<V> {
         let entry = Arc::new(WorkspaceEntry {
             directory,
             workspace: Mutex::new(Some(workspace)),
+            database: database_workspace,
         });
         self.workspaces.lock().await.insert(id.clone(), entry);
 
-        Ok(WorkspaceRecord {
-            id,
-            state: WorkspaceState::Live,
-        })
+        Ok(record)
     }
 
     async fn execute(&self, id: &str, tool: ToolCall) -> Result<ToolOutput> {
         let entry = self.entry(id).await?;
-        let workspace = entry.workspace.lock().await;
 
-        workspace
-            .as_ref()
-            .context("Workspace is closed")?
-            .execute(tool)
-            .await
+        // The worker owns admitted work even when the requesting connection closes.
+        tokio::spawn(async move {
+            let workspace = entry.workspace.lock().await;
+            let workspace = workspace.as_ref().context("Workspace is closed")?;
+            entry.database.append_tool_call(tool.clone()).await?;
+
+            workspace.execute(tool).await
+        })
+        .await?
     }
 
     async fn metadata(&self, id: &str) -> Result<WorkspaceMetadata> {

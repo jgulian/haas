@@ -12,6 +12,15 @@ pub struct Database {
 }
 
 impl Database {
+    pub async fn create_workspace(&self, record: WorkspaceRecord) -> Result<Workspace> {
+        let id = record.id.clone();
+        self.store.create_workspace(record).await?;
+        Ok(Workspace {
+            database: self.clone(),
+            id,
+        })
+    }
+
     pub fn new(store: Arc<dyn DatabaseStore>) -> Self {
         Self { store }
     }
@@ -133,6 +142,20 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    pub async fn append_tool_call(
+        &self,
+        call: crate::tools::ToolCall,
+    ) -> Result<WorkspaceToolCall> {
+        self.database.store.append_tool_call(&self.id, call).await
+    }
+
+    pub async fn tool_calls(&self, after: u64, limit: usize) -> Result<Vec<WorkspaceToolCall>> {
+        self.database
+            .store
+            .read_tool_calls(&self.id, after, limit)
+            .await
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

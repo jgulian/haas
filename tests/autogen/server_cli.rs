@@ -8,6 +8,7 @@ fn main_command() -> Command {
         "HAAS_HOST",
         "HAAS_PORT",
         "HAAS_STATE_DIR",
+        "HAAS_DATABASE",
         "HAAS_WORKSPACE_URL",
         "HAAS_QEMU_IMAGE",
         "HAAS_QEMU_ACCELERATOR",
@@ -31,6 +32,7 @@ fn both_servers_expose_arguments_but_not_scenario() -> Result<()> {
             "--host",
             "--port",
             "--state-dir",
+            "--database",
             "--qemu-image",
             "--qemu-accelerator",
         ] {
@@ -96,5 +98,26 @@ fn invalid_accelerator_is_rejected_by_cli() -> Result<()> {
         .output()?;
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("possible values: kvm, tcg"));
+    Ok(())
+}
+
+#[test]
+fn separate_processes_reject_memory_databases() -> Result<()> {
+    let output = main_command()
+        .args([
+            "--workspace-url",
+            "http://localhost:8788",
+            "--database",
+            ":memory:",
+        ])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be shared"));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_workspace-server"))
+        .args(["--database", ":memory:"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be shared"));
     Ok(())
 }

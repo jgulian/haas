@@ -104,11 +104,26 @@ impl OpenCode {
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .context("OpenCode plugins must be an array")?;
-        let plugin = json!(plugin.to_string());
+        let plugin_url = plugin.to_string();
+        let mut options = plugins
+            .iter()
+            .find(|entry| {
+                entry.get(0).and_then(serde_json::Value::as_str) == Some(plugin_url.as_str())
+            })
+            .and_then(|entry| entry.get(1))
+            .and_then(serde_json::Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        options
+            .entry("harnessTools")
+            .or_insert_with(|| json!(["todowrite"]));
 
-        if !plugins.contains(&plugin) {
-            plugins.push(plugin);
-        }
+        // Replace our entry without dropping caller-supplied plugin options.
+        plugins.retain(|entry| {
+            entry.as_str() != Some(plugin_url.as_str())
+                && entry.get(0).and_then(serde_json::Value::as_str) != Some(plugin_url.as_str())
+        });
+        plugins.push(json!([plugin_url, options]));
 
         let permissions = config.entry("permission").or_insert_with(|| json!({}));
 

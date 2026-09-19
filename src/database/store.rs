@@ -6,8 +6,8 @@ use super::records::*;
 
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    /// Atomically insert the workspace, session, and first active thread.
-    /// Allocate unique session/thread IDs; reject an existing workspace ID.
+    /// Atomically insert a session and first thread for an existing workspace.
+    /// Reject a workspace already attached to a session.
     async fn create_session(&self, session: NewSession) -> Result<SessionRecord>;
 
     async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>>;
@@ -45,6 +45,24 @@ pub trait EventStore: Send + Sync {
 
 #[async_trait]
 pub trait WorkspaceStore: Send + Sync {
+    async fn create_workspace(&self, workspace: WorkspaceRecord) -> Result<()>;
+
+    /// Record a real tool call, initially uncommitted, for a live or swapped workspace.
+    /// Allocate a durable per-workspace number atomically; never reuse numbers.
+    async fn append_tool_call(
+        &self,
+        id: &str,
+        call: crate::tools::ToolCall,
+    ) -> Result<WorkspaceToolCall>;
+
+    /// Return records in number order, strictly after `after`.
+    async fn read_tool_calls(
+        &self,
+        id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceToolCall>>;
+
     async fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>>;
 
     /// Update state and snapshot path together.

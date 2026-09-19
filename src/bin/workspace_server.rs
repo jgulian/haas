@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::Parser;
 use haas::workspace::remote::api;
-use server_options::LocalWorkspaceOptions;
+use server_options::{DatabaseOptions, LocalWorkspaceOptions};
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
@@ -21,16 +21,20 @@ struct Options {
     state_dir: PathBuf,
 
     #[command(flatten)]
+    database: DatabaseOptions,
+
+    #[command(flatten)]
     local: LocalWorkspaceOptions,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
-    let manager = options
-        .local
-        .into_config()
-        .create(&options.state_dir.join("workspaces"))
+    let local = options.local.into_config().await?;
+
+    let database = options.database.open(None, true).await?;
+    let manager = local
+        .create(&options.state_dir.join("workspaces"), database)
         .await?;
     let listener = TcpListener::bind((options.host, options.port)).await?;
     println!(

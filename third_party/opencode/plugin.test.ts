@@ -134,6 +134,41 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     });
   }
 
+  const native = await HaasPlugin(
+    {
+      experimental_toolExecutionOverride: true,
+      client: {
+        session: {
+          async get() {
+            return { data: { metadata: { haas_session_id: "1" } } };
+          },
+        },
+      },
+    } as unknown as Parameters<typeof HaasPlugin>[0],
+    { harnessTools: ["todowrite"] },
+  );
+  const nativeOutput: OverrideOutput = {};
+  await native["tool.execute.override"]({ ...context, tool: "todowrite" }, nativeOutput);
+  assert.equal(nativeOutput.result, undefined);
+  assert.deepEqual(requests.at(-1)?.body, {
+    session_id: "1",
+    message_id: "message-2",
+    call_id: "call-3",
+    tool: "todowrite",
+    origin: { type: "local" },
+    args: context.args,
+  });
+  const mcpOutput: OverrideOutput = {};
+  await native["tool.execute.override"](
+    {
+      ...context,
+      tool: "todowrite",
+      origin: { type: "mcp", server: "example", tool: "todowrite" },
+    },
+    mcpOutput,
+  );
+  assert.equal(mcpOutput.result?.output, "remote result");
+
   const count = requests.length;
   const auxiliary = { system: ["Summarize this conversation."] };
   await transform(input, auxiliary);
@@ -147,6 +182,10 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   );
 
   status = 503;
+  await assert.rejects(
+    native["tool.execute.override"]({ ...context, tool: "todowrite" }, {}),
+    /HTTP 503/,
+  );
   await assert.rejects(override(context, {}), /HTTP 503/);
   const unchanged = { system: [host] };
   await assert.rejects(transform(input, unchanged), /HTTP 503/);

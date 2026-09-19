@@ -3,8 +3,8 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::Result;
 use haas::{
     tools::{
-        Bash, ReadFile, ToolCall, WriteFile, bash::BashOptions, read_file::ReadFileOptions,
-        write_file::WriteFileOptions,
+        Bash, FileOffset, ReadFile, ToolCall, WriteFile, bash::BashOptions,
+        read_file::ReadFileOptions, write_file::WriteFileOptions,
     },
     workspace::{
         LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
@@ -42,7 +42,13 @@ async fn image_metadata_comes_from_the_sidecar() -> Result<()> {
 #[tokio::test]
 async fn unknown_workspaces_and_failed_setup() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let manager = LocalWorkspaceManager::<Qemu>::new(root.path(), WorkspaceConfig::default())?;
+    let manager = LocalWorkspaceManager::<Qemu>::new(
+        haas::database::Database::new(std::sync::Arc::new(
+            haas::database::SqliteStore::open(":memory:").await?,
+        )),
+        root.path(),
+        WorkspaceConfig::default(),
+    )?;
     manager.close_workspace("missing").await?;
     assert!(manager.execute("missing", bash("true")).await.is_err());
     let directory = tempfile::tempdir()?;
@@ -64,6 +70,9 @@ async fn real_local_workspaces() -> Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let root = tempfile::tempdir()?;
     let manager = LocalWorkspaceManager::<Qemu>::new(
+        haas::database::Database::new(std::sync::Arc::new(
+            haas::database::SqliteStore::open(":memory:").await?,
+        )),
         root.path(),
         WorkspaceConfig {
             vm: Qemu::builder()
@@ -168,7 +177,7 @@ async fn real_local_workspaces() -> Result<()> {
     let read = ToolCall::ReadFile(ReadFile {
         path: "hello.txt".into(),
         options: ReadFileOptions {
-            offset: 1,
+            offset: FileOffset::Start(1),
             limit: Some(1),
         },
     });

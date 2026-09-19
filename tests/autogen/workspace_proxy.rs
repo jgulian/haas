@@ -1,3 +1,6 @@
+#[path = "../../src/harness/opencode/sse.rs"]
+mod sse;
+
 #[path = "support/scripted.rs"]
 mod scripted;
 
@@ -30,6 +33,7 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_workspace-server"))
         .current_dir(root.path())
         .env("HAAS_STATE_DIR", root.path().join("remote"))
+        .env("HAAS_DATABASE", root.path().join("shared.sqlite"))
         .env("HAAS_VM_SCENARIO", scenario)
         .env("HAAS_HOST", "127.0.0.1")
         .env("HAAS_PORT", "0")
@@ -85,6 +89,26 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     );
     proxy.close_workspace(&second.id).await?;
 
+    // A coordinator connection sees the worker's workspace rows and tool history.
+    let database = haas::database::Database::new(std::sync::Arc::new(
+        haas::database::SqliteStore::open(root.path().join("shared.sqlite")).await?,
+    ));
+    let calls = database
+        .workspace(&second.id)
+        .await?
+        .unwrap()
+        .tool_calls(0, 10)
+        .await?;
+    assert_eq!(calls.len(), 2);
+    assert_eq!((calls[0].number, calls[1].number), (1, 2));
+    assert!(calls.iter().all(|call| !call.committed));
+    assert!(
+        !root
+            .path()
+            .join("remote/workspaces/workspace-tools.sqlite")
+            .exists()
+    );
+
     let client = reqwest::Client::new();
     assert_eq!(
         client
@@ -127,8 +151,6 @@ mod support;
 #[tokio::test]
 #[ignore = "requires patched OpenCode and compiled plugin; no QEMU"]
 async fn harness_and_session_manager_share_remote_workspace_routing() -> Result<()> {
-    use eventsource_stream::Eventsource;
-    use futures_util::StreamExt;
     use haas::harness::{
         event::{Event, TurnOutcome},
         manager::EventBatch,
@@ -184,10 +206,10 @@ async fn harness_and_session_manager_share_remote_workspace_routing() -> Result<
         .send()
         .await?
         .error_for_status()?;
-    let mut events = response.bytes_stream().eventsource();
+    let mut events = sse::SseReader::new(response)?;
     tokio::time::timeout(Duration::from_secs(45), async {
-        while let Some(event) = events.next().await {
-            let batch: EventBatch = serde_json::from_str(&event?.data)?;
+        loop {
+            let batch: EventBatch = serde_json::from_str(&events.next().await?)?;
             for event in batch.events {
                 if let Event::TurnFinished { outcome, .. } = event {
                     anyhow::ensure!(
@@ -198,7 +220,6 @@ async fn harness_and_session_manager_share_remote_workspace_routing() -> Result<
                 }
             }
         }
-        anyhow::bail!("Event stream ended before completion")
     })
     .await??;
     drop(events);
@@ -217,6 +238,144 @@ async fn harness_and_session_manager_share_remote_workspace_routing() -> Result<
                 })
         );
     }
+
+    let record = env
+        .database
+        .session(&session.session_id)
+        .await?
+        .unwrap()
+        .record()
+        .await?
+        .unwrap();
+    assert!(
+        env.workspaces
+            .workspace_directory(&record.workspace_id)
+            .await
+            .is_ok()
+    );
+    client
+        .delete(format!(
+            "{}/sessions/{}",
+            env.service_url, session.session_id
+        ))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(
+        env.workspaces
+            .workspace_directory(&record.workspace_id)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires patched OpenCode and compiled plugin; no QEMU"]
+async fn native_todos_are_persisted_after_remote_noop() -> Result<()> {
+    use haas::harness::{
+        event::{Event, TurnOutcome},
+        manager::EventBatch,
+    };
+    use haas::{session::api::SessionCreated, workspace::scripted::ScriptedVm};
+    use serde_json::json;
+
+    let env = support::Environment::<ScriptedVm>::start_remote(
+        vec![
+            support::Step::Tool {
+                name: "todowrite",
+                args: json!({"todos": [{"content": "Track native todo", "status": "in_progress", "priority": "high"}]}),
+            },
+            support::Step::Text("Todo saved."),
+        ],
+        |archive| {
+            scripted::workspace(
+                archive,
+                vec![], // Noop must not execute any guest command.
+                4,
+            )
+        },
+    )
+    .await?;
+    let client = reqwest::Client::new();
+    let session: SessionCreated = client
+        .post(format!("{}/sessions?harness=opencode", env.service_url))
+        .header("content-type", "application/gzip")
+        .body(tokio::fs::read(&env.archive).await?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    client
+        .post(format!(
+            "{}/threads/{}/messages",
+            env.service_url, session.thread_id
+        ))
+        .json(&json!({"message": "Track a todo"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let response = client
+        .get(format!(
+            "{}/threads/{}/events",
+            env.service_url, session.thread_id
+        ))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut events = sse::SseReader::new(response)?;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let batch: EventBatch = serde_json::from_str(&events.next().await?)?;
+            for event in batch.events {
+                if let Event::TurnFinished { outcome, .. } = event {
+                    anyhow::ensure!(
+                        matches!(outcome, TurnOutcome::Completed),
+                        "Turn failed: {outcome:?}"
+                    );
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        }
+    })
+    .await??;
+    drop(events);
+    {
+        let requests = env.model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|(id, _)| id == &session.session_id));
+        assert!(
+            requests[1].1["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "tool"
+                        && message["content"].to_string().contains("Track native todo")
+                })
+        );
+    }
+
+    let thread = env.database.thread(&session.thread_id).await?.unwrap();
+    let native_id = thread.record().await?.unwrap().harness_thread_id;
+    let todos: serde_json::Value = client
+        .get(format!("{}/session/{native_id}/todo", env.harness_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        todos,
+        json!([{"content": "Track native todo", "status": "in_progress", "priority": "high"}])
+    );
+    let history = thread.events(0, 10_000).await?;
+    let update = history
+        .iter()
+        .find(|event| event.data["type"] == "todo.updated")
+        .context("Native todo update missing from persistent log")?;
+    assert_eq!(update.data["properties"]["todos"], todos);
 
     let record = env
         .database

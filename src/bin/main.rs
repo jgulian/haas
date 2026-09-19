@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use axum::Router;
 use clap::Parser;
 use haas::{
-    database::{Database, SqliteStore},
+    database::Database,
     harness::{
         manager::HarnessManager,
         opencode::{OpenCode, OpenCodeConfig},
@@ -15,7 +15,7 @@ use haas::{
     session::{api, manager::SessionManager},
     workspace::{WorkspaceData, manager::WorkspaceManager, remote::proxy::ProxyWorkspaceManager},
 };
-use server_options::LocalWorkspaceOptions;
+use server_options::{DatabaseOptions, LocalWorkspaceOptions};
 use tokio::net::TcpListener;
 
 #[derive(Parser)]
@@ -41,23 +41,39 @@ struct Options {
     opencode_plugin: PathBuf,
 
     #[command(flatten)]
+    database: DatabaseOptions,
+
+    #[command(flatten)]
     local: LocalWorkspaceOptions,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
+    let local = if options.workspace_url.is_none() {
+        Some(options.local.into_config().await?)
+    } else {
+        None
+    };
+
+    let database = options
+        .database
+        .open(
+            Some(options.state_dir.join("haas.sqlite")),
+            options.workspace_url.is_some(),
+        )
+        .await?;
     let workspaces: Arc<dyn WorkspaceManager<Data = WorkspaceData>> = match options.workspace_url {
         Some(ref url) => Arc::new(ProxyWorkspaceManager::new(url.clone())?),
         None => {
-            options
-                .local
-                .into_config()
-                .create(&options.state_dir.join("workspaces"))
+            local
+                .context("Missing local workspace configuration")?
+                .create(&options.state_dir.join("workspaces"), database.clone())
                 .await?
         }
     };
     serve(
+        database,
         options.state_dir,
         options.host,
         options.port,
@@ -69,6 +85,7 @@ async fn main() -> Result<()> {
 }
 
 async fn serve(
+    database: Database,
     state_dir: PathBuf,
     host: std::net::Ipv4Addr,
     port: u16,
@@ -78,9 +95,6 @@ async fn serve(
 ) -> Result<()> {
     let harness_dir = state_dir.join("opencode");
     tokio::fs::create_dir_all(&harness_dir).await?;
-    let database = Database::new(Arc::new(
-        SqliteStore::open(state_dir.join("haas.sqlite")).await?,
-    ));
 
     let listener = TcpListener::bind((host, port)).await?;
     let address = listener.local_addr()?;

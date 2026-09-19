@@ -15,10 +15,7 @@ fn new_thread(native_id: &str) -> NewThread {
 
 fn new_session(workspace_id: &str) -> NewSession {
     NewSession {
-        workspace: WorkspaceRecord {
-            id: workspace_id.into(),
-            state: WorkspaceState::Live,
-        },
+        workspace_id: workspace_id.into(),
         first_thread: new_thread("native-first"),
     }
 }
@@ -31,6 +28,9 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
     let thread_id;
     {
         let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
+        database
+            .create_workspace(workspace_record("workspace"))
+            .await?;
         let session = database.create_session(new_session("workspace")).await?;
         session_id = session.id().to_owned();
         let initial = session.threads().await?;
@@ -82,17 +82,23 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
         }
     );
     assert_eq!(workspace.buffered_tool_calls(0, 10).await?[0].cursor, 1);
+    database
+        .create_workspace(workspace_record("another"))
+        .await?;
     let another = database.create_session(new_session("another")).await?;
     assert_ne!(another.id(), session_id);
     Ok(())
 }
 
 #[tokio::test]
-async fn failed_creation_rolls_back_all_records() -> Result<()> {
+async fn failed_session_creation_preserves_existing_workspace() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("sessions.sqlite");
     let store = SqliteStore::open(&path).await?;
-    // Force failure on the final insert, after the workspace and session inserts.
+    // A failed thread insert rolls back the session, not the preexisting workspace.
+    store
+        .create_workspace(workspace_record("workspace"))
+        .await?;
     let inspection = rusqlite::Connection::open(&path)?;
     inspection.execute_batch("CREATE TRIGGER reject_thread BEFORE INSERT ON threads BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")?;
     assert!(
@@ -101,8 +107,8 @@ async fn failed_creation_rolls_back_all_records() -> Result<()> {
             .await
             .is_err()
     );
-    assert!(store.get_workspace("workspace").await?.is_none());
-    for table in ["sessions", "threads", "workspaces"] {
+    assert!(store.get_workspace("workspace").await?.is_some());
+    for table in ["sessions", "threads"] {
         let count: i64 =
             inspection.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
                 row.get(0)
@@ -127,6 +133,8 @@ async fn concurrent_batches_are_atomic_and_sessions_are_isolated() -> Result<()>
     let path = directory.path().join("sessions.sqlite");
     let first = SqliteStore::open(&path).await?;
     let second = SqliteStore::open(&path).await?;
+    first.create_workspace(workspace_record("a")).await?;
+    second.create_workspace(workspace_record("b")).await?;
     let a = first.create_session(new_session("a")).await?;
     let b = second.create_session(new_session("b")).await?;
     let thread = first.list_threads(&a.id).await?.remove(0).id;
@@ -195,6 +203,9 @@ async fn concurrent_batches_are_atomic_and_sessions_are_isolated() -> Result<()>
 #[tokio::test]
 async fn workspace_buffer_requires_swapped_state_and_preserves_order() -> Result<()> {
     let store = SqliteStore::open(":memory:").await?;
+    store
+        .create_workspace(workspace_record("workspace"))
+        .await?;
     store.create_session(new_session("workspace")).await?;
     assert!(store.buffer_tool_call("workspace", ToolCall).await.is_err());
     store
@@ -287,6 +298,9 @@ async fn failed_event_batch_leaves_no_partial_events() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("sessions.sqlite");
     let store = SqliteStore::open(&path).await?;
+    store
+        .create_workspace(workspace_record("workspace"))
+        .await?;
     let session = store.create_session(new_session("workspace")).await?;
     let thread = store.list_threads(&session.id).await?.remove(0).id;
     store
@@ -315,6 +329,9 @@ async fn failed_event_batch_leaves_no_partial_events() -> Result<()> {
 async fn compaction_notification_preserves_prior_history() -> Result<()> {
     use haas::harness::event::Event;
     let store = SqliteStore::open(":memory:").await?;
+    store
+        .create_workspace(workspace_record("workspace"))
+        .await?;
     let session = store.create_session(new_session("workspace")).await?;
     let thread = store.list_threads(&session.id).await?.remove(0).id;
     let compacted = Event::Compacted;
@@ -339,5 +356,110 @@ async fn compaction_notification_preserves_prior_history() -> Result<()> {
     let later = store.read_events(&thread, events[1].cursor, 10).await?;
     assert_eq!(later.len(), 1);
     assert_eq!(later[0].data, json!({"new":"message"}));
+    Ok(())
+}
+
+fn recorded_tool(command: &str) -> haas::tools::ToolCall {
+    haas::tools::ToolCall::Bash(haas::tools::Bash {
+        command: command.into(),
+        options: Default::default(),
+    })
+}
+
+#[tokio::test]
+async fn workspace_tools_are_durable_and_remain_staged() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("tools.sqlite");
+    let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
+    database.create_workspace(workspace_record("tools")).await?;
+    let session = database.create_session(new_session("tools")).await?;
+    let workspace = session.workspace().await?.unwrap();
+    let first = workspace
+        .append_tool_call(recorded_tool("echo first"))
+        .await?;
+    let second = workspace
+        .append_tool_call(recorded_tool("echo second"))
+        .await?;
+    assert_eq!((first.number, second.number), (1, 2));
+    assert!(!first.committed && !second.committed);
+
+    let reopened = SqliteStore::open(&path).await?;
+    let records = reopened.read_tool_calls("tools", 0, 10).await?;
+    assert_eq!(records[0], first);
+    assert!(!records[1].committed);
+    assert_eq!(records[1].call, second.call);
+    assert_eq!(reopened.read_tool_calls("tools", 1, 1).await?, records[1..]);
+    assert!(reopened.read_tool_calls("tools", 0, 0).await?.is_empty());
+    assert_eq!(
+        reopened
+            .append_tool_call("tools", recorded_tool("third"))
+            .await?
+            .number,
+        3
+    );
+    assert!(
+        reopened
+            .append_tool_call("missing", recorded_tool("no"))
+            .await
+            .is_err()
+    );
+    assert!(reopened.read_tool_calls("missing", 0, 1).await.is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn tool_numbers_are_shared_across_writers_but_scoped_to_workspace() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("tools.sqlite");
+    let first = SqliteStore::open(&path).await?;
+    let second = SqliteStore::open(&path).await?;
+    first.create_workspace(workspace_record("shared")).await?;
+    first.create_workspace(workspace_record("other")).await?;
+    let mut tasks = Vec::new();
+
+    for index in 0..20 {
+        let store = if index % 2 == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        tasks.push(tokio::spawn(async move {
+            store
+                .append_tool_call("shared", recorded_tool(&format!("echo {index}")))
+                .await
+        }));
+    }
+
+    let mut numbers = Vec::new();
+    for task in tasks {
+        numbers.push(task.await??.number);
+    }
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=20).collect::<Vec<_>>());
+    assert_eq!(
+        first
+            .append_tool_call("other", recorded_tool("echo other"))
+            .await?
+            .number,
+        1
+    );
+    assert_eq!(first.read_tool_calls("shared", 0, 100).await?.len(), 20);
+
+    Ok(())
+}
+
+fn workspace_record(id: &str) -> WorkspaceRecord {
+    WorkspaceRecord {
+        id: id.into(),
+        state: WorkspaceState::Live,
+    }
+}
+
+#[tokio::test]
+async fn session_requires_existing_workspace() -> Result<()> {
+    let store = SqliteStore::open(":memory:").await?;
+    assert!(store.create_session(new_session("missing")).await.is_err());
+    assert!(store.get_workspace("missing").await?.is_none());
     Ok(())
 }

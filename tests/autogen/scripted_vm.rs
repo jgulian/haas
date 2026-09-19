@@ -214,7 +214,11 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
             "/workspace\n",
         ),
     ];
+    let database = haas::database::Database::new(std::sync::Arc::new(
+        haas::database::SqliteStore::open(":memory:").await?,
+    ));
     let manager = LocalWorkspaceManager::<ScriptedVm>::new(
+        database.clone(),
         root.path().join("work"),
         WorkspaceConfig {
             vm: scenario(steps),
@@ -243,6 +247,28 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
         manager.execute(&second.id, tool()).await?.output,
         "hello from VM"
     );
+    let calls = database
+        .workspace(&first.id)
+        .await?
+        .unwrap()
+        .tool_calls(0, 10)
+        .await?;
+    assert_eq!(calls.len(), 2);
+    assert_eq!((calls[0].number, calls[1].number), (1, 2));
+    assert!(!calls[0].committed);
+    assert!(!calls[1].committed);
+    assert_eq!(calls[0].call, tool());
+    assert_eq!(
+        database
+            .workspace(&second.id)
+            .await?
+            .unwrap()
+            .tool_calls(0, 10)
+            .await?[0]
+            .number,
+        1
+    );
+
     let metadata = manager.metadata(&second.id).await?;
     assert_eq!(metadata.platform, "scripted-linux");
     assert!(metadata.is_git_repo);
@@ -251,6 +277,16 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
     manager.close_workspace(&first.id).await?;
     manager.close_workspace(&first.id).await?;
     assert!(manager.workspace_directory(&first.id).await.is_err());
+    assert_eq!(
+        database
+            .workspace(&first.id)
+            .await?
+            .unwrap()
+            .tool_calls(0, 10)
+            .await?
+            .len(),
+        2
+    );
     assert_eq!(
         std::fs::read(directory.join("workspace.tar.gz"))?,
         b"archive fixture"

@@ -1,10 +1,13 @@
 //! Backend-independent tool requests. Shell commands retain their shell semantics.
 
 pub mod bash;
+pub mod offset;
 pub mod read_file;
+pub mod shell;
 pub mod write_file;
 
 pub use bash::Bash;
+pub use offset::FileOffset;
 pub use read_file::ReadFile;
 pub use write_file::WriteFile;
 
@@ -16,6 +19,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", content = "args", rename_all = "snake_case")]
 pub enum ToolCall {
+    Noop,
     Bash(Bash),
     ReadFile(ReadFile),
     WriteFile(WriteFile),

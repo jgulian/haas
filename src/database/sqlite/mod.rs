@@ -30,6 +30,7 @@ impl SqliteStore {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             transaction.execute_batch(include_str!("schema.sql"))?;
+
             transaction.commit()?;
             Ok(Self {
                 connection: Arc::new(Mutex::new(connection)),
@@ -121,23 +122,18 @@ fn sql_limit(limit: usize) -> i64 {
 impl SessionStore for SqliteStore {
     async fn create_session(&self, session: NewSession) -> Result<SessionRecord> {
         self.run(move |connection| {
-            let (state, path) = workspace_columns(session.workspace.state)?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute(
-                "INSERT INTO workspaces (id, state, snapshot_path) VALUES (?1, ?2, ?3)",
-                params![session.workspace.id, state, path],
-            )?;
             let id = transaction.query_row(
                 "INSERT INTO sessions (workspace_id) VALUES (?1) RETURNING id",
-                [&session.workspace.id],
+                [&session.workspace_id],
                 |row| row.get::<_, String>(0),
             )?;
             insert_thread(&transaction, &id, session.first_thread)?;
             transaction.commit()?;
             Ok(SessionRecord {
                 id,
-                workspace_id: session.workspace.id,
+                workspace_id: session.workspace_id,
             })
         })
         .await
@@ -264,6 +260,82 @@ impl EventStore for SqliteStore {
 
 #[async_trait]
 impl WorkspaceStore for SqliteStore {
+    async fn create_workspace(&self, workspace: WorkspaceRecord) -> Result<()> {
+        self.run(move |connection| {
+            let (state, path) = workspace_columns(workspace.state)?;
+            connection.execute(
+                "INSERT INTO workspaces (id, state, snapshot_path) VALUES (?1, ?2, ?3)",
+                params![workspace.id, state, path],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn append_tool_call(
+        &self,
+        id: &str,
+        call: crate::tools::ToolCall,
+    ) -> Result<WorkspaceToolCall> {
+        let id = id.to_owned();
+        self.run(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let previous: i64 = transaction.query_row(
+                "SELECT last_tool_number FROM workspaces WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            let number = previous
+                .checked_add(1)
+                .context("Tool-call number exhausted")?;
+            transaction.execute(
+                "UPDATE workspaces SET last_tool_number = ?2 WHERE id = ?1",
+                params![id, number],
+            )?;
+            transaction.execute(
+                "INSERT INTO workspace_tool_calls (workspace_id, number, call) VALUES (?1, ?2, ?3)",
+                params![id, number, serde_json::to_string(&call)?],
+            )?;
+            transaction.commit()?;
+
+            Ok(WorkspaceToolCall {
+                workspace_id: id,
+                number: number as u64,
+                call,
+                committed: false,
+            })
+        })
+        .await
+    }
+
+    async fn read_tool_calls(
+        &self,
+        id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceToolCall>> {
+        let id = id.to_owned();
+        self.run(move |connection| {
+            require_parent(connection, "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = ?1)", &id)?;
+            let mut statement = connection.prepare(
+                "SELECT number, call, committed FROM workspace_tool_calls WHERE workspace_id = ?1 AND number > ?2 ORDER BY number LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![id, sql_cursor(after), sql_limit(limit)], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
+            })?;
+            rows.map(|row| {
+                let (number, call, committed) = row?;
+                Ok(WorkspaceToolCall {
+                    workspace_id: id.clone(),
+                    number: number as u64,
+                    call: serde_json::from_str(&call)?,
+                    committed,
+                })
+            }).collect()
+        }).await
+    }
+
     async fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>> {
         let id = id.to_owned();
         self.run(move |connection| {
