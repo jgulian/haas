@@ -2,12 +2,13 @@ use std::{collections::BTreeMap, io::Write, process::Stdio};
 
 use super::*;
 use crate::tools::{
-    Bash, BashOptions, FileOffset, ReadFile, ReadFileOptions, WriteFile, WriteFileOptions,
+    FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, WorkspaceOperation, WriteFile,
+    WriteFileOptions,
 };
 use crate::workspace::scripted::{Scenario, ScriptedVm};
 
-fn run(tool: ToolCall) -> Result<std::process::Output> {
-    let prepared = prepare(tool)?;
+fn run(operation: WorkspaceOperation) -> Result<std::process::Output> {
+    let prepared = prepare(operation)?;
     let mut child = std::process::Command::new("sh")
         .args(["-c", &prepared.command])
         .stdin(Stdio::piped())
@@ -23,18 +24,43 @@ fn run(tool: ToolCall) -> Result<std::process::Output> {
 }
 
 #[test]
-fn sub_agent_execution_is_not_implemented() {
-    let result = prepare(ToolCall::SubAgent(crate::tools::SubAgent::Create {
-        prompt: "Explore the workspace".into(),
-        system_prompt: None,
-        model: "large".into(),
-        block_on_completion: true,
-    }));
+fn workspace_operation_json_preserves_existing_variant_names() -> Result<()> {
+    let operations = [
+        (
+            "shell",
+            WorkspaceOperation::Shell(Shell {
+                command: "pwd".into(),
+                options: Default::default(),
+            }),
+        ),
+        (
+            "read_file",
+            WorkspaceOperation::ReadFile(ReadFile {
+                path: "input.txt".into(),
+                options: Default::default(),
+            }),
+        ),
+        (
+            "write_file",
+            WorkspaceOperation::WriteFile(WriteFile {
+                path: "output.txt".into(),
+                content: "output".into(),
+                options: Default::default(),
+            }),
+        ),
+    ];
 
-    assert_eq!(
-        result.err().unwrap().to_string(),
-        "Haas subagent execution is not implemented"
-    );
+    for (name, operation) in operations {
+        let value = serde_json::to_value(&operation)?;
+
+        assert_eq!(value["tool"], name);
+        assert_eq!(
+            serde_json::from_value::<WorkspaceOperation>(value)?,
+            operation
+        );
+    }
+
+    Ok(())
 }
 
 #[test]
@@ -42,7 +68,7 @@ fn files_preserve_content_and_quote_paths() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("a ' $(false)").join("-file; false");
     let content = "first\n' $(exit 99)\nEOF\nlast without newline\0";
-    let result = run(ToolCall::WriteFile(WriteFile {
+    let result = run(WorkspaceOperation::WriteFile(WriteFile {
         path: path.clone(),
         content: content.into(),
         options: WriteFileOptions {
@@ -53,7 +79,7 @@ fn files_preserve_content_and_quote_paths() -> Result<()> {
     assert!(result.status.success());
     assert_eq!(std::fs::read(&path)?, content.as_bytes());
 
-    let result = run(ToolCall::ReadFile(ReadFile {
+    let result = run(WorkspaceOperation::ReadFile(ReadFile {
         path: path.clone(),
         options: ReadFileOptions {
             offset: FileOffset::Start(1),
@@ -63,7 +89,7 @@ fn files_preserve_content_and_quote_paths() -> Result<()> {
     assert!(result.status.success());
     assert_eq!(result.stdout, b"' $(exit 99)\nEOF\n");
 
-    let result = run(ToolCall::ReadFile(ReadFile {
+    let result = run(WorkspaceOperation::ReadFile(ReadFile {
         path: path.clone(),
         options: ReadFileOptions {
             offset: FileOffset::Start(0),
@@ -73,7 +99,7 @@ fn files_preserve_content_and_quote_paths() -> Result<()> {
     assert!(result.status.success());
     assert!(result.stdout.is_empty());
 
-    run(ToolCall::WriteFile(WriteFile {
+    run(WorkspaceOperation::WriteFile(WriteFile {
         path: path.clone(),
         content: "appended".into(),
         options: WriteFileOptions {
@@ -86,7 +112,7 @@ fn files_preserve_content_and_quote_paths() -> Result<()> {
         format!("{content}appended")
     );
 
-    run(ToolCall::WriteFile(WriteFile {
+    run(WorkspaceOperation::WriteFile(WriteFile {
         path: path.clone(),
         content: String::new(),
         options: Default::default(),
@@ -118,7 +144,7 @@ fn read_offsets_select_forward_and_preserve_line_endings() -> Result<()> {
 
     std::fs::write(&path, "one\r\ntwø\nthree\nfour")?;
     for (offset, limit, expected) in cases {
-        let result = run(ToolCall::ReadFile(ReadFile {
+        let result = run(WorkspaceOperation::ReadFile(ReadFile {
             path: path.clone(),
             options: ReadFileOptions { offset, limit },
         }))?;
@@ -128,7 +154,7 @@ fn read_offsets_select_forward_and_preserve_line_endings() -> Result<()> {
 
     for (content, expected) in [("", ""), ("one\ntwo\n", "two\n"), ("one\n\n", "\n")] {
         std::fs::write(&path, content)?;
-        let result = run(ToolCall::ReadFile(ReadFile {
+        let result = run(WorkspaceOperation::ReadFile(ReadFile {
             path: path.clone(),
             options: ReadFileOptions {
                 offset: FileOffset::End(-1),
@@ -150,7 +176,7 @@ fn end_reads_still_report_missing_files() -> Result<()> {
         (FileOffset::End(-3), Some(0)),
         (FileOffset::End(-3), Some(1)),
     ] {
-        let result = run(ToolCall::ReadFile(ReadFile {
+        let result = run(WorkspaceOperation::ReadFile(ReadFile {
             path: root.path().join("missing"),
             options: ReadFileOptions { offset, limit },
         }))?;
@@ -195,7 +221,7 @@ async fn end_read_preserves_scripted_output_and_failures() -> Result<()> {
         }]
     });
     let vm = ScriptedVm::new(Scenario::from_json(&scenario.to_string())?)?;
-    let read = ToolCall::ReadFile(ReadFile {
+    let read = WorkspaceOperation::ReadFile(ReadFile {
         path: "file".into(),
         options: ReadFileOptions {
             offset: FileOffset::End(-3),
@@ -220,9 +246,9 @@ async fn end_read_preserves_scripted_output_and_failures() -> Result<()> {
 #[test]
 fn shell_uses_cwd_env_and_preserves_exit_status() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let result = run(ToolCall::Bash(Bash {
+    let result = run(WorkspaceOperation::Shell(Shell {
         command: "printf '%s' \"$VALUE\"; pwd >&2; exit 7".into(),
-        options: BashOptions {
+        options: ShellOptions {
             cwd: Some(root.path().to_owned()),
             env: BTreeMap::from([("VALUE".into(), "' $(exit 99)".into())]),
             timeout: Some(Duration::from_secs(1)),
@@ -236,9 +262,9 @@ fn shell_uses_cwd_env_and_preserves_exit_status() -> Result<()> {
     );
 
     assert!(
-        prepare(ToolCall::Bash(Bash {
+        prepare(WorkspaceOperation::Shell(Shell {
             command: "true".into(),
-            options: BashOptions {
+            options: ShellOptions {
                 env: BTreeMap::from([("A; exit 99".into(), "value".into())]),
                 ..Default::default()
             },
@@ -251,9 +277,9 @@ fn shell_uses_cwd_env_and_preserves_exit_status() -> Result<()> {
 #[test]
 fn empty_paths_resolve_to_workspace() -> Result<()> {
     assert_eq!(guest_path(Path::new(""))?, "'/workspace/'");
-    let command = prepare(ToolCall::Bash(Bash {
+    let command = prepare(WorkspaceOperation::Shell(Shell {
         command: "pwd".into(),
-        options: BashOptions {
+        options: ShellOptions {
             cwd: Some("".into()),
             ..Default::default()
         },

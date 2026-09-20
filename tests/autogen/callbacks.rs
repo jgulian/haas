@@ -4,16 +4,16 @@ use axum::{Json, Router, http::HeaderMap, routing::post};
 use haas::harness::HarnessType;
 use haas::{
     database::{
-        Database, NewSession, NewThread, SqliteStore, ThreadStatus, WorkspaceRecord, WorkspaceState,
+        Database, NewSession, SqliteStore, ThreadInsert, ThreadStatus, WorkspaceRecord,
+        WorkspaceState,
     },
     harness::{
-        event::{Event, TurnOutcome},
-        manager::HarnessManager,
+        Event, HarnessManager, TurnOutcome,
         opencode::{OpenCode, OpenCodeConfig, api},
     },
-    session::manager::SessionManager,
-    tools::{ToolCall, ToolOutput},
-    workspace::manager::{WorkspaceManager, WorkspaceMetadata},
+    session::SessionManager,
+    tools::{ToolOutput, WorkspaceOperation},
+    workspace::{WorkspaceManager, WorkspaceMetadata},
 };
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +25,7 @@ use std::{
 
 #[derive(Default)]
 struct RecordingWorkspace {
-    calls: Mutex<Vec<(String, ToolCall)>>,
+    calls: Mutex<Vec<(String, WorkspaceOperation)>>,
     metadata: Mutex<Vec<String>>,
 }
 
@@ -40,14 +40,18 @@ impl WorkspaceManager for RecordingWorkspace {
         })
     }
 
-    async fn execute(&self, id: &str, tool: ToolCall) -> Result<ToolOutput> {
-        self.calls.lock().unwrap().push((id.into(), tool.clone()));
-        if matches!(&tool, ToolCall::ReadFile(read) if read.path == Path::new("/fail")) {
+    async fn execute(&self, id: &str, operation: WorkspaceOperation) -> Result<ToolOutput> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((id.into(), operation.clone()));
+        if matches!(&operation, WorkspaceOperation::ReadFile(read) if read.path == Path::new("/fail"))
+        {
             anyhow::bail!("injected workspace failure");
         }
         Ok(ToolOutput {
             output: format!("Result from {id}"),
-            exit_code: if matches!(tool, ToolCall::Bash(_)) {
+            exit_code: if matches!(operation, WorkspaceOperation::Shell(_)) {
                 Some(7)
             } else {
                 None
@@ -81,7 +85,8 @@ async fn session(database: &Database, id: &str) -> Result<haas::database::Sessio
     database
         .create_session(NewSession {
             workspace_id: id.into(),
-            first_thread: NewThread {
+            first_thread: ThreadInsert {
+                parent_thread_id: None,
                 harness_type: HarnessType::OpenCode,
                 harness_thread_id: format!("native-{id}"),
             },
@@ -132,9 +137,9 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
     {
         let calls = workspaces.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
-        assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::ReadFile(read) if id=="a" && read.options.offset==haas::tools::FileOffset::Start(2) && read.options.limit==Some(5))));
-        assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::Bash(bash) if id=="b" && bash.options.timeout==Some(Duration::from_millis(1500)) && bash.options.cwd.as_deref()==Some(Path::new("/workspace/sub")))));
-        assert!(calls.iter().any(|(id, tool)| matches!(tool,ToolCall::WriteFile(write) if id=="a" && write.content=="hello" && write.options.create_parents && !write.options.append)));
+        assert!(calls.iter().any(|(id, tool)| matches!(tool,WorkspaceOperation::ReadFile(read) if id=="a" && read.options.offset==haas::tools::FileOffset::Start(2) && read.options.limit==Some(5))));
+        assert!(calls.iter().any(|(id, tool)| matches!(tool,WorkspaceOperation::Shell(shell) if id=="b" && shell.options.timeout==Some(Duration::from_millis(1500)) && shell.options.cwd.as_deref()==Some(Path::new("/workspace/sub")))));
+        assert!(calls.iter().any(|(id, tool)| matches!(tool,WorkspaceOperation::WriteFile(write) if id=="a" && write.content=="hello" && write.options.create_parents && !write.options.append)));
     }
     let native = request(a.id(), "todowrite", json!({"todos": []}));
     client
@@ -143,10 +148,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         .send()
         .await?
         .error_for_status()?;
-    assert_eq!(
-        workspaces.calls.lock().unwrap().last(),
-        Some(&("a".into(), ToolCall::Noop))
-    );
+    assert_eq!(workspaces.calls.lock().unwrap().len(), 3);
 
     let task = client
         .post(&tools)
@@ -162,7 +164,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         task.json::<Value>().await?["error"],
         "Parent thread ID is required"
     );
-    assert_eq!(workspaces.calls.lock().unwrap().len(), 4);
+    assert_eq!(workspaces.calls.lock().unwrap().len(), 3);
 
     let metadata = client
         .post(format!("{}/internal/metadata", server.url()))
@@ -225,15 +227,6 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         502
     );
     assert_eq!(workspaces.calls.lock().unwrap().len(), count);
-    assert!(
-        database
-            .workspace("a")
-            .await?
-            .unwrap()
-            .buffered_tool_calls(0, 10)
-            .await?
-            .is_empty()
-    );
     Ok(())
 }
 
@@ -355,11 +348,11 @@ async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
             .await?,
         "outer route"
     );
-    let id = manager
+    let created = manager
         .start_session(HarnessType::OpenCode, "workspace".into())
         .await?;
     let thread = database
-        .session(&id)
+        .session(&created.session_id)
         .await?
         .unwrap()
         .threads()
@@ -393,11 +386,11 @@ async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "workspace");
         assert!(
-            matches!(&calls[0].1,ToolCall::ReadFile(read) if read.path==Path::new("/workspace/hello.txt") && read.options.offset==haas::tools::FileOffset::Start(1) && read.options.limit==Some(3))
+            matches!(&calls[0].1,WorkspaceOperation::ReadFile(read) if read.path==Path::new("/workspace/hello.txt") && read.options.offset==haas::tools::FileOffset::Start(1) && read.options.limit==Some(3))
         );
     }
     assert!(!workspaces.metadata.lock().unwrap().is_empty());
-    manager.stop_session(&id).await?;
+    manager.stop_session(&created.session_id).await?;
     drop(manager);
     assert_eq!(
         reqwest::get(format!("{service_url}/outer")).await?.status(),

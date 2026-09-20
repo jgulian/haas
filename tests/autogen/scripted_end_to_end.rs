@@ -6,7 +6,7 @@ mod scripted;
 mod support;
 
 use anyhow::Result;
-use haas::{session::api::SessionCreated, workspace::scripted::ScriptedVm};
+use haas::{session::SessionCreated, workspace::scripted::ScriptedVm};
 use serde_json::json;
 use support::Environment;
 

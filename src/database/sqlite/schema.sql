@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS threads (
     id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
     session_id TEXT NOT NULL REFERENCES sessions(id),
+    parent_thread_id TEXT REFERENCES threads(id),
     harness_type TEXT NOT NULL,
     harness_thread_id TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('active', 'inactive', 'failed'))
@@ -28,17 +29,11 @@ CREATE TABLE IF NOT EXISTS events (
     PRIMARY KEY (thread_id, cursor)
 );
 
-CREATE TABLE IF NOT EXISTS buffered_tool_calls (
-    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
-    cursor INTEGER NOT NULL CHECK (cursor > 0),
-    call TEXT NOT NULL DEFAULT '{}' CHECK (call = '{}'),
-    PRIMARY KEY (workspace_id, cursor)
-);
-
 CREATE TABLE IF NOT EXISTS workspace_tool_calls (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
     number INTEGER NOT NULL CHECK (number > 0),
     call TEXT NOT NULL CHECK (json_valid(call)),
+    analysis TEXT NOT NULL CHECK (json_valid(analysis)),
     committed INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
     PRIMARY KEY (workspace_id, number)
 );

@@ -16,7 +16,7 @@ use crate::workspace::{
 };
 use crate::{
     database::WorkspaceRecord,
-    tools::{ToolCall, ToolOutput},
+    tools::{ToolOutput, WorkspaceOperation},
 };
 
 type Manager = Arc<dyn WorkspaceManager<Data = WorkspaceData>>;
@@ -87,9 +87,9 @@ async fn create(
 async fn execute(
     State(manager): State<Manager>,
     Path(id): Path<String>,
-    Json(tool): Json<ToolCall>,
+    Json(operation): Json<WorkspaceOperation>,
 ) -> Result<Json<ToolOutput>, ApiError> {
-    Ok(Json(manager.execute(&id, tool).await?))
+    Ok(Json(manager.execute(&id, operation).await?))
 }
 
 async fn metadata(

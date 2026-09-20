@@ -1,6 +1,6 @@
 mod server_options;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -36,6 +36,7 @@ async fn main() -> Result<()> {
     let manager = local
         .create(&options.state_dir.join("workspaces"), database)
         .await?;
+    let manager = Arc::new(manager);
     let listener = TcpListener::bind((options.host, options.port)).await?;
     println!(
         "Haas workspace server listening on http://{}",

@@ -8,14 +8,25 @@ export const metadataSchema = s.object({
   platform: s.string().min(1),
   date: s.string().min(1),
 });
-export const resultSchema = s.object({
-  output: s.string(),
-  title: s.string().optional(),
-  metadata: s.record(s.string(), s.unknown()).optional(),
-});
+export const resultSchema = s
+  .object({
+    output: s.string(),
+    title: s.string().optional(),
+    metadata: s.record(s.string(), s.unknown()).optional(),
+  })
+  .strict();
+export const executionResultSchema = s.discriminatedUnion("disposition", [
+  s
+    .object({
+      disposition: s.literal("handled"),
+      result: resultSchema,
+    })
+    .strict(),
+  s.object({ disposition: s.literal("passthrough") }).strict(),
+]);
 
 export type Metadata = ReturnType<typeof metadataSchema.parse>;
-type EnvironmentBlock = { index: number; text: string; metadata: Metadata };
+type EnvironmentBlock = { index: number; text: string };
 
 const fields = {
   directory: "Working directory",
@@ -40,7 +51,8 @@ export function environmentBlock(system: string[]): EnvironmentBlock | undefined
     if (values.is_git_repo !== "yes" && values.is_git_repo !== "no")
       throw new Error("Invalid OpenCode Git metadata");
     values.is_git_repo = values.is_git_repo === "yes";
-    return { index, text: match[0], metadata: metadataSchema.parse(values) };
+    metadataSchema.parse(values);
+    return { index, text: match[0] };
   }
 }
 

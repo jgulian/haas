@@ -62,7 +62,7 @@ index 99f7aec..cccc586 100644
  
    for (const [key, entry] of Object.entries(yield* mcp.tools())) {
      const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
-@@ -487,9 +491,60 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+@@ -487,9 +491,54 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
          }),
        )
      tools[key] = item
@@ -106,12 +106,6 @@ index 99f7aec..cccc586 100644
 +          output: result.output,
 +          title: result.title ?? "",
 +          metadata: result.metadata ?? {},
-+          attachments: result.attachments?.map((attachment) => ({
-+            ...attachment,
-+            id: PartID.ascending(),
-+            sessionID: input.session.id,
-+            messageID: input.processor.message.id,
-+          })),
 +        }
 +        if (options.abortSignal?.aborted) {
 +          await run.promise(input.processor.completeToolCall(options.toolCallId, output))
@@ -173,15 +167,6 @@ diff --git a/packages/plugin/src/index.ts b/packages/plugin/src/index.ts
 index edfa013..5bbf2cb 100644
 --- a/packages/plugin/src/index.ts
 +++ b/packages/plugin/src/index.ts
-@@ -13,7 +13,7 @@ import type {
- import type { Provider as ProviderV2, Model as ModelV2, Auth } from "@opencode-ai/sdk/v2"
- 
- import type { BunShell } from "./shell.js"
--import { type ToolDefinition } from "./tool.js"
-+import { type ToolDefinition, type ToolAttachment } from "./tool.js"
- 
- export * from "./tool.js"
- 
 @@ -53,7 +53,17 @@ export type WorkspaceAdapter = {
    target(config: WorkspaceInfo): WorkspaceTarget | Promise<WorkspaceTarget>
  }
@@ -216,7 +201,7 @@ index edfa013..5bbf2cb 100644
 +      abort: AbortSignal
 +    },
 +    output: {
-+      result?: { output: string; title?: string; metadata?: Record<string, any>; attachments?: ToolAttachment[] }
++      result?: { output: string; title?: string; metadata?: Record<string, any> }
 +    },
 +  ) => Promise<void>
    "tool.execute.before"?: (

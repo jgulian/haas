@@ -1,4 +1,3 @@
-use crate::harness::HarnessType;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -9,6 +8,11 @@ use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::Value;
+
+use crate::{
+    harness::HarnessType,
+    tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
+};
 
 use super::{records::*, store::*};
 
@@ -69,7 +73,7 @@ fn workspace_columns(state: WorkspaceState) -> Result<(&'static str, Option<Stri
 }
 
 fn thread_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
-    let status: String = row.get(4)?;
+    let status: String = row.get(5)?;
     let status = match status.as_str() {
         "active" => ThreadStatus::Active,
         "inactive" => ThreadStatus::Inactive,
@@ -79,11 +83,12 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
     Ok(ThreadRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
-        harness_type: match row.get::<_, String>(2)?.as_str() {
+        parent_thread_id: row.get(2)?,
+        harness_type: match row.get::<_, String>(3)?.as_str() {
             "opencode" => HarnessType::OpenCode,
             _ => return Err(rusqlite::Error::InvalidQuery),
         },
-        harness_thread_id: row.get(3)?,
+        harness_thread_id: row.get(4)?,
         status,
     })
 }
@@ -91,15 +96,24 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
 fn insert_thread(
     connection: &Connection,
     session_id: &str,
-    thread: NewThread,
+    thread: ThreadInsert,
 ) -> Result<ThreadRecord> {
     let harness_type = match thread.harness_type {
         HarnessType::OpenCode => "opencode",
     };
 
+    if let Some(parent_thread_id) = &thread.parent_thread_id {
+        let belongs_to_session: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1 AND session_id = ?2)",
+            params![parent_thread_id, session_id],
+            |row| row.get(0),
+        )?;
+        ensure!(belongs_to_session, "Parent thread not found in session");
+    }
+
     Ok(connection.query_row(
-        "INSERT INTO threads (session_id, harness_type, harness_thread_id, status) VALUES (?1, ?2, ?3, 'active') RETURNING id, session_id, harness_type, harness_thread_id, status",
-        params![session_id, harness_type, thread.harness_thread_id], thread_row,
+        "INSERT INTO threads (session_id, parent_thread_id, harness_type, harness_thread_id, status) VALUES (?1, ?2, ?3, ?4, 'active') RETURNING id, session_id, parent_thread_id, harness_type, harness_thread_id, status",
+        params![session_id, thread.parent_thread_id, harness_type, thread.harness_thread_id], thread_row,
     )?)
 }
 
@@ -161,7 +175,7 @@ impl SessionStore for SqliteStore {
 
 #[async_trait]
 impl ThreadStore for SqliteStore {
-    async fn add_thread(&self, session_id: &str, thread: NewThread) -> Result<ThreadRecord> {
+    async fn add_thread(&self, session_id: &str, thread: ThreadInsert) -> Result<ThreadRecord> {
         let session_id = session_id.to_owned();
         self.run(move |connection| insert_thread(connection, &session_id, thread))
             .await
@@ -169,14 +183,14 @@ impl ThreadStore for SqliteStore {
 
     async fn get_thread(&self, id: &str) -> Result<Option<ThreadRecord>> {
         let id = id.to_owned();
-        self.run(move |connection| Ok(connection.query_row("SELECT id, session_id, harness_type, harness_thread_id, status FROM threads WHERE id = ?1", [id], thread_row).optional()?)).await
+        self.run(move |connection| Ok(connection.query_row("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id, status FROM threads WHERE id = ?1", [id], thread_row).optional()?)).await
     }
 
     async fn list_threads(&self, session_id: &str) -> Result<Vec<ThreadRecord>> {
         let session_id = session_id.to_owned();
         self.run(move |connection| {
             require_parent(connection, "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)", &session_id)?;
-            let mut statement = connection.prepare("SELECT id, session_id, harness_type, harness_thread_id, status FROM threads WHERE session_id = ?1 ORDER BY rowid")?;
+            let mut statement = connection.prepare("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id, status FROM threads WHERE session_id = ?1 ORDER BY rowid")?;
             Ok(statement.query_map([session_id], thread_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await
     }
@@ -279,7 +293,8 @@ impl WorkspaceStore for SqliteStore {
     async fn append_tool_call(
         &self,
         id: &str,
-        call: crate::tools::ToolCall,
+        call: WorkspaceOperation,
+        analysis: WorkspaceOperationAnalysis,
     ) -> Result<WorkspaceToolCall> {
         let id = id.to_owned();
         self.run(move |connection| {
@@ -298,8 +313,13 @@ impl WorkspaceStore for SqliteStore {
                 params![id, number],
             )?;
             transaction.execute(
-                "INSERT INTO workspace_tool_calls (workspace_id, number, call) VALUES (?1, ?2, ?3)",
-                params![id, number, serde_json::to_string(&call)?],
+                "INSERT INTO workspace_tool_calls (workspace_id, number, call, analysis) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    id,
+                    number,
+                    serde_json::to_string(&call)?,
+                    serde_json::to_string(&analysis)?,
+                ],
             )?;
             transaction.commit()?;
 
@@ -307,6 +327,7 @@ impl WorkspaceStore for SqliteStore {
                 workspace_id: id,
                 number: u64::try_from(number).context("Invalid negative tool-call number")?,
                 call,
+                analysis,
                 committed: false,
             })
         })
@@ -323,22 +344,43 @@ impl WorkspaceStore for SqliteStore {
         self.run(move |connection| {
             require_parent(connection, "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = ?1)", &id)?;
             let mut statement = connection.prepare(
-                "SELECT number, call, committed FROM workspace_tool_calls WHERE workspace_id = ?1 AND number > ?2 ORDER BY number LIMIT ?3",
+                "SELECT number, call, analysis, committed FROM workspace_tool_calls WHERE workspace_id = ?1 AND number > ?2 ORDER BY number LIMIT ?3",
             )?;
             let rows = statement.query_map(params![id, sql_cursor(after), sql_limit(limit)], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
             })?;
             rows.map(|row| {
-                let (number, call, committed) = row?;
+                let (number, call, analysis, committed) = row?;
                 Ok(WorkspaceToolCall {
                     workspace_id: id.clone(),
                     number: u64::try_from(number)
                         .context("Invalid negative tool-call number")?,
                     call: serde_json::from_str(&call)?,
+                    analysis: serde_json::from_str(&analysis)?,
                     committed,
                 })
             }).collect()
         }).await
+    }
+
+    async fn commit_tool_call(&self, id: &str, number: u64) -> Result<()> {
+        let id = id.to_owned();
+        self.run(move |connection| {
+            ensure!(
+                connection.execute(
+                    "UPDATE workspace_tool_calls SET committed = 1 WHERE workspace_id = ?1 AND number = ?2",
+                    params![id, sql_cursor(number)]
+                )? == 1,
+                "Workspace tool call not found: {id}/{number}"
+            );
+            Ok(())
+        })
+        .await
     }
 
     async fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>> {
@@ -380,65 +422,5 @@ impl WorkspaceStore for SqliteStore {
             Ok(())
         })
         .await
-    }
-
-    async fn buffer_tool_call(&self, id: &str, call: ToolCall) -> Result<BufferedToolCall> {
-        let id = id.to_owned();
-        self.run(move |connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let state: String = transaction
-                .query_row("SELECT state FROM workspaces WHERE id = ?1", [&id], |row| {
-                    row.get(0)
-                })
-                .optional()?
-                .context("Workspace not found")?;
-            ensure!(
-                state == "swapped",
-                "Cannot buffer a tool call for a live workspace"
-            );
-            let previous: i64 = transaction.query_row(
-                "SELECT COALESCE(MAX(cursor), 0) FROM buffered_tool_calls WHERE workspace_id = ?1",
-                [&id],
-                |row| row.get(0),
-            )?;
-            let cursor = previous
-                .checked_add(1)
-                .context("Tool-call cursor exhausted")?;
-            transaction.execute(
-                "INSERT INTO buffered_tool_calls (workspace_id, cursor) VALUES (?1, ?2)",
-                params![id, cursor],
-            )?;
-            transaction.commit()?;
-            Ok(BufferedToolCall {
-                workspace_id: id,
-                cursor: u64::try_from(cursor)
-                    .context("Invalid negative buffered tool-call cursor")?,
-                call,
-            })
-        })
-        .await
-    }
-
-    async fn read_buffered_tool_calls(
-        &self,
-        id: &str,
-        after: WriteCursor,
-        limit: usize,
-    ) -> Result<Vec<BufferedToolCall>> {
-        let id = id.to_owned();
-        self.run(move |connection| {
-            require_parent(connection, "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = ?1)", &id)?;
-            let mut statement = connection.prepare("SELECT cursor FROM buffered_tool_calls WHERE workspace_id = ?1 AND cursor > ?2 ORDER BY cursor LIMIT ?3")?;
-            let rows = statement.query_map(params![id, sql_cursor(after), sql_limit(limit)], |row| row.get::<_, i64>(0))?;
-            rows.map(|row| {
-                Ok(BufferedToolCall {
-                    workspace_id: id.clone(),
-                    cursor: u64::try_from(row?)
-                        .context("Invalid negative buffered tool-call cursor")?,
-                    call: ToolCall,
-                })
-            }).collect()
-        }).await
     }
 }

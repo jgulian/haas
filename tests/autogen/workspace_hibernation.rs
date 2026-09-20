@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    tools::Bash,
+    tools::Shell,
     workspace::scripted::{Request, Response, Scenario, ScriptedVm, Sequence, Step},
 };
 
@@ -37,7 +37,7 @@ async fn explicit_hibernation_preserves_commands_and_workspace_metadata() -> Res
         },
     };
     let tool = |command: &str| {
-        ToolCall::Bash(Bash {
+        WorkspaceOperation::Shell(Shell {
             command: command.into(),
             options: Default::default(),
         })

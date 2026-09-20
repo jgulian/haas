@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use haas::workspace::qemu::image;
+use haas::workspace::qemu::alpine;
 
 #[derive(Parser)]
 #[command(
@@ -21,7 +21,7 @@ async fn main() -> Result<()> {
     let options = Options::parse();
     eprintln!("Preparing Alpine image in {}", options.output.display());
 
-    let image = image::alpine(&options.output).await?;
+    let image = alpine(&options.output).await?;
     println!(
         "disk: {}\nseed: {}\nSSH key: {}",
         image.disk.display(),

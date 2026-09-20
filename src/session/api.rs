@@ -18,10 +18,10 @@ use serde_json::json;
 use crate::{
     database::{Database, EventCursor, ThreadStatus},
     harness::HarnessType,
-    workspace::{WorkspaceData, manager::WorkspaceManager},
+    workspace::{WorkspaceData, WorkspaceManager},
 };
 
-use super::manager::SessionManager;
+use super::SessionManager;
 
 struct AppState<W: WorkspaceManager> {
     sessions: Arc<SessionManager<W>>,
@@ -123,7 +123,7 @@ async fn create<W: WorkspaceManager<Data = WorkspaceData>>(
     tokio::fs::write(upload.path(), archive)
         .await
         .map_err(anyhow::Error::from)?;
-    let session_id = state
+    let created = state
         .sessions
         .start_session(
             request.harness,
@@ -133,24 +133,11 @@ async fn create<W: WorkspaceManager<Data = WorkspaceData>>(
         )
         .await?;
 
-    let session = state.database.session(&session_id).await?.ok_or_else(|| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Created session is missing",
-        )
-    })?;
-    let thread = session.threads().await?.into_iter().next().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Created thread is missing",
-        )
-    })?;
-
     Ok((
         StatusCode::CREATED,
         Json(SessionCreated {
-            session_id,
-            thread_id: thread.id().into(),
+            session_id: created.session_id,
+            thread_id: created.initial_thread_id,
         }),
     ))
 }

@@ -3,18 +3,17 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::Result;
 use haas::{
     tools::{
-        Bash, BashOptions, FileOffset, ReadFile, ReadFileOptions, ToolCall, WriteFile,
+        FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, WorkspaceOperation, WriteFile,
         WriteFileOptions,
     },
     workspace::{
-        LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
-        manager::WorkspaceManager,
-        qemu::{Accelerator, Qemu, SshConfig, image::ImageMetadata},
+        LocalWorkspaceManager, WorkspaceConfig, WorkspaceData, WorkspaceManager,
+        qemu::{Accelerator, ImageMetadata, Qemu, SshConfig},
     },
 };
 
-fn bash(command: &str) -> ToolCall {
-    ToolCall::Bash(Bash {
+fn shell(command: &str) -> WorkspaceOperation {
+    WorkspaceOperation::Shell(Shell {
         command: command.into(),
         options: Default::default(),
     })
@@ -48,7 +47,7 @@ async fn unknown_workspaces_and_failed_setup() -> Result<()> {
         WorkspaceConfig::default(),
     )?;
     manager.close_workspace("missing").await?;
-    assert!(manager.execute("missing", bash("true")).await.is_err());
+    assert!(manager.execute("missing", shell("true")).await.is_err());
     let directory = tempfile::tempdir()?;
     assert!(
         manager
@@ -110,11 +109,15 @@ async fn real_local_workspaces() -> Result<()> {
     }
 
     assert_eq!(
-        manager.execute(&first.id, bash("pwd")).await?.output.trim(),
+        manager
+            .execute(&first.id, shell("pwd"))
+            .await?
+            .output
+            .trim(),
         "/workspace"
     );
     let failure = manager
-        .execute(&first.id, bash("printf failure >&2; exit 7"))
+        .execute(&first.id, shell("printf failure >&2; exit 7"))
         .await?;
     assert_eq!(failure.exit_code, Some(7));
     assert_eq!(failure.output, "failure");
@@ -125,7 +128,7 @@ async fn real_local_workspaces() -> Result<()> {
     assert_eq!(metadata.worktree, "/workspace");
     assert!(
         manager
-            .execute(&first.id, bash("git init -q ."))
+            .execute(&first.id, shell("git init -q ."))
             .await?
             .exit_code
             == Some(0)
@@ -136,7 +139,7 @@ async fn real_local_workspaces() -> Result<()> {
     assert!(!manager.metadata(&second.id).await?.is_git_repo);
     assert!(
         manager
-            .execute(&first.id, bash("rm -rf .git && git init -q nested-repo"))
+            .execute(&first.id, shell("rm -rf .git && git init -q nested-repo"))
             .await?
             .exit_code
             == Some(0)
@@ -148,7 +151,7 @@ async fn real_local_workspaces() -> Result<()> {
     manager
         .execute(
             &first.id,
-            ToolCall::WriteFile(WriteFile {
+            WorkspaceOperation::WriteFile(WriteFile {
                 path: path.clone(),
                 content: content.clone(),
                 options: WriteFileOptions {
@@ -162,7 +165,7 @@ async fn real_local_workspaces() -> Result<()> {
         manager
             .execute(
                 &first.id,
-                ToolCall::ReadFile(ReadFile {
+                WorkspaceOperation::ReadFile(ReadFile {
                     path: path.clone(),
                     options: Default::default(),
                 })
@@ -172,7 +175,7 @@ async fn real_local_workspaces() -> Result<()> {
         content
     );
 
-    let read = ToolCall::ReadFile(ReadFile {
+    let read = WorkspaceOperation::ReadFile(ReadFile {
         path: "hello.txt".into(),
         options: ReadFileOptions {
             offset: FileOffset::Start(1),
@@ -188,7 +191,7 @@ async fn real_local_workspaces() -> Result<()> {
         manager
             .execute(
                 &second.id,
-                ToolCall::ReadFile(ReadFile {
+                WorkspaceOperation::ReadFile(ReadFile {
                     path: path.clone(),
                     options: Default::default(),
                 })
@@ -200,7 +203,7 @@ async fn real_local_workspaces() -> Result<()> {
     manager
         .execute(
             &first.id,
-            ToolCall::WriteFile(WriteFile {
+            WorkspaceOperation::WriteFile(WriteFile {
                 path: path.clone(),
                 content: "replacement".into(),
                 options: Default::default(),
@@ -210,7 +213,7 @@ async fn real_local_workspaces() -> Result<()> {
     manager
         .execute(
             &first.id,
-            ToolCall::WriteFile(WriteFile {
+            WorkspaceOperation::WriteFile(WriteFile {
                 path: path.clone(),
                 content: " appended".into(),
                 options: WriteFileOptions {
@@ -224,7 +227,7 @@ async fn real_local_workspaces() -> Result<()> {
         manager
             .execute(
                 &first.id,
-                ToolCall::ReadFile(ReadFile {
+                WorkspaceOperation::ReadFile(ReadFile {
                     path,
                     options: Default::default(),
                 })
@@ -237,9 +240,9 @@ async fn real_local_workspaces() -> Result<()> {
     let error = manager
         .execute(
             &first.id,
-            ToolCall::Bash(Bash {
+            WorkspaceOperation::Shell(Shell {
                 command: "sleep 2".into(),
-                options: BashOptions {
+                options: ShellOptions {
                     timeout: Some(Duration::from_millis(100)),
                     ..Default::default()
                 },
@@ -252,11 +255,11 @@ async fn real_local_workspaces() -> Result<()> {
     manager.close_workspace(&first.id).await?;
     assert!(manager.metadata(&first.id).await.is_err());
     manager.close_workspace(&first.id).await?;
-    assert!(manager.execute(&first.id, bash("true")).await.is_err());
+    assert!(manager.execute(&first.id, shell("true")).await.is_err());
 
     assert_eq!(
         manager
-            .execute(&second.id, bash("printf alive"))
+            .execute(&second.id, shell("printf alive"))
             .await?
             .output,
         "alive"

@@ -8,15 +8,11 @@ use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result};
 use haas::{
-    harness::{
-        event::{Event, TurnOutcome},
-        manager::EventBatch,
-    },
-    session::api::SessionCreated,
-    tools::{ReadFile, ToolCall},
+    harness::{Event, EventBatch, TurnOutcome},
+    session::SessionCreated,
+    tools::{ReadFile, WorkspaceOperation},
     workspace::{
-        WorkspaceData, manager::WorkspaceManager, remote::proxy::ProxyWorkspaceManager,
-        scripted::ScriptedVm,
+        WorkspaceData, WorkspaceManager, remote::proxy::ProxyWorkspaceManager, scripted::ScriptedVm,
     },
 };
 use serde_json::json;
@@ -69,7 +65,7 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     std::fs::remove_file(archive)?;
 
     let read = || {
-        ToolCall::ReadFile(ReadFile {
+        WorkspaceOperation::ReadFile(ReadFile {
             path: "/workspace/input.txt".into(),
             options: Default::default(),
         })
@@ -110,7 +106,8 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
         .await?;
     assert_eq!(calls.len(), 2);
     assert_eq!((calls[0].number, calls[1].number), (1, 2));
-    assert!(calls.iter().all(|call| !call.committed));
+    assert!(calls[0].committed);
+    assert!(!calls[1].committed);
     assert!(
         !root
             .path()
@@ -138,6 +135,20 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
             .status(),
         400
     );
+    for invalid_operation in [
+        json!({"tool": "noop"}),
+        json!({"tool": "sub_agent", "args": {"operation": "create"}}),
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{url}/workspaces/missing/execute"))
+                .json(&invalid_operation)
+                .send()
+                .await?
+                .status(),
+            422
+        );
+    }
     server.kill().await?;
     Ok(())
 }

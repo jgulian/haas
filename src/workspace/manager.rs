@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     database::WorkspaceRecord,
-    tools::{ToolCall, ToolOutput},
+    tools::{ToolOutput, WorkspaceOperation},
 };
 
 #[derive(Clone, Debug)]
@@ -24,12 +24,10 @@ pub trait WorkspaceManager: Send + Sync {
 
     async fn create_workspace(&self, data: Self::Data) -> Result<WorkspaceRecord>;
 
-    async fn execute(&self, id: &str, tool: ToolCall) -> Result<ToolOutput>;
+    async fn execute(&self, id: &str, operation: WorkspaceOperation) -> Result<ToolOutput>;
 
     /// Backends must supply their actual environment before enabling the prompt metadata hook.
-    async fn metadata(&self, _id: &str) -> Result<WorkspaceMetadata> {
-        anyhow::bail!("Workspace metadata is not implemented yet")
-    }
+    async fn metadata(&self, id: &str) -> Result<WorkspaceMetadata>;
 
     /// Remove the workspace from the working set, retaining its files. Repeated close succeeds.
     async fn close_workspace(&self, id: &str) -> Result<()>;
@@ -46,15 +44,15 @@ pub struct WorkspaceMetadata {
 }
 
 #[async_trait]
-impl<W: WorkspaceManager + ?Sized> WorkspaceManager for std::sync::Arc<W> {
+impl<W: WorkspaceManager + ?Sized> WorkspaceManager for Arc<W> {
     type Data = W::Data;
 
     async fn create_workspace(&self, data: Self::Data) -> Result<WorkspaceRecord> {
         (**self).create_workspace(data).await
     }
 
-    async fn execute(&self, id: &str, tool: ToolCall) -> Result<ToolOutput> {
-        (**self).execute(id, tool).await
+    async fn execute(&self, id: &str, operation: WorkspaceOperation) -> Result<ToolOutput> {
+        (**self).execute(id, operation).await
     }
 
     async fn metadata(&self, id: &str) -> Result<WorkspaceMetadata> {

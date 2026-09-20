@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use crate::{
-    database::{Thread, ThreadStatus},
-    harness::manager::{EventBatch, EventCursor, EventDecoder, EventStream, RawEventStream},
+    database::{EventCursor, Thread, ThreadStatus},
+    harness::{EventBatch, EventDecoder, EventStream, RawEventStream},
 };
 use anyhow::{Context, Result, anyhow};
 use tokio::{sync::mpsc, time::sleep};

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use super::{
-    qemu::{CommandOutput, image::ImageMetadata},
+    qemu::{CommandOutput, ImageMetadata},
     vm::Vm,
 };
 

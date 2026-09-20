@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 
 /// Harness-owned identity, independent of the outer session ID.
 pub type ThreadId = String;
-pub use crate::database::EventCursor;
+use crate::database::EventCursor;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct EventBatch {

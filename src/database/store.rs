@@ -2,6 +2,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use crate::tools::{WorkspaceOperation, WorkspaceOperationAnalysis};
+
 use super::records::*;
 
 #[async_trait]
@@ -16,7 +18,7 @@ pub trait SessionStore: Send + Sync {
 #[async_trait]
 pub trait ThreadStore: Send + Sync {
     /// Allocate a new database ID and insert an active thread into an existing session.
-    async fn add_thread(&self, session_id: &str, thread: NewThread) -> Result<ThreadRecord>;
+    async fn add_thread(&self, session_id: &str, thread: ThreadInsert) -> Result<ThreadRecord>;
 
     async fn get_thread(&self, id: &str) -> Result<Option<ThreadRecord>>;
 
@@ -52,8 +54,12 @@ pub trait WorkspaceStore: Send + Sync {
     async fn append_tool_call(
         &self,
         id: &str,
-        call: crate::tools::ToolCall,
+        call: WorkspaceOperation,
+        analysis: WorkspaceOperationAnalysis,
     ) -> Result<WorkspaceToolCall>;
+
+    /// Mark one previously appended call complete after execution succeeds.
+    async fn commit_tool_call(&self, id: &str, number: u64) -> Result<()>;
 
     /// Return records in number order, strictly after `after`.
     async fn read_tool_calls(
@@ -67,18 +73,6 @@ pub trait WorkspaceStore: Send + Sync {
 
     /// Update state and snapshot path together.
     async fn set_workspace_state(&self, id: &str, state: WorkspaceState) -> Result<()>;
-
-    /// Append to a swapped workspace's buffer; reject a live workspace.
-    /// Allocate monotonically increasing per-workspace cursors starting at one.
-    async fn buffer_tool_call(&self, id: &str, call: ToolCall) -> Result<BufferedToolCall>;
-
-    /// Read in cursor order, strictly after `after`, without removing entries.
-    async fn read_buffered_tool_calls(
-        &self,
-        id: &str,
-        after: WriteCursor,
-        limit: usize,
-    ) -> Result<Vec<BufferedToolCall>>;
 }
 
 /// Implement the four small traits to supply a backend. No extra implementation needed.

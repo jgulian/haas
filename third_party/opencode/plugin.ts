@@ -2,10 +2,10 @@ import { tool, type PluginOptions } from "@opencode-ai/plugin";
 import type { PatchedHooks, PatchedInput } from "./hooks.ts";
 import {
   environmentBlock,
+  executionResultSchema,
   metadataSchema,
   post,
   replaceEnvironment,
-  resultSchema,
 } from "./bridge.ts";
 
 export const HaasPlugin = async (
@@ -15,9 +15,6 @@ export const HaasPlugin = async (
   if (!input.experimental_toolExecutionOverride)
     throw new Error("HaaS requires the patched OpenCode runtime. Run bun run setup.");
   const { client } = input;
-  const harnessTools = new Set(
-    tool.schema.array(tool.schema.string()).default([]).parse(options?.harnessTools),
-  );
   const replayTools = tool.schema
     .record(tool.schema.string(), tool.schema.array(tool.schema.string()))
     .optional()
@@ -98,9 +95,7 @@ export const HaasPlugin = async (
           model: role,
         };
       }
-      const executeInHarness =
-        input.origin.type === "local" && input.tool !== "task" && harnessTools.has(input.tool);
-      const result = resultSchema.parse(
+      const execution = executionResultSchema.parse(
         await post(
           executorURL,
           {
@@ -117,10 +112,10 @@ export const HaasPlugin = async (
           input.abort,
         ),
       );
-      // No result means the patched dispatcher calls the original implementation.
-      // Await the workspace acknowledgement first; failures must stop execution.
-      if (executeInHarness) delete output.result;
-      else output.result = result;
+      // Passthrough leaves the patched dispatcher responsible for native execution.
+      // Await the coordinator decision first; callback failures must stop execution.
+      if (execution.disposition === "passthrough") delete output.result;
+      else output.result = execution.result;
     },
     // Recordings can declare tools whose original plugin/MCP server is absent.
     // Execution still goes through the same global hook as every native tool.
@@ -145,7 +140,6 @@ export const HaasPlugin = async (
           metadataURL,
           {
             session_id: await sessionID(input.sessionID),
-            metadata: block.metadata,
           },
           AbortSignal.timeout(10_000),
         ),

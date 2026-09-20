@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 
 use super::ast::{Command, Word};
-use crate::tools::{FileOffset, ReadFile, ReadFileOptions, ToolCall};
+use crate::tools::{FileOffset, ReadFile, ReadFileOptions, WorkspaceOperation};
 
-pub(super) fn tool(command: &Command) -> Option<ToolCall> {
+pub(super) fn tool(command: &Command) -> Option<WorkspaceOperation> {
     let (executable, rest) = command.words.split_first()?;
     let args: Vec<&str> = rest.iter().map(|word| word.value.as_str()).collect();
     let input = command.input.as_ref();
@@ -20,22 +20,22 @@ pub(super) fn tool(command: &Command) -> Option<ToolCall> {
     }
 }
 
-fn cat(args: &[&str], input: Option<&Word>) -> Option<ToolCall> {
+fn cat(args: &[&str], input: Option<&Word>) -> Option<WorkspaceOperation> {
     // No flags: single_file rejects options and extra operands.
     let path = single_file(args, input)?;
 
-    Some(ToolCall::ReadFile(ReadFile {
+    Some(WorkspaceOperation::ReadFile(ReadFile {
         path,
         options: ReadFileOptions::default(),
     }))
 }
 
-fn head(args: &[&str], input: Option<&Word>) -> Option<ToolCall> {
+fn head(args: &[&str], input: Option<&Word>) -> Option<WorkspaceOperation> {
     let (count, operands) = count_option(args)?;
     let limit = number(count.unwrap_or("10"))?;
     let path = single_file(operands, input)?;
 
-    Some(ToolCall::ReadFile(ReadFile {
+    Some(WorkspaceOperation::ReadFile(ReadFile {
         path,
         options: ReadFileOptions {
             offset: FileOffset::Start(0),
@@ -44,7 +44,7 @@ fn head(args: &[&str], input: Option<&Word>) -> Option<ToolCall> {
     }))
 }
 
-fn tail(args: &[&str], input: Option<&Word>) -> Option<ToolCall> {
+fn tail(args: &[&str], input: Option<&Word>) -> Option<WorkspaceOperation> {
     let (count, operands) = count_option(args)?;
     let count = count.unwrap_or("10");
     let offset = if let Some(count) = count.strip_prefix('+') {
@@ -55,7 +55,7 @@ fn tail(args: &[&str], input: Option<&Word>) -> Option<ToolCall> {
 
     let path = single_file(operands, input)?;
 
-    Some(ToolCall::ReadFile(ReadFile {
+    Some(WorkspaceOperation::ReadFile(ReadFile {
         path,
         options: ReadFileOptions {
             offset,
@@ -64,7 +64,7 @@ fn tail(args: &[&str], input: Option<&Word>) -> Option<ToolCall> {
     }))
 }
 
-fn sed(args: &[&str], input: Option<&Word>) -> Option<ToolCall> {
+fn sed(args: &[&str], input: Option<&Word>) -> Option<WorkspaceOperation> {
     let args = args.strip_prefix(&["-n"])?;
     let args = args.strip_prefix(&["-e"]).unwrap_or(args);
     let (expression, operands) = args.split_first()?;
@@ -82,7 +82,7 @@ fn sed(args: &[&str], input: Option<&Word>) -> Option<ToolCall> {
 
     let path = single_file(operands, input)?;
 
-    Some(ToolCall::ReadFile(ReadFile {
+    Some(WorkspaceOperation::ReadFile(ReadFile {
         path,
         options: ReadFileOptions { offset, limit },
     }))

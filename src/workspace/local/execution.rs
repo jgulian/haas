@@ -2,25 +2,18 @@ use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::tools::{FileOffset, ToolCall, ToolOutput};
-use crate::workspace::vm::Vm;
+use crate::tools::{FileOffset, ToolOutput, WorkspaceOperation};
+use crate::workspace::Vm;
 
 pub(super) struct Command {
-    pub command: String,
-    pub input: String,
-    pub timeout: Option<Duration>,
+    command: String,
+    input: String,
+    timeout: Option<Duration>,
 }
 
-pub(super) async fn execute(vm: &impl Vm, tool: ToolCall) -> Result<ToolOutput> {
-    if matches!(tool, ToolCall::Noop) {
-        return Ok(ToolOutput {
-            output: String::new(),
-            exit_code: None,
-        });
-    }
-
-    let is_shell = matches!(&tool, ToolCall::Bash(_));
-    let command = prepare(tool)?;
+pub(super) async fn execute(vm: &impl Vm, operation: WorkspaceOperation) -> Result<ToolOutput> {
+    let is_shell = matches!(&operation, WorkspaceOperation::Shell(_));
+    let command = prepare(operation)?;
     let result = vm
         .exec_with_input(&command.command, command.input.as_bytes(), command.timeout)
         .await?;
@@ -40,25 +33,24 @@ pub(super) async fn execute(vm: &impl Vm, tool: ToolCall) -> Result<ToolOutput> 
     })
 }
 
-pub(super) fn prepare(tool: ToolCall) -> Result<Command> {
+pub(super) fn prepare(operation: WorkspaceOperation) -> Result<Command> {
     let mut prepared = Command {
         command: String::new(),
         input: String::new(),
         timeout: None,
     };
 
-    prepared.command = match tool {
-        ToolCall::Noop => anyhow::bail!("Noop has no guest command"),
-        ToolCall::SubAgent(_) => anyhow::bail!("Haas subagent execution is not implemented"),
-        ToolCall::Bash(bash) => {
+    prepared.command = match operation {
+        WorkspaceOperation::Shell(shell) => {
             let cwd = guest_path(
-                bash.options
+                shell
+                    .options
                     .cwd
                     .as_deref()
                     .unwrap_or(Path::new("/workspace")),
             )?;
             let mut environment = String::new();
-            for (name, value) in bash.options.env {
+            for (name, value) in shell.options.env {
                 ensure!(
                     !name.is_empty()
                         && name.bytes().enumerate().all(|(i, c)| {
@@ -69,10 +61,10 @@ pub(super) fn prepare(tool: ToolCall) -> Result<Command> {
                 environment.push_str(&format!("{name}={} ", quote(&value)?));
             }
 
-            prepared.timeout = bash.options.timeout;
-            format!("cd {cwd} && {environment}sh -c {}", quote(&bash.command)?)
+            prepared.timeout = shell.options.timeout;
+            format!("cd {cwd} && {environment}sh -c {}", quote(&shell.command)?)
         }
-        ToolCall::ReadFile(read) => {
+        WorkspaceOperation::ReadFile(read) => {
             let path = guest_path(&read.path)?;
             match read.options.offset {
                 FileOffset::End(offset) => {
@@ -108,7 +100,7 @@ pub(super) fn prepare(tool: ToolCall) -> Result<Command> {
                 }
             }
         }
-        ToolCall::WriteFile(write) => {
+        WorkspaceOperation::WriteFile(write) => {
             let path = guest_path(&write.path)?;
             let redirect = if write.options.append { ">>" } else { ">" };
             let parents = if write.options.create_parents {

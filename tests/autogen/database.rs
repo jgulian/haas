@@ -1,13 +1,15 @@
-use haas::harness::{HarnessType, event::Event};
+use haas::harness::{Event, HarnessType};
 use std::sync::Arc;
 
 use anyhow::Result;
 use haas::database::*;
+use haas::tools::analyze;
 use serde_json::json;
 use tokio::sync::Barrier;
 
-fn new_thread(native_id: &str) -> NewThread {
-    NewThread {
+fn new_thread(native_id: &str) -> ThreadInsert {
+    ThreadInsert {
+        parent_thread_id: None,
         harness_type: HarnessType::OpenCode,
         harness_thread_id: native_id.into(),
     }
@@ -39,9 +41,15 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
             initial[0].record().await?.unwrap().status,
             ThreadStatus::Active
         );
+        let parent_thread_id = initial[0].id().to_owned();
         initial[0].set_status(ThreadStatus::Inactive).await?;
 
-        let thread = session.add_thread(new_thread("native-second")).await?;
+        let thread = session
+            .add_thread(ThreadInsert {
+                parent_thread_id: Some(parent_thread_id.clone()),
+                ..new_thread("native-second")
+            })
+            .await?;
         thread_id = thread.id().to_owned();
         thread
             .append_events(vec![json!({"type": "text", "text": "hello"})])
@@ -53,7 +61,6 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
                 path: "snapshots/workspace".into(),
             })
             .await?;
-        workspace.buffer_tool_call(ToolCall).await?;
     }
 
     let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
@@ -67,6 +74,7 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
     let thread = database.thread(&thread_id).await?.unwrap();
     let record = thread.record().await?.unwrap();
     assert_eq!(record.session_id, session_id);
+    assert_eq!(record.parent_thread_id.as_deref(), Some(threads[0].id()));
     assert_eq!(record.harness_type, HarnessType::OpenCode);
     assert_eq!(record.harness_thread_id, "native-second");
     assert_eq!(record.status, ThreadStatus::Failed);
@@ -81,12 +89,42 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
             path: "snapshots/workspace".into()
         }
     );
-    assert_eq!(workspace.buffered_tool_calls(0, 10).await?[0].cursor, 1);
     database
         .create_workspace(workspace_record("another"))
         .await?;
     let another = database.create_session(new_session("another")).await?;
     assert_ne!(another.id(), session_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_thread_parent_must_belong_to_the_same_session() -> Result<()> {
+    let store = Arc::new(SqliteStore::open(":memory:").await?);
+    let database = Database::new(store);
+    for workspace in ["a", "b"] {
+        database
+            .create_workspace(workspace_record(workspace))
+            .await?;
+    }
+    let a = database.create_session(new_session("a")).await?;
+    let b = database.create_session(new_session("b")).await?;
+    let parent_id = a.threads().await?.remove(0).id().to_owned();
+
+    let error = b
+        .add_thread(ThreadInsert {
+            parent_thread_id: Some(parent_id),
+            ..new_thread("native-child")
+        })
+        .await
+        .err()
+        .expect("cross-session parent should be rejected");
+
+    assert!(
+        error
+            .to_string()
+            .contains("Parent thread not found in session")
+    );
+    assert_eq!(b.threads().await?.len(), 1);
     Ok(())
 }
 
@@ -201,62 +239,6 @@ async fn concurrent_batches_are_atomic_and_sessions_are_isolated() -> Result<()>
 }
 
 #[tokio::test]
-async fn workspace_buffer_requires_swapped_state_and_preserves_order() -> Result<()> {
-    let store = SqliteStore::open(":memory:").await?;
-    store
-        .create_workspace(workspace_record("workspace"))
-        .await?;
-    store.create_session(new_session("workspace")).await?;
-    assert!(store.buffer_tool_call("workspace", ToolCall).await.is_err());
-    store
-        .set_workspace_state(
-            "workspace",
-            WorkspaceState::Swapped {
-                path: "snapshot".into(),
-            },
-        )
-        .await?;
-    for expected in 1..=3 {
-        assert_eq!(
-            store.buffer_tool_call("workspace", ToolCall).await?.cursor,
-            expected
-        );
-    }
-    let page = store.read_buffered_tool_calls("workspace", 1, 1).await?;
-    assert_eq!(page.len(), 1);
-    assert_eq!(page[0].cursor, 2);
-    assert_eq!(page[0].workspace_id, "workspace");
-    assert!(
-        store
-            .read_buffered_tool_calls("workspace", u64::MAX, 10)
-            .await?
-            .is_empty()
-    );
-    assert!(
-        store
-            .read_buffered_tool_calls("workspace", 0, 0)
-            .await?
-            .is_empty()
-    );
-    store
-        .set_workspace_state("workspace", WorkspaceState::Live)
-        .await?;
-    assert_eq!(
-        store.get_workspace("workspace").await?.unwrap().state,
-        WorkspaceState::Live
-    );
-    assert!(store.buffer_tool_call("workspace", ToolCall).await.is_err());
-    assert_eq!(
-        store
-            .read_buffered_tool_calls("workspace", 0, 10)
-            .await?
-            .len(),
-        3
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn missing_records_do_not_silently_succeed() -> Result<()> {
     let store = SqliteStore::open(":memory:").await?;
     assert!(store.get_session("missing").await?.is_none());
@@ -283,13 +265,7 @@ async fn missing_records_do_not_silently_succeed() -> Result<()> {
             .await
             .is_err()
     );
-    assert!(store.buffer_tool_call("missing", ToolCall).await.is_err());
-    assert!(
-        store
-            .read_buffered_tool_calls("missing", 0, 0)
-            .await
-            .is_err()
-    );
+    assert!(store.commit_tool_call("missing", 1).await.is_err());
     Ok(())
 }
 
@@ -358,51 +334,61 @@ async fn compaction_notification_preserves_prior_history() -> Result<()> {
     Ok(())
 }
 
-fn recorded_tool(command: &str) -> haas::tools::ToolCall {
-    haas::tools::ToolCall::Bash(haas::tools::Bash {
+fn recorded_tool(command: &str) -> haas::tools::WorkspaceOperation {
+    haas::tools::WorkspaceOperation::Shell(haas::tools::Shell {
         command: command.into(),
         options: Default::default(),
     })
 }
 
 #[tokio::test]
-async fn workspace_tools_are_durable_and_remain_staged() -> Result<()> {
+async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("tools.sqlite");
     let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
     database.create_workspace(workspace_record("tools")).await?;
     let session = database.create_session(new_session("tools")).await?;
     let workspace = session.workspace().await?.unwrap();
+    let first_call = recorded_tool("echo first");
     let first = workspace
-        .append_tool_call(recorded_tool("echo first"))
+        .append_tool_call(first_call.clone(), analyze(&first_call))
         .await?;
+    let second_call = recorded_tool("echo second");
     let second = workspace
-        .append_tool_call(recorded_tool("echo second"))
+        .append_tool_call(second_call.clone(), analyze(&second_call))
         .await?;
     assert_eq!((first.number, second.number), (1, 2));
     assert!(!first.committed && !second.committed);
+    workspace.commit_tool_call(first.number).await?;
+    workspace.commit_tool_call(first.number).await?;
 
     let reopened = SqliteStore::open(&path).await?;
     let records = reopened.read_tool_calls("tools", 0, 10).await?;
-    assert_eq!(records[0], first);
+    assert_eq!(records[0].call, first.call);
+    assert_eq!(records[0].analysis, first.analysis);
+    assert_eq!(records[0].analysis.version().get(), 1);
+    assert!(records[0].committed);
     assert!(!records[1].committed);
     assert_eq!(records[1].call, second.call);
     assert_eq!(reopened.read_tool_calls("tools", 1, 1).await?, records[1..]);
     assert!(reopened.read_tool_calls("tools", 0, 0).await?.is_empty());
+    let third = recorded_tool("third");
     assert_eq!(
         reopened
-            .append_tool_call("tools", recorded_tool("third"))
+            .append_tool_call("tools", third.clone(), analyze(&third))
             .await?
             .number,
         3
     );
+    let missing = recorded_tool("no");
     assert!(
         reopened
-            .append_tool_call("missing", recorded_tool("no"))
+            .append_tool_call("missing", missing.clone(), analyze(&missing))
             .await
             .is_err()
     );
     assert!(reopened.read_tool_calls("missing", 0, 1).await.is_err());
+    assert!(reopened.commit_tool_call("tools", 100).await.is_err());
 
     Ok(())
 }
@@ -424,8 +410,9 @@ async fn tool_numbers_are_shared_across_writers_but_scoped_to_workspace() -> Res
             second.clone()
         };
         tasks.push(tokio::spawn(async move {
+            let operation = recorded_tool(&format!("echo {index}"));
             store
-                .append_tool_call("shared", recorded_tool(&format!("echo {index}")))
+                .append_tool_call("shared", operation.clone(), analyze(&operation))
                 .await
         }));
     }
@@ -436,9 +423,10 @@ async fn tool_numbers_are_shared_across_writers_but_scoped_to_workspace() -> Res
     }
     numbers.sort_unstable();
     assert_eq!(numbers, (1..=20).collect::<Vec<_>>());
+    let other = recorded_tool("echo other");
     assert_eq!(
         first
-            .append_tool_call("other", recorded_tool("echo other"))
+            .append_tool_call("other", other.clone(), analyze(&other))
             .await?
             .number,
         1

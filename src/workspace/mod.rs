@@ -1,9 +1,10 @@
 pub mod local;
-pub mod manager;
+mod manager;
 pub mod qemu;
 pub mod remote;
 pub mod scripted;
-pub mod vm;
+mod vm;
 
-pub use local::{LocalWorkspaceManager, Workspace, WorkspaceConfig};
-pub use manager::WorkspaceData;
+pub use local::{LocalConfig, LocalWorkspaceManager, Workspace, WorkspaceConfig};
+pub use manager::{WorkspaceData, WorkspaceManager, WorkspaceMetadata};
+pub use vm::{OfflineDisk, Vm};

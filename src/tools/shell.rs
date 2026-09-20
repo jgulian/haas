@@ -3,15 +3,15 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Bash {
+pub struct Shell {
     pub command: String,
     #[serde(default)]
-    pub options: BashOptions,
+    pub options: ShellOptions,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct BashOptions {
+pub struct ShellOptions {
     /// Defaults to /workspace. Relative directories resolve under /workspace.
     pub cwd: Option<PathBuf>,
     /// Overrides or adds guest environment variables.

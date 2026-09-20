@@ -15,17 +15,10 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
-    harness::{
-        HarnessType,
-        event::Event,
-        manager::{EventBatch, EventDecoder, HarnessManager, RawEventStream},
-    },
-    session::{
-        api::{self, SessionCreated},
-        manager::SessionManager,
-    },
-    tools::{ToolCall, ToolOutput},
-    workspace::{WorkspaceData, manager::WorkspaceManager},
+    harness::{Event, EventBatch, EventDecoder, HarnessManager, HarnessType, RawEventStream},
+    session::{SessionCreated, SessionManager, router as session_router},
+    tools::{ToolOutput, WorkspaceOperation},
+    workspace::{WorkspaceData, WorkspaceManager},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -51,7 +44,7 @@ impl EventDecoder for Decoder {
 
 #[async_trait]
 impl HarnessManager for Harness {
-    async fn start_thread(&self, _: haas::harness::manager::ThreadOptions) -> Result<String> {
+    async fn start_thread(&self, _: haas::harness::ThreadOptions) -> Result<String> {
         Ok(self.next.fetch_add(1, Ordering::SeqCst).to_string())
     }
 
@@ -106,8 +99,12 @@ impl WorkspaceManager for Workspaces {
         Ok(record)
     }
 
-    async fn execute(&self, _: &str, _: ToolCall) -> Result<ToolOutput> {
+    async fn execute(&self, _: &str, _: WorkspaceOperation) -> Result<ToolOutput> {
         anyhow::bail!("No tools in this API fixture")
+    }
+
+    async fn metadata(&self, _: &str) -> Result<haas::workspace::WorkspaceMetadata> {
+        anyhow::bail!("No metadata in this API fixture")
     }
 
     async fn close_workspace(&self, _: &str) -> Result<()> {
@@ -134,7 +131,7 @@ impl Server {
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
-        let app = api::router(manager, database, 32);
+        let app = session_router(manager, database, 32);
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });

@@ -13,11 +13,10 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore, ThreadStatus},
-    harness::event::{Event, TextUpdate, TurnOutcome},
-    harness::manager::EventBatch,
-    session::api::SessionCreated,
-    tools::{ReadFile, ToolCall},
-    workspace::{manager::WorkspaceManager, scripted::ScriptedVm, vm::Vm},
+    harness::{Event, EventBatch, TextUpdate, TurnOutcome},
+    session::SessionCreated,
+    tools::{ReadFile, WorkspaceOperation},
+    workspace::{Vm, WorkspaceManager, scripted::ScriptedVm},
 };
 use serde_json::json;
 use support::{Environment, Step};
@@ -206,7 +205,7 @@ async fn exercise<V: Vm + 'static>(env: Environment<V>) -> Result<()> {
         }
     }
 
-    let read = ToolCall::ReadFile(ReadFile {
+    let read = WorkspaceOperation::ReadFile(ReadFile {
         path: "/workspace/results/output.txt".into(),
         options: Default::default(),
     });

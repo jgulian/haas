@@ -2,11 +2,11 @@ use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::tools::{ToolCall, ToolOutput};
+use crate::tools::{ToolOutput, WorkspaceOperation};
 
 use crate::workspace::{
     manager::{WorkspaceData, WorkspaceMetadata},
-    qemu::{Qemu, QemuBuilder, image::ImageMetadata},
+    qemu::{ImageMetadata, Qemu, QemuBuilder},
     vm::Vm,
 };
 
@@ -108,8 +108,8 @@ impl<V: Vm> Workspace<V> {
         Ok(Self { vm, image })
     }
 
-    pub async fn execute(&self, tool: ToolCall) -> Result<ToolOutput> {
-        super::execution::execute(&self.vm, tool).await
+    pub async fn execute(&self, operation: WorkspaceOperation) -> Result<ToolOutput> {
+        super::execution::execute(&self.vm, operation).await
     }
 
     pub async fn metadata(&self) -> Result<WorkspaceMetadata> {

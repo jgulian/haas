@@ -1,8 +1,12 @@
-use crate::harness::HarnessType;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::{
+    harness::HarnessType,
+    tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
+};
 
 pub type SessionId = String;
 
@@ -10,7 +14,6 @@ pub type SessionId = String;
 pub type ThreadId = String;
 pub type WorkspaceId = String;
 pub type EventCursor = u64;
-pub type WriteCursor = u64;
 
 #[derive(Debug, Clone)]
 pub struct SessionRecord {
@@ -22,11 +25,13 @@ pub struct SessionRecord {
 #[derive(Debug, Clone)]
 pub struct NewSession {
     pub workspace_id: WorkspaceId,
-    pub first_thread: NewThread,
+    pub first_thread: ThreadInsert,
 }
 
 #[derive(Debug, Clone)]
-pub struct NewThread {
+pub struct ThreadInsert {
+    /// Database identity of the thread that created this thread, when it is a child.
+    pub parent_thread_id: Option<ThreadId>,
     pub harness_type: HarnessType,
     pub harness_thread_id: String,
 }
@@ -35,6 +40,7 @@ pub struct NewThread {
 pub struct ThreadRecord {
     pub id: ThreadId,
     pub session_id: SessionId,
+    pub parent_thread_id: Option<ThreadId>,
     pub harness_type: HarnessType,
     pub harness_thread_id: String,
     pub status: ThreadStatus,
@@ -68,23 +74,13 @@ pub enum WorkspaceState {
     Swapped { path: PathBuf },
 }
 
-/// Placeholder until the tool-call contract is defined.
-#[derive(Debug, Clone)]
-pub struct ToolCall;
-
-#[derive(Debug, Clone)]
-pub struct BufferedToolCall {
-    pub workspace_id: WorkspaceId,
-    pub cursor: WriteCursor,
-    pub call: ToolCall,
-}
-
 /// A tool's identity is (workspace_id, number); numbering starts at one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceToolCall {
     pub workspace_id: WorkspaceId,
     pub number: u64,
-    pub call: crate::tools::ToolCall,
-    /// Reserved for future commit tracking; new calls remain staged (false).
+    pub call: WorkspaceOperation,
+    pub analysis: WorkspaceOperationAnalysis,
+    /// True only after execution returned a successful `ToolOutput`.
     pub committed: bool,
 }

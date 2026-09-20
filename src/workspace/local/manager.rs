@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     database::{Database, WorkspaceRecord, WorkspaceState},
-    tools::{ToolCall, ToolOutput},
+    tools::{ToolOutput, WorkspaceOperation, analyze},
 };
 
 use crate::workspace::{
@@ -125,16 +125,22 @@ impl<V: Vm + 'static> WorkspaceManager for LocalWorkspaceManager<V> {
         Ok(record)
     }
 
-    async fn execute(&self, id: &str, tool: ToolCall) -> Result<ToolOutput> {
+    async fn execute(&self, id: &str, operation: WorkspaceOperation) -> Result<ToolOutput> {
         let entry = self.entry(id).await?;
 
         // The worker owns admitted work even when the requesting connection closes.
         tokio::spawn(async move {
             let workspace = entry.workspace.lock().await;
             let workspace = workspace.as_ref().context("Workspace is closed")?;
-            entry.database.append_tool_call(tool.clone()).await?;
+            let analysis = analyze(&operation);
+            let record = entry
+                .database
+                .append_tool_call(operation.clone(), analysis)
+                .await?;
+            let output = workspace.execute(operation).await?;
+            entry.database.commit_tool_call(record.number).await?;
 
-            workspace.execute(tool).await
+            Ok(output)
         })
         .await?
     }

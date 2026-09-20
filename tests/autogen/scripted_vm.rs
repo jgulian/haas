@@ -11,13 +11,11 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use haas::{
     database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
-    tools::{Bash, ToolCall},
+    tools::{Shell, WorkspaceOperation, analyze},
     workspace::{
-        LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
-        manager::WorkspaceManager,
-        qemu::{CommandOutput, image::ImageMetadata},
+        LocalWorkspaceManager, OfflineDisk, Vm, WorkspaceConfig, WorkspaceData, WorkspaceManager,
+        qemu::{CommandOutput, ImageMetadata},
         scripted::{Request, Response, Scenario, ScriptedOfflineDisk, ScriptedVm, Sequence, Step},
-        vm::{OfflineDisk, Vm},
     },
 };
 
@@ -451,6 +449,28 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
             "",
         ),
         exec("cd '/workspace' && sh -c 'hello'", "hello from VM"),
+        Step {
+            request: Request::Exec {
+                command: "cd '/workspace' && sh -c 'hello'".into(),
+                stdin: vec![],
+                timeout: None,
+            },
+            result: Response::Output {
+                stdout: String::new(),
+                stderr: "command failed".into(),
+                exit_code: 7,
+            },
+        },
+        Step {
+            request: Request::Exec {
+                command: "cd '/workspace' && sh -c 'hello'".into(),
+                stdin: vec![],
+                timeout: None,
+            },
+            result: Response::Error {
+                message: "transport failed".into(),
+            },
+        },
         exec(
             "LC_ALL=C git -C /workspace rev-parse --show-toplevel",
             "/workspace\n",
@@ -475,7 +495,7 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
     let second = manager.create_workspace(WorkspaceData { archive }).await?;
     assert_ne!(first.id, second.id);
     let tool = || {
-        ToolCall::Bash(Bash {
+        WorkspaceOperation::Shell(Shell {
             command: "hello".into(),
             options: Default::default(),
         })
@@ -484,6 +504,8 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
         manager.execute(&first.id, tool()).await?.output,
         "hello from VM"
     );
+    let nonzero = manager.execute(&first.id, tool()).await?;
+    assert_eq!(nonzero.exit_code, Some(7));
     assert!(manager.execute(&first.id, tool()).await.is_err());
     assert_eq!(
         manager.execute(&second.id, tool()).await?.output,
@@ -495,11 +517,16 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
         .unwrap()
         .tool_calls(0, 10)
         .await?;
-    assert_eq!(calls.len(), 2);
-    assert_eq!((calls[0].number, calls[1].number), (1, 2));
-    assert!(!calls[0].committed);
-    assert!(!calls[1].committed);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        (calls[0].number, calls[1].number, calls[2].number),
+        (1, 2, 3)
+    );
+    assert!(calls[0].committed);
+    assert!(calls[1].committed);
+    assert!(!calls[2].committed);
     assert_eq!(calls[0].call, tool());
+    assert_eq!(calls[0].analysis, analyze(&tool()));
     assert_eq!(
         database
             .workspace(&second.id)
@@ -511,7 +538,7 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
         1
     );
 
-    let metadata = manager.metadata(&second.id).await?;
+    let metadata = manager.metadata(&first.id).await?;
     assert_eq!(metadata.platform, "scripted-linux");
     assert!(metadata.is_git_repo);
     let directory = manager.workspace_directory(&first.id).await?;
@@ -527,7 +554,7 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
             .tool_calls(0, 10)
             .await?
             .len(),
-        2
+        3
     );
     assert_eq!(
         std::fs::read(directory.join("workspace.tar.gz"))?,

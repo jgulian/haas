@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::{Scenario, ScriptedVm};
-use crate::workspace::vm::OfflineDisk;
+use crate::workspace::OfflineDisk;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

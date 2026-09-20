@@ -1,7 +1,7 @@
 mod accelerator;
 mod builder;
 mod helpers;
-pub mod image;
+mod image;
 mod network;
 mod offline;
 mod vm;
@@ -30,6 +30,7 @@ use tokio::{
 pub use accelerator::Accelerator;
 pub use builder::QemuBuilder;
 use helpers::{copy_sync, sync_file};
+pub use image::{Image, ImageMetadata, alpine};
 
 const OP_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -115,12 +116,6 @@ pub struct Checkpoint {
 
 impl AsRef<Path> for Checkpoint {
     fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Checkpoint {
-    pub fn path(&self) -> &Path {
         &self.path
     }
 }

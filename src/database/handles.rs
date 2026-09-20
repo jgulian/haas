@@ -3,6 +3,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::Value;
 
+use crate::tools::{WorkspaceOperation, WorkspaceOperationAnalysis};
+
 use super::{records::*, store::DatabaseStore};
 
 /// Shared backend with inexpensive, independently usable entity handles.
@@ -71,7 +73,7 @@ impl Session {
         self.database.store.get_session(&self.id).await
     }
 
-    pub async fn add_thread(&self, thread: NewThread) -> Result<Thread> {
+    pub async fn add_thread(&self, thread: ThreadInsert) -> Result<Thread> {
         let record = self.database.store.add_thread(&self.id, thread).await?;
 
         Ok(Thread {
@@ -144,9 +146,17 @@ pub struct Workspace {
 impl Workspace {
     pub async fn append_tool_call(
         &self,
-        call: crate::tools::ToolCall,
+        call: WorkspaceOperation,
+        analysis: WorkspaceOperationAnalysis,
     ) -> Result<WorkspaceToolCall> {
-        self.database.store.append_tool_call(&self.id, call).await
+        self.database
+            .store
+            .append_tool_call(&self.id, call, analysis)
+            .await
+    }
+
+    pub async fn commit_tool_call(&self, number: u64) -> Result<()> {
+        self.database.store.commit_tool_call(&self.id, number).await
     }
 
     pub async fn tool_calls(&self, after: u64, limit: usize) -> Result<Vec<WorkspaceToolCall>> {
@@ -168,21 +178,6 @@ impl Workspace {
         self.database
             .store
             .set_workspace_state(&self.id, state)
-            .await
-    }
-
-    pub async fn buffer_tool_call(&self, call: ToolCall) -> Result<BufferedToolCall> {
-        self.database.store.buffer_tool_call(&self.id, call).await
-    }
-
-    pub async fn buffered_tool_calls(
-        &self,
-        after: WriteCursor,
-        limit: usize,
-    ) -> Result<Vec<BufferedToolCall>> {
-        self.database
-            .store
-            .read_buffered_tool_calls(&self.id, after, limit)
             .await
     }
 }

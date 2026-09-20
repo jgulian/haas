@@ -8,7 +8,7 @@ use crate::workspace::{
 };
 use crate::{
     database::WorkspaceRecord,
-    tools::{ToolCall, ToolOutput},
+    tools::{ToolOutput, WorkspaceOperation},
 };
 
 /// Forwards to one explicitly configured workspace server. No automatic retries:
@@ -82,11 +82,11 @@ impl WorkspaceManager for ProxyWorkspaceManager {
         Ok(checked(response).await?.json().await?)
     }
 
-    async fn execute(&self, id: &str, tool: ToolCall) -> Result<ToolOutput> {
+    async fn execute(&self, id: &str, operation: WorkspaceOperation) -> Result<ToolOutput> {
         let response = self
             .client
             .post(self.url(Some(id), Some("execute"))?)
-            .json(&tool)
+            .json(&operation)
             .send()
             .await?;
         Ok(checked(response).await?.json().await?)

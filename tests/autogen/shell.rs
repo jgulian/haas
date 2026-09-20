@@ -1,8 +1,17 @@
 use super::*;
-use crate::tools::{FileOffset, ReadFile, ToolCall};
+use crate::tools::{
+    FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, WorkspaceOperation,
+};
+
+fn shell(command: &str) -> WorkspaceOperation {
+    WorkspaceOperation::Shell(Shell {
+        command: command.into(),
+        options: ShellOptions::default(),
+    })
+}
 
 fn read(matched: &RecognizedTool) -> &ReadFile {
-    let ToolCall::ReadFile(read) = &matched.tool else {
+    let WorkspaceOperation::ReadFile(read) = &matched.tool else {
         panic!("expected ReadFile, got {:?}", matched.tool);
     };
     read
@@ -157,4 +166,33 @@ fn dynamic_words_redirect_effects_and_syntax_errors_are_not_reads() {
         assert!(parse(source).unwrap().tools().is_empty(), "{source:?}");
     }
     assert_eq!(parse("cat a # comment\n").unwrap().tools().len(), 1);
+}
+
+#[test]
+fn analysis_is_versioned_and_recognizes_supported_shell() {
+    let analysis = analyze(&shell("cat file"));
+
+    assert_eq!(analysis.version(), AnalyzerVersion::CURRENT);
+    assert_eq!(analysis.version().get(), 1);
+    assert_eq!(
+        analysis.recognized_operation(),
+        Some(&WorkspaceOperation::ReadFile(ReadFile {
+            path: "file".into(),
+            options: ReadFileOptions::default(),
+        }))
+    );
+}
+
+#[test]
+fn analysis_is_total_for_unrecognized_malformed_and_non_shell_operations() {
+    let read = WorkspaceOperation::ReadFile(ReadFile {
+        path: "file".into(),
+        options: ReadFileOptions::default(),
+    });
+
+    for operation in [shell("unknown file"), shell("cat 'unfinished"), read] {
+        let analysis = analyze(&operation);
+        assert_eq!(analysis.version().get(), 1);
+        assert_eq!(analysis.recognized_operation(), None);
+    }
 }

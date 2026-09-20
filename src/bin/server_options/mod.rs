@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use haas::{
     database::{Database, SqliteStore},
-    workspace::{local::config::LocalConfig, qemu::Accelerator, scripted::Scenario},
+    workspace::{LocalConfig, qemu::Accelerator, scripted::Scenario},
 };
 
 #[derive(Args)]

@@ -3,8 +3,8 @@ use std::{path::Path, time::Duration};
 use anyhow::Result;
 use async_trait::async_trait;
 
-use super::{CommandOutput, Qemu, QemuBuilder, image::ImageMetadata, offline::QemuOfflineDisk};
-use crate::workspace::vm::Vm;
+use super::{CommandOutput, ImageMetadata, Qemu, QemuBuilder, offline::QemuOfflineDisk};
+use crate::workspace::Vm;
 
 #[async_trait]
 impl Vm for Qemu {

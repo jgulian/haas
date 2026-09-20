@@ -1,4 +1,4 @@
-import type { Hooks, PluginInput, ToolAttachment } from "@opencode-ai/plugin";
+import type { Hooks, PluginInput } from "@opencode-ai/plugin";
 
 export type ToolOrigin =
   | { type: "local" }
@@ -24,7 +24,6 @@ export type OverrideOutput = {
     output: string;
     title?: string;
     metadata?: Record<string, unknown>;
-    attachments?: ToolAttachment[];
   };
 };
 export type PatchedInput = PluginInput & { experimental_toolExecutionOverride?: true };

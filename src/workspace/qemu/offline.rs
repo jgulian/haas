@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 
-use crate::workspace::vm::OfflineDisk;
+use crate::workspace::OfflineDisk;
 
 /// Placeholder until QEMU offline disk inspection is implemented.
 pub enum QemuOfflineDisk {}

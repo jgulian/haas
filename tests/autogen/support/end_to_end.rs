@@ -9,17 +9,14 @@ use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use haas::{
     database::{Database, SqliteStore},
     harness::{
-        HarnessType,
-        manager::HarnessManager,
+        HarnessManager, HarnessType,
         opencode::{OpenCode, OpenCodeConfig},
     },
-    session::{api, manager::SessionManager},
+    session::{SessionManager, router as session_router},
     workspace::{
-        LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
-        manager::WorkspaceManager,
+        LocalWorkspaceManager, Vm, WorkspaceConfig, WorkspaceData, WorkspaceManager,
         qemu::{Accelerator, Qemu, SshConfig},
         remote::proxy::ProxyWorkspaceManager,
-        vm::Vm,
     },
 };
 use serde_json::{Value, json};
@@ -233,7 +230,7 @@ impl<V: Vm + 'static> Environment<V> {
             manager.clone(),
         ));
         app = app
-            .merge(api::router(
+            .merge(session_router(
                 sessions.clone(),
                 database.clone(),
                 64 * 1024 * 1024,

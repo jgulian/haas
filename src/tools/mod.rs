@@ -1,30 +1,29 @@
 //! Backend-independent tool requests. Shell commands retain their shell semantics.
 
-mod bash;
 mod offset;
+mod parser;
 mod read_file;
-#[cfg(test)]
 mod shell;
-mod sub_agent;
 mod write_file;
 
-pub use bash::{Bash, BashOptions};
 pub use offset::FileOffset;
+pub use parser::{AnalyzerVersion, WorkspaceOperationAnalysis, analyze};
 pub use read_file::{ReadFile, ReadFileOptions};
-pub use sub_agent::SubAgent;
+pub use shell::{Shell, ShellOptions};
 pub use write_file::{WriteFile, WriteFileOptions};
 
 use serde::{Deserialize, Serialize};
 
-/// Structured operations a workspace can execute or inspect before execution.
-/// Paths refer to the guest filesystem; relative paths resolve under /workspace
-/// unless the tool supplies a working directory.
+/// An operation executed inside a workspace.
+///
+/// This is also the request contract used by remote workspace workers and the
+/// durable workspace-operation history. Paths refer to the guest filesystem;
+/// relative paths resolve under /workspace unless the operation supplies a
+/// working directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", content = "args", rename_all = "snake_case")]
-pub enum ToolCall {
-    Noop,
-    Bash(Bash),
-    SubAgent(SubAgent),
+pub enum WorkspaceOperation {
+    Shell(Shell),
     ReadFile(ReadFile),
     WriteFile(WriteFile),
 }

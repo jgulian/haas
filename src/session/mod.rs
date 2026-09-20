@@ -1,3 +1,6 @@
-pub mod api;
+mod api;
 mod events;
-pub mod manager;
+mod manager;
+
+pub use api::{SessionCreated, router};
+pub use manager::{CreatedSession, SessionManager};

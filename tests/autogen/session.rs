@@ -11,15 +11,12 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{StreamExt, stream};
-use haas::harness::{
-    HarnessType,
-    manager::{HarnessManager, RawEventStream, ThreadId},
-};
+use haas::harness::{HarnessManager, HarnessType, RawEventStream, ThreadId};
 use haas::{
     database::{Database, SqliteStore, ThreadStatus, WorkspaceRecord, WorkspaceState},
-    harness::event::{Event, TurnOutcome},
-    session::manager::SessionManager,
-    workspace::manager::WorkspaceManager,
+    harness::{Event, TurnOutcome},
+    session::SessionManager,
+    workspace::WorkspaceManager,
 };
 use serde_json::{Value, json};
 use std::{
@@ -82,13 +79,13 @@ impl WorkspaceManager for Workspaces {
     async fn execute(
         &self,
         _id: &str,
-        _tool: haas::tools::ToolCall,
+        _operation: haas::tools::WorkspaceOperation,
     ) -> Result<haas::tools::ToolOutput> {
         anyhow::bail!("Tools are outside this test")
     }
 
-    async fn metadata(&self, _: &str) -> Result<haas::workspace::manager::WorkspaceMetadata> {
-        Ok(haas::workspace::manager::WorkspaceMetadata {
+    async fn metadata(&self, _: &str) -> Result<haas::workspace::WorkspaceMetadata> {
+        Ok(haas::workspace::WorkspaceMetadata {
             directory: "/workspace".into(),
             worktree: "/workspace".into(),
             is_git_repo: false,
@@ -256,7 +253,7 @@ async fn turn(
     manager: &SessionManager<Workspaces>,
     id: &str,
     message: &str,
-) -> Result<Vec<haas::harness::manager::EventBatch>> {
+) -> Result<Vec<haas::harness::EventBatch>> {
     let mut events = manager.listen(id, 0).await?;
     manager.send(id, message).await?;
     timeout(Duration::from_secs(30), async {
@@ -308,23 +305,23 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::manager::HarnessManager>,
+            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
         )]),
         workspaces.clone(),
     );
-    let a = manager
+    let created_a = manager
         .start_session(HarnessType::OpenCode, "a".into())
         .await?;
     let b = manager
         .start_session(HarnessType::OpenCode, "b".into())
-        .await?;
+        .await?
+        .session_id;
     let at = database
-        .session(&a)
+        .thread(&created_a.initial_thread_id)
         .await?
-        .unwrap()
-        .threads()
-        .await?
-        .remove(0);
+        .expect("initial thread returned by session creation");
+    assert_eq!(at.record().await?.unwrap().session_id, created_a.session_id);
+    let a = created_a.session_id;
     let bt = database
         .session(&b)
         .await?
@@ -334,22 +331,23 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         .remove(0);
     assert!(
         manager
-            .start_thread("missing", HarnessType::OpenCode, Default::default())
+            .create_child_thread("missing", Default::default())
             .await
             .is_err()
     );
     let child_id = manager
-        .start_thread(
-            &a,
-            HarnessType::OpenCode,
-            haas::harness::manager::ThreadOptions {
+        .create_child_thread(
+            at.id(),
+            haas::harness::ThreadOptions {
                 system_prompt: Some("Child instructions".into()),
                 model: Some("provider/child".into()),
             },
         )
         .await?;
     let child = database.thread(&child_id).await?.unwrap();
-    assert_eq!(child.record().await?.unwrap().session_id, a);
+    let child_record = child.record().await?.unwrap();
+    assert_eq!(child_record.session_id, a);
+    assert_eq!(child_record.parent_thread_id.as_deref(), Some(at.id()));
     assert_eq!(
         database.session(&a).await?.unwrap().threads().await?.len(),
         2
@@ -371,7 +369,7 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
     connection.execute_batch("CREATE TRIGGER fail_extra_thread BEFORE INSERT ON threads BEGIN SELECT RAISE(FAIL, 'injected thread failure'); END;")?;
     assert!(
         manager
-            .start_thread(&a, HarnessType::OpenCode, Default::default())
+            .create_child_thread(at.id(), Default::default())
             .await
             .is_err()
     );
@@ -396,7 +394,7 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         for (index, event) in events.iter().enumerate() {
             assert_eq!(event.cursor, index as u64 + 1);
         }
-        assert!(events.iter().flat_map(|batch| &batch.events).any(|e| matches!(e, Event::ContentUpdated { update: haas::harness::event::TextUpdate::Delta(text), .. } if text == expected)));
+        assert!(events.iter().flat_map(|batch| &batch.events).any(|e| matches!(e, Event::ContentUpdated { update: haas::harness::TextUpdate::Delta(text), .. } if text == expected)));
         let stored = thread.events(0, 100).await?;
         assert!(stored.len() >= events.len());
         assert_eq!(stored[0].data["type"], "session.status");
@@ -409,15 +407,6 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         );
         assert!(events.iter().any(|batch| batch.events.is_empty()));
     }
-    assert!(
-        database
-            .workspace("a")
-            .await?
-            .unwrap()
-            .buffered_tool_calls(0, 100)
-            .await?
-            .is_empty()
-    );
     // Sending again reuses the creation-time settings without supplying options.
     manager.send(child.id(), "another child message").await?;
     let native_child = child.record().await?.unwrap().harness_thread_id;
@@ -452,7 +441,7 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
     );
     assert!(
         manager
-            .start_thread(&a, HarnessType::OpenCode, Default::default())
+            .create_child_thread(at.id(), Default::default())
             .await
             .is_err()
     );
@@ -506,7 +495,7 @@ async fn persistence_failure_cleans_up_allocations() -> Result<()> {
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::manager::HarnessManager>,
+            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
         )]),
         workspaces.clone(),
     );
@@ -566,13 +555,14 @@ async fn real_opencode_turn_persists_events() -> Result<()> {
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::manager::HarnessManager>,
+            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
         )]),
         workspaces.clone(),
     );
     let session = manager
         .start_session(HarnessType::OpenCode, "workspace".into())
-        .await?;
+        .await?
+        .session_id;
     let thread = database
         .session(&session)
         .await?
@@ -588,8 +578,8 @@ async fn real_opencode_turn_persists_events() -> Result<()> {
             .any(|e| match e {
                 Event::ContentUpdated {
                     update:
-                        haas::harness::event::TextUpdate::Delta(text)
-                        | haas::harness::event::TextUpdate::Snapshot(text),
+                        haas::harness::TextUpdate::Delta(text)
+                        | haas::harness::TextUpdate::Snapshot(text),
                     ..
                 } => text.contains("Hello from mock"),
                 _ => false,
@@ -629,13 +619,14 @@ async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> 
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::manager::HarnessManager>,
+            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
         )]),
         workspaces.clone(),
     );
     let session = manager
         .start_session(HarnessType::OpenCode, "workspace".into())
-        .await?;
+        .await?
+        .session_id;
     let thread = database
         .session(&session)
         .await?
@@ -671,11 +662,11 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
 
     #[async_trait]
     impl HarnessManager for FailingHarness {
-        fn decoder(&self, _: &str) -> Box<dyn haas::harness::manager::EventDecoder> {
+        fn decoder(&self, _: &str) -> Box<dyn haas::harness::EventDecoder> {
             unreachable!()
         }
 
-        async fn start_thread(&self, _: haas::harness::manager::ThreadOptions) -> Result<ThreadId> {
+        async fn start_thread(&self, _: haas::harness::ThreadOptions) -> Result<ThreadId> {
             if self.fail_start {
                 return Err(std::io::Error::other("injected setup failure").into());
             }
@@ -771,13 +762,14 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::manager::HarnessManager>,
+            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
         )]),
         workspaces.clone(),
     );
     let session = manager
         .start_session(HarnessType::OpenCode, "workspace".into())
-        .await?;
+        .await?
+        .session_id;
     let thread = database
         .session(&session)
         .await?
@@ -813,7 +805,7 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
         .unwrap()?;
     assert_eq!(batch.cursor, 3);
     assert!(
-        matches!(batch.events.as_slice(), [Event::ContentUpdated { kind: haas::harness::event::ContentKind::Reasoning, update: haas::harness::event::TextUpdate::Delta(text), .. }] if text == " after")
+        matches!(batch.events.as_slice(), [Event::ContentUpdated { kind: haas::harness::ContentKind::Reasoning, update: haas::harness::TextUpdate::Delta(text), .. }] if text == " after")
     );
     manager.stop_session(&session).await?;
     Ok(())
@@ -844,13 +836,14 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
         database.clone(),
         HashMap::from([(
             HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::manager::HarnessManager>,
+            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
         )]),
         workspaces.clone(),
     );
     let session = manager
         .start_session(HarnessType::OpenCode, "workspace".into())
-        .await?;
+        .await?
+        .session_id;
     let thread = database
         .session(&session)
         .await?

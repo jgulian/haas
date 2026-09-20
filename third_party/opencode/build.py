@@ -21,8 +21,14 @@ def install():
     source = json.loads(manifest_path.read_text())
     release = json.loads((HERE / "release.json").read_text())
     package = json.loads((ROOT / "package.json").read_text())
-    if package["dependencies"]["@opencode-ai/plugin"] != release["version"]:
-        raise RuntimeError("OpenCode and its plugin SDK must use the same version")
+    versions = {
+        "source": source["version"],
+        "release": release["version"],
+        "plugin SDK": package["dependencies"]["@opencode-ai/plugin"],
+    }
+    if len(set(versions.values())) != 1:
+        details = ", ".join(f"{name}={version}" for name, version in versions.items())
+        raise RuntimeError(f"OpenCode versions must match: {details}")
 
     system = platform.system().lower()
     arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(

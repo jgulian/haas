@@ -8,11 +8,11 @@ use clap::Parser;
 use haas::{
     database::Database,
     harness::{
-        manager::HarnessManager,
+        HarnessManager,
         opencode::{OpenCode, OpenCodeConfig},
     },
-    session::{api, manager::SessionManager},
-    workspace::{WorkspaceData, manager::WorkspaceManager, remote::proxy::ProxyWorkspaceManager},
+    session::{SessionManager, router as session_router},
+    workspace::{WorkspaceData, WorkspaceManager, remote::proxy::ProxyWorkspaceManager},
 };
 use server_options::{DatabaseOptions, LocalWorkspaceOptions};
 use tokio::net::TcpListener;
@@ -120,7 +120,7 @@ async fn serve(
         harnesses,
         workspaces.clone(),
     ));
-    let app = api::router(sessions.clone(), database.clone(), 64 * 1024 * 1024).merge(
+    let app = session_router(sessions.clone(), database.clone(), 64 * 1024 * 1024).merge(
         haas::harness::opencode::api::router(database, workspaces, sessions.clone()),
     );
 

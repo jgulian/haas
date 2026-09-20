@@ -2,7 +2,7 @@
 mod opencode_support;
 
 use anyhow::Result;
-use haas::harness::{manager::HarnessManager, opencode::OpenCode};
+use haas::harness::{HarnessManager, opencode::OpenCode};
 use haas::{
     database::{Database, SqliteStore},
     workspace::{LocalWorkspaceManager, WorkspaceConfig, qemu::Qemu},

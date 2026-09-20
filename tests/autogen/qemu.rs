@@ -115,7 +115,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
     eprintln!("restoring while original continues running");
     let restore_dir = checkpoints.path().join("restored-runtime");
     let restored =
-        <Qemu as haas::workspace::vm::Vm>::restore(checkpoint.as_ref(), &restore_dir).await?;
+        <Qemu as haas::workspace::Vm>::restore(checkpoint.as_ref(), &restore_dir).await?;
     assert_eq!(restored.runtime_path(), restore_dir.canonicalize()?);
     assert_ne!(restored.ssh_port(), vm.ssh_port());
     restored.wait_until_ready(Duration::from_secs(120)).await?;

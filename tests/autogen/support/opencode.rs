@@ -4,7 +4,7 @@ use anyhow::Result;
 use haas::{
     database::Database,
     harness::opencode::{OpenCode, OpenCodeConfig},
-    workspace::manager::WorkspaceManager,
+    workspace::WorkspaceManager,
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 
@@ -34,7 +34,7 @@ pub(crate) async fn start<W: WorkspaceManager + 'static>(
     })
     .await?;
 
-    let sessions = Arc::new(haas::session::manager::SessionManager::new(
+    let sessions = Arc::new(haas::session::SessionManager::new(
         database.clone(),
         Default::default(),
         workspaces.clone(),

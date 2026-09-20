@@ -10,11 +10,8 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use haas::{
     database::ThreadStatus,
-    harness::{
-        event::{Event, TurnOutcome},
-        manager::EventBatch,
-    },
-    session::api::SessionCreated,
+    harness::{Event, EventBatch, TurnOutcome},
+    session::SessionCreated,
     workspace::scripted::ScriptedVm,
 };
 use serde_json::json;

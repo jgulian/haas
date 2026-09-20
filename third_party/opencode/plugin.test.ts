@@ -22,20 +22,32 @@ afterEach(async () => {
 test("plugin forwards tools and replaces only the environment, using real HTTP", async () => {
   const requests: Array<{
     path: string | undefined;
-    body: { session_id: string; metadata?: { directory: string } };
+    body: Record<string, unknown>;
   }> = [];
   let status = 200;
+  let invalidToolResponse: unknown;
   const modelConfig = { model: "test/parent", small_model: "test/small" };
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
-    requests.push({ path: req.url, body: JSON.parse(body) });
+    const parsed = JSON.parse(body);
+    requests.push({ path: req.url, body: parsed });
     res.writeHead(status, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify(
         req.url === "/internal/metadata"
           ? remote
-          : { output: "remote result", title: "Read", metadata: { lines: 1 } },
+          : (invalidToolResponse ??
+              (parsed.tool === "todowrite" && parsed.origin?.type === "local"
+                ? { disposition: "passthrough" }
+                : {
+                    disposition: "handled",
+                    result: {
+                      output: "remote result",
+                      title: "Read",
+                      metadata: { lines: 1 },
+                    },
+                  })),
       ),
     );
   });
@@ -56,45 +68,42 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     if (previous === undefined) delete process.env.HAAS_COORDINATOR_URL;
     else process.env.HAAS_COORDINATOR_URL = previous;
   });
-  const plugin = await HaasPlugin(
-    {
-      experimental_toolExecutionOverride: true,
-      client: {
-        config: {
-          async get() {
-            return { data: modelConfig };
-          },
-        },
-        app: {
-          async agents() {
-            return {
-              data: [
-                {
-                  name: "explore",
-                  prompt: "Explore the code",
-                  model: { providerID: "test", modelID: "parent" },
-                },
-                { name: "general" },
-                { name: "different", model: { providerID: "other", modelID: "parent" } },
-                { name: "small", model: { providerID: "test", modelID: "small" } },
-              ],
-            };
-          },
-        },
-        session: {
-          async message() {
-            return { data: { info: { role: "assistant", providerID: "test", modelID: "parent" } } };
-          },
-          async get({ path }: { path: { id: string } }) {
-            if (path.id === "child") return { data: { parentID: "session-2" } };
-            if (path.id === "missing") return { data: {} };
-            return { data: { metadata: { haas_session_id: path.id.replace("session-", "") } } };
-          },
+  const plugin = await HaasPlugin({
+    experimental_toolExecutionOverride: true,
+    client: {
+      config: {
+        async get() {
+          return { data: modelConfig };
         },
       },
-    } as unknown as Parameters<typeof HaasPlugin>[0],
-    { harnessTools: ["task"] },
-  );
+      app: {
+        async agents() {
+          return {
+            data: [
+              {
+                name: "explore",
+                prompt: "Explore the code",
+                model: { providerID: "test", modelID: "parent" },
+              },
+              { name: "general" },
+              { name: "different", model: { providerID: "other", modelID: "parent" } },
+              { name: "small", model: { providerID: "test", modelID: "small" } },
+            ],
+          };
+        },
+      },
+      session: {
+        async message() {
+          return { data: { info: { role: "assistant", providerID: "test", modelID: "parent" } } };
+        },
+        async get({ path }: { path: { id: string } }) {
+          if (path.id === "child") return { data: { parentID: "session-2" } };
+          if (path.id === "missing") return { data: {} };
+          return { data: { metadata: { haas_session_id: path.id.replace("session-", "") } } };
+        },
+      },
+    },
+  } as unknown as Parameters<typeof HaasPlugin>[0]);
   const headers = plugin["chat.headers"];
   assert.ok(headers);
   const outputs = await Promise.all(
@@ -122,8 +131,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   const input = { sessionID: "session-1", model: {} as Parameters<typeof transform>[0]["model"] };
   const output = { system: [host] };
   await transform(input, output);
-  assert.equal(requests[0].body.session_id, "1");
-  assert.equal(requests[0].body.metadata?.directory, "/host");
+  assert.deepEqual(requests[0].body, { session_id: "1" });
   assert.match(output.system[0], /Working directory: \/remote\/\$&/);
   assert.match(output.system[0], /Is directory a git repo: yes/);
   assert.match(output.system[0], /Mon Jan 01 2024/);
@@ -141,7 +149,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   };
   const override = plugin["tool.execute.override"];
   assert.deepEqual(plugin.tool, {});
-  for (const name of ["read", "question", "todowrite", "custom", "mcp_example"]) {
+  for (const name of ["read", "question", "custom", "mcp_example"]) {
     const output: OverrideOutput = {};
     const origin: OverrideInput["origin"] =
       name === "mcp_example"
@@ -149,6 +157,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
         : { type: "local" };
     await override({ ...context, tool: name, origin }, output);
     assert.equal(output.result?.output, "remote result");
+    assert.deepEqual(output.result?.metadata, { lines: 1 });
     assert.deepEqual(requests.at(-1)?.body, {
       session_id: "1",
       message_id: "message-2",
@@ -159,21 +168,8 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     });
   }
 
-  const native = await HaasPlugin(
-    {
-      experimental_toolExecutionOverride: true,
-      client: {
-        session: {
-          async get() {
-            return { data: { metadata: { haas_session_id: "1" } } };
-          },
-        },
-      },
-    } as unknown as Parameters<typeof HaasPlugin>[0],
-    { harnessTools: ["todowrite"] },
-  );
   const nativeOutput: OverrideOutput = {};
-  await native["tool.execute.override"]({ ...context, tool: "todowrite" }, nativeOutput);
+  await override({ ...context, tool: "todowrite" }, nativeOutput);
   assert.equal(nativeOutput.result, undefined);
   assert.deepEqual(requests.at(-1)?.body, {
     session_id: "1",
@@ -184,7 +180,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     args: context.args,
   });
   const mcpOutput: OverrideOutput = {};
-  await native["tool.execute.override"](
+  await override(
     {
       ...context,
       tool: "todowrite",
@@ -257,11 +253,15 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     "large",
   );
 
+  invalidToolResponse = {
+    disposition: "handled",
+    result: { output: "unsupported", attachments: [{ mime: "text/plain" }] },
+  };
+  await assert.rejects(override(context, {}), /attachments/);
+  invalidToolResponse = undefined;
+
   status = 503;
-  await assert.rejects(
-    native["tool.execute.override"]({ ...context, tool: "todowrite" }, {}),
-    /HTTP 503/,
-  );
+  await assert.rejects(override({ ...context, tool: "todowrite" }, {}), /HTTP 503/);
   await assert.rejects(override(context, {}), /HTTP 503/);
   const unchanged = { system: [host] };
   await assert.rejects(transform(input, unchanged), /HTTP 503/);

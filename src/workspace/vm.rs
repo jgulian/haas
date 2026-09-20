@@ -4,7 +4,7 @@ use std::{path::Path, time::Duration};
 use anyhow::Result;
 use async_trait::async_trait;
 
-use super::qemu::{CommandOutput, image::ImageMetadata};
+use super::qemu::{CommandOutput, ImageMetadata};
 
 #[async_trait]
 pub trait Vm: Send + Sync {
