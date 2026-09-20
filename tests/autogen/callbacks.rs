@@ -98,7 +98,16 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
     let a = session(&database, "a").await?;
     let b = session(&database, "b").await?;
     let workspaces = Arc::new(RecordingWorkspace::default());
-    let server = Server::new(api::router(database.clone(), workspaces.clone())).await?;
+    let server = Server::new(api::router(
+        database.clone(),
+        workspaces.clone(),
+        Arc::new(SessionManager::new(
+            database.clone(),
+            HashMap::new(),
+            workspaces.clone(),
+        )),
+    ))
+    .await?;
     let client = reqwest::Client::new();
     let tools = format!("{}/internal/tools", server.url());
     let (read, bash) = tokio::try_join!(
@@ -137,6 +146,22 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         workspaces.calls.lock().unwrap().last(),
         Some(&("a".into(), ToolCall::Noop))
     );
+
+    let task = client
+        .post(&tools)
+        .json(&request(
+            a.id(),
+            "task",
+            json!({"description":"Explore files", "prompt":"List the files", "subagent_type":"explore", "system_prompt":"Explore the code", "model":"large"}),
+        ))
+        .send()
+        .await?;
+    assert_eq!(task.status(), 400);
+    assert_eq!(
+        task.json::<Value>().await?["error"],
+        "Parent thread ID is required"
+    );
+    assert_eq!(workspaces.calls.lock().unwrap().len(), 4);
 
     let metadata = client
         .post(format!("{}/internal/metadata", server.url()))
@@ -301,18 +326,26 @@ async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let service_url = format!("http://{}", listener.local_addr()?);
     let mut app = Router::new().route("/outer", axum::routing::get(|| async { "outer route" }));
-    let harness = OpenCode::new(
-        OpenCodeConfig {
-            binary: root.join(".haas/bin/opencode"),
-            directory: directory.path().to_owned(),
-            plugin: root.join(".haas/build/plugin.js"),
-            service_url: service_url.parse()?,
-        },
-        &mut app,
+    let harness = OpenCode::new(OpenCodeConfig {
+        binary: root.join(".haas/bin/opencode"),
+        directory: directory.path().to_owned(),
+        plugin: root.join(".haas/build/plugin.js"),
+        service_url: service_url.parse()?,
+    })
+    .await?;
+    let manager = Arc::new(SessionManager::new(
+        database.clone(),
+        HashMap::from([(
+            HarnessType::OpenCode,
+            Box::new(harness) as Box<dyn HarnessManager>,
+        )]),
+        workspaces.clone(),
+    ));
+    app = app.merge(api::router(
         database.clone(),
         workspaces.clone(),
-    )
-    .await?;
+        manager.clone(),
+    ));
     let shared_server = Guard(tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     }));
@@ -322,14 +355,6 @@ async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
             .text()
             .await?,
         "outer route"
-    );
-    let manager = SessionManager::new(
-        database.clone(),
-        HashMap::from([(
-            HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn HarnessManager>,
-        )]),
-        workspaces.clone(),
     );
     let id = manager
         .start_session(HarnessType::OpenCode, "workspace".into())

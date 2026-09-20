@@ -24,7 +24,7 @@ impl Vm for Qemu {
     }
 
     async fn restore(checkpoint: &Path, work_dir: &Path) -> Result<Self> {
-        Qemu::restore(checkpoint, work_dir).await
+        Qemu::restore(checkpoint, work_dir, None).await
     }
 
     async fn open_offline_disk(checkpoint: &Path) -> Result<Self::OfflineDisk> {
@@ -33,7 +33,7 @@ impl Vm for Qemu {
 
     async fn spawn(config: Self::Config, work_dir: &Path) -> Result<(Self, ImageMetadata)> {
         let image = ImageMetadata::read(config.disk_path()?).await?;
-        let vm = config.spawn(work_dir).await?;
+        let vm = config.spawn(work_dir, None).await?;
 
         Ok((vm, image))
     }

@@ -4,7 +4,6 @@ use haas::harness::HarnessType;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
-use axum::Router;
 use clap::Parser;
 use haas::{
     database::Database,
@@ -105,25 +104,25 @@ async fn serve(
         host
     };
     let service_url = format!("http://{callback_host}:{}", address.port());
-    let mut app = Router::new();
-    let opencode = OpenCode::new(
-        OpenCodeConfig {
-            binary: opencode_binary,
-            directory: harness_dir,
-            plugin: opencode_plugin,
-            service_url: service_url.parse()?,
-        },
-        &mut app,
-        database.clone(),
-        workspaces.clone(),
-    )
+    let opencode = OpenCode::new(OpenCodeConfig {
+        binary: opencode_binary,
+        directory: harness_dir,
+        plugin: opencode_plugin,
+        service_url: service_url.parse()?,
+    })
     .await?;
     let harnesses: HashMap<HarnessType, Box<dyn HarnessManager>> = HashMap::from([(
         HarnessType::OpenCode,
         Box::new(opencode) as Box<dyn HarnessManager>,
     )]);
-    let sessions = Arc::new(SessionManager::new(database.clone(), harnesses, workspaces));
-    app = app.merge(api::router(sessions.clone(), database, 64 * 1024 * 1024));
+    let sessions = Arc::new(SessionManager::new(
+        database.clone(),
+        harnesses,
+        workspaces.clone(),
+    ));
+    let app = api::router(sessions.clone(), database.clone(), 64 * 1024 * 1024).merge(
+        haas::harness::opencode::api::router(database, workspaces, sessions.clone()),
+    );
 
     println!("HaaS listening on http://{address}");
     let result = axum::serve(listener, app)

@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 use super::{
-    Accelerator, Config, IcountConfig, Qemu, RuntimeDirectory, SshConfig, TapConfig, checked,
-    launch, validate,
+    Accelerator, Config, IcountConfig, Qemu, RuntimeDirectory, SshConfig, checked, launch, validate,
 };
 
 #[derive(Clone, Debug)]
@@ -25,7 +24,7 @@ impl Default for QemuBuilder {
                 accelerator: Accelerator::Kvm,
                 machine: "q35".into(),
                 cpu: "qemu64".into(),
-                tap: None,
+                socket_network: false,
             },
             disk: None,
             seed: None,
@@ -83,15 +82,13 @@ impl QemuBuilder {
         self
     }
 
-    /// Attach an externally managed TAP as a second NIC; SSH keeps its user NIC.
-    pub fn tap(mut self, config: TapConfig) -> Self {
-        self.config.tap = Some(config);
-
-        self
-    }
-
     /// The caller owns storage: parent must exist, target must be new, and files are retained.
-    pub async fn spawn(self, work_dir: impl AsRef<Path>) -> Result<Qemu> {
+    pub async fn spawn(
+        mut self,
+        work_dir: impl AsRef<Path>,
+        attachment: Option<crate::network::NetworkAttachment>,
+    ) -> Result<Qemu> {
+        self.config.socket_network = attachment.is_some();
         validate(&self.config)?;
 
         let disk = self.disk.context("disk is required")?;
@@ -109,6 +106,6 @@ impl QemuBuilder {
             tokio::fs::copy(seed, work.path().join("seed.img")).await?;
         }
 
-        launch(self.config, work, None).await
+        launch(self.config, work, None, attachment).await
     }
 }

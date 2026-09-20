@@ -56,17 +56,63 @@ export const HaasPlugin = async (
     },
     "tool.execute.override": async (input, output) => {
       if (!input.callID) throw new Error("OpenCode did not provide a tool call ID");
-      const executeInHarness = input.origin.type === "local" && harnessTools.has(input.tool);
+      let args = input.args;
+      if (input.origin.type === "local" && input.tool === "task") {
+        const task = tool.schema
+          .object({
+            subagent_type: tool.schema.string(),
+            task_id: tool.schema.string().optional(),
+            background: tool.schema.boolean().optional(),
+          })
+          .passthrough()
+          .parse(args);
+        if (task.task_id) throw new Error("Resuming subagents is not implemented");
+        if (task.background) throw new Error("Background subagents are not supported");
+        const agents = await client.app.agents({ throwOnError: true, signal: input.abort });
+        const agent = agents.data?.find((agent) => agent.name === task.subagent_type);
+        if (!agent) throw new Error(`Unknown OpenCode agent: ${task.subagent_type}`);
+
+        const parent = await client.session.message({
+          path: { id: input.sessionID, messageID: input.messageID },
+          throwOnError: true,
+          signal: input.abort,
+        });
+        if (parent.data?.info.role !== "assistant")
+          throw new Error("Task must originate from an assistant message");
+        const model = agent.model ?? parent.data.info;
+        const modelID = `${model.providerID}/${model.modelID}`;
+        const config = await client.config.get({ throwOnError: true, signal: input.abort });
+        // Prefer large when both configured roles use the same model.
+        const role =
+          modelID === config.data?.model
+            ? "large"
+            : modelID === config.data?.small_model
+              ? "small"
+              : undefined;
+        if (!role)
+          throw new Error(`Subagent model ${modelID} is not the configured main or small model`);
+
+        args = {
+          ...task,
+          system_prompt: agent.prompt ?? null,
+          model: role,
+        };
+      }
+      const executeInHarness =
+        input.origin.type === "local" && input.tool !== "task" && harnessTools.has(input.tool);
       const result = resultSchema.parse(
         await post(
           executorURL,
           {
             session_id: await sessionID(input.sessionID),
+            ...(input.tool === "task" && input.origin.type === "local"
+              ? { thread_id: input.sessionID }
+              : {}),
             message_id: input.messageID,
             call_id: input.callID,
             tool: input.tool,
             origin: input.origin,
-            args: input.args,
+            args,
           },
           input.abort,
         ),

@@ -1,12 +1,8 @@
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
     time::Duration,
 };
-
-use crate::{database::Database, workspace::manager::WorkspaceManager};
-use axum::Router;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -17,7 +13,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::manager::{HarnessManager, RawEventStream, ThreadId};
+use super::manager::{HarnessManager, RawEventStream, ThreadId, ThreadOptions};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
@@ -49,27 +45,25 @@ struct CreatedSession {
     id: String,
 }
 
+#[derive(Deserialize)]
+struct OpenCodeSession {
+    #[serde(default)]
+    metadata: serde_json::Map<String, serde_json::Value>,
+}
+
 impl OpenCode {
-    /// Launch the harness and register its routes on the caller's application.
-    pub async fn new<W: WorkspaceManager + ?Sized + 'static>(
-        config: OpenCodeConfig,
-        app: &mut Router,
-        database: Database,
-        workspaces: Arc<W>,
-    ) -> Result<Self> {
+    /// Launch the harness. The outer application registers its callback routes separately.
+    pub async fn new(config: OpenCodeConfig) -> Result<Self> {
         let plugin = tokio::fs::canonicalize(&config.plugin)
             .await
             .context("Find the HaaS plugin bundle")?;
-        let harness = Self::spawn(
+        Self::spawn(
             &config.binary,
             &config.directory,
             plugin,
             config.service_url,
         )
-        .await?;
-
-        *app = std::mem::take(app).merge(api::router(database, workspaces));
-        Ok(harness)
+        .await
     }
 
     async fn spawn(
@@ -124,17 +118,6 @@ impl OpenCode {
                 && entry.get(0).and_then(serde_json::Value::as_str) != Some(plugin_url.as_str())
         });
         plugins.push(json!([plugin_url, options]));
-
-        let permissions = config.entry("permission").or_insert_with(|| json!({}));
-
-        if permissions.is_string() {
-            *permissions = json!({"*": permissions.clone()});
-        }
-
-        permissions
-            .as_object_mut()
-            .context("OpenCode permissions must be an object or string")?
-            .insert("task".into(), json!("deny"));
 
         command.env("OPENCODE_CONFIG_CONTENT", serde_json::to_string(&config)?);
 
@@ -213,12 +196,43 @@ impl Drop for OpenCode {
 
 #[async_trait]
 impl HarnessManager for OpenCode {
-    async fn start_thread(&self) -> Result<ThreadId> {
+    async fn start_thread(&self, mut options: ThreadOptions) -> Result<ThreadId> {
+        if matches!(options.model.as_deref(), Some("large" | "small")) {
+            let config: serde_json::Value = self
+                .client
+                .get(format!("{}/config", self.server_url))
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let key = if options.model.as_deref() == Some("large") {
+                "model"
+            } else {
+                "small_model"
+            };
+            options.model = Some(
+                config[key]
+                    .as_str()
+                    .context("Thread model is not configured")?
+                    .to_owned(),
+            );
+        }
+        if let Some(model) = &options.model {
+            anyhow::ensure!(
+                model
+                    .split_once('/')
+                    .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty()),
+                "Expected provider/model"
+            );
+        }
+
         let created: CreatedSession = self
             .client
             .post(format!("{}/session", self.server_url))
             .timeout(Duration::from_secs(30))
-            .json(&json!({}))
+            .json(&json!({"metadata": {"haas_thread_options": options}}))
             .send()
             .await?
             .error_for_status()?
@@ -228,10 +242,12 @@ impl HarnessManager for OpenCode {
     }
 
     async fn bind_session(&self, thread_id: &str, session_id: &str) -> Result<()> {
+        let mut metadata = self.thread_metadata(thread_id).await?;
+        metadata.insert("haas_session_id".into(), json!(session_id));
         self.client
             .patch(self.thread_url(thread_id)?)
             .timeout(Duration::from_secs(30))
-            .json(&json!({"metadata": {"haas_session_id": session_id}}))
+            .json(&json!({"metadata": metadata}))
             .send()
             .await?
             .error_for_status()?;
@@ -263,11 +279,25 @@ impl HarnessManager for OpenCode {
     }
 
     async fn send(&self, thread_id: &str, message: &str) -> Result<()> {
+        let mut metadata = self.thread_metadata(thread_id).await?;
+        let options: ThreadOptions = metadata
+            .remove("haas_thread_options")
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
         let url = self.thread_url(thread_id)?;
+        let mut body = json!({"parts": [{"type": "text", "text": message}]});
+        if let Some(system) = options.system_prompt {
+            body["system"] = json!(system);
+        }
+        if let Some(model) = options.model {
+            let (provider, model) = model.split_once('/').context("Expected provider/model")?;
+            body["model"] = json!({"providerID":provider,"modelID":model});
+        }
         self.client
             .post(format!("{url}/prompt_async"))
             .timeout(Duration::from_secs(30))
-            .json(&json!({"parts": [{"type": "text", "text": message}]}))
+            .json(&body)
             .send()
             .await?
             .error_for_status()?;
@@ -291,6 +321,22 @@ impl HarnessManager for OpenCode {
 }
 
 impl OpenCode {
+    async fn thread_metadata(
+        &self,
+        id: &str,
+    ) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let session: OpenCodeSession = self
+            .client
+            .get(self.thread_url(id)?)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(session.metadata)
+    }
+
     fn thread_url(&self, id: &str) -> Result<reqwest::Url> {
         let mut url = reqwest::Url::parse(&self.server_url)?;
         url.path_segments_mut()

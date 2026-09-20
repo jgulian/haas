@@ -103,6 +103,8 @@ struct Fake {
     bus: broadcast::Sender<Value>,
     next: Arc<AtomicUsize>,
     live: Arc<Mutex<HashSet<String>>>,
+    metadata: Arc<Mutex<HashMap<String, Value>>>,
+    messages: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl Fake {
@@ -111,6 +113,8 @@ impl Fake {
             bus: broadcast::channel(1024).0,
             next: Arc::new(AtomicUsize::new(1)),
             live: Default::default(),
+            metadata: Default::default(),
+            messages: Default::default(),
         }
     }
 
@@ -124,7 +128,7 @@ impl Fake {
         Router::new()
             .route("/event", get(subscribe))
             .route("/session", post(create))
-            .route("/session/{id}", get(lookup).patch(lookup).delete(remove))
+            .route("/session/{id}", get(lookup).patch(update).delete(remove))
             .route(
                 "/session/{id}/abort",
                 post(|| async { StatusCode::NO_CONTENT }),
@@ -134,18 +138,39 @@ impl Fake {
     }
 }
 
-async fn create(State(fake): State<Fake>) -> Json<Value> {
+async fn create(State(fake): State<Fake>, Json(body): Json<Value>) -> Json<Value> {
     let id = format!("native-{}", fake.next.fetch_add(1, Ordering::SeqCst));
     fake.live.lock().unwrap().insert(id.clone());
+    fake.metadata
+        .lock()
+        .unwrap()
+        .insert(id.clone(), body["metadata"].clone());
     Json(json!({"id": id}))
 }
 
-async fn lookup(State(fake): State<Fake>, ApiPath(id): ApiPath<String>) -> StatusCode {
+async fn lookup(
+    State(fake): State<Fake>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<Value>, StatusCode> {
     if fake.live.lock().unwrap().contains(&id) {
-        StatusCode::OK
+        Ok(Json(
+            json!({"id":id,"metadata":fake.metadata.lock().unwrap()[&id]}),
+        ))
     } else {
-        StatusCode::NOT_FOUND
+        Err(StatusCode::NOT_FOUND)
     }
+}
+
+async fn update(
+    State(fake): State<Fake>,
+    ApiPath(id): ApiPath<String>,
+    Json(body): Json<Value>,
+) -> StatusCode {
+    fake.metadata
+        .lock()
+        .unwrap()
+        .insert(id, body["metadata"].clone());
+    StatusCode::OK
 }
 
 async fn remove(State(fake): State<Fake>, ApiPath(id): ApiPath<String>) -> StatusCode {
@@ -177,6 +202,10 @@ async fn send(
         return StatusCode::NOT_FOUND;
     }
     let text = body["parts"][0]["text"].as_str().unwrap();
+    fake.messages
+        .lock()
+        .unwrap()
+        .push((id.clone(), body.clone()));
     fake.event(
         "session.status",
         json!({"sessionID":id,"status":{"type":"busy"}}),
@@ -298,11 +327,63 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         .threads()
         .await?
         .remove(0);
-    let (ae, be) = tokio::try_join!(
+    assert!(
+        manager
+            .start_thread("missing", HarnessType::OpenCode, Default::default())
+            .await
+            .is_err()
+    );
+    let child_id = manager
+        .start_thread(
+            &a,
+            HarnessType::OpenCode,
+            haas::harness::manager::ThreadOptions {
+                system_prompt: Some("Child instructions".into()),
+                model: Some("provider/child".into()),
+            },
+        )
+        .await?;
+    let child = database.thread(&child_id).await?.unwrap();
+    assert_eq!(child.record().await?.unwrap().session_id, a);
+    assert_eq!(
+        database.session(&a).await?.unwrap().threads().await?.len(),
+        2
+    );
+    assert_eq!(
+        database
+            .session(&a)
+            .await?
+            .unwrap()
+            .workspace()
+            .await?
+            .unwrap()
+            .id(),
+        "a"
+    );
+
+    // Failed registration must clean up only the new native thread.
+    let connection = rusqlite::Connection::open(directory.path().join("db"))?;
+    connection.execute_batch("CREATE TRIGGER fail_extra_thread BEFORE INSERT ON threads BEGIN SELECT RAISE(FAIL, 'injected thread failure'); END;")?;
+    assert!(
+        manager
+            .start_thread(&a, HarnessType::OpenCode, Default::default())
+            .await
+            .is_err()
+    );
+    connection.execute_batch("DROP TRIGGER fail_extra_thread;")?;
+    assert_eq!(fake.live.lock().unwrap().len(), 3);
+    assert!(workspaces.stopped.lock().unwrap().is_empty());
+
+    let (ae, be, ce) = tokio::try_join!(
         turn(&manager, at.id(), "alpha"),
-        turn(&manager, bt.id(), "beta")
+        turn(&manager, bt.id(), "beta"),
+        turn(&manager, child.id(), "child"),
     )?;
-    for (events, expected, thread) in [(&ae, "alpha", &at), (&be, "beta", &bt)] {
+    for (events, expected, thread) in [
+        (&ae, "alpha", &at),
+        (&be, "beta", &bt),
+        (&ce, "child", &child),
+    ] {
         assert_eq!(
             events.iter().map(|batch| batch.events.len()).sum::<usize>(),
             6
@@ -332,7 +413,44 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
             .await?
             .is_empty()
     );
+    // Sending again reuses the creation-time settings without supplying options.
+    manager.send(child.id(), "another child message").await?;
+    let native_child = child.record().await?.unwrap().harness_thread_id;
+    {
+        let messages = fake.messages.lock().unwrap();
+        let child_messages: Vec<_> = messages
+            .iter()
+            .filter(|(id, _)| id == &native_child)
+            .collect();
+        assert_eq!(child_messages.len(), 2);
+        for (_, body) in child_messages {
+            assert_eq!(body["system"], "Child instructions");
+            assert_eq!(
+                body["model"],
+                json!({"providerID":"provider", "modelID":"child"})
+            );
+        }
+        for (_, body) in messages.iter().filter(|(id, _)| id != &native_child) {
+            assert!(body.get("system").is_none());
+            assert!(body.get("model").is_none());
+        }
+    }
+    assert_eq!(
+        fake.metadata.lock().unwrap()[&native_child]["haas_session_id"],
+        a
+    );
+
     manager.stop_session(&a).await?;
+    assert_eq!(
+        child.record().await?.unwrap().status,
+        ThreadStatus::Inactive
+    );
+    assert!(
+        manager
+            .start_thread(&a, HarnessType::OpenCode, Default::default())
+            .await
+            .is_err()
+    );
     assert_eq!(at.record().await?.unwrap().status, ThreadStatus::Inactive);
     assert_eq!(bt.record().await?.unwrap().status, ThreadStatus::Active);
     assert!(manager.send(at.id(), "no").await.is_err());
@@ -554,7 +672,7 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
             unreachable!()
         }
 
-        async fn start_thread(&self) -> Result<ThreadId> {
+        async fn start_thread(&self, _: haas::harness::manager::ThreadOptions) -> Result<ThreadId> {
             if self.fail_start {
                 return Err(std::io::Error::other("injected setup failure").into());
             }

@@ -154,7 +154,7 @@ async fn trial(options: &Options, directory: &Path, record: &mut Map<String, Val
             ..Default::default()
         })
         .accelerator(options.accelerator)
-        .spawn(directory.join("initial"))
+        .spawn(directory.join("initial"), None)
         .await?;
     record.insert("spawn_seconds".into(), json!(timer.elapsed().as_secs_f64()));
 
@@ -207,7 +207,7 @@ async fn trial(options: &Options, directory: &Path, record: &mut Map<String, Val
     );
 
     let timer = Instant::now();
-    let restored = Qemu::restore(&checkpoint, directory.join("restored")).await?;
+    let restored = Qemu::restore(&checkpoint, directory.join("restored"), None).await?;
     record.insert(
         "restore_seconds".into(),
         json!(timer.elapsed().as_secs_f64()),

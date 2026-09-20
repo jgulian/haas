@@ -51,7 +51,7 @@ impl EventDecoder for Decoder {
 
 #[async_trait]
 impl HarnessManager for Harness {
-    async fn start_thread(&self) -> Result<String> {
+    async fn start_thread(&self, _: haas::harness::manager::ThreadOptions) -> Result<String> {
         Ok(self.next.fetch_add(1, Ordering::SeqCst).to_string())
     }
 

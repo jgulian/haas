@@ -23,6 +23,21 @@ fn run(tool: ToolCall) -> Result<std::process::Output> {
 }
 
 #[test]
+fn sub_agent_execution_is_not_implemented() {
+    let result = prepare(ToolCall::SubAgent(crate::tools::SubAgent::Create {
+        prompt: "Explore the workspace".into(),
+        system_prompt: None,
+        model: "large".into(),
+        block_on_completion: true,
+    }));
+
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "Haas subagent execution is not implemented"
+    );
+}
+
+#[test]
 fn files_preserve_content_and_quote_paths() -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("a ' $(false)").join("-file; false");

@@ -1,7 +1,6 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
-use axum::Router;
 use haas::{
     database::Database,
     harness::opencode::{OpenCode, OpenCodeConfig},
@@ -26,21 +25,21 @@ pub async fn start<W: WorkspaceManager + 'static>(
 ) -> Result<(OpenCode, Server)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let service_url = format!("http://{}", listener.local_addr()?).parse()?;
-    let mut app = Router::new();
 
-    let harness = OpenCode::new(
-        OpenCodeConfig {
-            binary: binary.as_ref().to_owned(),
-            directory: directory.to_owned(),
-            plugin: plugin.as_ref().to_owned(),
-            service_url,
-        },
-        &mut app,
-        database,
-        workspaces,
-    )
+    let harness = OpenCode::new(OpenCodeConfig {
+        binary: binary.as_ref().to_owned(),
+        directory: directory.to_owned(),
+        plugin: plugin.as_ref().to_owned(),
+        service_url,
+    })
     .await?;
 
+    let sessions = Arc::new(haas::session::manager::SessionManager::new(
+        database.clone(),
+        Default::default(),
+        workspaces.clone(),
+    ));
+    let app = haas::harness::opencode::api::router(database, workspaces, sessions);
     let server = Server(tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     }));

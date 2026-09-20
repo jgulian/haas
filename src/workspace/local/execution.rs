@@ -49,6 +49,7 @@ pub(super) fn prepare(tool: ToolCall) -> Result<Command> {
 
     prepared.command = match tool {
         ToolCall::Noop => anyhow::bail!("Noop has no guest command"),
+        ToolCall::SubAgent(_) => anyhow::bail!("Haas subagent execution is not implemented"),
         ToolCall::Bash(bash) => {
             let cwd = guest_path(
                 bash.options

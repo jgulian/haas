@@ -4,6 +4,8 @@ use super::*;
 const URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2";
 const SHA512: &str = "8d756f6fc7653daa4fb4e2e213d8a66007bcb1e5a846e28891af62c47b90685c694486c2746099ad99e9e8f5278db76b69d11dfe1e9361aa4c8406df16929a9c";
 
+const GUEST_SETUP: &str = include_str!("network-setup.sh");
+
 /// Static guest information stored beside the source qcow2 as metadata.json.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImageMetadata {
@@ -119,6 +121,7 @@ users:
 ssh_pwauth: false
 packages:
   - git
+  - iproute2
 ssh_genkeytypes: [ed25519]
 disable_root: true
 write_files:
@@ -126,8 +129,19 @@ write_files:
     permissions: '0600'
     content: |
       permit nopass haas as root
+  - path: /etc/local.d/haas-network.start
+    permissions: '0755'
+    content: |
+{network_setup}
+runcmd:
+  - [rc-update, add, local, default]
+  - [/etc/local.d/haas-network.start]
 "#,
         public_key = public.trim(),
+        network_setup = GUEST_SETUP
+            .lines()
+            .map(|line| format!("      {line}\n"))
+            .collect::<String>(),
     );
 
     tokio::fs::write(directory.join("user-data"), data).await?;

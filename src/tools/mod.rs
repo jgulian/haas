@@ -4,11 +4,13 @@ pub mod bash;
 pub mod offset;
 pub mod read_file;
 pub mod shell;
+pub mod sub_agent;
 pub mod write_file;
 
 pub use bash::Bash;
 pub use offset::FileOffset;
 pub use read_file::ReadFile;
+pub use sub_agent::SubAgent;
 pub use write_file::WriteFile;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,7 @@ use serde::{Deserialize, Serialize};
 pub enum ToolCall {
     Noop,
     Bash(Bash),
+    SubAgent(SubAgent),
     ReadFile(ReadFile),
     WriteFile(WriteFile),
 }

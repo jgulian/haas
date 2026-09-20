@@ -18,10 +18,16 @@ pub struct EventBatch {
 /// Consume events asynchronously with `recv().await`.
 pub type EventStream = mpsc::Receiver<Result<EventBatch>>;
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct ThreadOptions {
+    pub system_prompt: Option<String>,
+    pub model: Option<String>,
+}
+
 /// Implementations own their server from construction until drop.
 #[async_trait]
 pub trait HarnessManager: Send + Sync {
-    async fn start_thread(&self) -> Result<ThreadId>;
+    async fn start_thread(&self, options: ThreadOptions) -> Result<ThreadId>;
 
     /// Attach the outer identity before allowing messages or callbacks.
     async fn bind_session(&self, _thread_id: &str, _session_id: &str) -> Result<()> {

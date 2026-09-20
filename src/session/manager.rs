@@ -3,9 +3,18 @@ use std::{collections::HashMap, time::Duration};
 
 use super::events;
 use crate::{
-    database::{Database, NewSession, NewThread, SessionId, Thread, ThreadStatus},
-    harness::manager::{EventCursor, EventStream, HarnessManager},
+    database::{
+        Database, NewSession, NewThread, SessionId, Thread, ThreadId, ThreadStatus, WorkspaceState,
+    },
+    harness::manager::{EventCursor, EventStream, HarnessManager, RawEventStream},
     workspace::manager::WorkspaceManager,
+};
+use crate::{
+    harness::{
+        event::{ContentKind, Event, TextUpdate, TurnOutcome},
+        manager::ThreadOptions,
+    },
+    tools::{SubAgent, ToolOutput},
 };
 use anyhow::{Context, Result, ensure};
 use tokio::{sync::Mutex, task::JoinHandle, time::timeout};
@@ -47,7 +56,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
         let mut native_id = None;
         let setup = async {
             let id = harness
-                .start_thread()
+                .start_thread(Default::default())
                 .await
                 .context("Create harness thread")?;
             native_id = Some(id.clone());
@@ -75,19 +84,14 @@ impl<W: WorkspaceManager> SessionManager<W> {
                 .into_iter()
                 .next()
                 .context("Session has no initial thread")?;
-            if let Err(error) = harness.bind_session(&id, session.id()).await {
-                thread
-                    .set_status(ThreadStatus::Failed)
-                    .await
-                    .context("Mark failed session binding")?;
-                return Err(error.context("Bind harness session identity"));
-            }
+            self.activate_thread(harness.as_ref(), session.id(), thread, stream)
+                .await?;
 
-            Ok::<_, anyhow::Error>((session, thread, stream))
+            Ok::<_, anyhow::Error>(session)
         }
         .await;
 
-        let (session, thread, stream) = match setup {
+        let session = match setup {
             Ok(created) => created,
             Err(error) => {
                 return Err(cleanup_setup(
@@ -101,12 +105,104 @@ impl<W: WorkspaceManager> SessionManager<W> {
             }
         };
 
-        self.collectors.lock().await.insert(
-            thread.id().to_owned(),
-            tokio::spawn(events::persist(thread, stream)),
-        );
-
         Ok(session.id().to_owned())
+    }
+
+    /// Add a harness thread to an existing session, sharing its workspace.
+    /// Returns the database thread ID; sending a prompt is a separate operation.
+    pub async fn start_thread(
+        &self,
+        session_id: &str,
+        harness_type: HarnessType,
+        options: ThreadOptions,
+    ) -> Result<ThreadId> {
+        let session = self
+            .database
+            .session(session_id)
+            .await?
+            .context("Session not found")?;
+        let workspace = session.workspace().await?.context("Workspace not found")?;
+        ensure!(
+            workspace
+                .record()
+                .await?
+                .context("Workspace not found")?
+                .state
+                == WorkspaceState::Live,
+            "Workspace is not live"
+        );
+        let mut active = false;
+        for thread in session.threads().await? {
+            if thread.record().await?.context("Thread not found")?.status == ThreadStatus::Active {
+                active = true;
+                break;
+            }
+        }
+        ensure!(active, "Session has no active threads");
+
+        let harness = self
+            .harness_managers
+            .get(&harness_type)
+            .context("Unknown harness type")?;
+        let native_id = harness
+            .start_thread(options)
+            .await
+            .context("Create harness thread")?;
+        let setup = async {
+            let stream = harness
+                .events(&native_id)
+                .await
+                .context("Subscribe to harness events")?;
+            let thread = session
+                .add_thread(NewThread {
+                    harness_type,
+                    harness_thread_id: native_id.clone(),
+                })
+                .await
+                .context("Persist thread")?;
+            self.activate_thread(harness.as_ref(), session.id(), thread, stream)
+                .await
+        }
+        .await;
+
+        match setup {
+            Ok(id) => Ok(id),
+            Err(error) => {
+                // The shared workspace and other threads belong to the existing session.
+                match harness.stop_thread(&native_id).await {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => {
+                        Err(error.context(format!("Thread cleanup failed: {cleanup:#}")))
+                    }
+                }
+            }
+        }
+    }
+
+    async fn activate_thread(
+        &self,
+        harness: &dyn HarnessManager,
+        session_id: &str,
+        thread: Thread,
+        stream: RawEventStream,
+    ) -> Result<ThreadId> {
+        let record = thread.record().await?.context("Thread not found")?;
+        if let Err(error) = harness
+            .bind_session(&record.harness_thread_id, session_id)
+            .await
+        {
+            if let Err(mark) = thread.set_status(ThreadStatus::Failed).await {
+                return Err(error.context(format!("Mark failed session binding: {mark:#}")));
+            }
+            return Err(error.context("Bind harness session identity"));
+        }
+
+        let id = thread.id().to_owned();
+        self.collectors
+            .lock()
+            .await
+            .insert(id.clone(), tokio::spawn(events::persist(thread, stream)));
+        Ok(id)
     }
 
     pub async fn stop_session(&self, session_id: &str) -> Result<()> {
@@ -204,6 +300,112 @@ impl<W: WorkspaceManager> SessionManager<W> {
             after,
             harness.decoder(&record.harness_thread_id),
         ))
+    }
+
+    pub async fn run_subagent(
+        &self,
+        session_id: &str,
+        parent_native_id: &str,
+        request: SubAgent,
+    ) -> Result<ToolOutput> {
+        let SubAgent::Create {
+            prompt,
+            system_prompt,
+            model,
+            block_on_completion,
+        } = request;
+        ensure!(
+            block_on_completion,
+            "Background subagents are not supported"
+        );
+        let session = self
+            .database
+            .session(session_id)
+            .await?
+            .context("Session not found")?;
+        let mut parent = None;
+        for thread in session.threads().await? {
+            let record = thread.record().await?.context("Thread not found")?;
+            if record.harness_thread_id == parent_native_id {
+                parent = Some(record);
+                break;
+            }
+        }
+        let parent = parent.context("Parent thread not found in session")?;
+        ensure!(
+            parent.status == ThreadStatus::Active,
+            "Parent thread is not active"
+        );
+
+        let id = self
+            .start_thread(
+                session_id,
+                parent.harness_type,
+                ThreadOptions {
+                    system_prompt,
+                    model: Some(model),
+                },
+            )
+            .await?;
+        let thread = self.thread(&id).await?;
+        let native_id = thread
+            .record()
+            .await?
+            .context("Thread not found")?
+            .harness_thread_id;
+        let mut events = self.listen(&id, 0).await?;
+        let harness = self
+            .harness_managers
+            .get(&parent.harness_type)
+            .context("Unknown harness type")?;
+        harness.send(&native_id, &prompt).await?;
+
+        // Consume committed events, retaining snapshots/deltas for the final answer.
+        let mut parts: Vec<(String, String, String)> = Vec::new();
+        while let Some(batch) = events.recv().await {
+            for event in batch?.events {
+                match event {
+                    Event::ContentUpdated {
+                        message_id,
+                        part_id,
+                        kind: ContentKind::Text,
+                        update,
+                    } => {
+                        let index = parts
+                            .iter()
+                            .position(|(m, p, _)| *m == message_id && *p == part_id);
+                        let index = index.unwrap_or_else(|| {
+                            parts.push((message_id, part_id, String::new()));
+                            parts.len() - 1
+                        });
+                        match update {
+                            TextUpdate::Snapshot(text) => parts[index].2 = text,
+                            TextUpdate::Delta(text) => parts[index].2.push_str(&text),
+                        }
+                    }
+                    Event::TurnFinished {
+                        outcome: TurnOutcome::Completed,
+                        ..
+                    } => {
+                        let answer = parts
+                            .last()
+                            .map(|(_, _, text)| text.as_str())
+                            .unwrap_or_default();
+                        return Ok(ToolOutput {
+                            output: format!(
+                                "task_id: {id}\n\n<task_result>\n{answer}\n</task_result>"
+                            ),
+                            exit_code: None,
+                        });
+                    }
+                    Event::TurnFinished { outcome, .. } => {
+                        anyhow::bail!("Subagent {id} failed: {outcome:?}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        anyhow::bail!("Subagent {id} event stream ended before completion")
     }
 
     async fn thread(&self, id: &str) -> Result<Thread> {

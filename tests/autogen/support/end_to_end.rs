@@ -216,17 +216,12 @@ impl<V: Vm + 'static> Environment<V> {
             serde_json::to_vec(&config)?,
         )?;
 
-        let harness = OpenCode::new(
-            OpenCodeConfig {
-                binary: root.join(".haas/bin/opencode"),
-                directory: harness_directory,
-                plugin: root.join(".haas/build/plugin.js"),
-                service_url: service_url.parse()?,
-            },
-            &mut app,
-            database.clone(),
-            manager.clone(),
-        )
+        let harness = OpenCode::new(OpenCodeConfig {
+            binary: root.join(".haas/bin/opencode"),
+            directory: harness_directory,
+            plugin: root.join(".haas/build/plugin.js"),
+            service_url: service_url.parse()?,
+        })
         .await?;
         let harness_url = harness.server_url().to_owned();
         let sessions = Arc::new(SessionManager::new(
@@ -235,9 +230,19 @@ impl<V: Vm + 'static> Environment<V> {
                 HarnessType::OpenCode,
                 Box::new(harness) as Box<dyn HarnessManager>,
             )]),
-            manager,
+            manager.clone(),
         ));
-        app = app.merge(api::router(sessions, database.clone(), 64 * 1024 * 1024));
+        app = app
+            .merge(api::router(
+                sessions.clone(),
+                database.clone(),
+                64 * 1024 * 1024,
+            ))
+            .merge(haas::harness::opencode::api::router(
+                database.clone(),
+                manager,
+                sessions,
+            ));
         let server = Server(tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         }));

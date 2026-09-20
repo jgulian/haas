@@ -1,10 +1,10 @@
 import json
 from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import httpx
 
-from .models import EventBatch
+from .models import Event, EventBatch, RunResult
 
 if TYPE_CHECKING:
     from .client import Session
@@ -12,6 +12,30 @@ if TYPE_CHECKING:
 
 class StreamError(Exception):
     """An error reported by the server's event stream."""
+
+
+class RunStream(Protocol):
+    """Interface for a single run's events and eventual completed result.
+
+    Iteration ends after the terminal event. An early EOF or transport failure
+    raises instead of producing a completed result. Closing disconnects the
+    local consumer; it does not stop the remote session or cancel the run.
+
+    This is a type contract, not an implemented server transport.
+    """
+
+    def __iter__(self) -> "RunStream": ...
+
+    def __next__(self) -> Event: ...
+
+    @property
+    def result(self) -> RunResult:
+        """All yielded events and the outcome; raises RuntimeError if incomplete."""
+        ...
+
+    def close(self) -> None:
+        """Release the connection. Safe to call repeatedly or after completion."""
+        ...
 
 
 class EventStream(Iterator[EventBatch]):

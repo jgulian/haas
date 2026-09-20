@@ -92,6 +92,8 @@ def main():
                 "scripted_end_to_end",
                 "--test",
                 "workspace_proxy",
+                "--test",
+                "subagent",
                 "--",
                 "--ignored",
             ]

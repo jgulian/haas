@@ -25,6 +25,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     body: { session_id: string; metadata?: { directory: string } };
   }> = [];
   let status = 200;
+  const modelConfig = { model: "test/parent", small_model: "test/small" };
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -59,7 +60,31 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     {
       experimental_toolExecutionOverride: true,
       client: {
+        config: {
+          async get() {
+            return { data: modelConfig };
+          },
+        },
+        app: {
+          async agents() {
+            return {
+              data: [
+                {
+                  name: "explore",
+                  prompt: "Explore the code",
+                  model: { providerID: "test", modelID: "parent" },
+                },
+                { name: "general" },
+                { name: "different", model: { providerID: "other", modelID: "parent" } },
+                { name: "small", model: { providerID: "test", modelID: "small" } },
+              ],
+            };
+          },
+        },
         session: {
+          async message() {
+            return { data: { info: { role: "assistant", providerID: "test", modelID: "parent" } } };
+          },
           async get({ path }: { path: { id: string } }) {
             if (path.id === "child") return { data: { parentID: "session-2" } };
             if (path.id === "missing") return { data: {} };
@@ -68,7 +93,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
         },
       },
     } as unknown as Parameters<typeof HaasPlugin>[0],
-    {},
+    { harnessTools: ["task"] },
   );
   const headers = plugin["chat.headers"];
   assert.ok(headers);
@@ -179,6 +204,57 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   await assert.rejects(
     transform(input, { system: ["<env>\nUnknown format\n</env>"] }),
     /Unrecognized/,
+  );
+
+  for (const [agent, prompt, model] of [
+    ["explore", "Explore the code", "large"],
+    ["general", null, "large"],
+    ["small", null, "small"],
+  ] as const) {
+    const result: OverrideOutput = {};
+    await override(
+      {
+        ...context,
+        tool: "task",
+        args: {
+          prompt: "Find the entry point",
+          subagent_type: agent,
+          system_prompt: "Untrusted override",
+          model: "untrusted/model",
+        },
+      },
+      result,
+    );
+    assert.equal(result.result?.output, "remote result");
+    assert.deepEqual(requests.at(-1)?.body, {
+      session_id: "1",
+      message_id: context.messageID,
+      call_id: context.callID,
+      thread_id: context.sessionID,
+      tool: "task",
+      origin: { type: "local" },
+      args: { prompt: "Find the entry point", subagent_type: agent, system_prompt: prompt, model },
+    });
+  }
+  await assert.rejects(
+    override({ ...context, tool: "task", args: { subagent_type: "missing" } }, {}),
+    /Unknown OpenCode agent/,
+  );
+
+  for (const subagent_type of ["different"]) {
+    const before = requests.length;
+    await assert.rejects(
+      override({ ...context, tool: "task", args: { subagent_type } }, {}),
+      /not the configured main or small model/,
+    );
+    assert.equal(requests.length, before);
+  }
+
+  modelConfig.small_model = modelConfig.model;
+  await override({ ...context, tool: "task", args: { subagent_type: "general" } }, {});
+  assert.equal(
+    (requests.at(-1)?.body as unknown as { args: { model: string } }).args.model,
+    "large",
   );
 
   status = 503;

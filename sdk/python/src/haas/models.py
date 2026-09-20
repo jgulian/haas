@@ -1,11 +1,75 @@
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, TypedDict
+
+Event = dict[str, Any]
+
+
+class Completed(TypedDict):
+    type: Literal["completed"]
+
+
+class Aborted(TypedDict):
+    type: Literal["aborted"]
+    reason: str | None
+
+
+class Failed(TypedDict):
+    type: Literal["failed"]
+    message: str
+
+
+TurnOutcome = Completed | Aborted | Failed
+
+
+class TokenUsage(TypedDict):
+    """Model token counts; input excludes cache and output excludes reasoning."""
+
+    input: int
+    output: int
+    reasoning: int | None
+    cache_read: int | None
+    cache_write: int | None
+
+
+@dataclass(frozen=True)
+class HaasUsage:
+    """HaaS resource usage for the run, not cumulative session lifetime.
+
+    Durations are seconds. None means unreported; zero means measured as zero.
+    """
+
+    vm_awake_seconds: float | None = None
+    vm_asleep_seconds: float | None = None
+
+
+@dataclass(frozen=True)
+class RunUsage:
+    """Independently reported model and HaaS usage for one run."""
+
+    tokens: TokenUsage | None = None
+    haas: HaasUsage | None = None
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """One finished run, shared by buffered and streaming execution.
+
+    Events retain their server fields and delivery order, without cursor batches.
+    Final output excludes reasoning and commentary; None means no final answer.
+    Usage holds run-scoped token and HaaS totals when available.
+    Failed and aborted runs also have results; inspect outcome before using output.
+    """
+
+    events: list[Event]
+    outcome: TurnOutcome
+    final_output: str | None = None
+    usage: RunUsage | None = None
 
 
 @dataclass(frozen=True)
 class EventBatch:
     cursor: int
-    events: list[dict[str, Any]]
+    events: list[Event]
 
     @property
     def turn_done(self) -> bool:

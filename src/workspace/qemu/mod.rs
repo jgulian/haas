@@ -2,7 +2,7 @@ mod accelerator;
 mod builder;
 mod helpers;
 pub mod image;
-pub mod network;
+mod network;
 pub mod offline;
 mod vm;
 
@@ -30,7 +30,6 @@ use tokio::{
 pub use accelerator::Accelerator;
 pub use builder::QemuBuilder;
 use helpers::{copy_sync, sync_file};
-pub use network::TapConfig;
 
 const OP_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -68,14 +67,10 @@ struct Config {
     machine: String,
     cpu: String,
     #[serde(default)]
-    tap: Option<TapConfig>,
+    socket_network: bool,
 }
 
 fn validate(config: &Config) -> Result<()> {
-    if let Some(tap) = &config.tap {
-        tap.validate()?;
-    }
-
     ensure!(
         config.memory_mib > 0 && config.cpus > 0,
         "memory and CPU count must be positive"
@@ -145,6 +140,7 @@ struct Inner {
     config: Config,
     version: Value,
     work: RuntimeDirectory,
+    network: Mutex<Option<crate::network::socket::SocketAdapter>>,
 }
 
 /// Owns one VM independently of the caller's stack. Drop kills a still-running
@@ -166,6 +162,7 @@ impl Qemu {
         self.inner.work.path()
     }
 
+    /// Wait for guest SSH without changing guest configuration.
     pub async fn wait_until_ready(&self, duration: Duration) -> Result<()> {
         timeout(duration, async {
             loop {
@@ -308,9 +305,8 @@ impl Qemu {
 
     async fn capture(&self, path: PathBuf, destroy: bool) -> Result<Checkpoint> {
         ensure!(
-            self.inner.config.tap.is_none()
-                || (destroy && cfg!(feature = "experimental-tap-hibernate")),
-            "checkpointing with an external TAP is unsupported"
+            !self.inner.config.socket_network || destroy,
+            "Socket network sessions cannot be cloned; use hibernate"
         );
         let _operation = self.inner.operations.lock().await;
 
@@ -445,12 +441,20 @@ impl Qemu {
     }
 
     /// Restore into a new manager-owned runtime directory; the parent must exist.
-    pub async fn restore(checkpoint: impl AsRef<Path>, work_dir: impl AsRef<Path>) -> Result<Self> {
+    pub async fn restore(
+        checkpoint: impl AsRef<Path>,
+        work_dir: impl AsRef<Path>,
+        attachment: Option<crate::network::NetworkAttachment>,
+    ) -> Result<Self> {
         let path = tokio::fs::canonicalize(checkpoint).await?;
 
         let mut manifest: Manifest =
             serde_json::from_slice(&tokio::fs::read(path.join("manifest.json")).await?)?;
         ensure!(manifest.version == 1, "unsupported checkpoint format");
+        ensure!(
+            manifest.config.socket_network == attachment.is_some(),
+            "Checkpoint network attachment does not match; socket checkpoints require an attachment"
+        );
         let work = RuntimeDirectory::create(work_dir.as_ref())?;
         copy_sync(path.join("disk.qcow2"), work.path().join("disk.qcow2")).await?;
 
@@ -464,7 +468,13 @@ impl Qemu {
             manifest.config.ssh.identity_file = Some(key);
         }
 
-        let vm = launch(manifest.config, work, Some(&manifest.qemu_version)).await?;
+        let vm = launch(
+            manifest.config,
+            work,
+            Some(&manifest.qemu_version),
+            attachment,
+        )
+        .await?;
         let uri = format!("exec:cat {}", shell_path(&path.join("memory.bin"))?);
         vm.qmp("migrate-incoming", json!({ "uri": uri })).await?;
 
@@ -495,7 +505,9 @@ impl Qemu {
         self.qmp("system_powerdown", json!({})).await?;
 
         let mut child = self.inner.child.lock().await;
-        match timeout(Duration::from_secs(90), child.wait()).await {
+        let status = timeout(Duration::from_secs(90), child.wait()).await;
+        self.close_network().await?;
+        match status {
             Ok(status) => {
                 ensure!(status?.success(), "QEMU exited unsuccessfully");
                 Ok(())
@@ -520,7 +532,16 @@ impl Qemu {
             .await
             .kill()
             .await
-            .context("kill QEMU")
+            .context("kill QEMU")?;
+        self.close_network().await
+    }
+
+    async fn close_network(&self) -> Result<()> {
+        if let Some(adapter) = self.inner.network.lock().await.take() {
+            adapter.close().await?;
+        }
+
+        Ok(())
     }
 
     /// Guest CLOCK_MONOTONIC, sampled through Python/SSH. This follows the guest's
@@ -551,15 +572,9 @@ async fn launch(
     mut config: Config,
     work: RuntimeDirectory,
     restore_version: Option<&Value>,
+    attachment: Option<crate::network::NetworkAttachment>,
 ) -> Result<Qemu> {
     validate(&config)?;
-    ensure!(
-        restore_version.is_none()
-            || config.tap.is_none()
-            || cfg!(feature = "experimental-tap-hibernate"),
-        "restoring with an external TAP is unsupported"
-    );
-
     if config.ssh.port == 0 {
         config.ssh.port = std::net::TcpListener::bind("127.0.0.1:0")?
             .local_addr()?
@@ -602,7 +617,14 @@ async fn launch(
             "-qmp",
             "unix:qmp.sock,server=on,wait=off",
         ]);
-    network::configure(&mut cmd, config.ssh.port, config.tap.as_ref());
+    network::configure(&mut cmd, config.ssh.port);
+    let adapter = if let Some(attachment) = attachment {
+        let (socket, adapter) = crate::network::socket::SocketAdapter::start(attachment)?;
+        network::socket(&mut cmd, socket);
+        Some(adapter)
+    } else {
+        None
+    };
 
     if work.path().join("seed.img").exists() {
         cmd.args(["-drive", "file=seed.img,format=raw,if=virtio,readonly=on"]);
@@ -625,6 +647,7 @@ async fn launch(
     }
 
     let mut child = cmd.spawn().context("launch qemu-system-x86_64")?;
+    drop(cmd);
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let version = loop {
@@ -660,6 +683,7 @@ async fn launch(
             config,
             version,
             work,
+            network: Mutex::new(adapter),
         }),
     })
 }

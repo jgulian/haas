@@ -1,7 +1,8 @@
 use crate::{
     database::{Database, ThreadStatus, WorkspaceState},
+    session::manager::SessionManager,
     tools::{
-        Bash, FileOffset, ReadFile, ToolCall, WriteFile, bash::BashOptions,
+        Bash, FileOffset, ReadFile, SubAgent, ToolCall, WriteFile, bash::BashOptions,
         read_file::ReadFileOptions, write_file::WriteFileOptions,
     },
     workspace::manager::WorkspaceManager,
@@ -21,12 +22,14 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 struct AppState<W: WorkspaceManager + ?Sized> {
     database: Database,
     workspaces: Arc<W>,
+    sessions: Arc<SessionManager<Arc<W>>>,
 }
 
 /// Routes contributed to the application's single HTTP server.
 pub fn router<W: WorkspaceManager + ?Sized + 'static>(
     database: Database,
     workspaces: Arc<W>,
+    sessions: Arc<SessionManager<Arc<W>>>,
 ) -> Router {
     Router::new()
         .route("/internal/tools", post(execute::<W>))
@@ -34,12 +37,15 @@ pub fn router<W: WorkspaceManager + ?Sized + 'static>(
         .with_state(Arc::new(AppState {
             database,
             workspaces,
+            sessions,
         }))
 }
 
 #[derive(Deserialize)]
 struct ToolRequest {
     session_id: String,
+    #[serde(default)]
+    thread_id: Option<String>,
     message_id: String,
     call_id: String,
     tool: String,
@@ -80,7 +86,7 @@ async fn execute<W: WorkspaceManager + ?Sized>(
 
     if !matches!(
         request.tool.as_str(),
-        "bash" | "read" | "write" | "todowrite"
+        "bash" | "read" | "write" | "todowrite" | "task"
     ) {
         return failure(
             StatusCode::NOT_IMPLEMENTED,
@@ -97,7 +103,19 @@ async fn execute<W: WorkspaceManager + ?Sized>(
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
     };
 
-    match state.workspaces.execute(&workspace_id, tool).await {
+    let result = match tool {
+        ToolCall::SubAgent(subagent) => {
+            let Some(parent) = request.thread_id else {
+                return failure(StatusCode::BAD_REQUEST, "Parent thread ID is required");
+            };
+            state
+                .sessions
+                .run_subagent(&request.session_id, &parent, subagent)
+                .await
+        }
+        tool => state.workspaces.execute(&workspace_id, tool).await,
+    };
+    match result {
         Ok(result) => Json(json!({
             "output": result.output,
             "metadata": { "exit_code": result.exit_code },
@@ -128,6 +146,20 @@ async fn metadata<W: WorkspaceManager + ?Sized>(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OpenCodeModelRole {
+    Large,
+    Small,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeTaskArgs {
+    prompt: String,
+    system_prompt: Option<String>,
+    model: OpenCodeModelRole,
+}
+
+#[derive(Deserialize)]
 struct OpenCodeBashArgs {
     command: String,
     workdir: Option<PathBuf>,
@@ -152,6 +184,19 @@ struct OpenCodeWriteArgs {
 fn translate(name: &str, args: Value) -> Result<ToolCall> {
     Ok(match name {
         "todowrite" => ToolCall::Noop,
+        "task" => {
+            let args: OpenCodeTaskArgs = serde_json::from_value(args)?;
+
+            ToolCall::SubAgent(SubAgent::Create {
+                prompt: args.prompt,
+                system_prompt: args.system_prompt,
+                model: match args.model {
+                    OpenCodeModelRole::Large => "large".into(),
+                    OpenCodeModelRole::Small => "small".into(),
+                },
+                block_on_completion: true,
+            })
+        }
         "bash" => {
             let args: OpenCodeBashArgs = serde_json::from_value(args)?;
 
