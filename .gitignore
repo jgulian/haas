@@ -35,7 +35,6 @@ AGENTS.md
 
 # Local HTTP/TAP experiment
 /experiments/http-tap-cc67e2/
-/tests/autogen/network_tap/
 
 # uv workspace and downloaded/derived benchmark artifacts
 /.venv/

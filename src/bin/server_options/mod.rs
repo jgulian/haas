@@ -68,13 +68,12 @@ impl DatabaseOptions {
             "In-memory databases cannot be shared between coordinator and worker processes"
         );
 
-        if name != ":memory:" {
-            if let Some(parent) = path
+        if name != ":memory:"
+            && let Some(parent) = path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                tokio::fs::create_dir_all(parent).await?;
-            }
+        {
+            tokio::fs::create_dir_all(parent).await?;
         }
 
         Ok(Database::new(Arc::new(SqliteStore::open(path).await?)))

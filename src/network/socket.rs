@@ -1,6 +1,6 @@
 use std::os::fd::OwnedFd;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -69,9 +69,8 @@ async fn exchange(stream: UnixStream, mut attachment: NetworkAttachment) -> Resu
                 "Invalid outbound frame length: {}",
                 frame.len()
             );
-            writer
-                .write_all(&(frame.len() as u32).to_be_bytes())
-                .await?;
+            let length = u32::try_from(frame.len()).context("Outbound frame is too large")?;
+            writer.write_all(&length.to_be_bytes()).await?;
             writer.write_all(&frame).await?;
         }
 

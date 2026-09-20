@@ -430,10 +430,10 @@ async fn cleanup_setup<W: WorkspaceManager>(
     native_id: Option<&str>,
 ) -> anyhow::Error {
     let mut failures = Vec::new();
-    if let Some(id) = native_id {
-        if let Err(cleanup) = harness.stop_thread(id).await {
-            failures.push(format!("thread cleanup failed: {cleanup:#}"));
-        }
+    if let Some(id) = native_id
+        && let Err(cleanup) = harness.stop_thread(id).await
+    {
+        failures.push(format!("thread cleanup failed: {cleanup:#}"));
     }
     if let Err(cleanup) = workspaces.close_workspace(workspace_id).await {
         failures.push(format!("workspace cleanup failed: {cleanup:#}"));

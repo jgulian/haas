@@ -68,6 +68,18 @@ def main():
                 parser.error(f"{executable} must be on PATH for --qemu")
 
     run(["cargo", "fmt", "--all", "--", "--check"])
+    run(
+        [
+            "cargo",
+            "clippy",
+            "--locked",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ]
+    )
     run([*PYTHON, "ruff", "check", *PYTHON_SOURCES])
     run([*PYTHON, "ruff", "format", "--check", *PYTHON_SOURCES])
     run(["bun", "run", "format", "--check"])

@@ -228,7 +228,7 @@ impl EventStore for SqliteStore {
                     statement.execute(params![thread_id, cursor, serde_json::to_string(&data)?])?;
                     committed.push(EventRecord {
                         thread_id: thread_id.clone(),
-                        cursor: cursor as u64,
+                        cursor: u64::try_from(cursor).context("Invalid negative event cursor")?,
                         data,
                     });
                 }
@@ -252,7 +252,11 @@ impl EventStore for SqliteStore {
             let rows = statement.query_map(params![thread_id, sql_cursor(after), sql_limit(limit)], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
             rows.map(|row| {
                 let (cursor, data) = row?;
-                Ok(EventRecord { thread_id: thread_id.clone(), cursor: cursor as u64, data: serde_json::from_str(&data)? })
+                Ok(EventRecord {
+                    thread_id: thread_id.clone(),
+                    cursor: u64::try_from(cursor).context("Invalid negative event cursor")?,
+                    data: serde_json::from_str(&data)?,
+                })
             }).collect()
         }).await
     }
@@ -301,7 +305,7 @@ impl WorkspaceStore for SqliteStore {
 
             Ok(WorkspaceToolCall {
                 workspace_id: id,
-                number: number as u64,
+                number: u64::try_from(number).context("Invalid negative tool-call number")?,
                 call,
                 committed: false,
             })
@@ -328,7 +332,8 @@ impl WorkspaceStore for SqliteStore {
                 let (number, call, committed) = row?;
                 Ok(WorkspaceToolCall {
                     workspace_id: id.clone(),
-                    number: number as u64,
+                    number: u64::try_from(number)
+                        .context("Invalid negative tool-call number")?,
                     call: serde_json::from_str(&call)?,
                     committed,
                 })
@@ -407,7 +412,8 @@ impl WorkspaceStore for SqliteStore {
             transaction.commit()?;
             Ok(BufferedToolCall {
                 workspace_id: id,
-                cursor: cursor as u64,
+                cursor: u64::try_from(cursor)
+                    .context("Invalid negative buffered tool-call cursor")?,
                 call,
             })
         })
@@ -424,7 +430,15 @@ impl WorkspaceStore for SqliteStore {
         self.run(move |connection| {
             require_parent(connection, "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = ?1)", &id)?;
             let mut statement = connection.prepare("SELECT cursor FROM buffered_tool_calls WHERE workspace_id = ?1 AND cursor > ?2 ORDER BY cursor LIMIT ?3")?;
-            Ok(statement.query_map(params![id, sql_cursor(after), sql_limit(limit)], |row| Ok(BufferedToolCall { workspace_id: id.clone(), cursor: row.get::<_, i64>(0)? as u64, call: ToolCall }))?.collect::<rusqlite::Result<Vec<_>>>()?)
+            let rows = statement.query_map(params![id, sql_cursor(after), sql_limit(limit)], |row| row.get::<_, i64>(0))?;
+            rows.map(|row| {
+                Ok(BufferedToolCall {
+                    workspace_id: id.clone(),
+                    cursor: u64::try_from(row?)
+                        .context("Invalid negative buffered tool-call cursor")?,
+                    call: ToolCall,
+                })
+            }).collect()
         }).await
     }
 }

@@ -207,10 +207,10 @@ impl Connection {
             if let Some(sender) = &self.upstream {
                 match sender.try_reserve() {
                     Ok(permit) => {
-                        let bytes = socket
-                            .recv(|bytes| (bytes.len(), Bytes::copy_from_slice(bytes)))
-                            .unwrap();
-                        permit.send(bytes);
+                        match socket.recv(|bytes| (bytes.len(), Bytes::copy_from_slice(bytes))) {
+                            Ok(bytes) => permit.send(bytes),
+                            Err(_) => socket.abort(),
+                        }
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => socket.abort(),
                     Err(mpsc::error::TrySendError::Full(_)) => {}
@@ -232,10 +232,11 @@ impl Connection {
             }
         }
 
-        if !self.pending.is_empty() && socket.can_send() {
-            if let Ok(length) = socket.send_slice(&self.pending) {
-                self.pending.advance(length);
-            }
+        if !self.pending.is_empty()
+            && socket.can_send()
+            && let Ok(length) = socket.send_slice(&self.pending)
+        {
+            self.pending.advance(length);
         }
     }
 }
@@ -256,9 +257,14 @@ pub(super) async fn run(mut session: NetworkSession) -> Result<()> {
     config.random_seed = std::collections::hash_map::RandomState::new().hash_one(session.id);
 
     let mut interface = Interface::new(config, &mut device, Instant::ZERO);
+    let mut address_added = false;
     interface.update_ip_addrs(|addresses| {
-        addresses.push(IpCidr::new(GATEWAY.into(), 24)).unwrap();
+        address_added = addresses.push(IpCidr::new(GATEWAY.into(), 24)).is_ok();
     });
+    anyhow::ensure!(
+        address_added,
+        "Network interface address capacity exhausted"
+    );
 
     interface.routes_mut().add_default_ipv4_route(GATEWAY)?;
     interface.set_any_ip(true);
@@ -270,25 +276,27 @@ pub(super) async fn run(mut session: NetworkSession) -> Result<()> {
     let started = std::time::Instant::now();
 
     loop {
-        let now = Instant::from_millis(started.elapsed().as_millis() as i64);
+        let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let now = Instant::from_millis(elapsed);
 
-        if let Some(flow) = device.incoming.as_deref().and_then(Flow::syn) {
-            if !connections.contains_key(&flow) && connections.len() < MAX_CONNECTIONS {
-                let mut socket = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
-                    tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
+        if let Some(flow) = device.incoming.as_deref().and_then(Flow::syn)
+            && !connections.contains_key(&flow)
+            && connections.len() < MAX_CONNECTIONS
+        {
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
+                tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
+            );
+
+            if socket
+                .listen((*flow.destination.ip(), flow.destination.port()))
+                .is_ok()
+            {
+                let handle = sockets.add(socket);
+                connections.insert(
+                    flow,
+                    Connection::new(handle, flow.destination, wake.clone()),
                 );
-
-                if socket
-                    .listen((*flow.destination.ip(), flow.destination.port()))
-                    .is_ok()
-                {
-                    let handle = sockets.add(socket);
-                    connections.insert(
-                        flow,
-                        Connection::new(handle, flow.destination, wake.clone()),
-                    );
-                }
             }
         }
 

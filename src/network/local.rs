@@ -146,11 +146,11 @@ impl NetworkManager for LocalNetworkManager {
 
     async fn close(&self, id: NetworkSessionId) -> Result<()> {
         let session = self.state.lock().await.sessions.remove(&id);
-        if let Some(mut session) = session {
-            if let Some(mut active) = session.attachment.take() {
-                active.task.abort();
-                let _ = (&mut active.task).await;
-            }
+        if let Some(mut session) = session
+            && let Some(mut active) = session.attachment.take()
+        {
+            active.task.abort();
+            let _ = (&mut active.task).await;
         }
 
         Ok(())

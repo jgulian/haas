@@ -209,11 +209,9 @@ impl Decoder {
                     });
                 }
             }
-            Some("session.status") if p["status"]["type"] == "busy" => {
-                if !self.busy {
-                    self.busy = true;
-                    events.push(Event::TurnStarted { turn_id: None });
-                }
+            Some("session.status") if p["status"]["type"] == "busy" && !self.busy => {
+                self.busy = true;
+                events.push(Event::TurnStarted { turn_id: None });
             }
             Some("session.status") if p["status"]["type"] == "idle" => self.idle(&mut events),
             Some("session.idle") => self.idle(&mut events),

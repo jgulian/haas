@@ -49,6 +49,10 @@ struct Options {
 
 async fn manifest(options: &Options) -> Result<Value> {
     let mut environment = BTreeMap::new();
+    let output_path = options
+        .output
+        .to_str()
+        .context("UTF-8 output path required")?;
 
     for (name, program, args) in [
         ("qemu", "qemu-system-x86_64", vec!["--version"]),
@@ -57,22 +61,8 @@ async fn manifest(options: &Options) -> Result<Value> {
         ("kernel", "uname", vec!["-a"]),
         ("cpu", "lscpu", vec![]),
         ("revision", "git", vec!["rev-parse", "HEAD"]),
-        (
-            "storage",
-            "findmnt",
-            vec![
-                "-T",
-                options
-                    .output
-                    .to_str()
-                    .context("UTF-8 output path required")?,
-            ],
-        ),
-        (
-            "free_space",
-            "df",
-            vec!["-B1", options.output.to_str().unwrap()],
-        ),
+        ("storage", "findmnt", vec!["-T", output_path]),
+        ("free_space", "df", vec!["-B1", output_path]),
     ] {
         let output = Command::new(program).args(args).output().await?;
         ensure!(
