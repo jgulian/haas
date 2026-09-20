@@ -1,3 +1,5 @@
+use std::os::fd::{AsRawFd, OwnedFd};
+
 use tokio::process::Command;
 
 pub(super) fn configure(command: &mut Command, ssh_port: u16) {
@@ -9,9 +11,7 @@ pub(super) fn configure(command: &mut Command, ssh_port: u16) {
     ]);
 }
 
-pub(super) fn socket(command: &mut Command, socket: std::os::fd::OwnedFd) {
-    use std::os::fd::AsRawFd;
-
+pub(super) fn socket(command: &mut Command, socket: OwnedFd) {
     command.args([
         "-netdev",
         &format!("socket,id=data,fd={}", socket.as_raw_fd()),

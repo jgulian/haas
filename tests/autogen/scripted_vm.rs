@@ -17,7 +17,7 @@ use haas::{
         manager::WorkspaceManager,
         qemu::{CommandOutput, image::ImageMetadata},
         scripted::{Request, Response, Scenario, ScriptedOfflineDisk, ScriptedVm, Sequence, Step},
-        vm::Vm,
+        vm::{OfflineDisk, Vm},
     },
 };
 
@@ -544,9 +544,6 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
 
 #[tokio::test]
 async fn checkpoints_preserve_cursors_and_offline_files() -> Result<()> {
-    use haas::workspace::vm::OfflineDisk;
-    use std::path::Path;
-
     let root = tempfile::tempdir()?;
     let checkpoint = root.path().join("saved");
     let mut fixture = scenario(vec![exec("first", "1"), exec("second", "2")]);

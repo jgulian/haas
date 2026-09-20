@@ -1,24 +1,25 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
+use anyhow::{Context, Result, ensure};
 use clap::Args;
-use haas::workspace::{local::config::LocalConfig, qemu::Accelerator};
+use haas::{
+    database::{Database, SqliteStore},
+    workspace::{local::config::LocalConfig, qemu::Accelerator, scripted::Scenario},
+};
 
 #[derive(Args)]
-pub struct LocalWorkspaceOptions {
+pub(super) struct LocalWorkspaceOptions {
     /// Prepared QEMU image directory.
     #[arg(long, env = "HAAS_QEMU_IMAGE", default_value = ".haas/alpine")]
-    pub qemu_image: PathBuf,
+    qemu_image: PathBuf,
 
     /// QEMU accelerator (for example kvm or tcg).
     #[arg(long, env = "HAAS_QEMU_ACCELERATOR", value_enum, default_value = "kvm")]
-    pub qemu_accelerator: Accelerator,
+    qemu_accelerator: Accelerator,
 }
 
 impl LocalWorkspaceOptions {
-    pub async fn into_config(self) -> anyhow::Result<LocalConfig> {
-        use anyhow::Context;
-        use haas::workspace::scripted::Scenario;
-
+    pub(super) async fn into_config(self) -> Result<LocalConfig> {
         // Validate input before opening the database or creating runtime storage.
         let scenario = match std::env::var_os("HAAS_VM_SCENARIO") {
             Some(path) => Some(
@@ -39,22 +40,18 @@ impl LocalWorkspaceOptions {
 }
 
 #[derive(Args)]
-pub struct DatabaseOptions {
+pub(super) struct DatabaseOptions {
     /// SQLite file shared by coordinator and worker. :memory: is local-process only.
     #[arg(long, env = "HAAS_DATABASE")]
-    pub database: Option<PathBuf>,
+    database: Option<PathBuf>,
 }
 
 impl DatabaseOptions {
-    pub async fn open(
+    pub(super) async fn open(
         &self,
         default: Option<PathBuf>,
         separate_processes: bool,
-    ) -> anyhow::Result<haas::database::Database> {
-        use anyhow::{Context, ensure};
-        use haas::database::{Database, SqliteStore};
-        use std::sync::Arc;
-
+    ) -> Result<Database> {
         let path = self.database.clone().or(default).context(
             "--database is required for the workspace server; use the coordinator's SQLite file",
         )?;

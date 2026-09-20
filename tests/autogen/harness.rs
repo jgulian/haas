@@ -14,9 +14,10 @@ use tokio::{
 };
 
 #[cfg(target_os = "linux")]
-fn fake_server(directory: &Path, announcement: &str) -> Result<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::PermissionsExt;
 
+#[cfg(target_os = "linux")]
+fn fake_server(directory: &Path, announcement: &str) -> Result<std::path::PathBuf> {
     let binary = directory.join("fake-opencode");
     std::fs::write(
         &binary,

@@ -1,17 +1,18 @@
 //! Backend-independent tool requests. Shell commands retain their shell semantics.
 
-pub mod bash;
-pub mod offset;
-pub mod read_file;
-pub mod shell;
-pub mod sub_agent;
-pub mod write_file;
+mod bash;
+mod offset;
+mod read_file;
+#[cfg(test)]
+mod shell;
+mod sub_agent;
+mod write_file;
 
-pub use bash::Bash;
+pub use bash::{Bash, BashOptions};
 pub use offset::FileOffset;
-pub use read_file::ReadFile;
+pub use read_file::{ReadFile, ReadFileOptions};
 pub use sub_agent::SubAgent;
-pub use write_file::WriteFile;
+pub use write_file::{WriteFile, WriteFileOptions};
 
 use serde::{Deserialize, Serialize};
 

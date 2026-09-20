@@ -26,14 +26,14 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 
-pub enum Step {
+pub(crate) enum Step {
     Tool { name: &'static str, args: Value },
     Text(&'static str),
 }
 
-pub struct Model {
+pub(crate) struct Model {
     steps: Vec<Step>,
-    pub requests: Mutex<Vec<(String, Value)>>,
+    pub(crate) requests: Mutex<Vec<(String, Value)>>,
 }
 
 async fn completion(
@@ -79,14 +79,14 @@ async fn completion(
     ([("content-type", "text/event-stream")], stream)
 }
 
-pub struct Environment<V: Vm = Qemu> {
-    pub service_url: String,
-    pub database: Database,
-    pub database_path: PathBuf,
-    pub workspaces: Arc<LocalWorkspaceManager<V>>,
-    pub model: Arc<Model>,
-    pub archive: PathBuf,
-    pub harness_url: String,
+pub(crate) struct Environment<V: Vm = Qemu> {
+    pub(crate) service_url: String,
+    pub(crate) database: Database,
+    pub(crate) database_path: PathBuf,
+    pub(crate) workspaces: Arc<LocalWorkspaceManager<V>>,
+    pub(crate) model: Arc<Model>,
+    pub(crate) archive: PathBuf,
+    pub(crate) harness_url: String,
     _server: Server,
     _workspace_server: Option<Server>,
     _directory: TempDir,
@@ -101,7 +101,7 @@ impl Drop for Server {
 }
 
 impl Environment {
-    pub async fn start(steps: Vec<Step>) -> Result<Self> {
+    pub(crate) async fn start(steps: Vec<Step>) -> Result<Self> {
         let image = PathBuf::from(
             std::env::var("HAAS_QEMU_IMAGE")
                 .context("Set HAAS_QEMU_IMAGE to the prepared Alpine image directory")?,
@@ -124,7 +124,7 @@ impl Environment {
 }
 
 impl<V: Vm + 'static> Environment<V> {
-    pub async fn start_with(
+    pub(crate) async fn start_with(
         steps: Vec<Step>,
         configure: impl FnOnce(&Path) -> Result<WorkspaceConfig<V::Config>>,
     ) -> Result<Self> {
@@ -132,7 +132,7 @@ impl<V: Vm + 'static> Environment<V> {
     }
 
     #[allow(dead_code)] // This helper is shared by local-only test binaries too.
-    pub async fn start_remote(
+    pub(crate) async fn start_remote(
         steps: Vec<Step>,
         configure: impl FnOnce(&Path) -> Result<WorkspaceConfig<V::Config>>,
     ) -> Result<Self> {

@@ -1,6 +1,9 @@
 use super::*;
+use axum::{Router, body::Body, routing::get};
 use bytes::Bytes;
 use serde_json::json;
+use std::convert::Infallible;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
 fn benchmark_message_parts_decode_without_tool_events() -> Result<()> {
@@ -112,9 +115,6 @@ async fn event_server(
     status: axum::http::StatusCode,
     body: &'static str,
 ) -> Result<(String, tokio::task::JoinHandle<()>)> {
-    use axum::{Router, body::Body, routing::get};
-    use std::convert::Infallible;
-
     let app = Router::new().route(
         "/event",
         get(move || async move {
@@ -186,8 +186,6 @@ async fn subscription_requires_application_readiness_and_success_status() -> Res
 
 #[tokio::test]
 async fn dropping_subscription_closes_pending_http_body() -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {

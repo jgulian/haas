@@ -3,13 +3,13 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::Result;
 use haas::{
     tools::{
-        Bash, FileOffset, ReadFile, ToolCall, WriteFile, bash::BashOptions,
-        read_file::ReadFileOptions, write_file::WriteFileOptions,
+        Bash, BashOptions, FileOffset, ReadFile, ReadFileOptions, ToolCall, WriteFile,
+        WriteFileOptions,
     },
     workspace::{
         LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
         manager::WorkspaceManager,
-        qemu::{Accelerator, Qemu, SshConfig},
+        qemu::{Accelerator, Qemu, SshConfig, image::ImageMetadata},
     },
 };
 
@@ -22,8 +22,6 @@ fn bash(command: &str) -> ToolCall {
 
 #[tokio::test]
 async fn image_metadata_comes_from_the_sidecar() -> Result<()> {
-    use haas::workspace::qemu::image::ImageMetadata;
-
     let root = tempfile::tempdir()?;
     let disk = root.path().join("base.qcow2");
     assert!(ImageMetadata::read(&disk).await.is_err());

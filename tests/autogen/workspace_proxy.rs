@@ -8,9 +8,18 @@ use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result};
 use haas::{
+    harness::{
+        event::{Event, TurnOutcome},
+        manager::EventBatch,
+    },
+    session::api::SessionCreated,
     tools::{ReadFile, ToolCall},
-    workspace::{WorkspaceData, manager::WorkspaceManager, remote::proxy::ProxyWorkspaceManager},
+    workspace::{
+        WorkspaceData, manager::WorkspaceManager, remote::proxy::ProxyWorkspaceManager,
+        scripted::ScriptedVm,
+    },
 };
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[tokio::test]
@@ -151,13 +160,6 @@ mod support;
 #[tokio::test]
 #[ignore = "requires patched OpenCode and compiled plugin; no QEMU"]
 async fn harness_and_session_manager_share_remote_workspace_routing() -> Result<()> {
-    use haas::harness::{
-        event::{Event, TurnOutcome},
-        manager::EventBatch,
-    };
-    use haas::{session::api::SessionCreated, workspace::scripted::ScriptedVm};
-    use serde_json::json;
-
     let env = support::Environment::<ScriptedVm>::start_remote(
         vec![
             support::Step::Tool {
@@ -273,13 +275,6 @@ async fn harness_and_session_manager_share_remote_workspace_routing() -> Result<
 #[tokio::test]
 #[ignore = "requires patched OpenCode and compiled plugin; no QEMU"]
 async fn native_todos_are_persisted_after_remote_noop() -> Result<()> {
-    use haas::harness::{
-        event::{Event, TurnOutcome},
-        manager::EventBatch,
-    };
-    use haas::{session::api::SessionCreated, workspace::scripted::ScriptedVm};
-    use serde_json::json;
-
     let env = support::Environment::<ScriptedVm>::start_remote(
         vec![
             support::Step::Tool {

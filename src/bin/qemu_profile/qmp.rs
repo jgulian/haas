@@ -7,7 +7,7 @@ use tokio::{
 };
 
 /// Pin the transfer cap and record the full effective migration configuration.
-pub async fn configure(vm: &Qemu) -> Result<Value> {
+pub(super) async fn configure(vm: &Qemu) -> Result<Value> {
     let socket = UnixStream::connect(vm.runtime_path().join("qmp.sock")).await?;
     let (read, mut write) = socket.into_split();
     let mut lines = BufReader::new(read).lines();

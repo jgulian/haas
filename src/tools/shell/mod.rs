@@ -2,8 +2,8 @@
 //! Matches describe syntax, not commands proven to run or independently executable
 //! replacements. The original source and tree preserve control flow and scope.
 
-pub mod ast;
-pub mod recognize;
+mod ast;
+mod recognize;
 
 use std::ops::Range;
 
@@ -13,24 +13,24 @@ use tree_sitter::{Parser, Tree};
 use crate::tools::ToolCall;
 
 #[derive(Clone, Debug)]
-pub struct ParsedShell {
-    pub source: String,
-    pub tree: Tree,
+struct ParsedShell {
+    source: String,
+    tree: Tree,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecognizedTool {
+struct RecognizedTool {
     /// Half-open UTF-8 byte range of the command in the original source.
     /// For `cat a`, the recognized command spans `0..5` (the text `cat a`).
     /// Surrounding control flow and parent redirects remain in the tree.
-    pub span: Range<usize>,
-    pub tool: ToolCall,
+    span: Range<usize>,
+    tool: ToolCall,
 }
 
 impl ParsedShell {
     /// Recognize only a single simple command, optionally with an input redirect.
     /// Composite input is rejected as a whole; no child commands are extracted.
-    pub fn tools(&self) -> Vec<RecognizedTool> {
+    fn tools(&self) -> Vec<RecognizedTool> {
         self.single_tool().into_iter().collect()
     }
 
@@ -64,7 +64,7 @@ impl ParsedShell {
     }
 }
 
-pub fn parse(source: &str) -> Result<ParsedShell> {
+fn parse(source: &str) -> Result<ParsedShell> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_bash::LANGUAGE.into())?;
     let tree = parser

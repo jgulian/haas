@@ -1,4 +1,13 @@
-use haas::workspace::qemu::{Accelerator, IcountConfig, Qemu};
+use bytes::Bytes;
+use haas::{
+    network::{LocalNetworkManager, NetworkManager, NetworkSession},
+    workspace::qemu::{Accelerator, IcountConfig, Qemu, SshConfig},
+};
+use std::{path::PathBuf, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+};
 
 #[tokio::test]
 async fn rejects_invalid_configuration_before_launch() {
@@ -58,8 +67,6 @@ async fn startup_requires_a_new_directory_under_an_existing_parent() -> anyhow::
 #[tokio::test]
 #[ignore = "requires QEMU, prepared Alpine image, and several minutes"]
 async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
-    use haas::workspace::qemu::SshConfig;
-    use std::{path::PathBuf, time::Duration};
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let checkpoints = tempfile::tempdir()?;
 
@@ -167,13 +174,6 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires QEMU and HAAS_QEMU_IMAGE"]
 async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
-    use bytes::Bytes;
-    use haas::{
-        network::{LocalNetworkManager, NetworkManager, NetworkSession},
-        workspace::qemu::SshConfig,
-    };
-    use std::{path::PathBuf, time::Duration};
-
     async fn exchange_arp(vm: &Qemu, session: &mut NetworkSession) -> anyhow::Result<()> {
         let guest = vm.exec("doas -n ip neigh flush dev eth1; ping -c 1 -W 2 192.0.2.1 >/dev/null 2>&1; ip neigh show 192.0.2.1 dev eth1");
         let relay = async {
@@ -274,16 +274,6 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
 async fn socket_network_tcp_download() -> anyhow::Result<()> {
-    use haas::{
-        network::{LocalNetworkManager, NetworkManager},
-        workspace::qemu::SshConfig,
-    };
-    use std::{path::PathBuf, time::Duration};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, UdpSocket},
-    };
-
     // Discover a host address reachable through the guest's data-NIC route.
     let probe = UdpSocket::bind("0.0.0.0:0").await?;
     probe.connect("192.0.2.1:80").await?;
@@ -404,9 +394,6 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
 async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
-    use haas::workspace::qemu::SshConfig;
-    use std::{path::PathBuf, time::Duration};
-
     let root = tempfile::tempdir()?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let vm = Qemu::builder()

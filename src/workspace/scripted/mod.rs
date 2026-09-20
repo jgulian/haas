@@ -1,6 +1,6 @@
 //! In-process scripted VM. No shell, SSH connection, or guest filesystem is created.
 mod checkpoint;
-pub mod scenario;
+mod scenario;
 
 pub use checkpoint::ScriptedOfflineDisk;
 

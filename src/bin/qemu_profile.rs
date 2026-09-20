@@ -4,6 +4,7 @@ mod qmp;
 
 use std::{
     collections::BTreeMap,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -221,7 +222,6 @@ async fn trial(options: &Options, directory: &Path, record: &mut Map<String, Val
     );
     restored.kill().await?;
 
-    use std::os::unix::fs::MetadataExt;
     for name in ["memory.bin", "disk.qcow2"] {
         let metadata = tokio::fs::metadata(checkpoint.join(name)).await?;
         record.insert(

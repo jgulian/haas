@@ -1,15 +1,15 @@
 use anyhow::{Result, ensure};
 use futures_util::{Stream, stream};
 
-pub struct Event {
-    pub event: String,
-    pub id: String,
-    pub data: String,
+pub(crate) struct Event {
+    pub(crate) event: String,
+    pub(crate) id: String,
+    pub(crate) data: String,
 }
 
 // Inspect the LF-delimited SSE wire format emitted by our Axum endpoints,
 // including event names and replay IDs that OpenCode's data-only reader ignores.
-pub fn events(response: reqwest::Response) -> impl Stream<Item = Result<Event>> {
+pub(crate) fn events(response: reqwest::Response) -> impl Stream<Item = Result<Event>> {
     stream::try_unfold(
         (response, Vec::new()),
         |(mut response, mut buffer)| async move {

@@ -11,7 +11,10 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{StreamExt, stream};
-use haas::harness::HarnessType;
+use haas::harness::{
+    HarnessType,
+    manager::{HarnessManager, RawEventStream, ThreadId},
+};
 use haas::{
     database::{Database, SqliteStore, ThreadStatus, WorkspaceRecord, WorkspaceState},
     harness::event::{Event, TurnOutcome},
@@ -30,6 +33,9 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::broadcast, task::JoinHandle, time::timeout};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 struct Server {
     url: String,
@@ -237,7 +243,6 @@ async fn send(
 
 #[cfg(unix)]
 fn fake_binary(directory: &Path, url: &str) -> Result<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     let path = directory.join("fake-opencode");
     std::fs::write(
         &path,
@@ -658,8 +663,6 @@ async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> 
 
 #[tokio::test]
 async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Result<()> {
-    use haas::harness::manager::{HarnessManager, RawEventStream, ThreadId};
-
     struct FailingHarness {
         fail_start: bool,
         fail_cleanup: bool,

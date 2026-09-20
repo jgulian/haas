@@ -2,9 +2,9 @@ use std::{collections::BTreeMap, io::Write, process::Stdio};
 
 use super::*;
 use crate::tools::{
-    Bash, FileOffset, ReadFile, WriteFile, bash::BashOptions, read_file::ReadFileOptions,
-    write_file::WriteFileOptions,
+    Bash, BashOptions, FileOffset, ReadFile, ReadFileOptions, WriteFile, WriteFileOptions,
 };
+use crate::workspace::scripted::{Scenario, ScriptedVm};
 
 fn run(tool: ToolCall) -> Result<std::process::Output> {
     let prepared = prepare(tool)?;
@@ -177,8 +177,6 @@ fn read_offset_json_is_tagged_and_defaults_to_start() -> Result<()> {
 
 #[tokio::test]
 async fn end_read_preserves_scripted_output_and_failures() -> Result<()> {
-    use crate::workspace::scripted::{Scenario, ScriptedVm};
-
     let scenario = serde_json::json!({
         "version": 1,
         "platform": "linux",

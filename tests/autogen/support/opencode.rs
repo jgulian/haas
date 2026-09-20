@@ -8,7 +8,7 @@ use haas::{
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 
-pub struct Server(JoinHandle<()>);
+pub(crate) struct Server(JoinHandle<()>);
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -16,7 +16,7 @@ impl Drop for Server {
     }
 }
 
-pub async fn start<W: WorkspaceManager + 'static>(
+pub(crate) async fn start<W: WorkspaceManager + 'static>(
     binary: impl AsRef<Path>,
     directory: &Path,
     plugin: impl AsRef<Path>,

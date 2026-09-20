@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 
 use super::ast::{Command, Word};
-use crate::tools::{FileOffset, ReadFile, ToolCall, read_file::ReadFileOptions};
+use crate::tools::{FileOffset, ReadFile, ReadFileOptions, ToolCall};
 
-pub fn tool(command: &Command) -> Option<ToolCall> {
+pub(super) fn tool(command: &Command) -> Option<ToolCall> {
     let (executable, rest) = command.words.split_first()?;
     let args: Vec<&str> = rest.iter().map(|word| word.value.as_str()).collect();
     let input = command.input.as_ref();

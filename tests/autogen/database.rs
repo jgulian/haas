@@ -1,4 +1,4 @@
-use haas::harness::HarnessType;
+use haas::harness::{HarnessType, event::Event};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -327,7 +327,6 @@ async fn failed_event_batch_leaves_no_partial_events() -> Result<()> {
 
 #[tokio::test]
 async fn compaction_notification_preserves_prior_history() -> Result<()> {
-    use haas::harness::event::Event;
     let store = SqliteStore::open(":memory:").await?;
     store
         .create_workspace(workspace_record("workspace"))

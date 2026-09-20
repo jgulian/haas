@@ -302,7 +302,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
         ))
     }
 
-    pub async fn run_subagent(
+    pub(crate) async fn run_subagent(
         &self,
         session_id: &str,
         parent_native_id: &str,

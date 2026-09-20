@@ -6,7 +6,7 @@ use haas::workspace::{
     scripted::{Request, Response, Scenario, Sequence, Step},
 };
 
-pub fn exec(command: &str, input: &[u8], output: &str) -> Step {
+pub(crate) fn exec(command: &str, input: &[u8], output: &str) -> Step {
     Step {
         request: Request::Exec {
             command: command.into(),
@@ -21,7 +21,7 @@ pub fn exec(command: &str, input: &[u8], output: &str) -> Step {
     }
 }
 
-pub fn workspace(
+pub(crate) fn workspace(
     archive: &Path,
     tools: Vec<Step>,
     metadata_reads: usize,

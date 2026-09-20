@@ -5,33 +5,33 @@ use std::ops::Range;
 use tree_sitter::Node;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Word {
+pub(super) struct Word {
     /// Literal text after removing shell quotes/escapes, without expansion.
     /// In `cat 'a b'`, the second word's value is `a b` (no quote characters).
-    pub value: String,
+    pub(super) value: String,
     /// Half-open UTF-8 byte range in the original source, including quotes.
     /// In `cat 'a b'`, the second word spans `4..9`; slicing it yields `'a b'`.
-    pub span: Range<usize>,
+    pub(super) span: Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Command {
+pub(super) struct Command {
     /// Half-open UTF-8 byte range of this command's Tree-sitter node.
     /// In `cat a && head b`, `cat a` spans `0..5`. A redirect represented by a
     /// parent node is outside this range; this is not a standalone rewrite range.
-    pub span: Range<usize>,
+    pub(super) span: Range<usize>,
     /// Executable followed by literal arguments; redirects are excluded.
     /// `head -n 3 'a b'` has values `["head", "-n", "3", "a b"]`.
-    pub words: Vec<Word>,
+    pub(super) words: Vec<Word>,
     /// File supplying stdin through a plain `<` redirect, if present.
     /// `cat < 'a b'` has words `["cat"]` and input value `a b` (span `6..11`).
     /// `cat 'a b'` instead has two words and `input: None`.
-    pub input: Option<Word>,
+    pub(super) input: Option<Word>,
 }
 
 /// Extract literal argv and an optional plain input redirect from one command.
 /// The full tree retains surrounding pipelines, branches, assignments and scopes.
-pub fn command(node: Node<'_>, source: &str) -> Option<Command> {
+pub(super) fn command(node: Node<'_>, source: &str) -> Option<Command> {
     if node.kind() != "command" || node.has_error() {
         return None;
     }

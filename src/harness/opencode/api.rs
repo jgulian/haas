@@ -2,8 +2,8 @@ use crate::{
     database::{Database, ThreadStatus, WorkspaceState},
     session::manager::SessionManager,
     tools::{
-        Bash, FileOffset, ReadFile, SubAgent, ToolCall, WriteFile, bash::BashOptions,
-        read_file::ReadFileOptions, write_file::WriteFileOptions,
+        Bash, BashOptions, FileOffset, ReadFile, ReadFileOptions, SubAgent, ToolCall, WriteFile,
+        WriteFileOptions,
     },
     workspace::manager::WorkspaceManager,
 };

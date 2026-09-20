@@ -3,7 +3,7 @@ mod builder;
 mod helpers;
 pub mod image;
 mod network;
-pub mod offline;
+mod offline;
 mod vm;
 
 #[cfg(test)]

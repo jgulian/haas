@@ -11,7 +11,7 @@ pub enum Accelerator {
 }
 
 impl Accelerator {
-    pub fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Kvm => "kvm",
             Self::Tcg => "tcg",

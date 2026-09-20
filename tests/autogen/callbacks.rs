@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use axum::{Json, Router, http::HeaderMap, routing::post};
 use haas::harness::HarnessType;
 use haas::{
     database::{
@@ -239,8 +240,6 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
 #[tokio::test]
 #[ignore = "requires patched .haas/bin/opencode and .haas/build/plugin.js; no paid model calls"]
 async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
-    use axum::{Json, Router, http::HeaderMap, routing::post};
-
     async fn completion(
         headers: HeaderMap,
         Json(body): Json<Value>,
