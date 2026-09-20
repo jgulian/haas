@@ -89,11 +89,6 @@ impl<V: Vm + 'static> WorkspaceManager for LocalWorkspaceManager<V> {
 
     async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         let (id, directory) = self.allocate_directory()?;
-        let record = WorkspaceRecord {
-            id: id.clone(),
-            state: WorkspaceState::Live,
-        };
-        let database_workspace = self.database.create_workspace(record.clone()).await?;
         let archive = directory.join("workspace.tar.gz");
         tokio::fs::copy(&data.archive, &archive)
             .await
@@ -104,6 +99,22 @@ impl<V: Vm + 'static> WorkspaceManager for LocalWorkspaceManager<V> {
             &directory.join("vm"),
         )
         .await?;
+        let record = WorkspaceRecord {
+            id: id.clone(),
+            state: WorkspaceState::Live,
+        };
+        let database_workspace = match self.database.create_workspace(record.clone()).await {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                if let Err(cleanup_error) = workspace.teardown().await {
+                    return Err(error.context(format!(
+                        "Publish initialized workspace to database failed; cleanup also failed: {cleanup_error:#}"
+                    )));
+                }
+
+                return Err(error);
+            }
+        };
         let entry = Arc::new(WorkspaceEntry {
             directory,
             workspace: Mutex::new(Some(workspace)),

@@ -1,12 +1,22 @@
-use std::time::Duration;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use async_trait::async_trait;
 use haas::{
+    database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
     tools::{Bash, ToolCall},
     workspace::{
         LocalWorkspaceManager, WorkspaceConfig, WorkspaceData,
         manager::WorkspaceManager,
-        scripted::{Request, Response, Scenario, ScriptedVm, Sequence, Step},
+        qemu::{CommandOutput, image::ImageMetadata},
+        scripted::{Request, Response, Scenario, ScriptedOfflineDisk, ScriptedVm, Sequence, Step},
         vm::Vm,
     },
 };
@@ -35,6 +45,100 @@ fn scenario(steps: Vec<Step>) -> Scenario {
             name: "main".into(),
             steps,
         }],
+    }
+}
+
+fn setup_steps(archive: &[u8]) -> Vec<Step> {
+    vec![
+        exec("command -v git", "/usr/bin/git\n"),
+        exec(
+            "doas -n mkdir -p /workspace /workspace-input && doas -n chown \"$(id -u):$(id -g)\" /workspace /workspace-input",
+            "",
+        ),
+        Step {
+            request: Request::Upload {
+                destination: "/workspace-input/workspace.tar.gz".into(),
+                content: archive.to_vec(),
+            },
+            result: Response::Uploaded,
+        },
+        exec(
+            "tar -xzf /workspace-input/workspace.tar.gz -C /workspace",
+            "",
+        ),
+    ]
+}
+
+#[derive(Clone)]
+struct TrackingConfig {
+    killed: Arc<AtomicBool>,
+}
+
+struct TrackingVm {
+    killed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Vm for TrackingVm {
+    type Config = TrackingConfig;
+    type OfflineDisk = ScriptedOfflineDisk;
+
+    async fn persist(&self, _checkpoint: &Path) -> Result<()> {
+        bail!("unused")
+    }
+
+    async fn hibernate(self, _checkpoint: &Path) -> Result<()> {
+        bail!("unused")
+    }
+
+    async fn restore(_checkpoint: &Path, _work_dir: &Path) -> Result<Self> {
+        bail!("unused")
+    }
+
+    async fn open_offline_disk(_checkpoint: &Path) -> Result<Self::OfflineDisk> {
+        bail!("unused")
+    }
+
+    async fn spawn(config: Self::Config, work_dir: &Path) -> Result<(Self, ImageMetadata)> {
+        tokio::fs::create_dir(work_dir).await?;
+
+        Ok((
+            Self {
+                killed: config.killed,
+            },
+            ImageMetadata {
+                platform: "tracking-linux".into(),
+            },
+        ))
+    }
+
+    async fn wait_until_ready(&self, _timeout: Duration) -> Result<()> {
+        Ok(())
+    }
+
+    async fn exec_with_input(
+        &self,
+        _command: &str,
+        _input: &[u8],
+        _timeout: Option<Duration>,
+    ) -> Result<CommandOutput> {
+        Ok(CommandOutput {
+            stdout: "/usr/bin/git\n".into(),
+            stderr: String::new(),
+            exit_code: 0,
+        })
+    }
+
+    async fn scp_to(&self, source: &Path, _destination: &str) -> Result<()> {
+        tokio::fs::read(source).await?;
+
+        Ok(())
+    }
+
+    async fn kill(self) -> Result<()> {
+        self.killed.store(true, Ordering::SeqCst);
+
+        Ok(())
     }
 }
 
@@ -181,6 +285,144 @@ async fn json_loading_roundtrip_and_validation() -> Result<()> {
             .await
             .is_err()
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_archive_copy_is_not_published_or_routable() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+    let manager = LocalWorkspaceManager::<ScriptedVm>::new(
+        database.clone(),
+        root.path().join("work"),
+        WorkspaceConfig {
+            vm: scenario(Vec::new()),
+            ready_timeout: Duration::from_secs(30),
+        },
+    )?;
+
+    assert!(
+        manager
+            .create_workspace(WorkspaceData {
+                archive: root.path().join("missing.tar.gz"),
+            })
+            .await
+            .is_err()
+    );
+    assert!(database.workspace("1").await?.is_none());
+    assert!(manager.workspace_directory("1").await.is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_setup_is_not_published_or_routable() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = root.path().join("input.tar.gz");
+    std::fs::write(&archive, b"archive fixture")?;
+    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+    let manager = LocalWorkspaceManager::<ScriptedVm>::new(
+        database.clone(),
+        root.path().join("work"),
+        WorkspaceConfig {
+            vm: scenario(vec![Step {
+                request: Request::Exec {
+                    command: "command -v git".into(),
+                    stdin: vec![],
+                    timeout: None,
+                },
+                result: Response::Error {
+                    message: "injected setup failure".into(),
+                },
+            }]),
+            ready_timeout: Duration::from_secs(30),
+        },
+    )?;
+
+    assert!(
+        manager
+            .create_workspace(WorkspaceData { archive })
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("injected setup failure")
+    );
+    assert!(database.workspace("1").await?.is_none());
+    assert!(manager.workspace_directory("1").await.is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn successful_setup_publishes_and_routes_workspace() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = root.path().join("input.tar.gz");
+    std::fs::write(&archive, b"archive fixture")?;
+    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+    let manager = LocalWorkspaceManager::<ScriptedVm>::new(
+        database.clone(),
+        root.path().join("work"),
+        WorkspaceConfig {
+            vm: scenario(setup_steps(b"archive fixture")),
+            ready_timeout: Duration::from_secs(30),
+        },
+    )?;
+
+    let record = manager.create_workspace(WorkspaceData { archive }).await?;
+
+    assert_eq!(record.state, WorkspaceState::Live);
+    assert_eq!(
+        database
+            .workspace(&record.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Live
+    );
+    assert!(manager.workspace_directory(&record.id).await?.is_dir());
+    manager.close_workspace(&record.id).await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn database_publication_failure_tears_down_initialized_vm() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = root.path().join("input.tar.gz");
+    std::fs::write(&archive, b"archive fixture")?;
+    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+    database
+        .create_workspace(WorkspaceRecord {
+            id: "1".into(),
+            state: WorkspaceState::Live,
+        })
+        .await?;
+    let killed = Arc::new(AtomicBool::new(false));
+    let manager = LocalWorkspaceManager::<TrackingVm>::new(
+        database,
+        root.path().join("work"),
+        WorkspaceConfig {
+            vm: TrackingConfig {
+                killed: killed.clone(),
+            },
+            ready_timeout: Duration::from_secs(30),
+        },
+    )?;
+
+    let error = manager
+        .create_workspace(WorkspaceData { archive })
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("UNIQUE constraint failed"));
+    assert!(killed.load(Ordering::SeqCst));
+    assert!(manager.workspace_directory("1").await.is_err());
+    assert!(root.path().join("work/1/workspace.tar.gz").is_file());
+    assert!(root.path().join("work/1/vm").is_dir());
 
     Ok(())
 }
