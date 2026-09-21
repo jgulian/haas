@@ -2,8 +2,8 @@ use std::{collections::HashMap, time::Duration};
 
 use crate::{
     database::{
-        Database, EventCursor, NewSession, SessionId, Thread, ThreadId, ThreadInsert, ThreadStatus,
-        WorkspaceState,
+        Database, EventCursor, SessionId, SessionRecord, Thread, ThreadId, ThreadRecord,
+        ThreadStatus, WorkspaceState,
     },
     harness::{EventStream, HarnessManager, HarnessType, RawEventStream, ThreadOptions},
     workspace::WorkspaceManager,
@@ -68,9 +68,9 @@ impl<W: WorkspaceManager> SessionManager<W> {
                 .context("Subscribe to harness events")?;
             let session = self
                 .database
-                .create_session(NewSession {
+                .create_session(SessionRecord {
                     workspace_id: workspace.id,
-                    first_thread: ThreadInsert {
+                    first_thread: ThreadRecord {
                         parent_thread_id: None,
                         harness_type,
                         harness_thread_id: id.clone(),
@@ -155,7 +155,7 @@ impl<W: WorkspaceManager> SessionManager<W> {
                 .await
                 .context("Subscribe to harness events")?;
             let thread = session
-                .add_thread(ThreadInsert {
+                .add_thread(ThreadRecord {
                     parent_thread_id: Some(parent_thread_id.to_owned()),
                     harness_type: parent_record.harness_type,
                     harness_thread_id: native_id.clone(),

@@ -27,7 +27,7 @@ impl Database {
         Self { store }
     }
 
-    pub async fn create_session(&self, session: NewSession) -> Result<Session> {
+    pub async fn create_session(&self, session: SessionRecord) -> Result<Session> {
         let record = self.store.create_session(session).await?;
 
         Ok(Session {
@@ -69,11 +69,11 @@ impl Session {
         &self.id
     }
 
-    pub async fn record(&self) -> Result<Option<SessionRecord>> {
+    pub async fn record(&self) -> Result<Option<StoredSessionRecord>> {
         self.database.store.get_session(&self.id).await
     }
 
-    pub async fn add_thread(&self, thread: ThreadInsert) -> Result<Thread> {
+    pub async fn add_thread(&self, thread: ThreadRecord) -> Result<Thread> {
         let record = self.database.store.add_thread(&self.id, thread).await?;
 
         Ok(Thread {
@@ -114,7 +114,7 @@ impl Thread {
         &self.id
     }
 
-    pub async fn record(&self) -> Result<Option<ThreadRecord>> {
+    pub async fn record(&self) -> Result<Option<StoredThreadRecord>> {
         self.database.store.get_thread(&self.id).await
     }
 

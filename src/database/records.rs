@@ -15,29 +15,32 @@ pub type ThreadId = String;
 pub type WorkspaceId = String;
 pub type EventCursor = u64;
 
+/// A persisted session, including its database-generated identity.
 #[derive(Debug, Clone)]
-pub struct SessionRecord {
+pub struct StoredSessionRecord {
     pub id: SessionId,
     pub workspace_id: WorkspaceId,
 }
 
-/// The initial thread is required so a session cannot start without one.
+/// Session creation input; the initial thread is required.
 #[derive(Debug, Clone)]
-pub struct NewSession {
+pub struct SessionRecord {
     pub workspace_id: WorkspaceId,
-    pub first_thread: ThreadInsert,
+    pub first_thread: ThreadRecord,
 }
 
+/// Thread creation input; the database assigns its identity and initial status.
 #[derive(Debug, Clone)]
-pub struct ThreadInsert {
+pub struct ThreadRecord {
     /// Database identity of the thread that created this thread, when it is a child.
     pub parent_thread_id: Option<ThreadId>,
     pub harness_type: HarnessType,
     pub harness_thread_id: String,
 }
 
+/// A persisted thread, including its database identity, session, and current status.
 #[derive(Debug, Clone)]
-pub struct ThreadRecord {
+pub struct StoredThreadRecord {
     pub id: ThreadId,
     pub session_id: SessionId,
     pub parent_thread_id: Option<ThreadId>,

@@ -4,7 +4,7 @@ use axum::{Json, Router, http::HeaderMap, routing::post};
 use haas::harness::HarnessType;
 use haas::{
     database::{
-        Database, NewSession, SqliteStore, ThreadInsert, ThreadStatus, WorkspaceRecord,
+        Database, SessionRecord, SqliteStore, ThreadRecord, ThreadStatus, WorkspaceRecord,
         WorkspaceState,
     },
     harness::{
@@ -83,9 +83,9 @@ async fn session(database: &Database, id: &str) -> Result<haas::database::Sessio
         })
         .await?;
     database
-        .create_session(NewSession {
+        .create_session(SessionRecord {
             workspace_id: id.into(),
-            first_thread: ThreadInsert {
+            first_thread: ThreadRecord {
                 parent_thread_id: None,
                 harness_type: HarnessType::OpenCode,
                 harness_thread_id: format!("native-{id}"),

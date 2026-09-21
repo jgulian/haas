@@ -7,16 +7,16 @@ use haas::tools::analyze;
 use serde_json::json;
 use tokio::sync::Barrier;
 
-fn new_thread(native_id: &str) -> ThreadInsert {
-    ThreadInsert {
+fn new_thread(native_id: &str) -> ThreadRecord {
+    ThreadRecord {
         parent_thread_id: None,
         harness_type: HarnessType::OpenCode,
         harness_thread_id: native_id.into(),
     }
 }
 
-fn new_session(workspace_id: &str) -> NewSession {
-    NewSession {
+fn new_session(workspace_id: &str) -> SessionRecord {
+    SessionRecord {
         workspace_id: workspace_id.into(),
         first_thread: new_thread("native-first"),
     }
@@ -45,7 +45,7 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
         initial[0].set_status(ThreadStatus::Inactive).await?;
 
         let thread = session
-            .add_thread(ThreadInsert {
+            .add_thread(ThreadRecord {
                 parent_thread_id: Some(parent_thread_id.clone()),
                 ..new_thread("native-second")
             })
@@ -111,7 +111,7 @@ async fn child_thread_parent_must_belong_to_the_same_session() -> Result<()> {
     let parent_id = a.threads().await?.remove(0).id().to_owned();
 
     let error = b
-        .add_thread(ThreadInsert {
+        .add_thread(ThreadRecord {
             parent_thread_id: Some(parent_id),
             ..new_thread("native-child")
         })

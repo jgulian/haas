@@ -72,7 +72,7 @@ fn workspace_columns(state: WorkspaceState) -> Result<(&'static str, Option<Stri
     }
 }
 
-fn thread_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
+fn thread_row(row: &Row<'_>) -> rusqlite::Result<StoredThreadRecord> {
     let status: String = row.get(5)?;
     let status = match status.as_str() {
         "active" => ThreadStatus::Active,
@@ -80,7 +80,7 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
         "failed" => ThreadStatus::Failed,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
-    Ok(ThreadRecord {
+    Ok(StoredThreadRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
         parent_thread_id: row.get(2)?,
@@ -96,8 +96,8 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<ThreadRecord> {
 fn insert_thread(
     connection: &Connection,
     session_id: &str,
-    thread: ThreadInsert,
-) -> Result<ThreadRecord> {
+    thread: ThreadRecord,
+) -> Result<StoredThreadRecord> {
     let harness_type = match thread.harness_type {
         HarnessType::OpenCode => "opencode",
     };
@@ -134,7 +134,7 @@ fn sql_limit(limit: usize) -> i64 {
 
 #[async_trait]
 impl SessionStore for SqliteStore {
-    async fn create_session(&self, session: NewSession) -> Result<SessionRecord> {
+    async fn create_session(&self, session: SessionRecord) -> Result<StoredSessionRecord> {
         self.run(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -145,7 +145,7 @@ impl SessionStore for SqliteStore {
             )?;
             insert_thread(&transaction, &id, session.first_thread)?;
             transaction.commit()?;
-            Ok(SessionRecord {
+            Ok(StoredSessionRecord {
                 id,
                 workspace_id: session.workspace_id,
             })
@@ -153,7 +153,7 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>> {
+    async fn get_session(&self, id: &str) -> Result<Option<StoredSessionRecord>> {
         let id = id.to_owned();
         self.run(move |connection| {
             Ok(connection
@@ -161,7 +161,7 @@ impl SessionStore for SqliteStore {
                     "SELECT id, workspace_id FROM sessions WHERE id = ?1",
                     [id],
                     |row| {
-                        Ok(SessionRecord {
+                        Ok(StoredSessionRecord {
                             id: row.get(0)?,
                             workspace_id: row.get(1)?,
                         })
@@ -175,18 +175,22 @@ impl SessionStore for SqliteStore {
 
 #[async_trait]
 impl ThreadStore for SqliteStore {
-    async fn add_thread(&self, session_id: &str, thread: ThreadInsert) -> Result<ThreadRecord> {
+    async fn add_thread(
+        &self,
+        session_id: &str,
+        thread: ThreadRecord,
+    ) -> Result<StoredThreadRecord> {
         let session_id = session_id.to_owned();
         self.run(move |connection| insert_thread(connection, &session_id, thread))
             .await
     }
 
-    async fn get_thread(&self, id: &str) -> Result<Option<ThreadRecord>> {
+    async fn get_thread(&self, id: &str) -> Result<Option<StoredThreadRecord>> {
         let id = id.to_owned();
         self.run(move |connection| Ok(connection.query_row("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id, status FROM threads WHERE id = ?1", [id], thread_row).optional()?)).await
     }
 
-    async fn list_threads(&self, session_id: &str) -> Result<Vec<ThreadRecord>> {
+    async fn list_threads(&self, session_id: &str) -> Result<Vec<StoredThreadRecord>> {
         let session_id = session_id.to_owned();
         self.run(move |connection| {
             require_parent(connection, "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)", &session_id)?;

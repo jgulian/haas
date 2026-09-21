@@ -10,20 +10,24 @@ use super::records::*;
 pub trait SessionStore: Send + Sync {
     /// Atomically insert a session and first thread for an existing workspace.
     /// Reject a workspace already attached to a session.
-    async fn create_session(&self, session: NewSession) -> Result<SessionRecord>;
+    async fn create_session(&self, session: SessionRecord) -> Result<StoredSessionRecord>;
 
-    async fn get_session(&self, id: &str) -> Result<Option<SessionRecord>>;
+    async fn get_session(&self, id: &str) -> Result<Option<StoredSessionRecord>>;
 }
 
 #[async_trait]
 pub trait ThreadStore: Send + Sync {
     /// Allocate a new database ID and insert an active thread into an existing session.
-    async fn add_thread(&self, session_id: &str, thread: ThreadInsert) -> Result<ThreadRecord>;
+    async fn add_thread(
+        &self,
+        session_id: &str,
+        thread: ThreadRecord,
+    ) -> Result<StoredThreadRecord>;
 
-    async fn get_thread(&self, id: &str) -> Result<Option<ThreadRecord>>;
+    async fn get_thread(&self, id: &str) -> Result<Option<StoredThreadRecord>>;
 
     /// Include inactive and failed threads; threads are never deleted.
-    async fn list_threads(&self, session_id: &str) -> Result<Vec<ThreadRecord>>;
+    async fn list_threads(&self, session_id: &str) -> Result<Vec<StoredThreadRecord>>;
 
     async fn set_thread_status(&self, id: &str, status: ThreadStatus) -> Result<()>;
 }
