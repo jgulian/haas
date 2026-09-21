@@ -2,11 +2,13 @@
 mod opencode_support;
 
 use anyhow::Result;
-use haas::harness::{HarnessManager, opencode::OpenCode};
+use axum::{Json, Router, routing::post};
+use haas::harness::{HarnessManager, ThreadOptions, opencode::OpenCode};
 use haas::{
     database::{Database, SqliteStore},
     workspace::{LocalWorkspaceManager, WorkspaceConfig, qemu::Qemu},
 };
+use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
@@ -68,6 +70,54 @@ async fn failed_startup_stops_child() -> Result<()> {
     )?;
     assert!(start(binary, directory.path(), false).await.is_err());
     assert_child_stopped(directory.path()).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn thread_models_need_no_config_endpoint() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    // Only session creation is supported; any /config request fails.
+    let app = Router::new().route(
+        "/session",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(
+                body["metadata"]["haas_thread_options"]["model"],
+                "test/small"
+            );
+            Json(json!({"id": "native-child"}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let directory = tempfile::tempdir()?;
+    let binary = fake_server(
+        directory.path(),
+        &format!("opencode server listening on http://{address}"),
+    )?;
+    let result = async {
+        let (manager, _callbacks) = start(binary, directory.path(), false).await?;
+        let id = manager
+            .start_thread(ThreadOptions {
+                model: Some("test/small".into()),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(id, "native-child");
+        for model in ["large", "small", "", "provider/", "/model"] {
+            let error = manager
+                .start_thread(ThreadOptions {
+                    model: Some(model.into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "Expected provider/model");
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    server.abort();
+    result
 }
 
 #[tokio::test]

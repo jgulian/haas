@@ -15,6 +15,7 @@ export const HaasPlugin = async (
   if (!input.experimental_toolExecutionOverride)
     throw new Error("HaaS requires the patched OpenCode runtime. Run bun run setup.");
   const { client } = input;
+  let allowedModels = new Set<string>();
   const replayTools = tool.schema
     .record(tool.schema.string(), tool.schema.array(tool.schema.string()))
     .optional()
@@ -47,6 +48,14 @@ export const HaasPlugin = async (
     throw new Error("OpenCode session has no coordinator-assigned identity");
   }
   return {
+    config: async (config) => {
+      // OpenCode supplies its resolved configuration during plugin initialization.
+      allowedModels = new Set(
+        [config.model, config.small_model].filter(
+          (model): model is string => typeof model === "string",
+        ),
+      );
+    },
     "chat.headers": async (input, output) => {
       output.headers["X-HaaS-Agent"] = input.agent;
       output.headers["X-HaaS-Session-ID"] = await sessionID(input.sessionID);
@@ -78,21 +87,13 @@ export const HaasPlugin = async (
           throw new Error("Task must originate from an assistant message");
         const model = agent.model ?? parent.data.info;
         const modelID = `${model.providerID}/${model.modelID}`;
-        const config = await client.config.get({ throwOnError: true, signal: input.abort });
-        // Prefer large when both configured roles use the same model.
-        const role =
-          modelID === config.data?.model
-            ? "large"
-            : modelID === config.data?.small_model
-              ? "small"
-              : undefined;
-        if (!role)
+        if (!allowedModels.has(modelID))
           throw new Error(`Subagent model ${modelID} is not the configured main or small model`);
 
         args = {
           ...task,
           system_prompt: agent.prompt ?? null,
-          model: role,
+          model: modelID,
         };
       }
       const execution = executionResultSchema.parse(

@@ -155,7 +155,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         .json(&request(
             a.id(),
             "task",
-            json!({"description":"Explore files", "prompt":"List the files", "subagent_type":"explore", "system_prompt":"Explore the code", "model":"large"}),
+            json!({"description":"Explore files", "prompt":"List the files", "subagent_type":"explore", "system_prompt":"Explore the code", "model":"test/parent"}),
         ))
         .send()
         .await?;
@@ -164,6 +164,22 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         task.json::<Value>().await?["error"],
         "Parent thread ID is required"
     );
+    for model in ["large", "small", "", "provider/", "/model"] {
+        let invalid = client
+            .post(&tools)
+            .json(&request(
+                a.id(),
+                "task",
+                json!({"prompt":"Explore", "model":model}),
+            ))
+            .send()
+            .await?;
+        assert_eq!(invalid.status(), 400);
+        assert_eq!(
+            invalid.json::<Value>().await?["error"],
+            "Expected provider/model"
+        );
+    }
     assert_eq!(workspaces.calls.lock().unwrap().len(), 3);
 
     let metadata = client

@@ -71,11 +71,6 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   const plugin = await HaasPlugin({
     experimental_toolExecutionOverride: true,
     client: {
-      config: {
-        async get() {
-          return { data: modelConfig };
-        },
-      },
       app: {
         async agents() {
           return {
@@ -104,6 +99,8 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
       },
     },
   } as unknown as Parameters<typeof HaasPlugin>[0]);
+  assert.ok(plugin.config);
+  await plugin.config(modelConfig);
   const headers = plugin["chat.headers"];
   assert.ok(headers);
   const outputs = await Promise.all(
@@ -203,9 +200,9 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   );
 
   for (const [agent, prompt, model] of [
-    ["explore", "Explore the code", "large"],
-    ["general", null, "large"],
-    ["small", null, "small"],
+    ["explore", "Explore the code", "test/parent"],
+    ["general", null, "test/parent"],
+    ["small", null, "test/small"],
   ] as const) {
     const result: OverrideOutput = {};
     await override(
@@ -247,11 +244,27 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   }
 
   modelConfig.small_model = modelConfig.model;
+  await plugin.config(modelConfig);
   await override({ ...context, tool: "task", args: { subagent_type: "general" } }, {});
   assert.equal(
     (requests.at(-1)?.body as unknown as { args: { model: string } }).args.model,
-    "large",
+    "test/parent",
   );
+
+  // A refreshed config replaces the allowed pair, with no SDK config endpoint.
+  let before = requests.length;
+  await assert.rejects(
+    override({ ...context, tool: "task", args: { subagent_type: "small" } }, {}),
+    /not the configured main or small model/,
+  );
+  assert.equal(requests.length, before);
+  await plugin.config({});
+  before = requests.length;
+  await assert.rejects(
+    override({ ...context, tool: "task", args: { subagent_type: "general" } }, {}),
+    /not the configured main or small model/,
+  );
+  assert.equal(requests.length, before);
 
   invalidToolResponse = {
     disposition: "handled",

@@ -253,17 +253,10 @@ async fn metadata<W: WorkspaceManager + ?Sized>(
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum OpenCodeModelRole {
-    Large,
-    Small,
-}
-
-#[derive(Deserialize)]
 struct OpenCodeTaskArgs {
     prompt: String,
     system_prompt: Option<String>,
-    model: OpenCodeModelRole,
+    model: String,
 }
 
 #[derive(Deserialize)]
@@ -293,14 +286,17 @@ fn translate(name: &str, args: Value) -> Result<CallbackAction> {
         "todowrite" => CallbackAction::Passthrough,
         "task" => {
             let args: OpenCodeTaskArgs = serde_json::from_value(args)?;
+            ensure!(
+                args.model
+                    .split_once('/')
+                    .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty()),
+                "Expected provider/model"
+            );
 
             CallbackAction::Subagent(SubagentRequest {
                 prompt: args.prompt,
                 system_prompt: args.system_prompt,
-                model: match args.model {
-                    OpenCodeModelRole::Large => "large".into(),
-                    OpenCodeModelRole::Small => "small".into(),
-                },
+                model: args.model,
             })
         }
         "bash" => {

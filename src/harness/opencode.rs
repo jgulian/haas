@@ -196,29 +196,7 @@ impl Drop for OpenCode {
 
 #[async_trait]
 impl HarnessManager for OpenCode {
-    async fn start_thread(&self, mut options: ThreadOptions) -> Result<ThreadId> {
-        if matches!(options.model.as_deref(), Some("large" | "small")) {
-            let config: serde_json::Value = self
-                .client
-                .get(format!("{}/config", self.server_url))
-                .timeout(Duration::from_secs(30))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let key = if options.model.as_deref() == Some("large") {
-                "model"
-            } else {
-                "small_model"
-            };
-            options.model = Some(
-                config[key]
-                    .as_str()
-                    .context("Thread model is not configured")?
-                    .to_owned(),
-            );
-        }
+    async fn start_thread(&self, options: ThreadOptions) -> Result<ThreadId> {
         if let Some(model) = &options.model {
             anyhow::ensure!(
                 model
