@@ -15,6 +15,15 @@ pub struct WorkspaceData {
     pub archive: PathBuf,
 }
 
+/// Execution input with a required invocation link. The original
+/// operation remains intact; the authoritative worker computes its analysis.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceRequest {
+    #[serde(flatten)]
+    pub operation: WorkspaceOperation,
+    pub invocation_id: String,
+}
+
 /// Routes workspace operations locally or to a configured workspace server.
 /// A future worker-pool manager must discover available workers, balance new workspace
 /// allocations across them, and route later operations to the assigned worker.
@@ -24,7 +33,7 @@ pub trait WorkspaceManager: Send + Sync {
 
     async fn create_workspace(&self, data: Self::Data) -> Result<WorkspaceRecord>;
 
-    async fn execute(&self, id: &str, operation: WorkspaceOperation) -> Result<ToolOutput>;
+    async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput>;
 
     /// Backends must supply their actual environment before enabling the prompt metadata hook.
     async fn metadata(&self, id: &str) -> Result<WorkspaceMetadata>;
@@ -51,8 +60,8 @@ impl<W: WorkspaceManager + ?Sized> WorkspaceManager for Arc<W> {
         (**self).create_workspace(data).await
     }
 
-    async fn execute(&self, id: &str, operation: WorkspaceOperation) -> Result<ToolOutput> {
-        (**self).execute(id, operation).await
+    async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput> {
+        (**self).execute(id, request).await
     }
 
     async fn metadata(&self, id: &str) -> Result<WorkspaceMetadata> {

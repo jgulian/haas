@@ -79,7 +79,7 @@ impl WorkspaceManager for Workspaces {
     async fn execute(
         &self,
         _id: &str,
-        _operation: haas::tools::WorkspaceOperation,
+        _operation: haas::workspace::WorkspaceRequest,
     ) -> Result<haas::tools::ToolOutput> {
         anyhow::bail!("Tools are outside this test")
     }

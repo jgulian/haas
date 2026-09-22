@@ -1,3 +1,6 @@
+#[path = "support/invocations.rs"]
+mod invocations;
+
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::Result;
@@ -39,15 +42,27 @@ async fn image_metadata_comes_from_the_sidecar() -> Result<()> {
 #[tokio::test]
 async fn unknown_workspaces_and_failed_setup() -> Result<()> {
     let root = tempfile::tempdir()?;
+    let database = haas::database::Database::new(std::sync::Arc::new(
+        haas::database::SqliteStore::open(":memory:").await?,
+    ));
     let manager = LocalWorkspaceManager::<Qemu>::new(
-        haas::database::Database::new(std::sync::Arc::new(
-            haas::database::SqliteStore::open(":memory:").await?,
-        )),
+        database.clone(),
         root.path(),
         WorkspaceConfig::default(),
     )?;
     manager.close_workspace("missing").await?;
-    assert!(manager.execute("missing", shell("true")).await.is_err());
+    assert!(
+        manager
+            .execute(
+                "missing",
+                haas::workspace::WorkspaceRequest {
+                    operation: shell("true"),
+                    invocation_id: "missing".into()
+                }
+            )
+            .await
+            .is_err()
+    );
     let directory = tempfile::tempdir()?;
     assert!(
         manager
@@ -66,10 +81,11 @@ async fn unknown_workspaces_and_failed_setup() -> Result<()> {
 async fn real_local_workspaces() -> Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let root = tempfile::tempdir()?;
+    let database = haas::database::Database::new(std::sync::Arc::new(
+        haas::database::SqliteStore::open(":memory:").await?,
+    ));
     let manager = LocalWorkspaceManager::<Qemu>::new(
-        haas::database::Database::new(std::sync::Arc::new(
-            haas::database::SqliteStore::open(":memory:").await?,
-        )),
+        database.clone(),
         root.path(),
         WorkspaceConfig {
             vm: Qemu::builder()
@@ -103,6 +119,8 @@ async fn real_local_workspaces() -> Result<()> {
         manager.create_workspace(data)
     )?;
     assert_ne!(first.id, second.id);
+    let first_thread = invocations::thread(&database, &first.id).await?;
+    let second_thread = invocations::thread(&database, &second.id).await?;
     for id in [&first.id, &second.id] {
         assert!(root.path().join(id).join("workspace.tar.gz").is_file());
         assert!(root.path().join(id).join("vm/disk.qcow2").is_file());
@@ -110,14 +128,20 @@ async fn real_local_workspaces() -> Result<()> {
 
     assert_eq!(
         manager
-            .execute(&first.id, shell("pwd"))
+            .execute(
+                &first.id,
+                invocations::request(&first_thread, shell("pwd")).await?
+            )
             .await?
             .output
             .trim(),
         "/workspace"
     );
     let failure = manager
-        .execute(&first.id, shell("printf failure >&2; exit 7"))
+        .execute(
+            &first.id,
+            invocations::request(&first_thread, shell("printf failure >&2; exit 7")).await?,
+        )
         .await?;
     assert_eq!(failure.exit_code, Some(7));
     assert_eq!(failure.output, "failure");
@@ -128,7 +152,10 @@ async fn real_local_workspaces() -> Result<()> {
     assert_eq!(metadata.worktree, "/workspace");
     assert!(
         manager
-            .execute(&first.id, shell("git init -q ."))
+            .execute(
+                &first.id,
+                invocations::request(&first_thread, shell("git init -q .")).await?
+            )
             .await?
             .exit_code
             == Some(0)
@@ -139,7 +166,14 @@ async fn real_local_workspaces() -> Result<()> {
     assert!(!manager.metadata(&second.id).await?.is_git_repo);
     assert!(
         manager
-            .execute(&first.id, shell("rm -rf .git && git init -q nested-repo"))
+            .execute(
+                &first.id,
+                invocations::request(
+                    &first_thread,
+                    shell("rm -rf .git && git init -q nested-repo")
+                )
+                .await?
+            )
             .await?
             .exit_code
             == Some(0)
@@ -151,24 +185,32 @@ async fn real_local_workspaces() -> Result<()> {
     manager
         .execute(
             &first.id,
-            WorkspaceOperation::WriteFile(WriteFile {
-                path: path.clone(),
-                content: content.clone(),
-                options: WriteFileOptions {
-                    create_parents: true,
-                    append: false,
-                },
-            }),
+            invocations::request(
+                &first_thread,
+                WorkspaceOperation::WriteFile(WriteFile {
+                    path: path.clone(),
+                    content: content.clone(),
+                    options: WriteFileOptions {
+                        create_parents: true,
+                        append: false,
+                    },
+                }),
+            )
+            .await?,
         )
         .await?;
     assert_eq!(
         manager
             .execute(
                 &first.id,
-                WorkspaceOperation::ReadFile(ReadFile {
-                    path: path.clone(),
-                    options: Default::default(),
-                })
+                invocations::request(
+                    &first_thread,
+                    WorkspaceOperation::ReadFile(ReadFile {
+                        path: path.clone(),
+                        options: Default::default(),
+                    })
+                )
+                .await?
             )
             .await?
             .output,
@@ -183,18 +225,37 @@ async fn real_local_workspaces() -> Result<()> {
         },
     });
     assert_eq!(
-        manager.execute(&first.id, read.clone()).await?.output,
+        manager
+            .execute(
+                &first.id,
+                invocations::request(&first_thread, read.clone()).await?
+            )
+            .await?
+            .output,
         "second\n"
     );
-    assert_eq!(manager.execute(&second.id, read).await?.output, "second\n");
+    assert_eq!(
+        manager
+            .execute(
+                &second.id,
+                invocations::request(&second_thread, read).await?
+            )
+            .await?
+            .output,
+        "second\n"
+    );
     assert!(
         manager
             .execute(
                 &second.id,
-                WorkspaceOperation::ReadFile(ReadFile {
-                    path: path.clone(),
-                    options: Default::default(),
-                })
+                invocations::request(
+                    &second_thread,
+                    WorkspaceOperation::ReadFile(ReadFile {
+                        path: path.clone(),
+                        options: Default::default(),
+                    })
+                )
+                .await?
             )
             .await
             .is_err()
@@ -203,34 +264,46 @@ async fn real_local_workspaces() -> Result<()> {
     manager
         .execute(
             &first.id,
-            WorkspaceOperation::WriteFile(WriteFile {
-                path: path.clone(),
-                content: "replacement".into(),
-                options: Default::default(),
-            }),
+            invocations::request(
+                &first_thread,
+                WorkspaceOperation::WriteFile(WriteFile {
+                    path: path.clone(),
+                    content: "replacement".into(),
+                    options: Default::default(),
+                }),
+            )
+            .await?,
         )
         .await?;
     manager
         .execute(
             &first.id,
-            WorkspaceOperation::WriteFile(WriteFile {
-                path: path.clone(),
-                content: " appended".into(),
-                options: WriteFileOptions {
-                    append: true,
-                    create_parents: false,
-                },
-            }),
+            invocations::request(
+                &first_thread,
+                WorkspaceOperation::WriteFile(WriteFile {
+                    path: path.clone(),
+                    content: " appended".into(),
+                    options: WriteFileOptions {
+                        append: true,
+                        create_parents: false,
+                    },
+                }),
+            )
+            .await?,
         )
         .await?;
     assert_eq!(
         manager
             .execute(
                 &first.id,
-                WorkspaceOperation::ReadFile(ReadFile {
-                    path,
-                    options: Default::default(),
-                })
+                invocations::request(
+                    &first_thread,
+                    WorkspaceOperation::ReadFile(ReadFile {
+                        path,
+                        options: Default::default(),
+                    })
+                )
+                .await?
             )
             .await?
             .output,
@@ -240,13 +313,17 @@ async fn real_local_workspaces() -> Result<()> {
     let error = manager
         .execute(
             &first.id,
-            WorkspaceOperation::Shell(Shell {
-                command: "sleep 2".into(),
-                options: ShellOptions {
-                    timeout: Some(Duration::from_millis(100)),
-                    ..Default::default()
-                },
-            }),
+            invocations::request(
+                &first_thread,
+                WorkspaceOperation::Shell(Shell {
+                    command: "sleep 2".into(),
+                    options: ShellOptions {
+                        timeout: Some(Duration::from_millis(100)),
+                        ..Default::default()
+                    },
+                }),
+            )
+            .await?,
         )
         .await
         .unwrap_err();
@@ -255,11 +332,22 @@ async fn real_local_workspaces() -> Result<()> {
     manager.close_workspace(&first.id).await?;
     assert!(manager.metadata(&first.id).await.is_err());
     manager.close_workspace(&first.id).await?;
-    assert!(manager.execute(&first.id, shell("true")).await.is_err());
+    assert!(
+        manager
+            .execute(
+                &first.id,
+                invocations::request(&first_thread, shell("true")).await?
+            )
+            .await
+            .is_err()
+    );
 
     assert_eq!(
         manager
-            .execute(&second.id, shell("printf alive"))
+            .execute(
+                &second.id,
+                invocations::request(&second_thread, shell("printf alive")).await?
+            )
             .await?
             .output,
         "alive"

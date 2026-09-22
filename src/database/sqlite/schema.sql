@@ -32,8 +32,22 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS workspace_tool_calls (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
     number INTEGER NOT NULL CHECK (number > 0),
+    invocation_id TEXT NOT NULL REFERENCES tool_invocations(id),
     call TEXT NOT NULL CHECK (json_valid(call)),
     analysis TEXT NOT NULL CHECK (json_valid(analysis)),
     committed INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
     PRIMARY KEY (workspace_id, number)
 );
+
+CREATE TABLE IF NOT EXISTS tool_invocations (
+    id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+    thread_id TEXT NOT NULL REFERENCES threads(id),
+    call_id TEXT NOT NULL CHECK (length(call_id) > 0),
+    input TEXT NOT NULL CHECK (json_valid(input)),
+    preparation TEXT CHECK (preparation IS NULL OR json_valid(preparation)),
+    outcome TEXT CHECK (outcome IS NULL OR json_valid(outcome)),
+    CHECK (preparation IS NOT NULL OR
+        (outcome IS NOT NULL AND json_extract(outcome, '$.status') IS 'failed')),
+    UNIQUE (thread_id, call_id)
+);
+CREATE INDEX IF NOT EXISTS workspace_tool_calls_invocation ON workspace_tool_calls(invocation_id);

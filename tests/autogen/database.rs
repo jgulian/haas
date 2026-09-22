@@ -1,3 +1,6 @@
+#[path = "support/invocations.rs"]
+mod invocations;
+
 use haas::harness::{Event, HarnessType};
 use std::sync::Arc;
 
@@ -349,13 +352,26 @@ async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
     database.create_workspace(workspace_record("tools")).await?;
     let session = database.create_session(new_session("tools")).await?;
     let workspace = session.workspace().await?.unwrap();
+    let thread = session.threads().await?.remove(0);
     let first_call = recorded_tool("echo first");
     let first = workspace
-        .append_tool_call(first_call.clone(), analyze(&first_call))
+        .append_tool_call(
+            first_call.clone(),
+            analyze(&first_call),
+            invocations::request(&thread, first_call.clone())
+                .await?
+                .invocation_id,
+        )
         .await?;
     let second_call = recorded_tool("echo second");
     let second = workspace
-        .append_tool_call(second_call.clone(), analyze(&second_call))
+        .append_tool_call(
+            second_call.clone(),
+            analyze(&second_call),
+            invocations::request(&thread, second_call.clone())
+                .await?
+                .invocation_id,
+        )
         .await?;
     assert_eq!((first.number, second.number), (1, 2));
     assert!(!first.committed && !second.committed);
@@ -375,7 +391,14 @@ async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
     let third = recorded_tool("third");
     assert_eq!(
         reopened
-            .append_tool_call("tools", third.clone(), analyze(&third))
+            .append_tool_call(
+                "tools",
+                third.clone(),
+                analyze(&third),
+                invocations::request(&thread, third.clone())
+                    .await?
+                    .invocation_id
+            )
             .await?
             .number,
         3
@@ -383,7 +406,14 @@ async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
     let missing = recorded_tool("no");
     assert!(
         reopened
-            .append_tool_call("missing", missing.clone(), analyze(&missing))
+            .append_tool_call(
+                "missing",
+                missing.clone(),
+                analyze(&missing),
+                invocations::request(&thread, missing.clone())
+                    .await?
+                    .invocation_id
+            )
             .await
             .is_err()
     );
@@ -401,18 +431,32 @@ async fn tool_numbers_are_shared_across_writers_but_scoped_to_workspace() -> Res
     let second = SqliteStore::open(&path).await?;
     first.create_workspace(workspace_record("shared")).await?;
     first.create_workspace(workspace_record("other")).await?;
+    let database = Database::new(Arc::new(first.clone()));
+    let shared_thread = invocations::thread(&database, "shared").await?;
+    let other_thread = invocations::thread(&database, "other").await?;
+    let mut requests = Vec::new();
+    for index in 0..20 {
+        requests.push(
+            invocations::request(&shared_thread, recorded_tool(&format!("echo {index}"))).await?,
+        );
+    }
     let mut tasks = Vec::new();
 
-    for index in 0..20 {
+    for (index, request) in requests.into_iter().enumerate() {
         let store = if index % 2 == 0 {
             first.clone()
         } else {
             second.clone()
         };
         tasks.push(tokio::spawn(async move {
-            let operation = recorded_tool(&format!("echo {index}"));
+            let operation = request.operation;
             store
-                .append_tool_call("shared", operation.clone(), analyze(&operation))
+                .append_tool_call(
+                    "shared",
+                    operation.clone(),
+                    analyze(&operation),
+                    request.invocation_id,
+                )
                 .await
         }));
     }
@@ -426,7 +470,14 @@ async fn tool_numbers_are_shared_across_writers_but_scoped_to_workspace() -> Res
     let other = recorded_tool("echo other");
     assert_eq!(
         first
-            .append_tool_call("other", other.clone(), analyze(&other))
+            .append_tool_call(
+                "other",
+                other.clone(),
+                analyze(&other),
+                invocations::request(&other_thread, other.clone())
+                    .await?
+                    .invocation_id
+            )
             .await?
             .number,
         1
@@ -448,5 +499,146 @@ async fn session_requires_existing_workspace() -> Result<()> {
     let store = SqliteStore::open(":memory:").await?;
     assert!(store.create_session(new_session("missing")).await.is_err());
     assert!(store.get_workspace("missing").await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invocations_are_inserted_prepared_or_rejected() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("invocations.sqlite");
+    let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
+    database
+        .create_workspace(workspace_record("invocations"))
+        .await?;
+    let session = database.create_session(new_session("invocations")).await?;
+    let thread = session.threads().await?.remove(0);
+    let input = ToolInvocationInput {
+        call_id: "call".into(),
+        message_id: "message".into(),
+        tool: "bash".into(),
+        origin: json!({"type":"local"}),
+        args: json!({"command":"head -n 2 file.txt"}),
+    };
+    let operation = haas::tools::WorkspaceOperation::Shell(haas::tools::Shell {
+        command: "head -n 2 file.txt".into(),
+        options: Default::default(),
+    });
+    let preparation = ToolInvocationPreparation::Workspace {
+        operation: operation.clone(),
+    };
+    let start = ToolInvocationStart::Prepared(preparation.clone());
+    let invocation = thread
+        .insert_tool_invocation(input.clone(), start.clone())
+        .await?;
+    assert_eq!(invocation.preparation, Some(preparation.clone()));
+    assert!(invocation.outcome.is_none());
+    assert!(
+        thread
+            .insert_tool_invocation(input.clone(), start.clone())
+            .await
+            .is_err()
+    );
+    let mut conflicting = input.clone();
+    conflicting.args = json!({"command":"different"});
+    assert!(
+        thread
+            .insert_tool_invocation(conflicting, start)
+            .await
+            .is_err()
+    );
+
+    let reopened = Database::new(Arc::new(SqliteStore::open(&path).await?));
+    let persisted = reopened.thread(thread.id()).await?.unwrap();
+    assert_eq!(
+        persisted.tool_invocations().await?,
+        vec![invocation.clone()]
+    );
+    let completed = ToolInvocationOutcome::Completed {
+        response: json!({"disposition":"handled","result":{"output":"lines"}}),
+    };
+    let record = persisted.tool_invocations().await?.remove(0);
+    assert_eq!(record.input, input);
+    assert_eq!(record.preparation, Some(preparation));
+    assert_eq!(record.outcome, None);
+
+    let workspace = reopened.workspace("invocations").await?.unwrap();
+    assert!(
+        workspace
+            .append_tool_call(
+                operation.clone(),
+                analyze(&operation),
+                "missing-invocation".into()
+            )
+            .await
+            .is_err()
+    );
+    let admitted = workspace
+        .append_tool_call(
+            operation.clone(),
+            analyze(&operation),
+            invocation.id.clone(),
+        )
+        .await?;
+    assert!(!admitted.committed);
+    assert!(admitted.analysis.recognized_operation().is_some());
+    assert_eq!(
+        admitted.call, operation,
+        "A recognized optimization must not replace the original operation"
+    );
+    workspace.commit_tool_call(admitted.number).await?;
+    reopened
+        .finish_tool_invocation(&invocation.id, completed.clone())
+        .await?;
+    assert!(
+        reopened
+            .finish_tool_invocation(
+                &invocation.id,
+                ToolInvocationOutcome::Failed {
+                    http_status: 502,
+                    error: "late error".into()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        persisted.tool_invocations().await?[0].outcome,
+        Some(completed)
+    );
+    assert!(workspace.tool_calls(0, 10).await?[0].committed);
+
+    let other = session.add_thread(new_thread("native-other")).await?;
+    let other_invocation = other
+        .insert_tool_invocation(
+            input,
+            ToolInvocationStart::Rejected {
+                http_status: 501,
+                error: "Unsupported tool".into(),
+            },
+        )
+        .await?;
+    assert_ne!(other_invocation.id, invocation.id);
+    assert_eq!(other_invocation.preparation, None);
+    let failed = ToolInvocationOutcome::Failed {
+        http_status: 501,
+        error: "Unsupported tool".into(),
+    };
+    assert_eq!(other_invocation.outcome, Some(failed.clone()));
+    let reopened = Database::new(Arc::new(SqliteStore::open(&path).await?));
+    assert_eq!(
+        reopened
+            .thread(other.id())
+            .await?
+            .unwrap()
+            .tool_invocations()
+            .await?,
+        vec![other_invocation.clone()]
+    );
+    assert!(
+        database
+            .finish_tool_invocation(&other_invocation.id, failed)
+            .await
+            .is_err()
+    );
     Ok(())
 }

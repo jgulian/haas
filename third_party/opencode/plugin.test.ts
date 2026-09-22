@@ -157,6 +157,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     assert.deepEqual(output.result?.metadata, { lines: 1 });
     assert.deepEqual(requests.at(-1)?.body, {
       session_id: "1",
+      thread_id: context.sessionID,
       message_id: "message-2",
       call_id: "call-3",
       tool: name,
@@ -170,6 +171,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   assert.equal(nativeOutput.result, undefined);
   assert.deepEqual(requests.at(-1)?.body, {
     session_id: "1",
+    thread_id: context.sessionID,
     message_id: "message-2",
     call_id: "call-3",
     tool: "todowrite",
@@ -227,6 +229,12 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
       tool: "task",
       origin: { type: "local" },
       args: { prompt: "Find the entry point", subagent_type: agent, system_prompt: prompt, model },
+      original_args: {
+        prompt: "Find the entry point",
+        subagent_type: agent,
+        system_prompt: "Untrusted override",
+        model: "untrusted/model",
+      },
     });
   }
   await assert.rejects(

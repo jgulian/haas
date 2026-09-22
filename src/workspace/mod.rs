@@ -6,5 +6,5 @@ pub mod scripted;
 mod vm;
 
 pub use local::{LocalConfig, LocalWorkspaceManager, Workspace, WorkspaceConfig};
-pub use manager::{WorkspaceData, WorkspaceManager, WorkspaceMetadata};
+pub use manager::{WorkspaceData, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest};
 pub use vm::{OfflineDisk, Vm};

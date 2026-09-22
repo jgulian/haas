@@ -17,7 +17,7 @@ use haas::{
     database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
     harness::{Event, EventBatch, EventDecoder, HarnessManager, HarnessType, RawEventStream},
     session::{SessionCreated, SessionManager, router as session_router},
-    tools::{ToolOutput, WorkspaceOperation},
+    tools::ToolOutput,
     workspace::{WorkspaceData, WorkspaceManager},
 };
 use serde_json::{Value, json};
@@ -99,7 +99,7 @@ impl WorkspaceManager for Workspaces {
         Ok(record)
     }
 
-    async fn execute(&self, _: &str, _: WorkspaceOperation) -> Result<ToolOutput> {
+    async fn execute(&self, _: &str, _: haas::workspace::WorkspaceRequest) -> Result<ToolOutput> {
         anyhow::bail!("No tools in this API fixture")
     }
 

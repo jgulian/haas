@@ -116,6 +116,19 @@ async fn child_uses_shared_workspace_and_returns_to_parent() -> Result<()> {
         .iter()
         .find(|thread| thread.id() != created.thread_id)
         .unwrap();
+    let parent = env.database.thread(&created.thread_id).await?.unwrap();
+    let invocations = parent.tool_invocations().await?;
+    assert_eq!(invocations.len(), 1);
+    assert_eq!(invocations[0].input.tool, "task");
+    assert_eq!(invocations[0].input.args["subagent_type"], "explore");
+    assert!(
+        invocations[0].input.args.get("model").is_none(),
+        "Keep native arguments before plugin model resolution"
+    );
+    assert!(matches!(
+        invocations[0].outcome,
+        Some(haas::database::ToolInvocationOutcome::Completed { .. })
+    ));
     let child_events = child.events(0, 1000).await?;
     let child_log = serde_json::to_string(
         &child_events
@@ -128,6 +141,15 @@ async fn child_uses_shared_workspace_and_returns_to_parent() -> Result<()> {
     assert!(!child_log.contains("secret-parent-marker"));
     let workspace = session.workspace().await?.context("Missing workspace")?;
     let calls = workspace.tool_calls(0, 100).await?;
+    let child_invocations = child.tool_invocations().await?;
+    assert_eq!(child_invocations.len(), 2);
+    for call in &calls {
+        assert!(
+            child_invocations
+                .iter()
+                .any(|invocation| invocation.id == call.invocation_id)
+        );
+    }
     assert_eq!(
         calls.len(),
         2,

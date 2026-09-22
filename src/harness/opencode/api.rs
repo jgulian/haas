@@ -1,12 +1,15 @@
 use crate::{
-    database::{Database, ThreadId, ThreadStatus, WorkspaceState},
+    database::{
+        Database, Thread, ThreadId, ThreadStatus, ToolInvocationInput, ToolInvocationOutcome,
+        ToolInvocationPreparation, ToolInvocationStart, WorkspaceState,
+    },
     harness::{ContentKind, Event, TextUpdate, ThreadOptions, TurnOutcome},
     session::SessionManager,
     tools::{
         FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, ToolOutput, WorkspaceOperation,
         WriteFile, WriteFileOptions,
     },
-    workspace::WorkspaceManager,
+    workspace::{WorkspaceManager, WorkspaceRequest},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -16,7 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -27,9 +30,27 @@ struct AppState<W: WorkspaceManager + ?Sized> {
 }
 
 enum CallbackAction {
-    Passthrough,
+    Harness,
     Subagent(SubagentRequest),
     Workspace(WorkspaceOperation),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "disposition", rename_all = "snake_case")]
+enum CallbackResponse {
+    Handled { result: CallbackResult },
+    Passthrough,
+}
+
+#[derive(Serialize)]
+struct CallbackResult {
+    output: String,
+    metadata: CallbackMetadata,
+}
+
+#[derive(Serialize)]
+struct CallbackMetadata {
+    exit_code: Option<i32>,
 }
 
 struct SubagentRequest {
@@ -54,92 +75,211 @@ pub fn router<W: WorkspaceManager + ?Sized + 'static>(
         }))
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ToolRequest {
     session_id: String,
-    #[serde(default)]
     #[serde(rename = "thread_id")]
-    native_thread_id: Option<String>,
+    native_thread_id: String,
     message_id: String,
     call_id: String,
     tool: String,
-    origin: Origin,
+    origin: Value,
     args: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Origin {
-    Local,
-    Mcp,
-    McpResource,
+    original_args: Option<Value>,
 }
 
 fn failure(status: StatusCode, error: impl std::fmt::Display) -> Response {
     (status, Json(json!({"error": error.to_string()}))).into_response()
 }
 
-async fn execute<W: WorkspaceManager + ?Sized>(
+async fn execute<W: WorkspaceManager + ?Sized + 'static>(
     State(state): State<Arc<AppState<W>>>,
     Json(request): Json<ToolRequest>,
 ) -> Response {
-    if request.session_id.is_empty() || request.message_id.is_empty() || request.call_id.is_empty()
+    if request.session_id.is_empty()
+        || request.native_thread_id.is_empty()
+        || request.message_id.is_empty()
+        || request.call_id.is_empty()
+        || request.tool.is_empty()
     {
         return failure(
             StatusCode::BAD_REQUEST,
-            "Session, message, and call IDs are required",
+            "Session, thread, message, call and tool IDs are required",
         );
     }
-
-    if !matches!(request.origin, Origin::Local) {
-        return failure(
-            StatusCode::NOT_IMPLEMENTED,
-            "MCP execution is not implemented",
-        );
+    let thread = match coordinator_thread_id(
+        &state.database,
+        &request.session_id,
+        &request.native_thread_id,
+    )
+    .await
+    {
+        Ok(id) => match state.database.thread(&id).await {
+            Ok(Some(thread)) => thread,
+            Ok(None) => return failure(StatusCode::BAD_GATEWAY, "Thread not found"),
+            Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
+        },
+        Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
+    };
+    // Once admitted, callback recording and completion survive a dropped HTTP request.
+    match tokio::spawn(async move { execute_recorded(state, thread, request).await }).await {
+        Ok(response) => response,
+        Err(error) => failure(StatusCode::BAD_GATEWAY, error),
     }
+}
 
+async fn execute_recorded<W: WorkspaceManager + ?Sized>(
+    state: Arc<AppState<W>>,
+    thread: Thread,
+    request: ToolRequest,
+) -> Response {
+    let prepared = prepare(&state, &request).await;
+    let start = match &prepared {
+        Ok((action, _)) => ToolInvocationStart::Prepared(match action {
+            CallbackAction::Workspace(operation) => ToolInvocationPreparation::Workspace {
+                operation: operation.clone(),
+            },
+            CallbackAction::Subagent(_) => ToolInvocationPreparation::Subagent,
+            CallbackAction::Harness => ToolInvocationPreparation::Harness {
+                metadata: json!(&request),
+            },
+        }),
+        Err((status, error)) => ToolInvocationStart::Rejected {
+            http_status: status.as_u16(),
+            error: error.clone(),
+        },
+    };
+    let invocation = match thread
+        .insert_tool_invocation(
+            ToolInvocationInput {
+                call_id: request.call_id.clone(),
+                message_id: request.message_id.clone(),
+                tool: request.tool.clone(),
+                origin: request.origin.clone(),
+                args: request
+                    .original_args
+                    .clone()
+                    .unwrap_or_else(|| request.args.clone()),
+            },
+            start,
+        )
+        .await
+    {
+        Ok(invocation) => invocation,
+        Err(error) => {
+            return failure(
+                StatusCode::BAD_GATEWAY,
+                format!("Record tool invocation: {error:#}"),
+            );
+        }
+    };
+    let (action, workspace_id) = match prepared {
+        Ok(prepared) => prepared,
+        Err((status, error)) => return failure(status, error),
+    };
+    let result = dispatch(&state, request, action, &workspace_id, &invocation.id)
+        .await
+        .and_then(|response| {
+            serde_json::to_value(response)
+                .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
+        });
+    let outcome = match &result {
+        Ok(response) => ToolInvocationOutcome::Completed {
+            response: response.clone(),
+        },
+        Err((status, error)) => ToolInvocationOutcome::Failed {
+            http_status: status.as_u16(),
+            error: error.clone(),
+        },
+    };
+    if let Err(error) = state
+        .database
+        .finish_tool_invocation(&invocation.id, outcome)
+        .await
+    {
+        let message = match &result {
+            Err((_, primary)) => format!("{primary}; recording failure also failed: {error:#}"),
+            Ok(_) => format!("Record tool completion: {error:#}"),
+        };
+        return failure(StatusCode::BAD_GATEWAY, message);
+    }
+    match result {
+        Ok(response) => Json(response).into_response(),
+        Err((status, error)) => failure(status, error),
+    }
+}
+
+async fn prepare<W: WorkspaceManager + ?Sized>(
+    state: &AppState<W>,
+    request: &ToolRequest,
+) -> Result<(CallbackAction, String), (StatusCode, String)> {
+    match request.origin["type"].as_str() {
+        Some("local") => {}
+        Some("mcp" | "mcp_resource") => {
+            return Err((
+                StatusCode::NOT_IMPLEMENTED,
+                "MCP execution is not implemented".into(),
+            ));
+        }
+        _ => return Err((StatusCode::BAD_REQUEST, "Unknown tool origin".into())),
+    }
     if !matches!(
         request.tool.as_str(),
         "bash" | "read" | "write" | "todowrite" | "task"
     ) {
-        return failure(
+        return Err((
             StatusCode::NOT_IMPLEMENTED,
             format!("Unsupported tool: {}", request.tool),
-        );
+        ));
     }
+    let action = translate(&request.tool, request.args.clone())
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    let workspace_id = workspace_id(&state.database, &request.session_id)
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+    Ok((action, workspace_id))
+}
 
-    let tool = match translate(&request.tool, request.args) {
-        Ok(tool) => tool,
-        Err(error) => return failure(StatusCode::BAD_REQUEST, error),
-    };
-    let workspace_id = match workspace_id(&state.database, &request.session_id).await {
-        Ok(id) => id,
-        Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
-    };
-
-    let result = match tool {
-        CallbackAction::Passthrough => Ok(ToolOutput {
-            output: String::new(),
-            exit_code: None,
-        }),
+async fn dispatch<W: WorkspaceManager + ?Sized>(
+    state: &AppState<W>,
+    request: ToolRequest,
+    action: CallbackAction,
+    workspace_id: &str,
+    invocation_id: &str,
+) -> Result<CallbackResponse, (StatusCode, String)> {
+    let result = match action {
+        CallbackAction::Harness => return Ok(CallbackResponse::Passthrough),
         CallbackAction::Subagent(subagent) => {
-            let Some(parent) = request.native_thread_id else {
-                return failure(StatusCode::BAD_REQUEST, "Parent thread ID is required");
-            };
-            run_foreground_subagent(&state, &request.session_id, &parent, subagent).await
+            run_foreground_subagent(
+                state,
+                &request.session_id,
+                &request.native_thread_id,
+                subagent,
+            )
+            .await
         }
         CallbackAction::Workspace(operation) => {
-            state.workspaces.execute(&workspace_id, operation).await
+            state
+                .workspaces
+                .execute(
+                    workspace_id,
+                    WorkspaceRequest {
+                        operation,
+                        invocation_id: invocation_id.to_owned(),
+                    },
+                )
+                .await
         }
-    };
-    match result {
-        Ok(result) => Json(json!({
-            "output": result.output,
-            "metadata": { "exit_code": result.exit_code },
-        }))
-        .into_response(),
-        Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
     }
+    .map_err(|error| (StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+    Ok(CallbackResponse::Handled {
+        result: CallbackResult {
+            output: result.output,
+            metadata: CallbackMetadata {
+                exit_code: result.exit_code,
+            },
+        },
+    })
 }
 
 async fn run_foreground_subagent<W: WorkspaceManager + ?Sized>(
@@ -283,7 +423,7 @@ struct OpenCodeWriteArgs {
 
 fn translate(name: &str, args: Value) -> Result<CallbackAction> {
     Ok(match name {
-        "todowrite" => CallbackAction::Passthrough,
+        "todowrite" => CallbackAction::Harness,
         "task" => {
             let args: OpenCodeTaskArgs = serde_json::from_value(args)?;
             ensure!(

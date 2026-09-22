@@ -23,6 +23,14 @@ impl Database {
         })
     }
 
+    pub async fn finish_tool_invocation(
+        &self,
+        id: &str,
+        outcome: ToolInvocationOutcome,
+    ) -> Result<()> {
+        self.store.finish_tool_invocation(id, outcome).await
+    }
+
     pub fn new(store: Arc<dyn DatabaseStore>) -> Self {
         Self { store }
     }
@@ -125,6 +133,21 @@ impl Thread {
             .await
     }
 
+    pub async fn insert_tool_invocation(
+        &self,
+        input: ToolInvocationInput,
+        start: ToolInvocationStart,
+    ) -> Result<ToolInvocationRecord> {
+        self.database
+            .store
+            .insert_tool_invocation(&self.id, input, start)
+            .await
+    }
+
+    pub async fn tool_invocations(&self) -> Result<Vec<ToolInvocationRecord>> {
+        self.database.store.read_tool_invocations(&self.id).await
+    }
+
     pub async fn append_events(&self, events: Vec<Value>) -> Result<Vec<EventRecord>> {
         self.database.store.append_events(&self.id, events).await
     }
@@ -148,10 +171,11 @@ impl Workspace {
         &self,
         call: WorkspaceOperation,
         analysis: WorkspaceOperationAnalysis,
+        invocation_id: String,
     ) -> Result<WorkspaceToolCall> {
         self.database
             .store
-            .append_tool_call(&self.id, call, analysis)
+            .append_tool_call(&self.id, call, analysis, invocation_id)
             .await
     }
 

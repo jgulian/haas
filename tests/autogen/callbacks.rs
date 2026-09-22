@@ -4,8 +4,8 @@ use axum::{Json, Router, http::HeaderMap, routing::post};
 use haas::harness::HarnessType;
 use haas::{
     database::{
-        Database, SessionRecord, SqliteStore, ThreadRecord, ThreadStatus, WorkspaceRecord,
-        WorkspaceState,
+        Database, SessionRecord, SqliteStore, Thread, ThreadRecord, ThreadStatus,
+        ToolInvocationOutcome, ToolInvocationPreparation, WorkspaceRecord, WorkspaceState,
     },
     harness::{
         Event, HarnessManager, TurnOutcome,
@@ -13,13 +13,16 @@ use haas::{
     },
     session::SessionManager,
     tools::{ToolOutput, WorkspaceOperation},
-    workspace::{WorkspaceManager, WorkspaceMetadata},
+    workspace::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
 };
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -27,6 +30,7 @@ use std::{
 struct RecordingWorkspace {
     calls: Mutex<Vec<(String, WorkspaceOperation)>>,
     metadata: Mutex<Vec<String>>,
+    threads: Vec<Thread>,
 }
 
 #[async_trait]
@@ -40,7 +44,28 @@ impl WorkspaceManager for RecordingWorkspace {
         })
     }
 
-    async fn execute(&self, id: &str, operation: WorkspaceOperation) -> Result<ToolOutput> {
+    async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput> {
+        let invocation_id = &request.invocation_id;
+        if !self.threads.is_empty() {
+            let mut found = false;
+            for thread in &self.threads {
+                for invocation in thread.tool_invocations().await? {
+                    if &invocation.id == invocation_id {
+                        assert!(invocation.preparation.is_some());
+                        assert!(
+                            invocation.outcome.is_none(),
+                            "Invocation must not complete before execution"
+                        );
+                        found = true;
+                    }
+                }
+            }
+            assert!(
+                found,
+                "Invocation must be durable before workspace dispatch"
+            );
+        }
+        let operation = request.operation;
         self.calls
             .lock()
             .unwrap()
@@ -88,14 +113,15 @@ async fn session(database: &Database, id: &str) -> Result<haas::database::Sessio
             first_thread: ThreadRecord {
                 parent_thread_id: None,
                 harness_type: HarnessType::OpenCode,
-                harness_thread_id: format!("native-{id}"),
+                harness_thread_id: "native".into(),
             },
         })
         .await
 }
 
 fn request(session: &str, tool: &str, args: Value) -> Value {
-    json!({"session_id":session,"message_id":"message","call_id":"call","origin":{"type":"local"},"tool":tool,"args":args})
+    static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
+    json!({"session_id":session,"thread_id":"native","message_id":"message","call_id":format!("call-{}",NEXT_CALL.fetch_add(1, Ordering::Relaxed)),"origin":{"type":"local"},"tool":tool,"args":args})
 }
 
 #[tokio::test]
@@ -103,7 +129,10 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
     let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
     let a = session(&database, "a").await?;
     let b = session(&database, "b").await?;
-    let workspaces = Arc::new(RecordingWorkspace::default());
+    let workspaces = Arc::new(RecordingWorkspace {
+        threads: vec![a.threads().await?.remove(0), b.threads().await?.remove(0)],
+        ..Default::default()
+    });
     let server = Server::new(api::router(
         database.clone(),
         workspaces.clone(),
@@ -115,15 +144,16 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
     ))
     .await?;
     let client = reqwest::Client::new();
+    let contract: Value = serde_json::from_str(include_str!("fixtures/opencode-callbacks.json"))?;
     let tools = format!("{}/internal/tools", server.url());
     let (read, bash) = tokio::try_join!(
         client.post(&tools).json(&request(a.id(), "read", json!({"filePath":"/workspace/file","offset":3,"limit":5}))).send(),
         client.post(&tools).json(&request(b.id(), "bash", json!({"command":"exit 7","timeout":1500,"workdir":"/workspace/sub","description":"demo"}))).send(),
     )?;
     assert_eq!(read.status(), 200);
-    assert_eq!(read.json::<Value>().await?["output"], "Result from a");
+    assert_eq!(read.json::<Value>().await?, contract["read"]);
     let bash = bash.error_for_status()?.json::<Value>().await?;
-    assert_eq!(bash["metadata"]["exit_code"], 7);
+    assert_eq!(bash, contract["shell"]);
     let write = client
         .post(&tools)
         .json(&request(
@@ -134,6 +164,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         .send()
         .await?;
     assert_eq!(write.status(), 200);
+    assert_eq!(write.json::<Value>().await?, contract["read"]);
     {
         let calls = workspaces.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
@@ -142,14 +173,18 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         assert!(calls.iter().any(|(id, tool)| matches!(tool,WorkspaceOperation::WriteFile(write) if id=="a" && write.content=="hello" && write.options.create_parents && !write.options.append)));
     }
     let native = request(a.id(), "todowrite", json!({"todos": []}));
-    client
+    let native = client
         .post(&tools)
         .json(&native)
         .send()
         .await?
-        .error_for_status()?;
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(native, contract["passthrough"]);
     assert_eq!(workspaces.calls.lock().unwrap().len(), 3);
 
+    // A subagent route is recorded even when harness creation fails.
     let task = client
         .post(&tools)
         .json(&request(
@@ -159,11 +194,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         ))
         .send()
         .await?;
-    assert_eq!(task.status(), 400);
-    assert_eq!(
-        task.json::<Value>().await?["error"],
-        "Parent thread ID is required"
-    );
+    assert_eq!(task.status(), 502);
     for model in ["large", "small", "", "provider/", "/model"] {
         let invalid = client
             .post(&tools)
@@ -181,6 +212,23 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         );
     }
     assert_eq!(workspaces.calls.lock().unwrap().len(), 3);
+
+    let duplicate = request(a.id(), "todowrite", json!({"todos":[]}));
+    client
+        .post(&tools)
+        .json(&duplicate)
+        .send()
+        .await?
+        .error_for_status()?;
+    let before = a.threads().await?.remove(0).tool_invocations().await?.len();
+    assert_eq!(
+        client.post(&tools).json(&duplicate).send().await?.status(),
+        502
+    );
+    assert_eq!(
+        a.threads().await?.remove(0).tool_invocations().await?.len(),
+        before
+    );
 
     let metadata = client
         .post(format!("{}/internal/metadata", server.url()))
@@ -212,6 +260,13 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
             status
         );
     }
+    let failed = client
+        .post(&tools)
+        .json(&request(a.id(), "read", json!({"filePath":"/fail"})))
+        .send()
+        .await?;
+    assert_eq!(failed.status(), 502);
+    assert_eq!(failed.json::<Value>().await?, contract["failure"]);
     let count = workspaces.calls.lock().unwrap().len();
     database
         .workspace("a")
@@ -230,6 +285,16 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
             .status(),
         502
     );
+    // Passthrough requires the same live-session admission as handled calls.
+    assert_eq!(
+        client
+            .post(&tools)
+            .json(&request(a.id(), "todowrite", json!({"todos":[]})))
+            .send()
+            .await?
+            .status(),
+        502
+    );
     for thread in b.threads().await? {
         thread.set_status(ThreadStatus::Inactive).await?;
     }
@@ -243,6 +308,66 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         502
     );
     assert_eq!(workspaces.calls.lock().unwrap().len(), count);
+    let invocations = a.threads().await?.remove(0).tool_invocations().await?;
+    assert!(invocations.iter().all(|call| call.outcome.is_some()));
+    let read = invocations
+        .iter()
+        .find(|call| call.input.tool == "read")
+        .unwrap();
+    assert_eq!(
+        read.input.args,
+        json!({"filePath":"/workspace/file","offset":3,"limit":5})
+    );
+    assert!(matches!(
+        read.preparation,
+        Some(ToolInvocationPreparation::Workspace { .. })
+    ));
+    let todo = invocations
+        .iter()
+        .find(|call| call.input.tool == "todowrite")
+        .unwrap();
+    let Some(ToolInvocationPreparation::Harness { metadata }) = &todo.preparation else {
+        panic!("Native todo must retain harness execution metadata");
+    };
+    assert_eq!(metadata["session_id"], a.id());
+    assert_eq!(metadata["thread_id"], "native");
+    assert_eq!(metadata["call_id"], todo.input.call_id);
+    assert_eq!(metadata["message_id"], todo.input.message_id);
+    assert_eq!(metadata["tool"], todo.input.tool);
+    assert_eq!(metadata["origin"], todo.input.origin);
+    assert_eq!(metadata["args"], todo.input.args);
+    assert_eq!(
+        todo.outcome,
+        Some(ToolInvocationOutcome::Completed {
+            response: contract["passthrough"].clone()
+        })
+    );
+    let unsupported = invocations
+        .iter()
+        .find(|call| call.input.tool == "edit")
+        .unwrap();
+    assert_eq!(unsupported.preparation, None);
+    assert!(matches!(
+        unsupported.outcome,
+        Some(ToolInvocationOutcome::Failed {
+            http_status: 501,
+            ..
+        })
+    ));
+    let task = invocations
+        .iter()
+        .find(|call| call.input.tool == "task")
+        .unwrap();
+    assert_eq!(task.preparation, Some(ToolInvocationPreparation::Subagent));
+    assert!(matches!(
+        task.outcome,
+        Some(ToolInvocationOutcome::Failed { .. })
+    ));
+    let mcp = invocations
+        .iter()
+        .find(|call| call.input.origin["type"] == "mcp")
+        .unwrap();
+    assert_eq!(mcp.input.origin["server"], "mcp");
     Ok(())
 }
 

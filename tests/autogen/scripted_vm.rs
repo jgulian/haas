@@ -1,3 +1,5 @@
+use super::invocations;
+
 use std::{
     path::Path,
     sync::{
@@ -494,6 +496,8 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
         .await?;
     let second = manager.create_workspace(WorkspaceData { archive }).await?;
     assert_ne!(first.id, second.id);
+    let first_thread = invocations::thread(&database, &first.id).await?;
+    let second_thread = invocations::thread(&database, &second.id).await?;
     let tool = || {
         WorkspaceOperation::Shell(Shell {
             command: "hello".into(),
@@ -501,14 +505,39 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
         })
     };
     assert_eq!(
-        manager.execute(&first.id, tool()).await?.output,
+        manager
+            .execute(
+                &first.id,
+                invocations::request(&first_thread, tool()).await?
+            )
+            .await?
+            .output,
         "hello from VM"
     );
-    let nonzero = manager.execute(&first.id, tool()).await?;
+    let nonzero = manager
+        .execute(
+            &first.id,
+            invocations::request(&first_thread, tool()).await?,
+        )
+        .await?;
     assert_eq!(nonzero.exit_code, Some(7));
-    assert!(manager.execute(&first.id, tool()).await.is_err());
+    assert!(
+        manager
+            .execute(
+                &first.id,
+                invocations::request(&first_thread, tool()).await?
+            )
+            .await
+            .is_err()
+    );
     assert_eq!(
-        manager.execute(&second.id, tool()).await?.output,
+        manager
+            .execute(
+                &second.id,
+                invocations::request(&second_thread, tool()).await?
+            )
+            .await?
+            .output,
         "hello from VM"
     );
     let calls = database
@@ -560,7 +589,15 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
         std::fs::read(directory.join("workspace.tar.gz"))?,
         b"archive fixture"
     );
-    assert!(manager.execute(&first.id, tool()).await.is_err());
+    assert!(
+        manager
+            .execute(
+                &first.id,
+                invocations::request(&first_thread, tool()).await?
+            )
+            .await
+            .is_err()
+    );
     manager.close_workspace(&second.id).await?;
     drop(manager);
     assert!(directory.join("vm").is_dir());

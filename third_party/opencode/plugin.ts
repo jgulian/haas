@@ -101,9 +101,8 @@ export const HaasPlugin = async (
           executorURL,
           {
             session_id: await sessionID(input.sessionID),
-            ...(input.tool === "task" && input.origin.type === "local"
-              ? { thread_id: input.sessionID }
-              : {}),
+            thread_id: input.sessionID,
+            ...(args !== input.args ? { original_args: input.args } : {}),
             message_id: input.messageID,
             call_id: input.callID,
             tool: input.tool,

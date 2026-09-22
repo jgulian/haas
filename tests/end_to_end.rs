@@ -1,3 +1,6 @@
+#[path = "autogen/support/invocations.rs"]
+mod invocations;
+
 #[path = "autogen/support/sse.rs"]
 mod sse;
 
@@ -211,7 +214,10 @@ async fn exercise<V: Vm + 'static>(env: Environment<V>) -> Result<()> {
     });
     assert_eq!(
         env.workspaces
-            .execute(&workspace_id, read.clone())
+            .execute(
+                &workspace_id,
+                invocations::request(&thread, read.clone()).await?
+            )
             .await?
             .output,
         "Hello from workspace, written through OpenCode!\n"
@@ -225,7 +231,12 @@ async fn exercise<V: Vm + 'static>(env: Environment<V>) -> Result<()> {
             .status(),
         204
     );
-    assert!(env.workspaces.execute(&workspace_id, read).await.is_err());
+    assert!(
+        env.workspaces
+            .execute(&workspace_id, invocations::request(&thread, read).await?)
+            .await
+            .is_err()
+    );
     assert_eq!(
         reqwest::get(format!("{}/session/{native_id}", env.harness_url))
             .await?

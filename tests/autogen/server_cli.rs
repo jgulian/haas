@@ -52,9 +52,13 @@ fn remote_rejects_explicit_local_options_but_not_defaults() -> Result<()> {
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
     }
+    // Use fresh state: URL validation must not depend on a developer database.
     // Reaching URL validation proves default QEMU settings did not conflict.
+    let directory = tempfile::tempdir()?;
     let output = main_command()
         .args(["--workspace-url", "file:///tmp/worker"])
+        .arg("--state-dir")
+        .arg(directory.path())
         .output()?;
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Workspace URL must use HTTP"));

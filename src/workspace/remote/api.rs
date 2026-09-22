@@ -12,12 +12,9 @@ use serde_json::json;
 
 use crate::workspace::{
     WorkspaceData,
-    manager::{WorkspaceManager, WorkspaceMetadata},
+    manager::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
 };
-use crate::{
-    database::WorkspaceRecord,
-    tools::{ToolOutput, WorkspaceOperation},
-};
+use crate::{database::WorkspaceRecord, tools::ToolOutput};
 
 type Manager = Arc<dyn WorkspaceManager<Data = WorkspaceData>>;
 
@@ -87,9 +84,9 @@ async fn create(
 async fn execute(
     State(manager): State<Manager>,
     Path(id): Path<String>,
-    Json(operation): Json<WorkspaceOperation>,
+    Json(request): Json<WorkspaceRequest>,
 ) -> Result<Json<ToolOutput>, ApiError> {
-    Ok(Json(manager.execute(&id, operation).await?))
+    Ok(Json(manager.execute(&id, request).await?))
 }
 
 async fn metadata(

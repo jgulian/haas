@@ -1,3 +1,6 @@
+#[path = "support/invocations.rs"]
+mod invocations;
+
 #[path = "../../src/harness/opencode/sse.rs"]
 mod sse;
 
@@ -8,11 +11,16 @@ use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result};
 use haas::{
-    harness::{Event, EventBatch, TurnOutcome},
+    database::{
+        Database, SessionRecord, SqliteStore, ThreadRecord, ToolInvocationInput,
+        ToolInvocationPreparation, ToolInvocationStart,
+    },
+    harness::{Event, EventBatch, HarnessType, TurnOutcome},
     session::SessionCreated,
     tools::{ReadFile, WorkspaceOperation},
     workspace::{
-        WorkspaceData, WorkspaceManager, remote::proxy::ProxyWorkspaceManager, scripted::ScriptedVm,
+        WorkspaceData, WorkspaceManager, WorkspaceRequest, remote::proxy::ProxyWorkspaceManager,
+        scripted::ScriptedVm,
     },
 };
 use serde_json::json;
@@ -64,15 +72,70 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     // The source archive can disappear: the server owns its uploaded copy.
     std::fs::remove_file(archive)?;
 
+    let database = Database::new(std::sync::Arc::new(
+        SqliteStore::open(root.path().join("shared.sqlite")).await?,
+    ));
+    let session = database
+        .create_session(SessionRecord {
+            workspace_id: first.id.clone(),
+            first_thread: ThreadRecord {
+                parent_thread_id: None,
+                harness_type: HarnessType::OpenCode,
+                harness_thread_id: "native".into(),
+            },
+        })
+        .await?;
+    let first_thread = session.threads().await?.remove(0);
+    let second_thread = invocations::thread(&database, &second.id).await?;
     let read = || {
         WorkspaceOperation::ReadFile(ReadFile {
             path: "/workspace/input.txt".into(),
             options: Default::default(),
         })
     };
+    let invocation = first_thread
+        .insert_tool_invocation(
+            ToolInvocationInput {
+                call_id: "read-call".into(),
+                message_id: "message".into(),
+                tool: "read".into(),
+                origin: json!({"type": "local"}),
+                args: json!({"filePath": "/workspace/input.txt"}),
+            },
+            ToolInvocationStart::Prepared(ToolInvocationPreparation::Workspace {
+                operation: read(),
+            }),
+        )
+        .await?;
+
+    for missing_link in [serde_json::to_value(read())?, {
+        let mut body = serde_json::to_value(read())?;
+        body["invocation_id"] = serde_json::Value::Null;
+        body
+    }] {
+        assert_eq!(
+            reqwest::Client::new()
+                .post(format!("{url}/workspaces/{}/execute", first.id))
+                .json(&missing_link)
+                .send()
+                .await?
+                .status(),
+            422
+        );
+    }
+
     let (a, b) = tokio::try_join!(
-        proxy.execute(&first.id, read()),
-        proxy.execute(&second.id, read())
+        proxy.execute(
+            &first.id,
+            WorkspaceRequest {
+                operation: read(),
+                invocation_id: invocation.id.clone()
+            }
+        ),
+        proxy.execute(
+            &second.id,
+            invocations::request(&second_thread, read()).await?
+        )
     )?;
     assert_eq!(a.output, "remote result");
     assert_eq!(b.output, "remote result");
@@ -81,7 +144,10 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     proxy.close_workspace(&first.id).await?;
     assert!(
         proxy
-            .execute(&first.id, read())
+            .execute(
+                &first.id,
+                invocations::request(&first_thread, read()).await?
+            )
             .await
             .unwrap_err()
             .to_string()
@@ -89,15 +155,18 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     );
     assert_eq!(proxy.metadata(&second.id).await?.platform, "linux");
     assert!(
-        proxy.execute(&second.id, read()).await.is_err(),
+        proxy
+            .execute(
+                &second.id,
+                invocations::request(&second_thread, read()).await?
+            )
+            .await
+            .is_err(),
         "Consumed script must not replay"
     );
     proxy.close_workspace(&second.id).await?;
 
     // A coordinator connection sees the worker's workspace rows and tool history.
-    let database = haas::database::Database::new(std::sync::Arc::new(
-        haas::database::SqliteStore::open(root.path().join("shared.sqlite")).await?,
-    ));
     let calls = database
         .workspace(&second.id)
         .await?
@@ -106,6 +175,19 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
         .await?;
     assert_eq!(calls.len(), 2);
     assert_eq!((calls[0].number, calls[1].number), (1, 2));
+    let invocations = second_thread.tool_invocations().await?;
+    assert!(calls.iter().all(|call| {
+        invocations
+            .iter()
+            .any(|invocation| invocation.id == call.invocation_id)
+    }));
+    let linked = database
+        .workspace(&first.id)
+        .await?
+        .unwrap()
+        .tool_calls(0, 10)
+        .await?;
+    assert_eq!(linked[0].invocation_id, invocation.id);
     assert!(calls[0].committed);
     assert!(!calls[1].committed);
     assert!(
@@ -285,7 +367,7 @@ async fn harness_and_session_manager_share_remote_workspace_routing() -> Result<
 
 #[tokio::test]
 #[ignore = "requires patched OpenCode and compiled plugin; no QEMU"]
-async fn native_todos_are_persisted_after_remote_noop() -> Result<()> {
+async fn native_todos_are_persisted_after_passthrough() -> Result<()> {
     let env = support::Environment::<ScriptedVm>::start_remote(
         vec![
             support::Step::Tool {
@@ -297,7 +379,7 @@ async fn native_todos_are_persisted_after_remote_noop() -> Result<()> {
         |archive| {
             scripted::workspace(
                 archive,
-                vec![], // Noop must not execute any guest command.
+                vec![], // Passthrough must not execute any guest command.
                 4,
             )
         },
@@ -364,6 +446,12 @@ async fn native_todos_are_persisted_after_remote_noop() -> Result<()> {
     }
 
     let thread = env.database.thread(&session.thread_id).await?.unwrap();
+    let invocations = thread.tool_invocations().await?;
+    assert_eq!(invocations.len(), 1);
+    assert_eq!(invocations[0].input.tool, "todowrite");
+    assert!(
+        matches!(invocations[0].outcome, Some(haas::database::ToolInvocationOutcome::Completed { ref response }) if response == &json!({"disposition":"passthrough"}))
+    );
     let native_id = thread.record().await?.unwrap().harness_thread_id;
     let todos: serde_json::Value = client
         .get(format!("{}/session/{native_id}/todo", env.harness_url))

@@ -1,0 +1,26 @@
+{
+  "read": {
+    "disposition": "handled",
+    "result": {
+      "output": "Result from a",
+      "metadata": {
+        "exit_code": null
+      }
+    }
+  },
+  "shell": {
+    "disposition": "handled",
+    "result": {
+      "output": "Result from b",
+      "metadata": {
+        "exit_code": 7
+      }
+    }
+  },
+  "passthrough": {
+    "disposition": "passthrough"
+  },
+  "failure": {
+    "error": "injected workspace failure"
+  }
+}

@@ -30,6 +30,18 @@ pub trait ThreadStore: Send + Sync {
     async fn list_threads(&self, session_id: &str) -> Result<Vec<StoredThreadRecord>>;
 
     async fn set_thread_status(&self, id: &str, status: ThreadStatus) -> Result<()>;
+
+    /// Insert before dispatch. Duplicate (thread, call) IDs fail without executing again.
+    async fn insert_tool_invocation(
+        &self,
+        thread_id: &str,
+        input: ToolInvocationInput,
+        start: ToolInvocationStart,
+    ) -> Result<ToolInvocationRecord>;
+
+    async fn finish_tool_invocation(&self, id: &str, outcome: ToolInvocationOutcome) -> Result<()>;
+
+    async fn read_tool_invocations(&self, thread_id: &str) -> Result<Vec<ToolInvocationRecord>>;
 }
 
 #[async_trait]
@@ -60,6 +72,7 @@ pub trait WorkspaceStore: Send + Sync {
         id: &str,
         call: WorkspaceOperation,
         analysis: WorkspaceOperationAnalysis,
+        invocation_id: String,
     ) -> Result<WorkspaceToolCall>;
 
     /// Mark one previously appended call complete after execution succeeds.

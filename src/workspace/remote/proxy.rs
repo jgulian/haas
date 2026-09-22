@@ -4,12 +4,9 @@ use reqwest::{Client, Response, Url};
 
 use crate::workspace::{
     WorkspaceData,
-    manager::{WorkspaceManager, WorkspaceMetadata},
+    manager::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
 };
-use crate::{
-    database::WorkspaceRecord,
-    tools::{ToolOutput, WorkspaceOperation},
-};
+use crate::{database::WorkspaceRecord, tools::ToolOutput};
 
 /// Forwards to one explicitly configured workspace server. No automatic retries:
 /// replaying a create or tool request could duplicate side effects.
@@ -82,11 +79,11 @@ impl WorkspaceManager for ProxyWorkspaceManager {
         Ok(checked(response).await?.json().await?)
     }
 
-    async fn execute(&self, id: &str, operation: WorkspaceOperation) -> Result<ToolOutput> {
+    async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput> {
         let response = self
             .client
             .post(self.url(Some(id), Some("execute"))?)
-            .json(&operation)
+            .json(&request)
             .send()
             .await?;
         Ok(checked(response).await?.json().await?)
