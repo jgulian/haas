@@ -1,6 +1,7 @@
 use super::invocations;
 
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
         Arc,
@@ -15,7 +16,9 @@ use haas::{
     database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
     tools::{Shell, WorkspaceOperation, analyze},
     workspace::{
-        LocalWorkspaceManager, OfflineDisk, Vm, WorkspaceConfig, WorkspaceData, WorkspaceManager,
+        LocalWorkspaceManager, OfflineDisk, ResidencyAction, Vm, WorkspaceConfig, WorkspaceData,
+        WorkspaceHint, WorkspaceManager, WorkspaceResidency, WorkspaceResidencyPolicy,
+        WorkspaceResidencySource,
         qemu::{CommandOutput, ImageMetadata},
         scripted::{Request, Response, Scenario, ScriptedOfflineDisk, ScriptedVm, Sequence, Step},
     },
@@ -69,6 +72,44 @@ fn setup_steps(archive: &[u8]) -> Vec<Step> {
     ]
 }
 
+#[derive(Default)]
+struct EvictAnotherWorkspace;
+
+impl WorkspaceResidencyPolicy for EvictAnotherWorkspace {
+    fn on_hint<W: WorkspaceResidencySource>(
+        &mut self,
+        workspace_id: &str,
+        hint: WorkspaceHint,
+        workspaces: &HashMap<String, W>,
+    ) -> Result<Vec<ResidencyAction>> {
+        match hint {
+            WorkspaceHint::TurnStarted => Ok(vec![ResidencyAction::Resume {
+                workspace_id: workspace_id.into(),
+            }]),
+            WorkspaceHint::TurnFinished => {
+                let mut target: Option<&String> = None;
+                for (id, workspace) in workspaces {
+                    if id != workspace_id
+                        && workspace.residency() == Some(WorkspaceResidency::Resident)
+                        && target.is_none_or(|current| id < current)
+                    {
+                        target = Some(id);
+                    }
+                }
+                Ok(target
+                    .map(|id| {
+                        vec![ResidencyAction::Hibernate {
+                            workspace_id: id.clone(),
+                        }]
+                    })
+                    .unwrap_or_default())
+            }
+        }
+    }
+
+    fn forget(&mut self, _workspace_id: &str) {}
+}
+
 #[derive(Clone)]
 struct TrackingConfig {
     killed: Arc<AtomicBool>,
@@ -112,7 +153,7 @@ impl Vm for TrackingVm {
         ))
     }
 
-    async fn wait_until_ready(&self, _timeout: Duration) -> Result<()> {
+    async fn wait_until_ready(&self) -> Result<()> {
         Ok(())
     }
 
@@ -298,7 +339,6 @@ async fn failed_archive_copy_is_not_published_or_routable() -> Result<()> {
         root.path().join("work"),
         WorkspaceConfig {
             vm: scenario(Vec::new()),
-            ready_timeout: Duration::from_secs(30),
         },
     )?;
 
@@ -311,7 +351,7 @@ async fn failed_archive_copy_is_not_published_or_routable() -> Result<()> {
             .is_err()
     );
     assert!(database.workspace("1").await?.is_none());
-    assert!(manager.workspace_directory("1").await.is_err());
+    assert!(manager.metadata("1").await.is_err());
 
     Ok(())
 }
@@ -336,7 +376,6 @@ async fn failed_setup_is_not_published_or_routable() -> Result<()> {
                     message: "injected setup failure".into(),
                 },
             }]),
-            ready_timeout: Duration::from_secs(30),
         },
     )?;
 
@@ -349,7 +388,7 @@ async fn failed_setup_is_not_published_or_routable() -> Result<()> {
             .contains("injected setup failure")
     );
     assert!(database.workspace("1").await?.is_none());
-    assert!(manager.workspace_directory("1").await.is_err());
+    assert!(manager.metadata("1").await.is_err());
 
     Ok(())
 }
@@ -365,7 +404,6 @@ async fn successful_setup_publishes_and_routes_workspace() -> Result<()> {
         root.path().join("work"),
         WorkspaceConfig {
             vm: scenario(setup_steps(b"archive fixture")),
-            ready_timeout: Duration::from_secs(30),
         },
     )?;
 
@@ -383,7 +421,209 @@ async fn successful_setup_publishes_and_routes_workspace() -> Result<()> {
             .state,
         WorkspaceState::Live
     );
-    assert!(manager.workspace_directory(&record.id).await?.is_dir());
+    assert!(root.path().join("work").join(&record.id).is_dir());
+    manager.close_workspace(&record.id).await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_reference_count_hibernates_on_zero_and_restores_on_start() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = root.path().join("input.tar.gz");
+    std::fs::write(&archive, b"archive fixture")?;
+    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+    let manager = LocalWorkspaceManager::<ScriptedVm>::new(
+        database.clone(),
+        root.path().join("work"),
+        WorkspaceConfig {
+            vm: scenario(setup_steps(b"archive fixture")),
+        },
+    )?;
+    let record = manager.create_workspace(WorkspaceData { archive }).await?;
+    let directory = root.path().join("work").join(&record.id);
+
+    manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+    manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+    manager
+        .hint(&record.id, WorkspaceHint::TurnFinished)
+        .await?;
+    assert_eq!(
+        database
+            .workspace(&record.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Live
+    );
+
+    manager
+        .hint(&record.id, WorkspaceHint::TurnFinished)
+        .await?;
+    let checkpoint = directory.join("checkpoint");
+    assert!(checkpoint.join("scripted.json").is_file());
+    assert!(!directory.join("runtime").exists());
+    assert_eq!(
+        database
+            .workspace(&record.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Swapped {
+            path: checkpoint.clone()
+        }
+    );
+
+    manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+    assert!(directory.join("runtime").is_dir());
+    assert!(!checkpoint.exists());
+    assert_eq!(
+        database
+            .workspace(&record.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Live
+    );
+    manager
+        .hint(&record.id, WorkspaceHint::TurnFinished)
+        .await?;
+    assert!(checkpoint.join("scripted.json").is_file());
+    assert!(!directory.join("runtime").exists());
+    assert!(
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("without an active turn")
+    );
+    manager.close_workspace(&record.id).await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn policy_can_hibernate_another_workspace_from_scope() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = root.path().join("input.tar.gz");
+    std::fs::write(&archive, b"archive fixture")?;
+    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+    let manager = LocalWorkspaceManager::<ScriptedVm, EvictAnotherWorkspace>::new(
+        database.clone(),
+        root.path().join("work"),
+        WorkspaceConfig {
+            vm: scenario(setup_steps(b"archive fixture")),
+        },
+    )?;
+    let first = manager
+        .create_workspace(WorkspaceData {
+            archive: archive.clone(),
+        })
+        .await?;
+    let second = manager.create_workspace(WorkspaceData { archive }).await?;
+
+    manager.hint(&first.id, WorkspaceHint::TurnFinished).await?;
+    assert_eq!(
+        database
+            .workspace(&first.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Live
+    );
+    assert!(matches!(
+        database
+            .workspace(&second.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Swapped { .. }
+    ));
+
+    manager.hint(&second.id, WorkspaceHint::TurnStarted).await?;
+    assert_eq!(
+        database
+            .workspace(&second.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Live
+    );
+    manager.close_workspace(&first.id).await?;
+    manager.close_workspace(&second.id).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_hibernation_removes_workspace_from_working_set() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = root.path().join("input.tar.gz");
+    std::fs::write(&archive, b"archive fixture")?;
+    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+    let manager = LocalWorkspaceManager::<ScriptedVm>::new(
+        database.clone(),
+        root.path().join("work"),
+        WorkspaceConfig {
+            vm: scenario(setup_steps(b"archive fixture")),
+        },
+    )?;
+    let record = manager.create_workspace(WorkspaceData { archive }).await?;
+    let directory = root.path().join("work").join(&record.id);
+    std::fs::create_dir_all(directory.join("checkpoint"))?;
+
+    manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+    assert!(
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        database
+            .workspace(&record.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Live
+    );
+    assert!(
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await
+            .is_err(),
+        "the failed hibernation must not make the completed turn active again"
+    );
+
+    assert!(
+        manager
+            .hint(&record.id, WorkspaceHint::TurnStarted)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Unknown workspace")
+    );
     manager.close_workspace(&record.id).await?;
 
     Ok(())
@@ -409,7 +649,6 @@ async fn database_publication_failure_tears_down_initialized_vm() -> Result<()> 
             vm: TrackingConfig {
                 killed: killed.clone(),
             },
-            ready_timeout: Duration::from_secs(30),
         },
     )?;
 
@@ -420,9 +659,9 @@ async fn database_publication_failure_tears_down_initialized_vm() -> Result<()> 
 
     assert!(error.to_string().contains("UNIQUE constraint failed"));
     assert!(killed.load(Ordering::SeqCst));
-    assert!(manager.workspace_directory("1").await.is_err());
+    assert!(manager.metadata("1").await.is_err());
     assert!(root.path().join("work/1/workspace.tar.gz").is_file());
-    assert!(root.path().join("work/1/vm").is_dir());
+    assert!(root.path().join("work/1/runtime").is_dir());
 
     Ok(())
 }
@@ -486,7 +725,6 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
         root.path().join("work"),
         WorkspaceConfig {
             vm: scenario(steps),
-            ready_timeout: Duration::from_secs(30),
         },
     )?;
     let first = manager
@@ -570,11 +808,11 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
     let metadata = manager.metadata(&first.id).await?;
     assert_eq!(metadata.platform, "scripted-linux");
     assert!(metadata.is_git_repo);
-    let directory = manager.workspace_directory(&first.id).await?;
-    assert!(directory.join("vm").is_dir());
+    let directory = root.path().join("work").join(&first.id);
+    assert!(directory.join("runtime").is_dir());
     manager.close_workspace(&first.id).await?;
     manager.close_workspace(&first.id).await?;
-    assert!(manager.workspace_directory(&first.id).await.is_err());
+    assert!(manager.metadata(&first.id).await.is_err());
     assert_eq!(
         database
             .workspace(&first.id)
@@ -600,7 +838,7 @@ async fn manager_routes_independent_scripted_workspaces() -> Result<()> {
     );
     manager.close_workspace(&second.id).await?;
     drop(manager);
-    assert!(directory.join("vm").is_dir());
+    assert!(directory.join("runtime").is_dir());
     assert!(directory.join("workspace.tar.gz").is_file());
 
     Ok(())

@@ -158,24 +158,20 @@ impl Qemu {
     }
 
     /// Wait for guest SSH without changing guest configuration.
-    pub async fn wait_until_ready(&self, duration: Duration) -> Result<()> {
-        timeout(duration, async {
-            loop {
-                if let Some(status) = self.inner.child.lock().await.try_wait()? {
-                    bail!("QEMU exited: {status}");
-                }
-
-                if let Ok(out) = self.exec("true").await
-                    && out.success()
-                {
-                    return Ok(());
-                }
-
-                sleep(Duration::from_secs(1)).await;
+    pub async fn wait_until_ready(&self) -> Result<()> {
+        loop {
+            if let Some(status) = self.inner.child.lock().await.try_wait()? {
+                bail!("QEMU exited: {status}");
             }
-        })
-        .await
-        .context("guest SSH readiness timed out")?
+
+            if let Ok(out) = self.exec("true").await
+                && out.success()
+            {
+                return Ok(());
+            }
+
+            sleep(Duration::from_secs(1)).await;
+        }
     }
 
     pub async fn exec(&self, command: impl AsRef<str>) -> Result<CommandOutput> {

@@ -92,7 +92,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
         .spawn(checkpoints.path().join("initial-runtime"), None)
         .await?;
     eprintln!("original booting on {}", vm.ssh_port());
-    vm.wait_until_ready(Duration::from_secs(240)).await?;
+    vm.wait_until_ready().await?;
 
     let init = vm.exec("echo before > /home/haas/checkpoint-value; nohup sleep 99999 >/tmp/sleeper.log 2>&1 </dev/null & echo $! > /home/haas/sleeper-pid").await?;
     assert!(init.success(), "{}", init.stderr);
@@ -118,7 +118,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
         <Qemu as haas::workspace::Vm>::restore(checkpoint.as_ref(), &restore_dir).await?;
     assert_eq!(restored.runtime_path(), restore_dir.canonicalize()?);
     assert_ne!(restored.ssh_port(), vm.ssh_port());
-    restored.wait_until_ready(Duration::from_secs(120)).await?;
+    restored.wait_until_ready().await?;
 
     let check = restored
         .exec("cat /home/haas/checkpoint-value; kill -0 $(cat /home/haas/sleeper-pid)")
@@ -149,7 +149,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
         .await?;
 
     let resumed = Qemu::restore(next, checkpoints.path().join("resumed-runtime"), None).await?;
-    resumed.wait_until_ready(Duration::from_secs(120)).await?;
+    resumed.wait_until_ready().await?;
     assert_eq!(
         resumed
             .exec("cat /home/haas/checkpoint-value")
@@ -237,7 +237,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
             Some(manager.attach(id).await?),
         )
         .await?;
-    vm.wait_until_ready(Duration::from_secs(240)).await?;
+    vm.wait_until_ready().await?;
     let boot = tokio::time::timeout(Duration::from_secs(120), vm.exec(
         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do sleep 1; done; ip -4 addr show dev eth1 | grep -q '192.0.2.2/24'"
     )).await??;
@@ -262,7 +262,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         Some(manager.attach(id).await?),
     )
     .await?;
-    restored.wait_until_ready(Duration::from_secs(120)).await?;
+    restored.wait_until_ready().await?;
     exchange_arp(&restored, &mut session).await?;
     restored.kill().await?;
     let _attachment = manager.attach(id).await?;
@@ -338,7 +338,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         startup.stdout,
         startup.stderr
     );
-    vm.wait_until_ready(Duration::from_secs(30)).await?;
+    vm.wait_until_ready().await?;
     let routes = vm.exec("ip -4 route get 198.51.100.10 ipproto tcp; ip -4 route get 203.0.113.10 ipproto tcp; ip -4 route get 198.51.100.10 ipproto udp; ip -4 route get 10.0.2.2 from 10.0.2.15 ipproto tcp; ip -4 rule show").await?;
     anyhow::ensure!(routes.success(), "{}", routes.stderr);
     let lines: Vec<_> = routes
@@ -408,7 +408,7 @@ async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
         .cpus(1)
         .spawn(root.path().join("vm"), None)
         .await?;
-    vm.wait_until_ready(Duration::from_secs(240)).await?;
+    vm.wait_until_ready().await?;
     let output = tokio::time::timeout(Duration::from_secs(120), vm.exec(
         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do sleep 1; done; test -x /etc/local.d/haas-network.start && test ! -d /sys/class/net/eth1 && doas -n /etc/local.d/haas-network.start && ! ip -4 rule show | grep -q '^110:'"
     )).await??;

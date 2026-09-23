@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
@@ -14,15 +14,11 @@ use crate::workspace::{
 #[derive(Clone, Debug)]
 pub struct WorkspaceConfig<C = QemuBuilder> {
     pub vm: C,
-    pub ready_timeout: Duration,
 }
 
 impl<C: Default> Default for WorkspaceConfig<C> {
     fn default() -> Self {
-        Self {
-            vm: C::default(),
-            ready_timeout: Duration::from_secs(240),
-        }
+        Self { vm: C::default() }
     }
 }
 
@@ -43,11 +39,9 @@ impl<V: Vm> Workspace<V> {
             .await
             .context("Find workspace archive")?;
         let (vm, image) = V::spawn(config.vm, work_dir).await?;
-        let ready_timeout = config.ready_timeout;
-
         let initialized = async {
-            vm.wait_until_ready(ready_timeout).await?;
-            super::metadata::wait_for_git(&vm, ready_timeout).await?;
+            vm.wait_until_ready().await?;
+            super::metadata::wait_for_git(&vm).await?;
 
             let output = vm
                 .exec(
@@ -84,21 +78,16 @@ impl<V: Vm> Workspace<V> {
 
     /// Save and terminate this VM, returning metadata needed to restore the workspace.
     pub async fn hibernate(self, path: &Path) -> Result<ImageMetadata> {
-        self.vm.hibernate(path).await?;
-
-        Ok(self.image)
+        let Self { vm, image } = self;
+        vm.hibernate(path).await?;
+        Ok(image)
     }
 
     /// Restore saved execution state without repeating workspace initialization.
-    pub async fn restore(
-        checkpoint: &Path,
-        work_dir: &Path,
-        image: ImageMetadata,
-        ready_timeout: Duration,
-    ) -> Result<Self> {
+    pub async fn restore(checkpoint: &Path, work_dir: &Path, image: ImageMetadata) -> Result<Self> {
         let vm = V::restore(checkpoint, work_dir).await?;
 
-        if let Err(error) = vm.wait_until_ready(ready_timeout).await {
+        if let Err(error) = vm.wait_until_ready().await {
             vm.kill()
                 .await
                 .context("Clean up VM after failed restore readiness")?;

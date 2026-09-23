@@ -2,7 +2,6 @@ use anyhow::Result;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use crate::workspace::{
@@ -29,10 +28,7 @@ impl LocalConfig {
             return Ok(Arc::new(LocalWorkspaceManager::<ScriptedVm>::new(
                 database,
                 root,
-                WorkspaceConfig {
-                    vm: scenario,
-                    ready_timeout: Duration::from_secs(5),
-                },
+                WorkspaceConfig { vm: scenario },
             )?));
         }
 

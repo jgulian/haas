@@ -15,6 +15,13 @@ pub struct WorkspaceData {
     pub archive: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkspaceHint {
+    TurnStarted,
+    TurnFinished,
+}
+
 /// Execution input with a required invocation link. The original
 /// operation remains intact; the authoritative worker computes its analysis.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,6 +39,8 @@ pub trait WorkspaceManager: Send + Sync {
     type Data: Send;
 
     async fn create_workspace(&self, data: Self::Data) -> Result<WorkspaceRecord>;
+
+    async fn hint(&self, id: &str, hint: WorkspaceHint) -> Result<()>;
 
     async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput>;
 
@@ -58,6 +67,10 @@ impl<W: WorkspaceManager + ?Sized> WorkspaceManager for Arc<W> {
 
     async fn create_workspace(&self, data: Self::Data) -> Result<WorkspaceRecord> {
         (**self).create_workspace(data).await
+    }
+
+    async fn hint(&self, id: &str, hint: WorkspaceHint) -> Result<()> {
+        (**self).hint(id, hint).await
     }
 
     async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput> {

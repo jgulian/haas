@@ -1,4 +1,5 @@
 mod config;
+mod entry;
 mod execution;
 mod manager;
 mod metadata;

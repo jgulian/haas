@@ -96,7 +96,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-async fn create<W: WorkspaceManager<Data = WorkspaceData>>(
+async fn create<W: WorkspaceManager<Data = WorkspaceData> + 'static>(
     State(state): State<Arc<AppState<W>>>,
     Query(request): Query<SessionCreate>,
     headers: HeaderMap,
@@ -142,7 +142,7 @@ async fn create<W: WorkspaceManager<Data = WorkspaceData>>(
     ))
 }
 
-async fn stop<W: WorkspaceManager>(
+async fn stop<W: WorkspaceManager + 'static>(
     State(state): State<Arc<AppState<W>>>,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -154,7 +154,7 @@ async fn stop<W: WorkspaceManager>(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn send<W: WorkspaceManager>(
+async fn send<W: WorkspaceManager + 'static>(
     State(state): State<Arc<AppState<W>>>,
     Path(thread_id): Path<String>,
     Json(request): Json<MessageSend>,
@@ -193,7 +193,7 @@ async fn send<W: WorkspaceManager>(
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn listen<W: WorkspaceManager>(
+async fn listen<W: WorkspaceManager + 'static>(
     State(state): State<Arc<AppState<W>>>,
     Path(thread_id): Path<String>,
     Query(query): Query<EventsQuery>,

@@ -19,7 +19,6 @@ impl Vm for Qemu {
 
     async fn hibernate(self, checkpoint: &Path) -> Result<()> {
         Qemu::hibernate(self, checkpoint).await?;
-
         Ok(())
     }
 
@@ -38,8 +37,8 @@ impl Vm for Qemu {
         Ok((vm, image))
     }
 
-    async fn wait_until_ready(&self, timeout: Duration) -> Result<()> {
-        Qemu::wait_until_ready(self, timeout).await
+    async fn wait_until_ready(&self) -> Result<()> {
+        Qemu::wait_until_ready(self).await
     }
 
     async fn exec_with_input(

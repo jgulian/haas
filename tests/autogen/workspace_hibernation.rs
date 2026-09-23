@@ -44,13 +44,8 @@ async fn explicit_hibernation_preserves_commands_and_workspace_metadata() -> Res
     };
     assert_eq!(workspace.execute(tool("before")).await?.output, "before");
     let image = workspace.hibernate(&checkpoint).await?;
-    let restored = Workspace::<ScriptedVm>::restore(
-        &checkpoint,
-        &root.path().join("restored"),
-        image,
-        Duration::from_secs(1),
-    )
-    .await?;
+    let restored =
+        Workspace::<ScriptedVm>::restore(&checkpoint, &root.path().join("restored"), image).await?;
     assert_eq!(restored.image.platform, "scripted-linux");
     assert_eq!(restored.execute(tool("after")).await?.output, "after");
     restored.vm.assert_finished().await?;

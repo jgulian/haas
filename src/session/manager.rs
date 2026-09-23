@@ -3,10 +3,9 @@ use std::collections::HashMap;
 use crate::{
     database::{
         Database, EventCursor, SessionId, SessionRecord, Thread, ThreadId, ThreadRecord,
-        WorkspaceState,
     },
     harness::{EventStream, HarnessManager, HarnessType, ThreadOptions},
-    workspace::WorkspaceManager,
+    workspace::{WorkspaceHint, WorkspaceManager},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -24,7 +23,7 @@ pub struct CreatedSession {
     pub initial_thread_id: ThreadId,
 }
 
-impl<W: WorkspaceManager> SessionManager<W> {
+impl<W: WorkspaceManager + 'static> SessionManager<W> {
     pub fn new(
         database: Database,
         harness_managers: HashMap<HarnessType, Box<dyn HarnessManager>>,
@@ -122,16 +121,6 @@ impl<W: WorkspaceManager> SessionManager<W> {
         ensure!(
             !session.record().await?.context("Session not found")?.closed,
             "Session is closed"
-        );
-        let workspace = session.workspace().await?.context("Workspace not found")?;
-        ensure!(
-            workspace
-                .record()
-                .await?
-                .context("Workspace not found")?
-                .state
-                == WorkspaceState::Live,
-            "Workspace is not live"
         );
         let harness = self
             .harness_managers
@@ -238,11 +227,40 @@ impl<W: WorkspaceManager> SessionManager<W> {
                 .closed,
             "Session is closed"
         );
-        self.harness_managers
+        let session = self
+            .database
+            .session(&record.session_id)
+            .await?
+            .context("Session not found")?;
+        let workspace = session.workspace().await?.context("Workspace not found")?;
+        if let Err(error) = self
+            .workspace_manager
+            .hint(workspace.id(), WorkspaceHint::TurnStarted)
+            .await
+        {
+            return Err(error.context("Prepare workspace for turn"));
+        }
+
+        let result = self
+            .harness_managers
             .get(&record.harness_type)
             .context("Unknown harness type")?
             .send(&record.harness_thread_id, message)
-            .await
+            .await;
+        if let Err(error) = result {
+            return match self
+                .workspace_manager
+                .hint(workspace.id(), WorkspaceHint::TurnFinished)
+                .await
+            {
+                Ok(()) => Err(error),
+                Err(cleanup) => {
+                    Err(error.context(format!("Release workspace after failed send: {cleanup:#}")))
+                }
+            };
+        }
+
+        Ok(())
     }
 
     pub async fn listen(&self, thread_id: &str, after: EventCursor) -> Result<EventStream> {

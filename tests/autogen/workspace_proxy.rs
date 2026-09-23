@@ -13,14 +13,14 @@ use anyhow::{Context, Result};
 use haas::{
     database::{
         Database, SessionRecord, SqliteStore, ThreadRecord, ToolInvocationInput,
-        ToolInvocationPreparation, ToolInvocationStart,
+        ToolInvocationPreparation, ToolInvocationStart, WorkspaceState,
     },
     harness::{Event, EventBatch, HarnessType, TurnOutcome},
     session::SessionCreated,
     tools::{ReadFile, WorkspaceOperation},
     workspace::{
-        WorkspaceData, WorkspaceManager, WorkspaceRequest, remote::proxy::ProxyWorkspaceManager,
-        scripted::ScriptedVm,
+        WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceRequest,
+        remote::proxy::ProxyWorkspaceManager, scripted::ScriptedVm,
     },
 };
 use serde_json::json;
@@ -108,6 +108,32 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
         )
         .await?;
 
+    proxy.hint(&first.id, WorkspaceHint::TurnStarted).await?;
+    proxy.hint(&first.id, WorkspaceHint::TurnFinished).await?;
+    assert!(matches!(
+        database
+            .workspace(&first.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Swapped { .. }
+    ));
+    proxy.hint(&first.id, WorkspaceHint::TurnStarted).await?;
+    assert_eq!(
+        database
+            .workspace(&first.id)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .state,
+        WorkspaceState::Live
+    );
+
     for missing_link in [serde_json::to_value(read())?, {
         let mut body = serde_json::to_value(read())?;
         body["invocation_id"] = serde_json::Value::Null;
@@ -139,6 +165,7 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     )?;
     assert_eq!(a.output, "remote result");
     assert_eq!(b.output, "remote result");
+    proxy.hint(&first.id, WorkspaceHint::TurnFinished).await?;
     assert_eq!(proxy.metadata(&first.id).await?.directory, "/workspace");
     proxy.close_workspace(&first.id).await?;
     proxy.close_workspace(&first.id).await?;
@@ -343,10 +370,10 @@ async fn harness_and_session_manager_share_remote_workspace_routing() -> Result<
         .await?
         .unwrap();
     assert!(
-        env.workspaces
-            .workspace_directory(&record.workspace_id)
-            .await
-            .is_ok()
+        env.archive
+            .with_file_name("workspaces")
+            .join(&record.workspace_id)
+            .is_dir()
     );
     client
         .delete(format!(
@@ -356,12 +383,7 @@ async fn harness_and_session_manager_share_remote_workspace_routing() -> Result<
         .send()
         .await?
         .error_for_status()?;
-    assert!(
-        env.workspaces
-            .workspace_directory(&record.workspace_id)
-            .await
-            .is_err()
-    );
+    assert!(env.workspaces.metadata(&record.workspace_id).await.is_err());
     Ok(())
 }
 
@@ -480,10 +502,10 @@ async fn native_todos_are_persisted_after_passthrough() -> Result<()> {
         .await?
         .unwrap();
     assert!(
-        env.workspaces
-            .workspace_directory(&record.workspace_id)
-            .await
-            .is_ok()
+        env.archive
+            .with_file_name("workspaces")
+            .join(&record.workspace_id)
+            .is_dir()
     );
     client
         .delete(format!(
@@ -493,11 +515,6 @@ async fn native_todos_are_persisted_after_passthrough() -> Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    assert!(
-        env.workspaces
-            .workspace_directory(&record.workspace_id)
-            .await
-            .is_err()
-    );
+    assert!(env.workspaces.metadata(&record.workspace_id).await.is_err());
     Ok(())
 }

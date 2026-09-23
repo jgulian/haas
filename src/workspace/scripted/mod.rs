@@ -65,6 +65,10 @@ impl ScriptedVm {
         Ok(())
     }
 
+    pub async fn hibernate(self, checkpoint: &Path) -> Result<()> {
+        <Self as Vm>::hibernate(self, checkpoint).await
+    }
+
     async fn respond(&self, request: Request) -> Result<Response> {
         // One lock makes matching and advancing atomic for concurrent callers.
         // Independent sequences may interleave, but each preserves its own ordering.
@@ -145,7 +149,7 @@ impl Vm for ScriptedVm {
     }
 
     /// Scripted guests are immediately ready; setup commands still require script steps.
-    async fn wait_until_ready(&self, _timeout: Duration) -> Result<()> {
+    async fn wait_until_ready(&self) -> Result<()> {
         Ok(())
     }
 

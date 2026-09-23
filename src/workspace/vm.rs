@@ -14,8 +14,10 @@ pub trait Vm: Send + Sync {
     /// Publish a new checkpoint directory while continuing to run.
     async fn persist(&self, checkpoint: &Path) -> Result<()>;
 
-    /// Publish a checkpoint and terminate this instance.
-    async fn hibernate(self, checkpoint: &Path) -> Result<()>;
+    /// Publish a checkpoint and terminate this instance. Failure consumes it.
+    async fn hibernate(self, checkpoint: &Path) -> Result<()>
+    where
+        Self: Sized;
 
     async fn restore(checkpoint: &Path, work_dir: &Path) -> Result<Self>
     where
@@ -28,7 +30,7 @@ pub trait Vm: Send + Sync {
     where
         Self: Sized;
 
-    async fn wait_until_ready(&self, timeout: Duration) -> Result<()>;
+    async fn wait_until_ready(&self) -> Result<()>;
 
     async fn exec_with_input(
         &self,

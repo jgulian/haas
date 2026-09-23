@@ -1,7 +1,7 @@
 use crate::{
     database::{
         Database, Thread, ThreadId, ToolInvocationInput, ToolInvocationOutcome,
-        ToolInvocationPreparation, ToolInvocationStart, WorkspaceState,
+        ToolInvocationPreparation, ToolInvocationStart,
     },
     harness::{ContentKind, Event, TextUpdate, ThreadOptions, TurnOutcome},
     session::SessionManager,
@@ -9,7 +9,7 @@ use crate::{
         FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, ToolOutput, WorkspaceOperation,
         WriteFile, WriteFileOptions,
     },
-    workspace::{WorkspaceManager, WorkspaceRequest},
+    workspace::{WorkspaceHint, WorkspaceManager, WorkspaceRequest},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -86,6 +86,7 @@ async fn receive_event<W: WorkspaceManager + ?Sized + 'static>(
     Json(request): Json<EventRequest>,
 ) -> Response {
     let event = request.event;
+    let turn_finished = event["type"] == "session.idle";
     if request.session_id.is_empty() || request.native_thread_id.is_empty() {
         return failure(
             StatusCode::BAD_REQUEST,
@@ -121,6 +122,22 @@ async fn receive_event<W: WorkspaceManager + ?Sized + 'static>(
             StatusCode::BAD_GATEWAY,
             format!("Persist OpenCode event: {error:#}"),
         );
+    }
+    if turn_finished {
+        let workspace_id = match workspace_id(&state.database, &request.session_id).await {
+            Ok(id) => id,
+            Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
+        };
+        if let Err(error) = state
+            .workspaces
+            .hint(&workspace_id, WorkspaceHint::TurnFinished)
+            .await
+        {
+            return failure(
+                StatusCode::BAD_GATEWAY,
+                format!("Finish workspace turn: {error:#}"),
+            );
+        }
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -186,7 +203,7 @@ async fn execute<W: WorkspaceManager + ?Sized + 'static>(
     }
 }
 
-async fn execute_recorded<W: WorkspaceManager + ?Sized>(
+async fn execute_recorded<W: WorkspaceManager + ?Sized + 'static>(
     state: Arc<AppState<W>>,
     thread: Thread,
     request: ToolRequest,
@@ -298,7 +315,7 @@ async fn prepare<W: WorkspaceManager + ?Sized>(
     Ok((action, workspace_id))
 }
 
-async fn dispatch<W: WorkspaceManager + ?Sized>(
+async fn dispatch<W: WorkspaceManager + ?Sized + 'static>(
     state: &AppState<W>,
     request: ToolRequest,
     action: CallbackAction,
@@ -340,7 +357,7 @@ async fn dispatch<W: WorkspaceManager + ?Sized>(
     })
 }
 
-async fn run_foreground_subagent<W: WorkspaceManager + ?Sized>(
+async fn run_foreground_subagent<W: WorkspaceManager + ?Sized + 'static>(
     state: &AppState<W>,
     session_id: &str,
     parent_native_id: &str,
@@ -548,15 +565,7 @@ async fn workspace_id(database: &Database, session_id: &str) -> Result<String> {
     );
     let workspace = session.workspace().await?.context("Workspace not found")?;
 
-    ensure!(
-        workspace
-            .record()
-            .await?
-            .context("Workspace not found")?
-            .state
-            == WorkspaceState::Live,
-        "Workspace is not live"
-    );
+    workspace.record().await?.context("Workspace not found")?;
 
     Ok(workspace.id().to_owned())
 }

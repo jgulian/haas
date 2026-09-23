@@ -44,6 +44,10 @@ impl WorkspaceManager for RecordingWorkspace {
         })
     }
 
+    async fn hint(&self, _: &str, _: haas::workspace::WorkspaceHint) -> Result<()> {
+        Ok(())
+    }
+
     async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput> {
         let invocation_id = &request.invocation_id;
         if !self.threads.is_empty() {
@@ -283,9 +287,11 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
             .send()
             .await?
             .status(),
-        502
+        200
     );
-    // Passthrough requires the same live-session admission as handled calls.
+    // Swapped is a residency state, not a session-admission failure. The manager
+    // is responsible for restoring handled calls; passthrough uses the same
+    // logically active session admission.
     assert_eq!(
         client
             .post(&tools)
@@ -293,7 +299,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
             .send()
             .await?
             .status(),
-        502
+        200
     );
     b.close().await?;
     assert_eq!(
@@ -305,7 +311,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
             .status(),
         502
     );
-    assert_eq!(workspaces.calls.lock().unwrap().len(), count);
+    assert_eq!(workspaces.calls.lock().unwrap().len(), count + 1);
     let invocations = a.threads().await?.remove(0).tool_invocations().await?;
     assert!(invocations.iter().all(|call| call.outcome.is_some()));
     let read = invocations

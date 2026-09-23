@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Response, Url};
 
 use crate::workspace::{
-    WorkspaceData,
+    WorkspaceData, WorkspaceHint,
     manager::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
 };
 use crate::{database::WorkspaceRecord, tools::ToolOutput};
@@ -77,6 +77,17 @@ impl WorkspaceManager for ProxyWorkspaceManager {
             .send()
             .await?;
         Ok(checked(response).await?.json().await?)
+    }
+
+    async fn hint(&self, id: &str, hint: WorkspaceHint) -> Result<()> {
+        let response = self
+            .client
+            .post(self.url(Some(id), Some("hints"))?)
+            .json(&hint)
+            .send()
+            .await?;
+        checked(response).await?;
+        Ok(())
     }
 
     async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput> {

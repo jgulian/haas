@@ -11,7 +11,7 @@ use axum::{
 use serde_json::json;
 
 use crate::workspace::{
-    WorkspaceData,
+    WorkspaceData, WorkspaceHint,
     manager::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
 };
 use crate::{database::WorkspaceRecord, tools::ToolOutput};
@@ -26,6 +26,7 @@ pub fn router(manager: Manager, max_archive_bytes: usize) -> Router {
             post(create).layer(DefaultBodyLimit::max(max_archive_bytes)),
         )
         .route("/workspaces/{id}", delete(close))
+        .route("/workspaces/{id}/hints", post(hint))
         .route("/workspaces/{id}/execute", post(execute))
         .route("/workspaces/{id}/metadata", get(metadata))
         .with_state(manager)
@@ -87,6 +88,15 @@ async fn execute(
     Json(request): Json<WorkspaceRequest>,
 ) -> Result<Json<ToolOutput>, ApiError> {
     Ok(Json(manager.execute(&id, request).await?))
+}
+
+async fn hint(
+    State(manager): State<Manager>,
+    Path(id): Path<String>,
+    Json(hint): Json<WorkspaceHint>,
+) -> Result<StatusCode, ApiError> {
+    manager.hint(&id, hint).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn metadata(

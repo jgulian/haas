@@ -58,6 +58,7 @@ struct Workspaces {
     database: Database,
     fail_cleanup: bool,
     stopped: Arc<Mutex<Vec<String>>>,
+    hints: Arc<Mutex<Vec<(String, haas::workspace::WorkspaceHint)>>>,
 }
 
 #[async_trait]
@@ -71,6 +72,11 @@ impl WorkspaceManager for Workspaces {
         };
         self.database.create_workspace(record.clone()).await?;
         Ok(record)
+    }
+
+    async fn hint(&self, id: &str, hint: haas::workspace::WorkspaceHint) -> Result<()> {
+        self.hints.lock().unwrap().push((id.to_owned(), hint));
+        Ok(())
     }
 
     async fn execute(
@@ -324,6 +330,7 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         database: database.clone(),
         fail_cleanup: false,
         stopped: Default::default(),
+        hints: Default::default(),
     };
     let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
@@ -440,6 +447,30 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         );
         assert!(events.iter().any(|batch| batch.events.is_empty()));
     }
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if workspaces.hints.lock().unwrap().len() >= 6 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let hints = workspaces.hints.lock().unwrap().clone();
+    assert_eq!(
+        hints
+            .iter()
+            .filter(|(_, hint)| *hint == haas::workspace::WorkspaceHint::TurnStarted)
+            .count(),
+        3
+    );
+    assert_eq!(
+        hints
+            .iter()
+            .filter(|(_, hint)| *hint == haas::workspace::WorkspaceHint::TurnFinished)
+            .count(),
+        3
+    );
     // Sending again reuses the creation-time settings without supplying options.
     manager.send(child.id(), "another child message").await?;
     let native_child = child.record().await?.unwrap().harness_thread_id;
@@ -529,6 +560,7 @@ async fn persistence_failure_cleans_up_allocations() -> Result<()> {
         database: database.clone(),
         fail_cleanup: false,
         stopped: Default::default(),
+        hints: Default::default(),
     };
     let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
@@ -590,6 +622,7 @@ async fn real_opencode_turn_persists_events() -> Result<()> {
         database: database.clone(),
         fail_cleanup: false,
         stopped: Default::default(),
+        hints: Default::default(),
     };
     let (harness, _plugin_server, _callback_url) = opencode_support::start(
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".haas/bin/opencode"),
@@ -660,6 +693,7 @@ async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> 
         database: database.clone(),
         fail_cleanup: false,
         stopped: Default::default(),
+        hints: Default::default(),
     };
     let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
@@ -767,6 +801,7 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
                 database: database.clone(),
                 fail_cleanup,
                 stopped: Default::default(),
+                hints: Default::default(),
             };
             let manager = SessionManager::new(
                 database,
@@ -814,6 +849,7 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
         database: database.clone(),
         fail_cleanup: false,
         stopped: Default::default(),
+        hints: Default::default(),
     };
     let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
@@ -893,6 +929,7 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
         database: database.clone(),
         fail_cleanup: false,
         stopped: Default::default(),
+        hints: Default::default(),
     };
     let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,

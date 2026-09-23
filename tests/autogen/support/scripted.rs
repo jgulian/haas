@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use anyhow::Result;
 use haas::workspace::{
@@ -76,6 +76,5 @@ pub(crate) fn workspace(
                 },
             ],
         },
-        ready_timeout: Duration::from_secs(5),
     })
 }

@@ -149,7 +149,7 @@ async fn trial(options: &Options, directory: &Path, record: &mut Map<String, Val
         .await?;
     record.insert("spawn_seconds".into(), json!(timer.elapsed().as_secs_f64()));
 
-    vm.wait_until_ready(READY).await?;
+    vm.wait_until_ready().await?;
     record.insert(
         "boot_to_ssh_seconds".into(),
         json!(timer.elapsed().as_secs_f64()),
@@ -204,7 +204,7 @@ async fn trial(options: &Options, directory: &Path, record: &mut Map<String, Val
         json!(timer.elapsed().as_secs_f64()),
     );
 
-    restored.wait_until_ready(READY).await?;
+    restored.wait_until_ready().await?;
     record.insert(
         "restore_to_first_command_seconds".into(),
         json!(timer.elapsed().as_secs_f64()),

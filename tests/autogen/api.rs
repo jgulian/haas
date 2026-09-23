@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
-    harness::{Event, EventBatch, EventDecoder, HarnessManager, HarnessType},
+    harness::{Event, EventBatch, EventDecoder, HarnessManager, HarnessType, TurnOutcome},
     session::{SessionCreated, SessionManager, router as session_router},
     tools::ToolOutput,
     workspace::{WorkspaceData, WorkspaceManager},
@@ -34,7 +34,13 @@ struct Decoder;
 impl EventDecoder for Decoder {
     fn decode(&mut self, value: &Value) -> Result<Vec<Event>> {
         anyhow::ensure!(value["message"] != "bad", "Injected conversion failure");
-        Ok(vec![Event::Compacted])
+        Ok(vec![
+            Event::Compacted,
+            Event::TurnFinished {
+                turn_id: None,
+                outcome: TurnOutcome::Completed,
+            },
+        ])
     }
 }
 
@@ -103,6 +109,10 @@ impl WorkspaceManager for Workspaces {
             .create_workspace(record.clone())
             .await?;
         Ok(record)
+    }
+
+    async fn hint(&self, _: &str, _: haas::workspace::WorkspaceHint) -> Result<()> {
+        Ok(())
     }
 
     async fn execute(&self, _: &str, _: haas::workspace::WorkspaceRequest) -> Result<ToolOutput> {
@@ -182,7 +192,7 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
             .starts_with("text/event-stream")
     );
     let mut events = Box::pin(sse::events(response));
-    for text in ["first", "second"] {
+    for (index, text) in ["first", "second"].into_iter().enumerate() {
         assert_eq!(
             client
                 .post(&messages_url)
@@ -192,16 +202,24 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
                 .status(),
             202
         );
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await?
+            .unwrap()?;
+        assert_eq!(event.event, "events");
+        assert_eq!(event.id, (index + 1).to_string());
+        let batch: EventBatch = serde_json::from_str(&event.data)?;
+        assert_eq!(batch.cursor, index as u64 + 1);
+        assert_eq!(
+            batch.events,
+            vec![
+                Event::Compacted,
+                Event::TurnFinished {
+                    turn_id: None,
+                    outcome: TurnOutcome::Completed,
+                },
+            ]
+        );
     }
-
-    let first = tokio::time::timeout(Duration::from_secs(5), events.next())
-        .await?
-        .unwrap()?;
-    assert_eq!(first.event, "events");
-    assert_eq!(first.id, "1");
-    let batch: EventBatch = serde_json::from_str(&first.data)?;
-    assert_eq!(batch.cursor, 1);
-    assert_eq!(batch.events, vec![Event::Compacted]);
     drop(events);
 
     let stop = format!("{}/sessions/{}", server.url, created.session_id);
