@@ -1,85 +1,9 @@
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result, anyhow, ensure};
-use reqwest::Client;
+use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
-use tokio::{sync::mpsc, time::timeout};
 
-use crate::harness::{
-    event::*,
-    manager::{EventDecoder, RawEventStream},
-};
-
-use super::sse::SseReader;
-
-pub(super) async fn subscribe(
-    client: &Client,
-    base: &str,
-    thread_id: &str,
-) -> Result<RawEventStream> {
-    // Include connection and application readiness in one timeout budget.
-    let (mut stream, connected) = timeout(Duration::from_secs(30), async {
-        let response = client
-            .get(format!("{base}/event"))
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .send()
-            .await?
-            .error_for_status()?;
-        let mut stream = SseReader::new(response)?;
-
-        // OpenCode registers its listener before sending this readiness event.
-        let connected: Value = serde_json::from_str(&stream.next().await?)?;
-        Ok::<_, anyhow::Error>((stream, connected))
-    })
-    .await??;
-    ensure!(
-        connected["type"] == "server.connected",
-        "Missing OpenCode event readiness"
-    );
-
-    let (sender, receiver) = mpsc::channel(64);
-    let thread_id = thread_id.to_owned();
-
-    tokio::spawn(async move {
-        let result: Result<()> = async {
-            loop {
-                let next = tokio::select! {
-                    _ = sender.closed() => return Ok(()),
-                    next = stream.next() => next?,
-                };
-                let event: Value = serde_json::from_str(&next)?;
-                ensure!(
-                    event["type"] != "server.instance.disposed",
-                    "OpenCode instance disposed"
-                );
-
-                if session_id(&event) != Some(thread_id.as_str()) {
-                    continue;
-                }
-
-                let stopped = event["type"] == "session.deleted";
-                if sender.send(Ok(event)).await.is_err() {
-                    return Ok(());
-                }
-                if stopped {
-                    return Ok(());
-                }
-            }
-        }
-        .await;
-
-        if let Err(error) = result {
-            let _ = sender
-                .send(Err(anyhow!("OpenCode events: {error:#}")))
-                .await;
-        }
-    });
-
-    Ok(receiver)
-}
+use crate::harness::{event::*, manager::EventDecoder};
 
 #[derive(Default)]
 struct Decoder {
@@ -255,7 +179,7 @@ impl Decoder {
 #[path = "../../../tests/autogen/opencode_events.rs"]
 mod tests;
 
-fn session_id(event: &Value) -> Option<&str> {
+pub(super) fn session_id(event: &Value) -> Option<&str> {
     let p = &event["properties"];
     p["sessionID"]
         .as_str()

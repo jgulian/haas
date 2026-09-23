@@ -20,7 +20,7 @@ index 05f12fa..c12d133 100644
        }
        return result
 diff --git a/packages/opencode/src/plugin/index.ts b/packages/opencode/src/plugin/index.ts
-index 6f05329..4bbe565 100644
+index 6f05329..712f282 100644
 --- a/packages/opencode/src/plugin/index.ts
 +++ b/packages/opencode/src/plugin/index.ts
 @@ -151,6 +151,7 @@ const layer = Layer.effect(
@@ -31,8 +31,26 @@ index 6f05329..4bbe565 100644
            client,
            project: ctx.project,
            worktree: ctx.worktree,
+@@ -255,9 +256,12 @@ const layer = Layer.effect(
+         const unsubscribe = yield* events.listen((event) => {
+           if (event.location?.directory !== ctx.directory) return Effect.void
+-          return Effect.sync(() => {
+-            for (const hook of hooks) {
+-              void hook["event"]?.({ event: { id: event.id, type: event.type, properties: event.data } as any })
+-            }
+-          })
++          return Effect.forEach(
++            hooks,
++            (hook) => Effect.tryPromise({
++              try: () => Promise.resolve(hook["event"]?.({ event: { id: event.id, type: event.type, properties: event.data } as any })),
++              catch: errorMessage,
++            }),
++            { discard: true },
++          )
+         })
+         yield* Effect.addFinalizer(() => unsubscribe)
 diff --git a/packages/opencode/src/session/tools.ts b/packages/opencode/src/session/tools.ts
-index 99f7aec..cccc586 100644
+index 99f7aec..3602a42 100644
 --- a/packages/opencode/src/session/tools.ts
 +++ b/packages/opencode/src/session/tools.ts
 @@ -48,6 +48,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
@@ -164,7 +182,7 @@ index c8c5fac..3a5014a 100644
                  name: "current",
                  description: "current weather",
 diff --git a/packages/plugin/src/index.ts b/packages/plugin/src/index.ts
-index edfa013..5bbf2cb 100644
+index edfa013..66c5279 100644
 --- a/packages/plugin/src/index.ts
 +++ b/packages/plugin/src/index.ts
 @@ -53,7 +53,17 @@ export type WorkspaceAdapter = {

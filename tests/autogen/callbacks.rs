@@ -4,8 +4,8 @@ use axum::{Json, Router, http::HeaderMap, routing::post};
 use haas::harness::HarnessType;
 use haas::{
     database::{
-        Database, SessionRecord, SqliteStore, Thread, ThreadRecord, ThreadStatus,
-        ToolInvocationOutcome, ToolInvocationPreparation, WorkspaceRecord, WorkspaceState,
+        Database, SessionRecord, SqliteStore, Thread, ThreadRecord, ToolInvocationOutcome,
+        ToolInvocationPreparation, WorkspaceRecord, WorkspaceState,
     },
     harness::{
         Event, HarnessManager, TurnOutcome,
@@ -295,9 +295,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
             .status(),
         502
     );
-    for thread in b.threads().await? {
-        thread.set_status(ThreadStatus::Inactive).await?;
-    }
+    b.close().await?;
     assert_eq!(
         client
             .post(&tools)

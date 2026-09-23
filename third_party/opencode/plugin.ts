@@ -35,7 +35,12 @@ export const HaasPlugin = async (
   if (!coordinatorURL) throw new Error("Set HAAS_COORDINATOR_URL");
   const executorURL = `${coordinatorURL}/internal/tools`;
   const metadataURL = `${coordinatorURL}/internal/metadata`;
-  async function sessionID(remoteID: string): Promise<string> {
+  const eventURL = `${coordinatorURL}/internal/events`;
+  let eventDelivery: Promise<unknown> = Promise.resolve();
+  const boundSessions = new Map<string, string>();
+  async function boundSessionID(remoteID: string): Promise<string | undefined> {
+    const cached = boundSessions.get(remoteID);
+    if (cached) return cached;
     const response = await client.session.get({ path: { id: remoteID }, throwOnError: true });
     const session = tool.schema
       .object({
@@ -44,10 +49,44 @@ export const HaasPlugin = async (
           .optional(),
       })
       .parse(response.data);
-    if (session.metadata?.haas_session_id) return session.metadata.haas_session_id;
+    if (session.metadata?.haas_session_id) {
+      boundSessions.set(remoteID, session.metadata.haas_session_id);
+      return session.metadata.haas_session_id;
+    }
+    return undefined;
+  }
+  async function sessionID(remoteID: string): Promise<string> {
+    const id = await boundSessionID(remoteID);
+    if (id) return id;
     throw new Error("OpenCode session has no coordinator-assigned identity");
   }
   return {
+    event: async ({ event }) => {
+      const properties = event.properties as
+        | {
+            sessionID?: string;
+            part?: { sessionID?: string };
+            info?: { sessionID?: string; id?: string };
+          }
+        | undefined;
+      const nativeID =
+        properties?.sessionID ??
+        properties?.part?.sessionID ??
+        properties?.info?.sessionID ??
+        properties?.info?.id;
+      if (!nativeID) return;
+      const delivery = eventDelivery.then(async () => {
+        const haasID = await boundSessionID(nativeID);
+        if (haasID)
+          await post(eventURL, {
+            session_id: haasID,
+            thread_id: nativeID,
+            event,
+          });
+      });
+      eventDelivery = delivery.catch(() => {});
+      await delivery;
+    },
     config: async (config) => {
       // OpenCode supplies its resolved configuration during plugin initialization.
       allowedModels = new Set(

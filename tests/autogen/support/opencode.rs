@@ -22,7 +22,7 @@ pub(crate) async fn start<W: WorkspaceManager + 'static>(
     plugin: impl AsRef<Path>,
     database: Database,
     workspaces: Arc<W>,
-) -> Result<(OpenCode, Server)> {
+) -> Result<(OpenCode, Server, String)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let service_url = format!("http://{}", listener.local_addr()?).parse()?;
 
@@ -40,9 +40,10 @@ pub(crate) async fn start<W: WorkspaceManager + 'static>(
         workspaces.clone(),
     ));
     let app = haas::harness::opencode::api::router(database, workspaces, sessions);
+    let url = format!("http://{}", listener.local_addr()?);
     let server = Server(tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     }));
 
-    Ok((harness, server))
+    Ok((harness, server, url))
 }

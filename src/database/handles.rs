@@ -81,6 +81,10 @@ impl Session {
         self.database.store.get_session(&self.id).await
     }
 
+    pub async fn close(&self) -> Result<()> {
+        self.database.store.close_session(&self.id).await
+    }
+
     pub async fn add_thread(&self, thread: ThreadRecord) -> Result<Thread> {
         let record = self.database.store.add_thread(&self.id, thread).await?;
 
@@ -124,13 +128,6 @@ impl Thread {
 
     pub async fn record(&self) -> Result<Option<StoredThreadRecord>> {
         self.database.store.get_thread(&self.id).await
-    }
-
-    pub async fn set_status(&self, status: ThreadStatus) -> Result<()> {
-        self.database
-            .store
-            .set_thread_status(&self.id, status)
-            .await
     }
 
     pub async fn insert_tool_invocation(

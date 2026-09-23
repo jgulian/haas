@@ -7,13 +7,11 @@ use axum::{
     Json, Router,
     extract::{Path as ApiPath, State},
     http::StatusCode,
-    response::sse::{Event as SseEvent, Sse},
     routing::{get, post},
 };
-use futures_util::{StreamExt, stream};
-use haas::harness::{HarnessManager, HarnessType, RawEventStream, ThreadId};
+use haas::harness::{HarnessManager, HarnessType, ThreadId};
 use haas::{
-    database::{Database, SqliteStore, ThreadStatus, WorkspaceRecord, WorkspaceState},
+    database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
     harness::{Event, TurnOutcome},
     session::SessionManager,
     workspace::WorkspaceManager,
@@ -21,7 +19,6 @@ use haas::{
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    convert::Infallible,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -29,7 +26,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{sync::broadcast, task::JoinHandle, time::timeout};
+use tokio::{task::JoinHandle, time::timeout};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -103,7 +100,7 @@ impl WorkspaceManager for Workspaces {
 
 #[derive(Clone)]
 struct Fake {
-    bus: broadcast::Sender<Value>,
+    callback_url: Arc<Mutex<Option<String>>>,
     next: Arc<AtomicUsize>,
     live: Arc<Mutex<HashSet<String>>>,
     metadata: Arc<Mutex<HashMap<String, Value>>>,
@@ -113,7 +110,7 @@ struct Fake {
 impl Fake {
     fn new() -> Self {
         Self {
-            bus: broadcast::channel(1024).0,
+            callback_url: Default::default(),
             next: Arc::new(AtomicUsize::new(1)),
             live: Default::default(),
             metadata: Default::default(),
@@ -121,15 +118,47 @@ impl Fake {
         }
     }
 
-    fn event(&self, kind: &str, properties: Value) {
-        let _ = self
-            .bus
-            .send(json!({"type": kind, "properties": properties}));
+    async fn emit_raw(&self, event: Value) -> Result<()> {
+        let native_id = event["properties"]["sessionID"]
+            .as_str()
+            .or_else(|| event["properties"]["part"]["sessionID"].as_str())
+            .or_else(|| event["properties"]["info"]["sessionID"].as_str())
+            .or_else(|| event["properties"]["info"]["id"].as_str())
+            .context("Event has no native thread ID")?;
+        let session_id = self
+            .metadata
+            .lock()
+            .unwrap()
+            .get(native_id)
+            .and_then(|value| value["haas_session_id"].as_str().map(str::to_owned));
+        if let Some(session_id) = session_id {
+            let url = self
+                .callback_url
+                .lock()
+                .unwrap()
+                .clone()
+                .context("Callback not configured")?;
+            reqwest::Client::new()
+                .post(format!("{url}/internal/events"))
+                .json(&json!({"session_id": session_id, "thread_id": native_id, "event": event}))
+                .send()
+                .await?
+                .error_for_status()?;
+        }
+        Ok(())
+    }
+
+    async fn event(&self, kind: &str, properties: Value) -> Result<()> {
+        self.emit_raw(json!({"type": kind, "properties": properties}))
+            .await
+    }
+
+    fn forward_to(&self, base: &str) {
+        *self.callback_url.lock().unwrap() = Some(base.to_owned());
     }
 
     fn router(&self) -> Router {
         Router::new()
-            .route("/event", get(subscribe))
             .route("/session", post(create))
             .route("/session/{id}", get(lookup).patch(update).delete(remove))
             .route(
@@ -176,33 +205,24 @@ async fn update(
     StatusCode::OK
 }
 
-async fn remove(State(fake): State<Fake>, ApiPath(id): ApiPath<String>) -> StatusCode {
-    fake.live.lock().unwrap().remove(&id);
-    fake.event("session.deleted", json!({"info": {"id": id}}));
-    StatusCode::NO_CONTENT
-}
-
-async fn subscribe(
+async fn remove(
     State(fake): State<Fake>,
-) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
-    let receiver = fake.bus.subscribe();
-    let ready = stream::once(async {
-        Ok(SseEvent::default().data(json!({"type": "server.connected"}).to_string()))
-    });
-    let rest = stream::unfold(receiver, |mut receiver| async move {
-        let event = receiver.recv().await.ok()?;
-        Some((Ok(SseEvent::default().data(event.to_string())), receiver))
-    });
-    Sse::new(ready.chain(rest))
+    ApiPath(id): ApiPath<String>,
+) -> Result<StatusCode, StatusCode> {
+    fake.live.lock().unwrap().remove(&id);
+    fake.event("session.deleted", json!({"info": {"id": id}}))
+        .await
+        .unwrap();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn send(
     State(fake): State<Fake>,
     ApiPath(id): ApiPath<String>,
     Json(body): Json<Value>,
-) -> StatusCode {
+) -> Result<StatusCode, StatusCode> {
     if !fake.live.lock().unwrap().contains(&id) {
-        return StatusCode::NOT_FOUND;
+        return Err(StatusCode::NOT_FOUND);
     }
     let text = body["parts"][0]["text"].as_str().unwrap();
     fake.messages
@@ -212,30 +232,42 @@ async fn send(
     fake.event(
         "session.status",
         json!({"sessionID":id,"status":{"type":"busy"}}),
-    );
+    )
+    .await
+    .unwrap();
     fake.event(
         "message.updated",
         json!({"info":{"sessionID":id,"id":"message","role":"assistant","time":{}}}),
-    );
+    )
+    .await
+    .unwrap();
     fake.event(
         "message.part.updated",
         json!({"part":{"sessionID":id,"id":"text","messageID":"message","type":"text","text":""}}),
-    );
+    )
+    .await
+    .unwrap();
     fake.event(
         "message.part.delta",
         json!({"sessionID":id,"partID":"text","messageID":"message","field":"text","delta":text}),
-    );
+    )
+    .await
+    .unwrap();
     for status in ["pending", "running", "completed", "error"] {
-        fake.event("message.part.updated", json!({"part":{"sessionID":id,"id":"tool","messageID":"message","type":"tool","callID":"call","tool":"read","state":{"status":status,"input":{},"output":"result"}}}));
+        fake.event("message.part.updated", json!({"part":{"sessionID":id,"id":"tool","messageID":"message","type":"tool","callID":"call","tool":"read","state":{"status":status,"input":{},"output":"result"}}})).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
     }
-    fake.event("message.part.delta", json!({"sessionID":id,"partID":"tool","messageID":"message","field":"text","delta":"tool data"}));
-    fake.event("message.updated", json!({"info":{"sessionID":id,"id":"message","role":"assistant","time":{"completed":1},"finish":"stop"}}));
+    fake.event("message.part.delta", json!({"sessionID":id,"partID":"tool","messageID":"message","field":"text","delta":"tool data"})).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    fake.event("message.updated", json!({"info":{"sessionID":id,"id":"message","role":"assistant","time":{"completed":1},"finish":"stop"}})).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
     fake.event(
         "session.status",
         json!({"sessionID":id,"status":{"type":"idle"}}),
-    );
-    fake.event("session.idle", json!({"sessionID":id}));
-    StatusCode::NO_CONTENT
+    )
+    .await
+    .unwrap();
+    fake.event("session.idle", json!({"sessionID":id}))
+        .await
+        .unwrap();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(unix)]
@@ -293,7 +325,7 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         fail_cleanup: false,
         stopped: Default::default(),
     };
-    let (harness, _plugin_server) = opencode_support::start(
+    let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
@@ -301,6 +333,7 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         Arc::new(workspaces.clone()),
     )
     .await?;
+    fake.forward_to(&callback_url);
     let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
@@ -435,9 +468,15 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
     );
 
     manager.stop_session(&a).await?;
-    assert_eq!(
-        child.record().await?.unwrap().status,
-        ThreadStatus::Inactive
+    assert!(
+        database
+            .session(&a)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .closed
     );
     assert!(
         manager
@@ -445,8 +484,16 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
             .await
             .is_err()
     );
-    assert_eq!(at.record().await?.unwrap().status, ThreadStatus::Inactive);
-    assert_eq!(bt.record().await?.unwrap().status, ThreadStatus::Active);
+    assert!(
+        !database
+            .session(&b)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .closed
+    );
     assert!(manager.send(at.id(), "no").await.is_err());
     let mut replay = manager.listen(at.id(), 4).await?;
     let mut cursors = vec![];
@@ -483,7 +530,7 @@ async fn persistence_failure_cleans_up_allocations() -> Result<()> {
         fail_cleanup: false,
         stopped: Default::default(),
     };
-    let (harness, _plugin_server) = opencode_support::start(
+    let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
@@ -491,6 +538,7 @@ async fn persistence_failure_cleans_up_allocations() -> Result<()> {
         Arc::new(workspaces.clone()),
     )
     .await?;
+    fake.forward_to(&callback_url);
     let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
@@ -543,7 +591,7 @@ async fn real_opencode_turn_persists_events() -> Result<()> {
         fail_cleanup: false,
         stopped: Default::default(),
     };
-    let (harness, _plugin_server) = opencode_support::start(
+    let (harness, _plugin_server, _callback_url) = opencode_support::start(
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".haas/bin/opencode"),
         directory.path(),
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".haas/build/plugin.js"),
@@ -586,9 +634,15 @@ async fn real_opencode_turn_persists_events() -> Result<()> {
             })
     );
     manager.stop_session(&session).await?;
-    assert_eq!(
-        thread.record().await?.unwrap().status,
-        ThreadStatus::Inactive
+    assert!(
+        database
+            .session(&session)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .closed
     );
     Ok(())
 }
@@ -607,7 +661,7 @@ async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> 
         fail_cleanup: false,
         stopped: Default::default(),
     };
-    let (harness, _plugin_server) = opencode_support::start(
+    let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
@@ -615,6 +669,7 @@ async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> 
         Arc::new(workspaces.clone()),
     )
     .await?;
+    fake.forward_to(&callback_url);
     let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
@@ -637,17 +692,27 @@ async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> 
     let connection = rusqlite::Connection::open(path)?;
     connection.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'failed commit'); END;")?;
     let mut listener = manager.listen(thread.id(), 0).await?;
-    manager.send(thread.id(), "hello").await?;
-    let event = timeout(Duration::from_secs(5), listener.recv())
-        .await?
-        .context("Missing error")?;
-    assert!(event.is_err());
+    assert!(manager.send(thread.id(), "hello").await.is_err());
+    assert!(
+        timeout(Duration::from_millis(200), listener.recv())
+            .await
+            .is_err()
+    );
     assert!(thread.events(0, 10).await?.is_empty());
-    assert_eq!(thread.record().await?.unwrap().status, ThreadStatus::Failed);
+    assert!(
+        !database
+            .session(&session)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .closed
+    );
     assert!(manager.stop_session(&session).await.is_err());
     assert!(fake.live.lock().unwrap().is_empty());
     assert_eq!(workspaces.stopped.lock().unwrap().as_slice(), ["workspace"]);
-    // A retry can finish cleanup without trying to poll an already consumed task.
+    connection.execute_batch("DROP TRIGGER fail")?;
     manager.stop_session(&session).await?;
     Ok(())
 }
@@ -673,6 +738,10 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
             Ok("native".into())
         }
 
+        async fn bind_session(&self, _: &str, _: &str) -> Result<()> {
+            Err(std::io::Error::other("injected setup failure").into())
+        }
+
         async fn stop_thread(&self, id: &str) -> Result<()> {
             assert_eq!(id, "native");
             self.stopped.fetch_add(1, Ordering::SeqCst);
@@ -682,10 +751,6 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
 
         async fn send(&self, _: &str, _: &str) -> Result<()> {
             unreachable!()
-        }
-
-        async fn events(&self, _: &str) -> Result<RawEventStream> {
-            Err(std::io::Error::other("injected setup failure").into())
         }
     }
 
@@ -750,7 +815,7 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
         fail_cleanup: false,
         stopped: Default::default(),
     };
-    let (harness, _plugin_server) = opencode_support::start(
+    let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
@@ -758,6 +823,7 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
         Arc::new(workspaces.clone()),
     )
     .await?;
+    fake.forward_to(&callback_url);
     let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
@@ -782,7 +848,9 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
     fake.event(
         "message.updated",
         json!({"info":{"sessionID":id,"id":"m","role":"assistant","time":{"completed":1}}}),
-    );
+    )
+    .await
+    .unwrap();
     let batch = timeout(Duration::from_secs(5), listener.recv())
         .await?
         .unwrap()?;
@@ -793,11 +861,13 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
     ));
     drop(listener);
 
-    fake.event("message.part.updated", json!({"part":{"sessionID":id,"messageID":"m","id":"p","type":"reasoning","text":"before"}}));
+    fake.event("message.part.updated", json!({"part":{"sessionID":id,"messageID":"m","id":"p","type":"reasoning","text":"before"}})).await.unwrap();
     fake.event(
         "message.part.delta",
         json!({"sessionID":id,"messageID":"m","partID":"p","field":"text","delta":" after"}),
-    );
+    )
+    .await
+    .unwrap();
     // The prefix includes the part's kind, needed to decode cursor 3 correctly.
     let mut resumed = manager.listen(thread.id(), 2).await?;
     let batch = timeout(Duration::from_secs(5), resumed.recv())
@@ -824,7 +894,7 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
         fail_cleanup: false,
         stopped: Default::default(),
     };
-    let (harness, _plugin_server) = opencode_support::start(
+    let (harness, _plugin_server, callback_url) = opencode_support::start(
         fake_binary(directory.path(), &server.url)?,
         directory.path(),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
@@ -832,6 +902,7 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
         Arc::new(workspaces.clone()),
     )
     .await?;
+    fake.forward_to(&callback_url);
     let manager = SessionManager::new(
         database.clone(),
         HashMap::from([(
@@ -854,7 +925,7 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
     let id = thread.record().await?.unwrap().harness_thread_id;
     let mut listener = manager.listen(thread.id(), 0).await?;
     let raw = json!({"id":"native-event","type":"message.updated","extra":{"preserve":true},"properties":{"info":{"sessionID":id,"id":"m","role":"future-role"}}});
-    fake.bus.send(raw.clone())?;
+    fake.emit_raw(raw.clone()).await?;
     let error = timeout(Duration::from_secs(5), listener.recv())
         .await?
         .unwrap()
@@ -862,17 +933,32 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
         .context("Expected conversion error")?;
     assert!(format!("{error:#}").contains("cursor 1"));
     assert_eq!(thread.events(0, 10).await?[0].data, raw);
-    assert_eq!(thread.record().await?.unwrap().status, ThreadStatus::Active);
+    assert!(
+        !database
+            .session(&session)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .closed
+    );
 
     let unknown = json!({"type":"future.event","properties":{"sessionID":id,"opaque":[1,2,3]}});
-    fake.bus.send(unknown.clone())?;
+    fake.emit_raw(unknown.clone()).await?;
     manager.stop_session(&session).await?;
     let records = thread.events(0, 10).await?;
     assert_eq!(records[1].data, unknown);
     assert_eq!(records[2].data["type"], "session.deleted");
-    assert_eq!(
-        thread.record().await?.unwrap().status,
-        ThreadStatus::Inactive
+    assert!(
+        database
+            .session(&session)
+            .await?
+            .unwrap()
+            .record()
+            .await?
+            .unwrap()
+            .closed
     );
     Ok(())
 }

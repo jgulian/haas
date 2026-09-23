@@ -20,6 +20,7 @@ pub type EventCursor = u64;
 pub struct StoredSessionRecord {
     pub id: SessionId,
     pub workspace_id: WorkspaceId,
+    pub closed: bool,
 }
 
 /// Session creation input; the initial thread is required.
@@ -29,7 +30,7 @@ pub struct SessionRecord {
     pub first_thread: ThreadRecord,
 }
 
-/// Thread creation input; the database assigns its identity and initial status.
+/// Thread creation input; the database assigns its identity.
 #[derive(Debug, Clone)]
 pub struct ThreadRecord {
     /// Database identity of the thread that created this thread, when it is a child.
@@ -38,7 +39,7 @@ pub struct ThreadRecord {
     pub harness_thread_id: String,
 }
 
-/// A persisted thread, including its database identity, session, and current status.
+/// A persisted thread, including its database identity and session.
 #[derive(Debug, Clone)]
 pub struct StoredThreadRecord {
     pub id: ThreadId,
@@ -46,14 +47,6 @@ pub struct StoredThreadRecord {
     pub parent_thread_id: Option<ThreadId>,
     pub harness_type: HarnessType,
     pub harness_thread_id: String,
-    pub status: ThreadStatus,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadStatus {
-    Active,
-    Inactive,
-    Failed,
 }
 
 #[derive(Debug, Clone)]
@@ -104,25 +97,16 @@ pub struct ToolInvocationInput {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "owner", rename_all = "snake_case")]
 pub enum ToolInvocationPreparation {
-    Workspace {
-        operation: WorkspaceOperation,
-    },
+    Workspace { operation: WorkspaceOperation },
     Subagent,
-    Harness {
-        metadata: Value,
-    },
+    Harness { metadata: Value },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ToolInvocationOutcome {
-    Completed {
-        response: Value,
-    },
-    Failed {
-        http_status: u16,
-        error: String,
-    },
+    Completed { response: Value },
+    Failed { http_status: u16, error: String },
 }
 
 /// An invocation is inserted ready to dispatch or already rejected.

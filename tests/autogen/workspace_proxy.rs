@@ -1,7 +1,7 @@
 #[path = "support/invocations.rs"]
 mod invocations;
 
-#[path = "../../src/harness/opencode/sse.rs"]
+#[path = "support/sse_parser.rs"]
 mod sse;
 
 #[path = "support/scripted.rs"]

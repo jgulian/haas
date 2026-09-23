@@ -15,7 +15,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use haas::{
-    database::{Database, SqliteStore, ThreadStatus},
+    database::{Database, SqliteStore},
     harness::{Event, EventBatch, TextUpdate, TurnOutcome},
     session::SessionCreated,
     tools::{ReadFile, WorkspaceOperation},
@@ -250,10 +250,11 @@ async fn exercise<V: Vm + 'static>(env: Environment<V>) -> Result<()> {
         .thread(thread.id())
         .await?
         .context("Thread history missing")?;
-    assert_eq!(
-        persisted.record().await?.unwrap().status,
-        ThreadStatus::Inactive
-    );
+    let persisted_session = reopened
+        .session(&persisted.record().await?.unwrap().session_id)
+        .await?
+        .context("Session missing")?;
+    assert!(persisted_session.record().await?.unwrap().closed);
     let events = persisted.events(0, 10_000).await?;
     for tool in ["bash", "write", "read"] {
         assert!(

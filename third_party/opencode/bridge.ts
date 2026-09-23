@@ -82,5 +82,5 @@ export async function post(url: string, body: unknown, signal?: AbortSignal): Pr
     throw new Error(
       `Haas service returned HTTP ${response.status}: ${(await response.text()).slice(0, 1000)}`,
     );
-  return response.json();
+  return response.status === 204 ? undefined : response.json();
 }

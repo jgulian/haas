@@ -6,9 +6,7 @@ pub use event::{
     ContentKind, Event, MessagePhase, Role, TextUpdate, TokenUsage, ToolInput, ToolOutcome,
     TurnOutcome, UsageScope,
 };
-pub use manager::{
-    EventBatch, EventDecoder, EventStream, HarnessManager, RawEventStream, ThreadId, ThreadOptions,
-};
+pub use manager::{EventBatch, EventDecoder, EventStream, HarnessManager, ThreadId, ThreadOptions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]

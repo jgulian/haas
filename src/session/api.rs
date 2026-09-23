@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    database::{Database, EventCursor, ThreadStatus},
+    database::{Database, EventCursor},
     harness::HarnessType,
     workspace::{WorkspaceData, WorkspaceManager},
 };
@@ -175,8 +175,18 @@ async fn send<W: WorkspaceManager>(
         .record()
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Thread not found"))?;
-    if record.status != ThreadStatus::Active {
-        return Err(ApiError::new(StatusCode::CONFLICT, "Thread is not active"));
+    let session = state
+        .database
+        .session(&record.session_id)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Session not found"))?;
+    if session
+        .record()
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Session not found"))?
+        .closed
+    {
+        return Err(ApiError::new(StatusCode::CONFLICT, "Session is closed"));
     }
 
     state.sessions.send(&thread_id, &request.message).await?;

@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS workspaces (
 
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
-    workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(id)
+    workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(id),
+    closed INTEGER NOT NULL DEFAULT 0 CHECK (closed IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS threads (
@@ -17,8 +18,7 @@ CREATE TABLE IF NOT EXISTS threads (
     session_id TEXT NOT NULL REFERENCES sessions(id),
     parent_thread_id TEXT REFERENCES threads(id),
     harness_type TEXT NOT NULL,
-    harness_thread_id TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('active', 'inactive', 'failed'))
+    harness_thread_id TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS threads_session ON threads(session_id);
 

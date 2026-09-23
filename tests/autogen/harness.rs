@@ -163,5 +163,7 @@ async fn start(
         "third_party/opencode/plugin.ts"
     });
 
-    opencode_support::start(binary, directory, plugin, database, workspaces).await
+    let (harness, server, _) =
+        opencode_support::start(binary, directory, plugin, database, workspaces).await?;
+    Ok((harness, server))
 }

@@ -1,6 +1,6 @@
 use crate::{
     database::{
-        Database, Thread, ThreadId, ThreadStatus, ToolInvocationInput, ToolInvocationOutcome,
+        Database, Thread, ThreadId, ToolInvocationInput, ToolInvocationOutcome,
         ToolInvocationPreparation, ToolInvocationStart, WorkspaceState,
     },
     harness::{ContentKind, Event, TextUpdate, ThreadOptions, TurnOutcome},
@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
@@ -22,6 +22,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use super::decoder;
 
 struct AppState<W: WorkspaceManager + ?Sized> {
     database: Database,
@@ -68,11 +70,67 @@ pub fn router<W: WorkspaceManager + ?Sized + 'static>(
     Router::new()
         .route("/internal/tools", post(execute::<W>))
         .route("/internal/metadata", post(metadata::<W>))
+        .route(
+            "/internal/events",
+            post(receive_event::<W>).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .with_state(Arc::new(AppState {
             database,
             workspaces,
             sessions,
         }))
+}
+
+async fn receive_event<W: WorkspaceManager + ?Sized + 'static>(
+    State(state): State<Arc<AppState<W>>>,
+    Json(request): Json<EventRequest>,
+) -> Response {
+    let event = request.event;
+    if request.session_id.is_empty() || request.native_thread_id.is_empty() {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "Session and thread IDs are required",
+        );
+    }
+    if !event["type"].is_string() || !event["properties"].is_object() {
+        return failure(StatusCode::BAD_REQUEST, "Invalid OpenCode event");
+    }
+    if decoder::session_id(&event) != Some(request.native_thread_id.as_str()) {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "Event thread ID does not match callback",
+        );
+    }
+    let id = match coordinator_thread_id(
+        &state.database,
+        &request.session_id,
+        &request.native_thread_id,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
+    };
+    let thread = match state.database.thread(&id).await {
+        Ok(Some(thread)) => thread,
+        Ok(None) => return failure(StatusCode::BAD_GATEWAY, "Thread not found"),
+        Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
+    };
+    if let Err(error) = thread.append_events(vec![event]).await {
+        return failure(
+            StatusCode::BAD_GATEWAY,
+            format!("Persist OpenCode event: {error:#}"),
+        );
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct EventRequest {
+    session_id: String,
+    #[serde(rename = "thread_id")]
+    native_thread_id: String,
+    event: Value,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -484,17 +542,10 @@ async fn workspace_id(database: &Database, session_id: &str) -> Result<String> {
         .session(session_id)
         .await?
         .context("Session not found")?;
-    let mut active = false;
-
-    for thread in session.threads().await? {
-        if thread.record().await?.context("Thread not found")?.status == ThreadStatus::Active {
-            active = true;
-
-            break;
-        }
-    }
-
-    ensure!(active, "Session has no active threads");
+    ensure!(
+        !session.record().await?.context("Session not found")?.closed,
+        "Session is closed"
+    );
     let workspace = session.workspace().await?.context("Workspace not found")?;
 
     ensure!(

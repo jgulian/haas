@@ -32,7 +32,9 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     for await (const chunk of req) body += chunk;
     const parsed = JSON.parse(body);
     requests.push({ path: req.url, body: parsed });
-    res.writeHead(status, { "Content-Type": "application/json" });
+    res.writeHead(req.url === "/internal/events" ? 204 : status, {
+      "Content-Type": "application/json",
+    });
     res.end(
       JSON.stringify(
         req.url === "/internal/metadata"
@@ -134,6 +136,29 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   assert.match(output.system[0], /Mon Jan 01 2024/);
   assert.ok(output.system[0].startsWith("Instructions before\n"));
   assert.ok(output.system[0].endsWith("\nInstructions after"));
+
+  assert.ok(plugin.event);
+  const nativeEvent = {
+    id: "evt-1",
+    type: "session.idle",
+    properties: { sessionID: "session-1" },
+  };
+  await plugin.event({ event: nativeEvent } as Parameters<NonNullable<typeof plugin.event>>[0]);
+  assert.deepEqual(requests.at(-1), {
+    path: "/internal/events",
+    body: { session_id: "1", thread_id: "session-1", event: nativeEvent },
+  });
+  await Promise.all(
+    ["evt-2", "evt-3"].map((id) =>
+      plugin.event!({
+        event: { ...nativeEvent, id },
+      } as Parameters<NonNullable<typeof plugin.event>>[0]),
+    ),
+  );
+  assert.deepEqual(
+    requests.slice(-2).map((request) => (request.body.event as { id: string }).id),
+    ["evt-2", "evt-3"],
+  );
 
   const context: OverrideInput = {
     tool: "read",

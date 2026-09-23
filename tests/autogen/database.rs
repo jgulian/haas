@@ -40,12 +40,8 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
         session_id = session.id().to_owned();
         let initial = session.threads().await?;
         assert_eq!(initial.len(), 1);
-        assert_eq!(
-            initial[0].record().await?.unwrap().status,
-            ThreadStatus::Active
-        );
+        assert!(!session.record().await?.unwrap().closed);
         let parent_thread_id = initial[0].id().to_owned();
-        initial[0].set_status(ThreadStatus::Inactive).await?;
 
         let thread = session
             .add_thread(ThreadRecord {
@@ -57,7 +53,7 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
         thread
             .append_events(vec![json!({"type": "text", "text": "hello"})])
             .await?;
-        thread.set_status(ThreadStatus::Failed).await?;
+        session.close().await?;
         let workspace = session.workspace().await?.unwrap();
         workspace
             .set_state(WorkspaceState::Swapped {
@@ -70,17 +66,13 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
     let session = database.session(&session_id).await?.unwrap();
     let threads = session.threads().await?;
     assert_eq!(threads.len(), 2);
-    assert_eq!(
-        threads[0].record().await?.unwrap().status,
-        ThreadStatus::Inactive
-    );
+    assert!(session.record().await?.unwrap().closed);
     let thread = database.thread(&thread_id).await?.unwrap();
     let record = thread.record().await?.unwrap();
     assert_eq!(record.session_id, session_id);
     assert_eq!(record.parent_thread_id.as_deref(), Some(threads[0].id()));
     assert_eq!(record.harness_type, HarnessType::OpenCode);
     assert_eq!(record.harness_thread_id, "native-second");
-    assert_eq!(record.status, ThreadStatus::Failed);
     assert_eq!(
         thread.events(0, 10).await?[0].data,
         json!({"type": "text", "text": "hello"})
@@ -254,12 +246,7 @@ async fn missing_records_do_not_silently_succeed() -> Result<()> {
             .is_err()
     );
     assert!(store.list_threads("missing").await.is_err());
-    assert!(
-        store
-            .set_thread_status("missing", ThreadStatus::Failed)
-            .await
-            .is_err()
-    );
+    assert!(store.close_session("missing").await.is_err());
     assert!(store.append_events("missing", vec![]).await.is_err());
     assert!(store.read_events("missing", 0, 0).await.is_err());
     assert!(

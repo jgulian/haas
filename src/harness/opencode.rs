@@ -13,16 +13,14 @@ use tokio::{
     time::timeout,
 };
 
-use super::manager::{HarnessManager, RawEventStream, ThreadId, ThreadOptions};
+use super::manager::{HarnessManager, ThreadId, ThreadOptions};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 
 pub mod api;
 
-mod events;
-
-mod sse;
+mod decoder;
 
 pub struct OpenCode {
     // Tokio terminates the process when this owned handle is dropped.
@@ -283,18 +281,7 @@ impl HarnessManager for OpenCode {
     }
 
     fn decoder(&self, thread_id: &str) -> Box<dyn super::manager::EventDecoder> {
-        events::decoder(thread_id)
-    }
-
-    async fn events(&self, thread_id: &str) -> Result<RawEventStream> {
-        // Check existence before opening a subscription that would otherwise wait forever.
-        self.client
-            .get(self.thread_url(thread_id)?)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await?
-            .error_for_status()?;
-        events::subscribe(&self.client, &self.server_url, thread_id).await
+        decoder::decoder(thread_id)
     }
 }
 

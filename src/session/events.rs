@@ -1,35 +1,15 @@
 use std::time::Duration;
 
 use crate::{
-    database::{EventCursor, Thread, ThreadStatus},
-    harness::{EventBatch, EventDecoder, EventStream, RawEventStream},
+    database::{EventCursor, Session, Thread},
+    harness::{EventBatch, EventDecoder, EventStream},
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use tokio::{sync::mpsc, time::sleep};
-
-/// Only committed events are visible through the database listener.
-pub(super) async fn persist(thread: Thread, mut events: RawEventStream) -> Result<()> {
-    let result: Result<()> = async {
-        while let Some(event) = events.recv().await {
-            thread.append_events(vec![event?]).await?;
-        }
-
-        Ok(())
-    }
-    .await;
-
-    let status = if result.is_ok() {
-        ThreadStatus::Inactive
-    } else {
-        ThreadStatus::Failed
-    };
-    thread.set_status(status).await?;
-
-    result
-}
 
 pub(super) fn listen(
     thread: Thread,
+    session: Session,
     after: EventCursor,
     mut decoder: Box<dyn EventDecoder>,
 ) -> EventStream {
@@ -45,19 +25,11 @@ pub(super) fn listen(
                     return Ok(());
                 }
 
-                // Read status before the page: a terminal status means ingestion has finished.
-                let status = thread.record().await?.context("Thread not found")?.status;
                 let events = thread.events(cursor, 100).await?;
-
                 if events.is_empty() {
-                    match status {
-                        ThreadStatus::Inactive => return Ok(()),
-                        ThreadStatus::Failed => {
-                            return Err(anyhow!("Thread event ingestion failed"));
-                        }
-                        ThreadStatus::Active => {}
+                    if session.record().await?.context("Session not found")?.closed {
+                        return Ok(());
                     }
-
                     sleep(Duration::from_millis(50)).await;
                     continue;
                 }

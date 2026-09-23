@@ -9,7 +9,6 @@ mod support;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use haas::{
-    database::ThreadStatus,
     harness::{Event, EventBatch, TurnOutcome},
     session::SessionCreated,
     workspace::scripted::ScriptedVm,
@@ -205,11 +204,6 @@ async fn child_uses_shared_workspace_and_returns_to_parent() -> Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    for thread in threads {
-        assert_eq!(
-            thread.record().await?.unwrap().status,
-            ThreadStatus::Inactive
-        );
-    }
+    assert!(session.record().await?.unwrap().closed);
     Ok(())
 }

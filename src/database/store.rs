@@ -13,11 +13,13 @@ pub trait SessionStore: Send + Sync {
     async fn create_session(&self, session: SessionRecord) -> Result<StoredSessionRecord>;
 
     async fn get_session(&self, id: &str) -> Result<Option<StoredSessionRecord>>;
+
+    async fn close_session(&self, id: &str) -> Result<()>;
 }
 
 #[async_trait]
 pub trait ThreadStore: Send + Sync {
-    /// Allocate a new database ID and insert an active thread into an existing session.
+    /// Allocate a new database ID and insert a thread into an existing session.
     async fn add_thread(
         &self,
         session_id: &str,
@@ -26,10 +28,8 @@ pub trait ThreadStore: Send + Sync {
 
     async fn get_thread(&self, id: &str) -> Result<Option<StoredThreadRecord>>;
 
-    /// Include inactive and failed threads; threads are never deleted.
+    /// Threads are never deleted.
     async fn list_threads(&self, session_id: &str) -> Result<Vec<StoredThreadRecord>>;
-
-    async fn set_thread_status(&self, id: &str, status: ThreadStatus) -> Result<()>;
 
     /// Insert before dispatch. Duplicate (thread, call) IDs fail without executing again.
     async fn insert_tool_invocation(

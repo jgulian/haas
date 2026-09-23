@@ -15,22 +15,18 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
-    harness::{Event, EventBatch, EventDecoder, HarnessManager, HarnessType, RawEventStream},
+    harness::{Event, EventBatch, EventDecoder, HarnessManager, HarnessType},
     session::{SessionCreated, SessionManager, router as session_router},
     tools::ToolOutput,
     workspace::{WorkspaceData, WorkspaceManager},
 };
 use serde_json::{Value, json};
-use tokio::{
-    net::TcpListener,
-    sync::{Barrier, mpsc},
-    task::JoinHandle,
-};
+use tokio::{net::TcpListener, sync::Barrier, task::JoinHandle};
 
-#[derive(Default)]
 struct Harness {
     next: AtomicUsize,
-    streams: Mutex<HashMap<String, mpsc::Sender<Result<Value>>>>,
+    sessions: Mutex<HashMap<String, String>>,
+    database: Database,
 }
 
 struct Decoder;
@@ -49,20 +45,30 @@ impl HarnessManager for Harness {
     }
 
     async fn stop_thread(&self, id: &str) -> Result<()> {
-        self.streams.lock().unwrap().remove(id);
+        self.sessions.lock().unwrap().remove(id);
         Ok(())
     }
 
     async fn send(&self, id: &str, message: &str) -> Result<()> {
-        let sender = self.streams.lock().unwrap()[id].clone();
-        sender.send(Ok(json!({"message": message}))).await?;
-        Ok(())
+        let session_id = self.sessions.lock().unwrap()[id].clone();
+        let session = self.database.session(&session_id).await?.unwrap();
+        for thread in session.threads().await? {
+            if thread.record().await?.unwrap().harness_thread_id == id {
+                thread
+                    .append_events(vec![json!({"message": message})])
+                    .await?;
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Thread not found")
     }
 
-    async fn events(&self, id: &str) -> Result<RawEventStream> {
-        let (sender, receiver) = mpsc::channel(8);
-        self.streams.lock().unwrap().insert(id.into(), sender);
-        Ok(receiver)
+    async fn bind_session(&self, id: &str, session_id: &str) -> Result<()> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(id.into(), session_id.into());
+        Ok(())
     }
 
     fn decoder(&self, _: &str) -> Box<dyn EventDecoder> {
@@ -125,7 +131,11 @@ impl Server {
             database.clone(),
             HashMap::from([(
                 HarnessType::OpenCode,
-                Box::new(Harness::default()) as Box<dyn HarnessManager>,
+                Box::new(Harness {
+                    next: AtomicUsize::new(0),
+                    sessions: Mutex::new(HashMap::new()),
+                    database: database.clone(),
+                }) as Box<dyn HarnessManager>,
             )]),
             workspaces,
         ));

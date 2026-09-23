@@ -73,13 +73,6 @@ fn workspace_columns(state: WorkspaceState) -> Result<(&'static str, Option<Stri
 }
 
 fn thread_row(row: &Row<'_>) -> rusqlite::Result<StoredThreadRecord> {
-    let status: String = row.get(5)?;
-    let status = match status.as_str() {
-        "active" => ThreadStatus::Active,
-        "inactive" => ThreadStatus::Inactive,
-        "failed" => ThreadStatus::Failed,
-        _ => return Err(rusqlite::Error::InvalidQuery),
-    };
     Ok(StoredThreadRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -89,7 +82,6 @@ fn thread_row(row: &Row<'_>) -> rusqlite::Result<StoredThreadRecord> {
             _ => return Err(rusqlite::Error::InvalidQuery),
         },
         harness_thread_id: row.get(4)?,
-        status,
     })
 }
 
@@ -112,7 +104,7 @@ fn insert_thread(
     }
 
     Ok(connection.query_row(
-        "INSERT INTO threads (session_id, parent_thread_id, harness_type, harness_thread_id, status) VALUES (?1, ?2, ?3, ?4, 'active') RETURNING id, session_id, parent_thread_id, harness_type, harness_thread_id, status",
+        "INSERT INTO threads (session_id, parent_thread_id, harness_type, harness_thread_id) VALUES (?1, ?2, ?3, ?4) RETURNING id, session_id, parent_thread_id, harness_type, harness_thread_id",
         params![session_id, thread.parent_thread_id, harness_type, thread.harness_thread_id], thread_row,
     )?)
 }
@@ -148,6 +140,7 @@ impl SessionStore for SqliteStore {
             Ok(StoredSessionRecord {
                 id,
                 workspace_id: session.workspace_id,
+                closed: false,
             })
         })
         .await
@@ -158,16 +151,29 @@ impl SessionStore for SqliteStore {
         self.run(move |connection| {
             Ok(connection
                 .query_row(
-                    "SELECT id, workspace_id FROM sessions WHERE id = ?1",
+                    "SELECT id, workspace_id, closed FROM sessions WHERE id = ?1",
                     [id],
                     |row| {
                         Ok(StoredSessionRecord {
                             id: row.get(0)?,
                             workspace_id: row.get(1)?,
+                            closed: row.get(2)?,
                         })
                     },
                 )
                 .optional()?)
+        })
+        .await
+    }
+
+    async fn close_session(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        self.run(move |connection| {
+            ensure!(
+                connection.execute("UPDATE sessions SET closed = 1 WHERE id = ?1", [&id])? == 1,
+                "Session not found: {id}"
+            );
+            Ok(())
         })
         .await
     }
@@ -187,14 +193,14 @@ impl ThreadStore for SqliteStore {
 
     async fn get_thread(&self, id: &str) -> Result<Option<StoredThreadRecord>> {
         let id = id.to_owned();
-        self.run(move |connection| Ok(connection.query_row("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id, status FROM threads WHERE id = ?1", [id], thread_row).optional()?)).await
+        self.run(move |connection| Ok(connection.query_row("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id FROM threads WHERE id = ?1", [id], thread_row).optional()?)).await
     }
 
     async fn list_threads(&self, session_id: &str) -> Result<Vec<StoredThreadRecord>> {
         let session_id = session_id.to_owned();
         self.run(move |connection| {
             require_parent(connection, "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)", &session_id)?;
-            let mut statement = connection.prepare("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id, status FROM threads WHERE session_id = ?1 ORDER BY rowid")?;
+            let mut statement = connection.prepare("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id FROM threads WHERE session_id = ?1 ORDER BY rowid")?;
             Ok(statement.query_map([session_id], thread_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await
     }
@@ -249,26 +255,6 @@ impl ThreadStore for SqliteStore {
                 })
             }).collect()
         }).await
-    }
-
-    async fn set_thread_status(&self, id: &str, status: ThreadStatus) -> Result<()> {
-        let id = id.to_owned();
-        self.run(move |connection| {
-            let status = match status {
-                ThreadStatus::Active => "active",
-                ThreadStatus::Inactive => "inactive",
-                ThreadStatus::Failed => "failed",
-            };
-            ensure!(
-                connection.execute(
-                    "UPDATE threads SET status = ?1 WHERE id = ?2",
-                    params![status, id]
-                )? == 1,
-                "Thread not found: {id}"
-            );
-            Ok(())
-        })
-        .await
     }
 }
 

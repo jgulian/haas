@@ -119,5 +119,5 @@ impl Parser {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/autogen/sse.rs"]
+#[path = "../sse.rs"]
 mod tests;
