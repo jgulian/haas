@@ -1,10 +1,10 @@
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use haas::{
     database::{Database, SqliteStore},
-    workspace::{LocalConfig, qemu::Accelerator, scripted::Scenario},
+    workspace::{Accelerator, Qemu, QemuBuilder, SshConfig},
 };
 
 #[derive(Args)]
@@ -19,23 +19,15 @@ pub(super) struct LocalWorkspaceOptions {
 }
 
 impl LocalWorkspaceOptions {
-    pub(super) async fn into_config(self) -> Result<LocalConfig> {
-        // Validate input before opening the database or creating runtime storage.
-        let scenario = match std::env::var_os("HAAS_VM_SCENARIO") {
-            Some(path) => Some(
-                Scenario::load(PathBuf::from(path))
-                    .await
-                    .context("Load scripted VM scenario")?,
-            ),
-            None => None,
-        };
-
-        Ok(LocalConfig {
-            image: self.qemu_image,
-            accelerator: self.qemu_accelerator,
-            // Test backend selection intentionally remains environment-only.
-            scenario,
-        })
+    pub(super) fn qemu(&self) -> QemuBuilder {
+        let image = &self.qemu_image;
+        Qemu::builder(image.join("base.qcow2"))
+            .seed(image.join("seed.img"))
+            .ssh(SshConfig {
+                identity_file: Some(image.join("id_ed25519")),
+                ..Default::default()
+            })
+            .accelerator(self.qemu_accelerator)
     }
 }
 
@@ -73,6 +65,6 @@ impl DatabaseOptions {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        Ok(Database::new(Arc::new(SqliteStore::open(path).await?)))
+        Ok(Database::new(SqliteStore::open(path).await?))
     }
 }

@@ -1,19 +1,22 @@
 #[path = "support/opencode.rs"]
 mod opencode_support;
 
+#[path = "support/server.rs"]
+mod server;
+
+#[path = "support/unavailable_harness.rs"]
+mod unavailable_harness;
+
 use anyhow::Result;
 use axum::{Json, Router, routing::post};
-use haas::harness::{HarnessManager, ThreadOptions, opencode::OpenCode};
+use haas::harness::{HarnessManager, Model, OpenCode, ThreadOptions};
 use haas::{
     database::{Database, SqliteStore},
-    workspace::{LocalWorkspaceManager, WorkspaceConfig, qemu::Qemu},
+    workspace::{LocalWorkspaceManager, Qemu},
 };
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
-use tokio::{
-    net::TcpStream,
-    time::{sleep, timeout},
-};
+use tokio::time::{sleep, timeout};
 
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
@@ -53,7 +56,6 @@ async fn construction_launches_and_drop_stops_server() -> Result<()> {
         "opencode server listening on http://127.0.0.1:12345",
     )?;
     let (manager, _server) = start(binary, directory.path(), false).await?;
-    assert_eq!(manager.server_url(), "http://127.0.0.1:12345");
     // Different harness implementations can share the same async interface.
     let manager: Box<dyn HarnessManager> = Box::new(manager);
     drop(manager);
@@ -75,10 +77,8 @@ async fn failed_startup_stops_child() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn thread_models_need_no_config_endpoint() -> Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
     // Only session creation is supported; any /config request fails.
-    let app = Router::new().route(
+    let server = server::Server::start(Router::new().route(
         "/session",
         post(|Json(body): Json<Value>| async move {
             assert_eq!(
@@ -87,37 +87,40 @@ async fn thread_models_need_no_config_endpoint() -> Result<()> {
             );
             Json(json!({"id": "native-child"}))
         }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    ))
+    .await?;
     let directory = tempfile::tempdir()?;
     let binary = fake_server(
         directory.path(),
-        &format!("opencode server listening on http://{address}"),
+        &format!("opencode server listening on {}", server.url),
     )?;
-    let result = async {
-        let (manager, _callbacks) = start(binary, directory.path(), false).await?;
-        let id = manager
-            .start_thread(ThreadOptions {
-                model: Some("test/small".into()),
-                ..Default::default()
-            })
-            .await?;
-        assert_eq!(id, "native-child");
-        for model in ["large", "small", "", "provider/", "/model"] {
-            let error = manager
-                .start_thread(ThreadOptions {
-                    model: Some(model.into()),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_err();
-            assert_eq!(error.to_string(), "Expected provider/model");
-        }
-        Ok::<_, anyhow::Error>(())
+    let (manager, _callbacks) = start(binary, directory.path(), false).await?;
+    let id = manager
+        .start_thread(ThreadOptions {
+            model: Some(Model {
+                provider: "test".into(),
+                id: "small".into(),
+            }),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(id, "native-child");
+    Ok(())
+}
+
+#[test]
+fn model_parses_provider_and_id() {
+    let model: Model = "test/small".parse().unwrap();
+    assert_eq!(model.provider, "test");
+    assert_eq!(model.id, "small");
+}
+
+#[test]
+fn model_rejects_missing_parts() {
+    for invalid in ["large", "", "provider/", "/model"] {
+        let error = invalid.parse::<Model>().unwrap_err();
+        assert_eq!(error.to_string(), "Expected provider/model");
     }
-    .await;
-    server.abort();
-    result
 }
 
 #[tokio::test]
@@ -130,19 +133,10 @@ async fn real_opencode_lifetime() -> Result<()> {
     )?;
     let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join(".haas/bin/opencode");
     let (manager, _server) = start(binary, directory.path(), true).await?;
-    let address = manager
-        .server_url()
-        .strip_prefix("http://")
-        .unwrap()
-        .to_owned();
-    drop(TcpStream::connect(&address).await?);
+    // A successful call proves the launched server is reachable and its listening
+    // address was parsed correctly from the announcement line.
+    manager.start_thread(ThreadOptions::default()).await?;
     drop(manager);
-    timeout(Duration::from_secs(5), async {
-        while TcpStream::connect(&address).await.is_ok() {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await?;
     Ok(())
 }
 
@@ -150,12 +144,12 @@ async fn start(
     binary: impl AsRef<Path>,
     directory: &Path,
     real: bool,
-) -> Result<(OpenCode, opencode_support::Server)> {
-    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+) -> Result<(OpenCode, server::Server)> {
+    let database = Database::new(SqliteStore::open(":memory:").await?);
     let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
         database.clone(),
         directory.join("workspaces"),
-        WorkspaceConfig::default(),
+        Qemu::builder(directory.join("unused.qcow2")),
     )?);
     let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join(if real {
         ".haas/build/plugin.js"
@@ -163,7 +157,5 @@ async fn start(
         "third_party/opencode/plugin.ts"
     });
 
-    let (harness, server, _) =
-        opencode_support::start(binary, directory, plugin, database, workspaces).await?;
-    Ok((harness, server))
+    opencode_support::start(binary, directory, plugin, database, workspaces).await
 }

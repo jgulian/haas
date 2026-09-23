@@ -17,7 +17,7 @@ pub enum WorkspaceResidency {
 
 /// The only workspace detail a residency policy can inspect.
 pub trait WorkspaceResidencySource {
-    fn residency(&self) -> Option<WorkspaceResidency>;
+    fn residency(&self) -> WorkspaceResidency;
 }
 
 /// A policy-selected transition. The manager performs it and owns all VM I/O.

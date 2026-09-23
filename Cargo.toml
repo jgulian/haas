@@ -63,10 +63,6 @@ path = "tests/autogen/callbacks.rs"
 name = "api"
 path = "tests/autogen/api.rs"
 
-[[test]]
-name = "scripted_end_to_end"
-path = "tests/autogen/scripted_end_to_end.rs"
-
 [[bin]]
 name = "qemu-profile"
 path = "src/bin/qemu_profile.rs"

@@ -12,7 +12,6 @@ fn main_command() -> Command {
         "HAAS_WORKSPACE_URL",
         "HAAS_QEMU_IMAGE",
         "HAAS_QEMU_ACCELERATOR",
-        "HAAS_VM_SCENARIO",
     ] {
         command.env_remove(variable);
     }
@@ -20,7 +19,7 @@ fn main_command() -> Command {
 }
 
 #[test]
-fn both_servers_expose_arguments_but_not_scenario() -> Result<()> {
+fn both_servers_expose_arguments() -> Result<()> {
     for binary in [
         env!("CARGO_BIN_EXE_main"),
         env!("CARGO_BIN_EXE_workspace-server"),
@@ -38,7 +37,6 @@ fn both_servers_expose_arguments_but_not_scenario() -> Result<()> {
         ] {
             assert!(help.contains(argument), "Missing {argument}: {help}");
         }
-        assert!(!help.contains("--vm-scenario"));
     }
     Ok(())
 }

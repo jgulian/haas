@@ -18,9 +18,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 
-pub mod api;
-
+mod api;
 mod decoder;
+
+pub use api::router;
 
 pub struct OpenCode {
     // Tokio terminates the process when this owned handle is dropped.
@@ -97,7 +98,7 @@ impl OpenCode {
             .as_array_mut()
             .context("OpenCode plugins must be an array")?;
         let plugin_url = plugin.to_string();
-        let mut options = plugins
+        let options = plugins
             .iter()
             .find(|entry| {
                 entry.get(0).and_then(serde_json::Value::as_str) == Some(plugin_url.as_str())
@@ -106,9 +107,6 @@ impl OpenCode {
             .and_then(serde_json::Value::as_object)
             .cloned()
             .unwrap_or_default();
-        options
-            .entry("harnessTools")
-            .or_insert_with(|| json!(["todowrite"]));
 
         // Replace our entry without dropping caller-supplied plugin options.
         plugins.retain(|entry| {
@@ -146,7 +144,6 @@ impl OpenCode {
                     line.strip_prefix("opencode server listening on http://127.0.0.1:")
                 {
                     let port: u16 = port.trim().parse().context("Invalid OpenCode port")?;
-                    anyhow::ensure!(port != 0, "OpenCode announced an unbound port");
                     return Ok(format!("http://127.0.0.1:{port}"));
                 }
             }
@@ -180,10 +177,6 @@ impl OpenCode {
                 .build()?,
         })
     }
-
-    pub fn server_url(&self) -> &str {
-        &self.server_url
-    }
 }
 
 impl Drop for OpenCode {
@@ -195,15 +188,6 @@ impl Drop for OpenCode {
 #[async_trait]
 impl HarnessManager for OpenCode {
     async fn start_thread(&self, options: ThreadOptions) -> Result<ThreadId> {
-        if let Some(model) = &options.model {
-            anyhow::ensure!(
-                model
-                    .split_once('/')
-                    .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty()),
-                "Expected provider/model"
-            );
-        }
-
         let created: CreatedSession = self
             .client
             .post(format!("{}/session", self.server_url))
@@ -267,8 +251,7 @@ impl HarnessManager for OpenCode {
             body["system"] = json!(system);
         }
         if let Some(model) = options.model {
-            let (provider, model) = model.split_once('/').context("Expected provider/model")?;
-            body["model"] = json!({"providerID":provider,"modelID":model});
+            body["model"] = json!({"providerID": model.provider, "modelID": model.id});
         }
         self.client
             .post(format!("{url}/prompt_async"))

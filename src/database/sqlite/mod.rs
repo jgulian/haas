@@ -5,7 +5,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::Value;
 
@@ -14,7 +13,7 @@ use crate::{
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
 };
 
-use super::{records::*, store::*};
+use super::records::*;
 
 /// One connection per store. SQLite work runs on Tokio's blocking pool.
 #[derive(Clone)]
@@ -27,9 +26,9 @@ impl SqliteStore {
         let path = path.as_ref().to_owned();
         tokio::task::spawn_blocking(move || {
             let mut connection = Connection::open(path)?;
-            connection.busy_timeout(Duration::from_secs(5))?;
+            connection.busy_timeout(Duration::from_secs(30))?;
             connection.execute_batch(
-                "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
+                "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
             )?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -124,9 +123,8 @@ fn sql_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
-#[async_trait]
-impl SessionStore for SqliteStore {
-    async fn create_session(&self, session: SessionRecord) -> Result<StoredSessionRecord> {
+impl SqliteStore {
+    pub async fn create_session(&self, session: SessionRecord) -> Result<StoredSessionRecord> {
         self.run(move |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -146,7 +144,7 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn get_session(&self, id: &str) -> Result<Option<StoredSessionRecord>> {
+    pub async fn get_session(&self, id: &str) -> Result<Option<StoredSessionRecord>> {
         let id = id.to_owned();
         self.run(move |connection| {
             Ok(connection
@@ -166,7 +164,7 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn close_session(&self, id: &str) -> Result<()> {
+    pub async fn close_session(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
         self.run(move |connection| {
             ensure!(
@@ -179,9 +177,8 @@ impl SessionStore for SqliteStore {
     }
 }
 
-#[async_trait]
-impl ThreadStore for SqliteStore {
-    async fn add_thread(
+impl SqliteStore {
+    pub async fn add_thread(
         &self,
         session_id: &str,
         thread: ThreadRecord,
@@ -191,12 +188,12 @@ impl ThreadStore for SqliteStore {
             .await
     }
 
-    async fn get_thread(&self, id: &str) -> Result<Option<StoredThreadRecord>> {
+    pub async fn get_thread(&self, id: &str) -> Result<Option<StoredThreadRecord>> {
         let id = id.to_owned();
         self.run(move |connection| Ok(connection.query_row("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id FROM threads WHERE id = ?1", [id], thread_row).optional()?)).await
     }
 
-    async fn list_threads(&self, session_id: &str) -> Result<Vec<StoredThreadRecord>> {
+    pub async fn list_threads(&self, session_id: &str) -> Result<Vec<StoredThreadRecord>> {
         let session_id = session_id.to_owned();
         self.run(move |connection| {
             require_parent(connection, "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)", &session_id)?;
@@ -205,7 +202,7 @@ impl ThreadStore for SqliteStore {
         }).await
     }
 
-    async fn insert_tool_invocation(
+    pub(crate) async fn insert_tool_invocation(
         &self,
         thread_id: &str,
         input: ToolInvocationInput,
@@ -229,7 +226,11 @@ impl ThreadStore for SqliteStore {
         }).await
     }
 
-    async fn finish_tool_invocation(&self, id: &str, outcome: ToolInvocationOutcome) -> Result<()> {
+    pub(crate) async fn finish_tool_invocation(
+        &self,
+        id: &str,
+        outcome: ToolInvocationOutcome,
+    ) -> Result<()> {
         let id = id.to_owned();
         self.run(move |connection| {
             ensure!(connection.execute(
@@ -239,28 +240,14 @@ impl ThreadStore for SqliteStore {
             Ok(())
         }).await
     }
-
-    async fn read_tool_invocations(&self, thread_id: &str) -> Result<Vec<ToolInvocationRecord>> {
-        let thread_id = thread_id.to_owned();
-        self.run(move |connection| {
-            require_parent(connection, "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)", &thread_id)?;
-            let mut statement = connection.prepare("SELECT id, input, preparation, outcome FROM tool_invocations WHERE thread_id = ?1 ORDER BY rowid")?;
-            let rows = statement.query_map([&thread_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)))?;
-            rows.map(|row| {
-                let (id, input, preparation, outcome) = row?;
-                Ok(ToolInvocationRecord {
-                    id, thread_id: thread_id.clone(), input: serde_json::from_str(&input)?,
-                    preparation: preparation.map(|value| serde_json::from_str(&value)).transpose()?,
-                    outcome: outcome.map(|value| serde_json::from_str(&value)).transpose()?,
-                })
-            }).collect()
-        }).await
-    }
 }
 
-#[async_trait]
-impl EventStore for SqliteStore {
-    async fn append_events(&self, thread_id: &str, events: Vec<Value>) -> Result<Vec<EventRecord>> {
+impl SqliteStore {
+    pub async fn append_events(
+        &self,
+        thread_id: &str,
+        events: Vec<Value>,
+    ) -> Result<Vec<EventRecord>> {
         let thread_id = thread_id.to_owned();
         self.run(move |connection| {
             let transaction =
@@ -280,11 +267,11 @@ impl EventStore for SqliteStore {
                 let mut statement = transaction
                     .prepare("INSERT INTO events (thread_id, cursor, data) VALUES (?1, ?2, ?3)")?;
                 for data in events {
-                    cursor = cursor.checked_add(1).context("Event cursor exhausted")?;
+                    cursor += 1;
                     statement.execute(params![thread_id, cursor, serde_json::to_string(&data)?])?;
                     committed.push(EventRecord {
                         thread_id: thread_id.clone(),
-                        cursor: u64::try_from(cursor).context("Invalid negative event cursor")?,
+                        cursor: cursor as u64,
                         data,
                     });
                 }
@@ -295,7 +282,7 @@ impl EventStore for SqliteStore {
         .await
     }
 
-    async fn read_events(
+    pub async fn read_events(
         &self,
         thread_id: &str,
         after: EventCursor,
@@ -310,7 +297,7 @@ impl EventStore for SqliteStore {
                 let (cursor, data) = row?;
                 Ok(EventRecord {
                     thread_id: thread_id.clone(),
-                    cursor: u64::try_from(cursor).context("Invalid negative event cursor")?,
+                    cursor: cursor as u64,
                     data: serde_json::from_str(&data)?,
                 })
             }).collect()
@@ -318,9 +305,8 @@ impl EventStore for SqliteStore {
     }
 }
 
-#[async_trait]
-impl WorkspaceStore for SqliteStore {
-    async fn create_workspace(&self, workspace: WorkspaceRecord) -> Result<()> {
+impl SqliteStore {
+    pub async fn create_workspace(&self, workspace: WorkspaceRecord) -> Result<()> {
         self.run(move |connection| {
             let (state, path) = workspace_columns(workspace.state)?;
             connection.execute(
@@ -332,7 +318,7 @@ impl WorkspaceStore for SqliteStore {
         .await
     }
 
-    async fn append_tool_call(
+    pub async fn append_tool_call(
         &self,
         id: &str,
         call: WorkspaceOperation,
@@ -348,9 +334,7 @@ impl WorkspaceStore for SqliteStore {
                 [&id],
                 |row| row.get(0),
             )?;
-            let number = previous
-                .checked_add(1)
-                .context("Tool-call number exhausted")?;
+            let number = previous + 1;
             transaction.execute(
                 "UPDATE workspaces SET last_tool_number = ?2 WHERE id = ?1",
                 params![id, number],
@@ -370,7 +354,7 @@ impl WorkspaceStore for SqliteStore {
             Ok(WorkspaceToolCall {
                 invocation_id,
                 workspace_id: id,
-                number: u64::try_from(number).context("Invalid negative tool-call number")?,
+                number: number as u64,
                 call,
                 analysis,
                 committed: false,
@@ -379,43 +363,7 @@ impl WorkspaceStore for SqliteStore {
         .await
     }
 
-    async fn read_tool_calls(
-        &self,
-        id: &str,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<WorkspaceToolCall>> {
-        let id = id.to_owned();
-        self.run(move |connection| {
-            require_parent(connection, "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = ?1)", &id)?;
-            let mut statement = connection.prepare(
-                "SELECT number, call, analysis, committed, invocation_id FROM workspace_tool_calls WHERE workspace_id = ?1 AND number > ?2 ORDER BY number LIMIT ?3",
-            )?;
-            let rows = statement.query_map(params![id, sql_cursor(after), sql_limit(limit)], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, bool>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?;
-            rows.map(|row| {
-                let (number, call, analysis, committed, invocation_id) = row?;
-                Ok(WorkspaceToolCall {
-                    invocation_id,
-                    workspace_id: id.clone(),
-                    number: u64::try_from(number)
-                        .context("Invalid negative tool-call number")?,
-                    call: serde_json::from_str(&call)?,
-                    analysis: serde_json::from_str(&analysis)?,
-                    committed,
-                })
-            }).collect()
-        }).await
-    }
-
-    async fn commit_tool_call(&self, id: &str, number: u64) -> Result<()> {
+    pub async fn commit_tool_call(&self, id: &str, number: u64) -> Result<()> {
         let id = id.to_owned();
         self.run(move |connection| {
             ensure!(
@@ -430,7 +378,7 @@ impl WorkspaceStore for SqliteStore {
         .await
     }
 
-    async fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>> {
+    pub async fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>> {
         let id = id.to_owned();
         self.run(move |connection| {
             let row = connection
@@ -455,7 +403,7 @@ impl WorkspaceStore for SqliteStore {
         .await
     }
 
-    async fn set_workspace_state(&self, id: &str, state: WorkspaceState) -> Result<()> {
+    pub async fn set_workspace_state(&self, id: &str, state: WorkspaceState) -> Result<()> {
         let id = id.to_owned();
         self.run(move |connection| {
             let (state, path) = workspace_columns(state)?;

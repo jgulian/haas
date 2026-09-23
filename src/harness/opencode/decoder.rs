@@ -1,154 +1,264 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::harness::{event::*, manager::EventDecoder};
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum OpenCodeEvent {
+    #[serde(rename = "message.updated")]
+    MessageUpdated { properties: MessageUpdated },
+    #[serde(rename = "message.part.updated")]
+    MessagePartUpdated { properties: MessagePartUpdated },
+    #[serde(rename = "message.part.delta")]
+    MessagePartDelta { properties: MessagePartDelta },
+    #[serde(rename = "session.status")]
+    SessionStatus { properties: SessionStatus },
+    #[serde(rename = "session.idle")]
+    SessionIdle,
+    #[serde(rename = "session.error")]
+    SessionError { properties: SessionError },
+    #[serde(rename = "session.compacted")]
+    SessionCompacted,
+    #[serde(rename = "session.deleted")]
+    SessionDeleted,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct MessageUpdated {
+    info: MessageInfo,
+}
+
+#[derive(Deserialize)]
+struct MessagePartUpdated {
+    part: Part,
+}
+
+#[derive(Deserialize)]
+struct SessionStatus {
+    status: Option<Status>,
+}
+
+#[derive(Deserialize)]
+struct SessionError {
+    error: Option<ErrorInfo>,
+}
+
+#[derive(Deserialize)]
+struct MessageInfo {
+    id: String,
+    role: MessageRole,
+    time: Option<MessageTime>,
+    finish: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum MessageRole {
+    User,
+    Assistant,
+}
+
+#[derive(Deserialize)]
+struct MessageTime {
+    completed: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum Part {
+    Text(ContentPart),
+    Reasoning(ContentPart),
+    StepStart {
+        id: String,
+        #[serde(rename = "messageID")]
+        message_id: String,
+    },
+    StepFinish {
+        id: Option<String>,
+        #[serde(rename = "messageID")]
+        message_id: String,
+        reason: Option<String>,
+        tokens: Option<Tokens>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct ContentPart {
+    id: String,
+    #[serde(rename = "messageID")]
+    message_id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct Tokens {
+    input: u64,
+    output: u64,
+    reasoning: Option<u64>,
+    cache: Option<CacheTokens>,
+}
+
+#[derive(Deserialize)]
+struct CacheTokens {
+    read: Option<u64>,
+    write: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct MessagePartDelta {
+    #[serde(rename = "partID")]
+    part_id: String,
+    #[serde(rename = "messageID")]
+    message_id: String,
+    field: String,
+    delta: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Status {
+    Busy,
+    Idle,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct ErrorInfo {
+    name: Option<String>,
+    message: Option<String>,
+    data: Option<ErrorData>,
+}
+
+#[derive(Deserialize)]
+struct ErrorData {
+    message: Option<String>,
+}
 
 #[derive(Default)]
 struct Decoder {
     thread_id: String,
     messages: HashSet<String>,
     finished: HashSet<String>,
-    reasoning_parts: HashSet<String>,
-    text_parts: HashSet<String>,
+    parts: HashMap<String, ContentKind>,
     busy: bool,
     steps: HashMap<String, String>,
 }
 
-fn string(value: &Value, field: &str) -> Result<String> {
-    value[field]
-        .as_str()
-        .map(str::to_owned)
-        .with_context(|| format!("Missing OpenCode {field}"))
-}
-
 impl Decoder {
-    fn decode(&mut self, event: &Value, thread_id: &str) -> Result<Vec<Event>> {
-        let p = &event["properties"];
-        if session_id(event) != Some(thread_id) {
-            return Ok(vec![]);
-        }
-
+    fn convert(&mut self, event: &Value) -> Result<Vec<Event>> {
         let mut events = Vec::new();
 
-        match event["type"].as_str() {
-            Some("message.updated") => {
-                let info = &p["info"];
-                let message_id = string(info, "id")?;
-                let role = match info["role"].as_str() {
-                    Some("user") => Role::User,
-                    Some("assistant") => Role::Assistant,
-                    _ => return Err(anyhow!("Unknown OpenCode message role")),
+        match OpenCodeEvent::deserialize(event).context("Invalid OpenCode event")? {
+            OpenCodeEvent::MessageUpdated {
+                properties: MessageUpdated { info },
+            } => {
+                let role = match info.role {
+                    MessageRole::User => Role::User,
+                    MessageRole::Assistant => Role::Assistant,
                 };
 
-                if self.messages.insert(message_id.clone()) {
+                if self.messages.insert(info.id.clone()) {
                     events.push(Event::MessageStarted {
-                        message_id: message_id.clone(),
+                        message_id: info.id.clone(),
                         role,
-                        phase: None,
                     });
                 }
 
-                if info["time"]["completed"].is_number() && self.finished.insert(message_id.clone())
-                {
+                let completed = info.time.and_then(|time| time.completed).is_some();
+                if completed && self.finished.insert(info.id.clone()) {
                     events.push(Event::MessageFinished {
+                        message_id: info.id,
+                        reason: info.finish,
+                    });
+                }
+            }
+            // Native tool data is persisted, but display conversion is deferred.
+            OpenCodeEvent::MessagePartUpdated { properties } => match properties.part {
+                Part::Text(content) => self.content(content, ContentKind::Text, &mut events),
+                Part::Reasoning(content) => {
+                    self.content(content, ContentKind::Reasoning, &mut events)
+                }
+                Part::StepStart { id, message_id } => {
+                    self.steps.insert(message_id.clone(), id.clone());
+                    events.push(Event::StepStarted {
                         message_id,
-                        reason: info["finish"].as_str().map(str::to_owned),
+                        step_id: id,
                     });
                 }
-            }
-            Some("message.part.updated") => {
-                let part = &p["part"];
-                // Native tool data is persisted, but display conversion is deferred.
-                match part["type"].as_str() {
-                    Some("text" | "reasoning") => {
-                        let part_id = string(part, "id")?;
-                        let kind = if part["type"] == "reasoning" {
-                            self.reasoning_parts.insert(part_id.clone());
-                            ContentKind::Reasoning
-                        } else {
-                            self.text_parts.insert(part_id.clone());
-                            ContentKind::Text
-                        };
-                        events.push(Event::ContentUpdated {
-                            message_id: string(part, "messageID")?,
-                            part_id,
-                            kind,
-                            update: TextUpdate::Snapshot(string(part, "text")?),
-                        });
-                    }
-                    Some("step-start") => {
-                        let message_id = string(part, "messageID")?;
-                        let step_id = string(part, "id")?;
-                        self.steps.insert(message_id.clone(), step_id.clone());
-                        events.push(Event::StepStarted {
-                            message_id,
-                            step_id,
-                        });
-                    }
-                    Some("step-finish") => {
-                        let t = &part["tokens"];
-                        let usage = if t.is_object() {
-                            Some(TokenUsage {
-                                input: t["input"].as_u64().context("Missing input tokens")?,
-                                output: t["output"].as_u64().context("Missing output tokens")?,
-                                reasoning: t["reasoning"].as_u64(),
-                                cache_read: t["cache"]["read"].as_u64(),
-                                cache_write: t["cache"]["write"].as_u64(),
-                            })
-                        } else {
-                            None
-                        };
-                        let message_id = string(part, "messageID")?;
-                        let step_id = self
-                            .steps
-                            .remove(&message_id)
-                            .unwrap_or(string(part, "id")?);
-                        events.push(Event::StepFinished {
-                            message_id,
-                            step_id,
-                            reason: part["reason"].as_str().map(str::to_owned),
-                            usage,
-                        });
-                    }
-                    _ => {}
+                Part::StepFinish {
+                    id,
+                    message_id,
+                    reason,
+                    tokens,
+                } => {
+                    let step_id = match self.steps.remove(&message_id) {
+                        Some(step_id) => step_id,
+                        None => id.context("Missing OpenCode step id")?,
+                    };
+                    events.push(Event::StepFinished {
+                        message_id,
+                        step_id,
+                        reason,
+                        usage: tokens.map(|tokens| TokenUsage {
+                            input: tokens.input,
+                            output: tokens.output,
+                            reasoning: tokens.reasoning,
+                            cache_read: tokens.cache.as_ref().and_then(|cache| cache.read),
+                            cache_write: tokens.cache.as_ref().and_then(|cache| cache.write),
+                        }),
+                    });
                 }
-            }
-            Some("message.part.delta") => {
-                let part_id = string(p, "partID")?;
-                let kind = if self.reasoning_parts.contains(&part_id) {
-                    ContentKind::Reasoning
-                } else if self.text_parts.contains(&part_id) {
-                    ContentKind::Text
-                } else {
-                    return Ok(events);
-                };
-                if p["field"] == "text" {
+                Part::Other => {}
+            },
+            OpenCodeEvent::MessagePartDelta { properties: delta } => {
+                if let Some(&kind) = self.parts.get(&delta.part_id)
+                    && delta.field == "text"
+                {
                     events.push(Event::ContentUpdated {
-                        message_id: string(p, "messageID")?,
-                        part_id,
+                        message_id: delta.message_id,
+                        part_id: delta.part_id,
                         kind,
-                        update: TextUpdate::Delta(string(p, "delta")?),
+                        update: TextUpdate::Delta(delta.delta),
                     });
                 }
             }
-            Some("session.status") if p["status"]["type"] == "busy" && !self.busy => {
+            OpenCodeEvent::SessionStatus {
+                properties:
+                    SessionStatus {
+                        status: Some(Status::Busy),
+                    },
+            } if !self.busy => {
                 self.busy = true;
-                events.push(Event::TurnStarted { turn_id: None });
+                events.push(Event::TurnStarted);
             }
-            Some("session.status") if p["status"]["type"] == "idle" => self.idle(&mut events),
-            Some("session.idle") => self.idle(&mut events),
-            Some("session.error") => {
+            OpenCodeEvent::SessionStatus {
+                properties:
+                    SessionStatus {
+                        status: Some(Status::Idle),
+                    },
+            }
+            | OpenCodeEvent::SessionIdle => self.idle(&mut events),
+            OpenCodeEvent::SessionError {
+                properties: SessionError { error },
+            } => {
                 self.busy = false;
-                let message = p["error"]["data"]["message"]
-                    .as_str()
-                    .or_else(|| p["error"]["message"].as_str())
-                    .unwrap_or("OpenCode turn failed")
-                    .to_owned();
+                let aborted = error
+                    .as_ref()
+                    .is_some_and(|error| error.name.as_deref() == Some("MessageAbortedError"));
+                let message = error
+                    .and_then(|error| error.data.and_then(|data| data.message).or(error.message))
+                    .unwrap_or_else(|| "OpenCode turn failed".to_owned());
                 events.push(Event::TurnFinished {
-                    turn_id: None,
-                    outcome: if p["error"]["name"] == "MessageAbortedError" {
+                    outcome: if aborted {
                         TurnOutcome::Aborted {
                             reason: Some(message),
                         }
@@ -157,27 +267,32 @@ impl Decoder {
                     },
                 });
             }
-            Some("session.compacted") => events.push(Event::Compacted),
-            Some("session.deleted") => events.push(Event::ThreadStopped),
-            _ => {}
+            OpenCodeEvent::SessionCompacted => events.push(Event::Compacted),
+            OpenCodeEvent::SessionDeleted => events.push(Event::ThreadStopped),
+            OpenCodeEvent::SessionStatus { .. } | OpenCodeEvent::Other => {}
         }
         Ok(events)
+    }
+
+    fn content(&mut self, content: ContentPart, kind: ContentKind, events: &mut Vec<Event>) {
+        self.parts.insert(content.id.clone(), kind);
+        events.push(Event::ContentUpdated {
+            message_id: content.message_id,
+            part_id: content.id,
+            kind,
+            update: TextUpdate::Snapshot(content.text),
+        });
     }
 
     fn idle(&mut self, events: &mut Vec<Event>) {
         if self.busy {
             self.busy = false;
             events.push(Event::TurnFinished {
-                turn_id: None,
                 outcome: TurnOutcome::Completed,
             });
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/autogen/opencode_events.rs"]
-mod tests;
 
 pub(super) fn session_id(event: &Value) -> Option<&str> {
     let p = &event["properties"];
@@ -197,7 +312,14 @@ pub(super) fn decoder(thread_id: &str) -> Box<dyn EventDecoder> {
 
 impl EventDecoder for Decoder {
     fn decode(&mut self, raw: &Value) -> Result<Vec<Event>> {
-        let id = self.thread_id.clone();
-        self.decode(raw, &id)
+        if session_id(raw) != Some(self.thread_id.as_str()) {
+            return Ok(vec![]);
+        }
+
+        self.convert(raw)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/autogen/opencode_events.rs"]
+mod tests;

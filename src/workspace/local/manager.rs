@@ -14,8 +14,8 @@ use crate::{
 };
 
 use crate::workspace::{
-    RefCountedTurnPolicy, ResidencyAction, Workspace, WorkspaceConfig, WorkspaceData,
-    WorkspaceHint, WorkspaceResidencyPolicy,
+    RefCountedTurnPolicy, ResidencyAction, Workspace, WorkspaceData, WorkspaceHint,
+    WorkspaceResidencyPolicy,
     manager::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
     qemu::Qemu,
     vm::Vm,
@@ -26,7 +26,7 @@ use super::entry::WorkspaceEntry;
 /// Owns storage and routes requests to resident or hibernated workspaces.
 /// Closing removes an entry but retains its files. There is no restart recovery yet.
 pub struct LocalWorkspaceManager<V: Vm = Qemu, P: WorkspaceResidencyPolicy = RefCountedTurnPolicy> {
-    config: WorkspaceConfig<V::Config>,
+    config: V::Config,
     policy: Mutex<P>,
     workspaces: Mutex<HashMap<String, WorkspaceEntry<V>>>,
     work_dir: PathBuf,
@@ -39,11 +39,7 @@ where
     V: Vm + 'static,
     P: WorkspaceResidencyPolicy,
 {
-    pub fn new(
-        database: Database,
-        work_dir: impl AsRef<Path>,
-        config: WorkspaceConfig<V::Config>,
-    ) -> Result<Self>
+    pub fn new(database: Database, work_dir: impl AsRef<Path>, config: V::Config) -> Result<Self>
     where
         P: Default,
     {
@@ -84,8 +80,6 @@ where
     V: Vm + 'static,
     P: WorkspaceResidencyPolicy,
 {
-    type Data = WorkspaceData;
-
     async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         let (id, directory) = self.allocate_directory()?;
         let archive = directory.join("workspace.tar.gz");
@@ -125,7 +119,9 @@ where
     async fn hint(&self, id: &str, hint: WorkspaceHint) -> Result<()> {
         let mut policy = self.policy.lock().await;
         let mut workspaces = self.workspaces.lock().await;
-        workspaces.get(id).context("Unknown workspace")?;
+        if !workspaces.contains_key(id) {
+            return Ok(());
+        }
         let actions = policy.on_hint(id, hint, &workspaces)?;
         for action in actions {
             let target_id = match &action {
@@ -134,16 +130,9 @@ where
             };
             let (checkpoint, runtime) = self.workspace_paths(target_id);
             let entry = workspaces.get_mut(target_id).context("Unknown workspace")?;
-            let result = match action {
-                ResidencyAction::Resume { .. } => entry.resume(&checkpoint, &runtime).await,
-                ResidencyAction::Hibernate { .. } => entry.hibernate(&checkpoint, &runtime).await,
-            };
-            if let Err(error) = result {
-                if !entry.is_available() {
-                    workspaces.remove(target_id);
-                    policy.forget(target_id);
-                }
-                return Err(error);
+            match action {
+                ResidencyAction::Resume { .. } => entry.resume(&checkpoint, &runtime).await?,
+                ResidencyAction::Hibernate { .. } => entry.hibernate(&checkpoint, &runtime).await?,
             }
         }
         Ok(())
@@ -172,7 +161,7 @@ where
     async fn close_workspace(&self, id: &str) -> Result<()> {
         let mut policy = self.policy.lock().await;
         let entry = self.workspaces.lock().await.remove(id);
-        let Some(mut entry) = entry else {
+        let Some(entry) = entry else {
             return Ok(());
         };
         policy.forget(id);

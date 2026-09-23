@@ -1,6 +1,9 @@
 #[path = "support/invocations.rs"]
 mod invocations;
 
+#[path = "support/inspect.rs"]
+mod inspect;
+
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::Result;
@@ -10,8 +13,8 @@ use haas::{
         WriteFileOptions,
     },
     workspace::{
-        LocalWorkspaceManager, WorkspaceConfig, WorkspaceData, WorkspaceManager,
-        qemu::{Accelerator, ImageMetadata, Qemu, SshConfig},
+        Accelerator, ImageMetadata, LocalWorkspaceManager, Qemu, SshConfig, WorkspaceData,
+        WorkspaceManager,
     },
 };
 
@@ -40,64 +43,22 @@ async fn image_metadata_comes_from_the_sidecar() -> Result<()> {
 }
 
 #[tokio::test]
-async fn unknown_workspaces_and_failed_setup() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let database = haas::database::Database::new(std::sync::Arc::new(
-        haas::database::SqliteStore::open(":memory:").await?,
-    ));
-    let manager = LocalWorkspaceManager::<Qemu>::new(
-        database.clone(),
-        root.path(),
-        WorkspaceConfig::default(),
-    )?;
-    manager.close_workspace("missing").await?;
-    assert!(
-        manager
-            .execute(
-                "missing",
-                haas::workspace::WorkspaceRequest {
-                    operation: shell("true"),
-                    invocation_id: "missing".into()
-                }
-            )
-            .await
-            .is_err()
-    );
-    let directory = tempfile::tempdir()?;
-    assert!(
-        manager
-            .create_workspace(WorkspaceData {
-                archive: directory.path().join("missing.tar.gz")
-            })
-            .await
-            .is_err()
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
 #[ignore = "requires QEMU and a prepared Alpine image"]
 async fn real_local_workspaces() -> Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let root = tempfile::tempdir()?;
-    let database = haas::database::Database::new(std::sync::Arc::new(
-        haas::database::SqliteStore::open(":memory:").await?,
-    ));
+    let database =
+        haas::database::Database::new(haas::database::SqliteStore::open(":memory:").await?);
     let manager = LocalWorkspaceManager::<Qemu>::new(
         database.clone(),
         root.path(),
-        WorkspaceConfig {
-            vm: Qemu::builder()
-                .disk(image.join("base.qcow2"))
-                .seed(image.join("seed.img"))
-                .ssh(SshConfig {
-                    identity_file: Some(image.join("id_ed25519")),
-                    ..Default::default()
-                })
-                .accelerator(Accelerator::Tcg),
-            ..Default::default()
-        },
+        Qemu::builder(image.join("base.qcow2"))
+            .seed(image.join("seed.img"))
+            .ssh(SshConfig {
+                identity_file: Some(image.join("id_ed25519")),
+                ..Default::default()
+            })
+            .accelerator(Accelerator::Tcg),
     )?;
     let source = tempfile::tempdir()?;
     std::fs::write(source.path().join("hello.txt"), "first\nsecond\n")?;
@@ -123,7 +84,7 @@ async fn real_local_workspaces() -> Result<()> {
     let second_thread = invocations::thread(&database, &second.id).await?;
     for id in [&first.id, &second.id] {
         assert!(root.path().join(id).join("workspace.tar.gz").is_file());
-        assert!(root.path().join(id).join("vm/disk.qcow2").is_file());
+        assert!(root.path().join(id).join("runtime/disk.qcow2").is_file());
     }
 
     assert_eq!(
@@ -357,5 +318,5 @@ async fn real_local_workspaces() -> Result<()> {
     Ok(())
 }
 
-#[path = "scripted_vm.rs"]
-mod scripted_vm;
+#[path = "workspace_manager.rs"]
+mod workspace_manager;

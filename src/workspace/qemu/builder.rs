@@ -1,40 +1,42 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
+use crate::network::NetworkAttachment;
+
 use super::{
-    Accelerator, Config, IcountConfig, Qemu, RuntimeDirectory, SshConfig, checked, launch, validate,
+    Accelerator, Qemu, SshConfig,
+    config::Config,
+    process::{RuntimeDirectory, checked},
 };
 
 #[derive(Clone, Debug)]
 pub struct QemuBuilder {
     config: Config,
-    disk: Option<PathBuf>,
+    disk: PathBuf,
     seed: Option<PathBuf>,
 }
 
-impl Default for QemuBuilder {
-    fn default() -> Self {
+impl QemuBuilder {
+    /// Input qcow2 is flattened into a private writable disk, never modified.
+    pub fn new(disk: impl AsRef<Path>) -> Self {
         Self {
             config: Config {
                 memory_mib: 2048,
                 cpus: 2,
                 ssh: SshConfig::default(),
-                icount: None,
                 accelerator: Accelerator::Kvm,
                 machine: "q35".into(),
                 cpu: "qemu64".into(),
                 socket_network: false,
             },
-            disk: None,
+            disk: disk.as_ref().into(),
             seed: None,
         }
     }
-}
 
-impl QemuBuilder {
-    pub(crate) fn disk_path(&self) -> Result<&Path> {
-        self.disk.as_deref().context("disk is required")
+    pub(crate) fn disk_path(&self) -> &Path {
+        &self.disk
     }
 
     pub fn memory_mib(mut self, value: u32) -> Self {
@@ -45,13 +47,6 @@ impl QemuBuilder {
 
     pub fn cpus(mut self, value: u16) -> Self {
         self.config.cpus = value;
-
-        self
-    }
-
-    /// Input qcow2 is flattened into a private writable disk, never modified.
-    pub fn disk(mut self, value: impl AsRef<Path>) -> Self {
-        self.disk = Some(value.as_ref().into());
 
         self
     }
@@ -68,14 +63,6 @@ impl QemuBuilder {
         self
     }
 
-    /// Instruction counting requires software emulation; selects TCG automatically.
-    pub fn icount(mut self, value: IcountConfig) -> Self {
-        self.config.icount = Some(value);
-        self.config.accelerator = Accelerator::Tcg;
-
-        self
-    }
-
     pub fn accelerator(mut self, value: Accelerator) -> Self {
         self.config.accelerator = value;
 
@@ -86,18 +73,16 @@ impl QemuBuilder {
     pub async fn spawn(
         mut self,
         work_dir: impl AsRef<Path>,
-        attachment: Option<crate::network::NetworkAttachment>,
+        attachment: Option<NetworkAttachment>,
     ) -> Result<Qemu> {
         self.config.socket_network = attachment.is_some();
-        validate(&self.config)?;
 
-        let disk = self.disk.context("disk is required")?;
         let work = RuntimeDirectory::create(work_dir.as_ref())?;
 
         checked(
             Command::new("qemu-img")
                 .args(["convert", "-f", "qcow2", "-O", "qcow2"])
-                .arg(&disk)
+                .arg(&self.disk)
                 .arg(work.path().join("disk.qcow2")),
         )
         .await?;
@@ -106,6 +91,6 @@ impl QemuBuilder {
             tokio::fs::copy(seed, work.path().join("seed.img")).await?;
         }
 
-        launch(self.config, work, None, attachment).await
+        Qemu::launch(self.config, work, None, attachment).await
     }
 }

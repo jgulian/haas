@@ -1,5 +1,7 @@
-#[path = "autogen/support/scripted.rs"]
-mod scripted;
+#[path = "autogen/support/inspect.rs"]
+mod inspect;
+#[path = "autogen/support/server.rs"]
+mod server;
 #[path = "autogen/support/sse.rs"]
 mod sse;
 #[path = "autogen/support/end_to_end.rs"]
@@ -7,104 +9,43 @@ mod sse;
 mod support;
 
 use anyhow::{Context, Result};
-use futures_util::StreamExt;
-use haas::{
-    harness::{Event, EventBatch, TurnOutcome},
-    session::SessionCreated,
-    workspace::scripted::ScriptedVm,
-};
 use serde_json::json;
-use std::time::Duration;
 use support::{Environment, Step};
 
-/// Real OpenCode parent/child loops and Haas routing, with a mock LLM and scripted VM.
+/// Real OpenCode parent/child loops and Haas routing over a QEMU workspace, with a mock LLM.
+/// Run with HAAS_QEMU_IMAGE set and QEMU on PATH: cargo test --test subagent -- --ignored
 #[tokio::test]
-#[ignore = "requires patched OpenCode and compiled plugin; no QEMU or paid LLM calls"]
+#[ignore = "requires patched OpenCode, compiled plugin, QEMU, and HAAS_QEMU_IMAGE; no paid LLM calls"]
 async fn child_uses_shared_workspace_and_returns_to_parent() -> Result<()> {
-    let env = Environment::<ScriptedVm>::start_with(
-        vec![
-            Step::Tool {
-                name: "task",
-                args: json!({
-                    "description":"Inspect workspace", "subagent_type":"explore",
-                    "prompt":"Read input.txt, then count its lines. Report what you found.",
-                }),
-            },
-            Step::Tool {
-                name: "read",
-                args: json!({"filePath":"/workspace/input.txt"}),
-            },
-            Step::Tool {
-                name: "bash",
-                args: json!({"command":"wc -l input.txt", "description":"Count input lines"}),
-            },
-            Step::Text("The child found Hello from workspace on one line."),
-            Step::Text("The child finished: the file contains one greeting line."),
-        ],
-        |archive| {
-            scripted::workspace(
-                archive,
-                vec![
-                    scripted::exec(
-                        "sed -n '1,2000p' < '/workspace/input.txt'",
-                        b"",
-                        "Hello from workspace\n",
-                    ),
-                    scripted::exec(
-                        "cd '/workspace' && sh -c 'wc -l input.txt'",
-                        b"",
-                        "1 input.txt\n",
-                    ),
-                ],
-                5,
-            )
+    let env = Environment::start(vec![
+        Step::Tool {
+            name: "task",
+            args: json!({
+                "description":"Inspect workspace", "subagent_type":"explore",
+                "prompt":"Read input.txt, then count its lines. Report what you found.",
+            }),
         },
+        Step::Tool {
+            name: "read",
+            args: json!({"filePath":"/workspace/input.txt"}),
+        },
+        Step::Tool {
+            name: "bash",
+            args: json!({"command":"wc -l input.txt", "description":"Count input lines"}),
+        },
+        Step::Text("The child found Hello from workspace on one line."),
+        Step::Text("The child finished: the file contains one greeting line."),
+    ])
+    .await?;
+
+    let created = env.create_session().await?;
+    env.run_turn(
+        &created.thread_id,
+        "Delegate inspection of input.txt and summarize the result. Parent-only context: secret-parent-marker.",
     )
     .await?;
 
-    let client = reqwest::Client::new();
-    let created = client
-        .post(format!("{}/sessions?harness=opencode", env.service_url))
-        .header("content-type", "application/gzip")
-        .body(tokio::fs::read(&env.archive).await?)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<SessionCreated>()
-        .await?;
-    let response = client
-        .get(format!(
-            "{}/threads/{}/events",
-            env.service_url, created.thread_id
-        ))
-        .send()
-        .await?
-        .error_for_status()?;
-    let mut listener = Box::pin(sse::events(response));
-    client.post(format!("{}/threads/{}/messages", env.service_url, created.thread_id))
-        .json(&json!({"message":"Delegate inspection of input.txt and summarize the result. Parent-only context: secret-parent-marker."}))
-        .send().await?.error_for_status()?;
-
-    tokio::time::timeout(Duration::from_secs(90), async {
-        while let Some(event) = listener.next().await {
-            let event = event?;
-            anyhow::ensure!(event.event == "events", "{}", event.data);
-            let batch: EventBatch = serde_json::from_str(&event.data)?;
-            for event in batch.events {
-                if let Event::TurnFinished { outcome, .. } = event {
-                    anyhow::ensure!(
-                        outcome == TurnOutcome::Completed,
-                        "Parent failed: {outcome:?}"
-                    );
-                    return Ok::<_, anyhow::Error>(());
-                }
-            }
-        }
-        anyhow::bail!("Parent event stream ended early")
-    })
-    .await??;
-
-    let session = env
+    let mut session = env
         .database
         .session(&created.session_id)
         .await?
@@ -116,7 +57,7 @@ async fn child_uses_shared_workspace_and_returns_to_parent() -> Result<()> {
         .find(|thread| thread.id() != created.thread_id)
         .unwrap();
     let parent = env.database.thread(&created.thread_id).await?.unwrap();
-    let invocations = parent.tool_invocations().await?;
+    let invocations = inspect::tool_invocations(&env.database_path, parent.id())?;
     assert_eq!(invocations.len(), 1);
     assert_eq!(invocations[0].input.tool, "task");
     assert_eq!(invocations[0].input.args["subagent_type"], "explore");
@@ -138,9 +79,13 @@ async fn child_uses_shared_workspace_and_returns_to_parent() -> Result<()> {
     assert!(child_log.contains("The child found Hello from workspace on one line."));
     assert!(child_log.contains("wc -l input.txt"));
     assert!(!child_log.contains("secret-parent-marker"));
-    let workspace = session.workspace().await?.context("Missing workspace")?;
-    let calls = workspace.tool_calls(0, 100).await?;
-    let child_invocations = child.tool_invocations().await?;
+    let workspace = env
+        .database
+        .workspace(&session.record().workspace_id)
+        .await?
+        .context("Missing workspace")?;
+    let calls = inspect::tool_calls(&env.database_path, workspace.id())?;
+    let child_invocations = inspect::tool_invocations(&env.database_path, child.id())?;
     assert_eq!(child_invocations.len(), 2);
     for call in &calls {
         assert!(
@@ -196,14 +141,8 @@ async fn child_uses_shared_workspace_and_returns_to_parent() -> Result<()> {
         );
     }
 
-    client
-        .delete(format!(
-            "{}/sessions/{}",
-            env.service_url, created.session_id
-        ))
-        .send()
-        .await?
-        .error_for_status()?;
-    assert!(session.record().await?.unwrap().closed);
+    env.delete_session(&created.session_id).await?;
+    session.refresh().await?;
+    assert!(session.record().closed);
     Ok(())
 }

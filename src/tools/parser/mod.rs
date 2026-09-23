@@ -18,10 +18,6 @@ pub struct AnalyzerVersion(u32);
 
 impl AnalyzerVersion {
     pub const CURRENT: Self = Self(1);
-
-    pub const fn get(self) -> u32 {
-        self.0
-    }
 }
 
 /// Versioned analysis that never replaces the original operation.
@@ -29,16 +25,6 @@ impl AnalyzerVersion {
 pub struct WorkspaceOperationAnalysis {
     version: AnalyzerVersion,
     recognized: Option<RecognizedTool>,
-}
-
-impl WorkspaceOperationAnalysis {
-    pub const fn version(&self) -> AnalyzerVersion {
-        self.version
-    }
-
-    pub fn recognized_operation(&self) -> Option<&WorkspaceOperation> {
-        self.recognized.as_ref().map(|tool| &tool.tool)
-    }
 }
 
 #[derive(Clone, Debug)]

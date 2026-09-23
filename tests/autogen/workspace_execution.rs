@@ -5,7 +5,6 @@ use crate::tools::{
     FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, WorkspaceOperation, WriteFile,
     WriteFileOptions,
 };
-use crate::workspace::scripted::{Scenario, ScriptedVm};
 
 fn run(operation: WorkspaceOperation) -> Result<std::process::Output> {
     let prepared = prepare(operation)?;
@@ -198,48 +197,6 @@ fn read_offset_json_is_tagged_and_defaults_to_start() -> Result<()> {
         assert_eq!(serde_json::from_value::<FileOffset>(json)?, offset);
     }
     assert!(serde_json::from_value::<FileOffset>(serde_json::json!({"start": -1})).is_err());
-    Ok(())
-}
-
-#[tokio::test]
-async fn end_read_preserves_scripted_output_and_failures() -> Result<()> {
-    let scenario = serde_json::json!({
-        "version": 1,
-        "platform": "linux",
-        "sequences": [{
-            "name": "read",
-            "steps": [
-                {
-                    "request": {"type": "exec", "command": "tail -n 3 < '/workspace/file'"},
-                    "result": {"type": "output", "stdout": "two\r\nthree\nfour", "exit_code": 0}
-                },
-                {
-                    "request": {"type": "exec", "command": "tail -n 3 < '/workspace/file'"},
-                    "result": {"type": "output", "stdout": "partial\n", "stderr": "read failed", "exit_code": 1}
-                }
-            ]
-        }]
-    });
-    let vm = ScriptedVm::new(Scenario::from_json(&scenario.to_string())?)?;
-    let read = WorkspaceOperation::ReadFile(ReadFile {
-        path: "file".into(),
-        options: ReadFileOptions {
-            offset: FileOffset::End(-3),
-            limit: None,
-        },
-    });
-
-    let output = execute(&vm, read.clone()).await?;
-    assert_eq!(output.output, "two\r\nthree\nfour");
-    assert_eq!(output.exit_code, Some(0));
-    assert!(
-        execute(&vm, read)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("read failed")
-    );
-    vm.assert_finished().await?;
     Ok(())
 }
 

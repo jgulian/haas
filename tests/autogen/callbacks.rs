@@ -1,45 +1,49 @@
-use anyhow::{Context, Result};
+#[path = "support/server.rs"]
+mod server;
+
+#[path = "support/unavailable_harness.rs"]
+mod unavailable_harness;
+
+#[path = "support/inspect.rs"]
+mod inspect;
+
+use anyhow::Result;
 use async_trait::async_trait;
-use axum::{Json, Router, http::HeaderMap, routing::post};
-use haas::harness::HarnessType;
 use haas::{
     database::{
         Database, SessionRecord, SqliteStore, Thread, ThreadRecord, ToolInvocationOutcome,
         ToolInvocationPreparation, WorkspaceRecord, WorkspaceState,
     },
-    harness::{
-        Event, HarnessManager, TurnOutcome,
-        opencode::{OpenCode, OpenCodeConfig, api},
-    },
+    harness::{HarnessType, opencode_router},
     session::SessionManager,
     tools::{ToolOutput, WorkspaceOperation},
-    workspace::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
+    workspace::{WorkspaceData, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
 };
 use serde_json::{Value, json};
+use server::Server;
 use std::{
-    collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
+use unavailable_harness::UnavailableHarness;
 
 #[derive(Default)]
 struct RecordingWorkspace {
     calls: Mutex<Vec<(String, WorkspaceOperation)>>,
     metadata: Mutex<Vec<String>>,
     threads: Vec<Thread>,
+    database_path: PathBuf,
 }
 
 #[async_trait]
 impl WorkspaceManager for RecordingWorkspace {
-    type Data = String;
-
-    async fn create_workspace(&self, id: String) -> Result<WorkspaceRecord> {
+    async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         Ok(WorkspaceRecord {
-            id,
+            id: data.archive.display().to_string(),
             state: WorkspaceState::Live,
         })
     }
@@ -50,25 +54,23 @@ impl WorkspaceManager for RecordingWorkspace {
 
     async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput> {
         let invocation_id = &request.invocation_id;
-        if !self.threads.is_empty() {
-            let mut found = false;
-            for thread in &self.threads {
-                for invocation in thread.tool_invocations().await? {
-                    if &invocation.id == invocation_id {
-                        assert!(invocation.preparation.is_some());
-                        assert!(
-                            invocation.outcome.is_none(),
-                            "Invocation must not complete before execution"
-                        );
-                        found = true;
-                    }
+        let mut found = false;
+        for thread in &self.threads {
+            for invocation in inspect::tool_invocations(&self.database_path, thread.id())? {
+                if &invocation.id == invocation_id {
+                    assert!(invocation.preparation.is_some());
+                    assert!(
+                        invocation.outcome.is_none(),
+                        "Invocation must not complete before execution"
+                    );
+                    found = true;
                 }
             }
-            assert!(
-                found,
-                "Invocation must be durable before workspace dispatch"
-            );
         }
+        assert!(
+            found,
+            "Invocation must be durable before workspace dispatch"
+        );
         let operation = request.operation;
         self.calls
             .lock()
@@ -130,26 +132,29 @@ fn request(session: &str, tool: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> {
-    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
+    let directory = tempfile::tempdir()?;
+    let database_path = directory.path().join("callbacks.sqlite");
+    let database = Database::new(SqliteStore::open(&database_path).await?);
     let a = session(&database, "a").await?;
-    let b = session(&database, "b").await?;
+    let mut b = session(&database, "b").await?;
     let workspaces = Arc::new(RecordingWorkspace {
         threads: vec![a.threads().await?.remove(0), b.threads().await?.remove(0)],
+        database_path: database_path.clone(),
         ..Default::default()
     });
-    let server = Server::new(api::router(
+    let server = Server::start(opencode_router(
         database.clone(),
         workspaces.clone(),
         Arc::new(SessionManager::new(
             database.clone(),
-            HashMap::new(),
+            Box::new(UnavailableHarness),
             workspaces.clone(),
         )),
     ))
     .await?;
     let client = reqwest::Client::new();
     let contract: Value = serde_json::from_str(include_str!("fixtures/opencode-callbacks.json"))?;
-    let tools = format!("{}/internal/tools", server.url());
+    let tools = format!("{}/internal/tools", server.url);
     let (read, bash) = tokio::try_join!(
         client.post(&tools).json(&request(a.id(), "read", json!({"filePath":"/workspace/file","offset":3,"limit":5}))).send(),
         client.post(&tools).json(&request(b.id(), "bash", json!({"command":"exit 7","timeout":1500,"workdir":"/workspace/sub","description":"demo"}))).send(),
@@ -224,18 +229,19 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         .send()
         .await?
         .error_for_status()?;
-    let before = a.threads().await?.remove(0).tool_invocations().await?.len();
+    let a_thread_id = a.threads().await?.remove(0).id().to_owned();
+    let before = inspect::tool_invocations(&database_path, &a_thread_id)?.len();
     assert_eq!(
         client.post(&tools).json(&duplicate).send().await?.status(),
         502
     );
     assert_eq!(
-        a.threads().await?.remove(0).tool_invocations().await?.len(),
+        inspect::tool_invocations(&database_path, &a_thread_id)?.len(),
         before
     );
 
     let metadata = client
-        .post(format!("{}/internal/metadata", server.url()))
+        .post(format!("{}/internal/metadata", server.url))
         .json(&json!({"session_id":b.id(),"metadata":{}}))
         .send()
         .await?
@@ -312,7 +318,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         502
     );
     assert_eq!(workspaces.calls.lock().unwrap().len(), count + 1);
-    let invocations = a.threads().await?.remove(0).tool_invocations().await?;
+    let invocations = inspect::tool_invocations(&database_path, &a_thread_id)?;
     assert!(invocations.iter().all(|call| call.outcome.is_some()));
     let read = invocations
         .iter()
@@ -373,201 +379,4 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         .unwrap();
     assert_eq!(mcp.input.origin["server"], "mcp");
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires patched .haas/bin/opencode and .haas/build/plugin.js; no paid model calls"]
-async fn real_opencode_tool_reaches_workspace_manager() -> Result<()> {
-    async fn completion(
-        headers: HeaderMap,
-        Json(body): Json<Value>,
-    ) -> impl axum::response::IntoResponse {
-        let auxiliary = headers
-            .get("x-haas-agent")
-            .is_some_and(|agent| agent != "build");
-        let has_result = body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["role"] == "tool");
-        if has_result {
-            assert!(
-                body["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|message| message["role"] == "tool"
-                        && message["content"]
-                            .to_string()
-                            .contains("Result from workspace")),
-                "The model must receive the workspace result"
-            );
-        }
-        let delta = if auxiliary || has_result {
-            json!({"content":"Finished reading"})
-        } else {
-            json!({"tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read","arguments":"{\"filePath\":\"/workspace/hello.txt\",\"offset\":2,\"limit\":3}"}}]})
-        };
-        let finish = if auxiliary || has_result {
-            "stop"
-        } else {
-            "tool_calls"
-        };
-        let chunks = [
-            json!({"id":"response","object":"chat.completion.chunk","model":"mock","choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
-            json!({"id":"response","object":"chat.completion.chunk","model":"mock","choices":[{"index":0,"delta":{},"finish_reason":finish}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}),
-        ];
-        let output = chunks
-            .iter()
-            .map(|chunk| format!("data: {chunk}\n\n"))
-            .collect::<String>()
-            + "data: [DONE]\n\n";
-        ([("content-type", "text/event-stream")], output)
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let provider = format!("http://{}/v1", listener.local_addr()?);
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            Router::new().route("/v1/chat/completions", post(completion)),
-        )
-        .await
-        .unwrap();
-    });
-    // Abort the fake model even if an assertion or request fails.
-    struct Guard(tokio::task::JoinHandle<()>);
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let _server = Guard(server);
-    let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join("opencode.json"),
-        serde_json::to_vec(
-            &json!({"autoupdate":false,"share":"disabled","model":"mock/mock","small_model":"mock/mock","provider":{"mock":{"npm":"@ai-sdk/openai-compatible","name":"mock","options":{"baseURL":provider,"apiKey":"mock"},"models":{"mock":{"name":"mock","limit":{"context":32000,"output":1000}}}}}}),
-        )?,
-    )?;
-    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-    database
-        .create_workspace(WorkspaceRecord {
-            id: "workspace".into(),
-            state: WorkspaceState::Live,
-        })
-        .await?;
-
-    let workspaces = Arc::new(RecordingWorkspace::default());
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let service_url = format!("http://{}", listener.local_addr()?);
-    let mut app = Router::new().route("/outer", axum::routing::get(|| async { "outer route" }));
-    let harness = OpenCode::new(OpenCodeConfig {
-        binary: root.join(".haas/bin/opencode"),
-        directory: directory.path().to_owned(),
-        plugin: root.join(".haas/build/plugin.js"),
-        service_url: service_url.parse()?,
-    })
-    .await?;
-    let manager = Arc::new(SessionManager::new(
-        database.clone(),
-        HashMap::from([(
-            HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn HarnessManager>,
-        )]),
-        workspaces.clone(),
-    ));
-    app = app.merge(api::router(
-        database.clone(),
-        workspaces.clone(),
-        manager.clone(),
-    ));
-    let shared_server = Guard(tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    }));
-    assert_eq!(
-        reqwest::get(format!("{service_url}/outer"))
-            .await?
-            .text()
-            .await?,
-        "outer route"
-    );
-    let created = manager
-        .start_session(HarnessType::OpenCode, "workspace".into())
-        .await?;
-    let thread = database
-        .session(&created.session_id)
-        .await?
-        .unwrap()
-        .threads()
-        .await?
-        .remove(0);
-    let mut events = manager.listen(thread.id(), 0).await?;
-    manager
-        .send(thread.id(), "Read /workspace/hello.txt")
-        .await?;
-    tokio::time::timeout(Duration::from_secs(45), async {
-        loop {
-            let batch = events.recv().await.context("Stream ended")??;
-            for event in batch.events {
-                match event {
-                    Event::TurnFinished {
-                        outcome: TurnOutcome::Completed,
-                        ..
-                    } => return Ok::<_, anyhow::Error>(()),
-                    Event::TurnFinished {
-                        outcome: TurnOutcome::Failed { message },
-                        ..
-                    } => anyhow::bail!(message),
-                    _ => {}
-                }
-            }
-        }
-    })
-    .await??;
-    {
-        let calls = workspaces.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "workspace");
-        assert!(
-            matches!(&calls[0].1,WorkspaceOperation::ReadFile(read) if read.path==Path::new("/workspace/hello.txt") && read.options.offset==haas::tools::FileOffset::Start(1) && read.options.limit==Some(3))
-        );
-    }
-    assert!(!workspaces.metadata.lock().unwrap().is_empty());
-    manager.stop_session(&created.session_id).await?;
-    drop(manager);
-    assert_eq!(
-        reqwest::get(format!("{service_url}/outer")).await?.status(),
-        200
-    );
-    drop(shared_server);
-    Ok(())
-}
-
-/// The test's outer layer owns its listener, just like main.
-struct Server {
-    url: String,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Server {
-    async fn new(app: axum::Router) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        Ok(Self { url, task })
-    }
-
-    fn url(&self) -> &str {
-        &self.url
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }

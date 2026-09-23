@@ -63,8 +63,6 @@ async fn checked(response: Response) -> Result<Response> {
 
 #[async_trait]
 impl WorkspaceManager for ProxyWorkspaceManager {
-    type Data = WorkspaceData;
-
     async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         let archive = tokio::fs::read(data.archive)
             .await

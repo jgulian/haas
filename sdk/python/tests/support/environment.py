@@ -113,9 +113,16 @@ def clean_environment():
     }
 
 
+def qemu_settings(image: Path):
+    return {
+        "HAAS_QEMU_IMAGE": str(image),
+        "HAAS_QEMU_ACCELERATOR": os.environ.get("HAAS_QEMU_ACCELERATOR", "tcg"),
+    }
+
+
 @contextmanager
 def local_environment(
-    binary: Path, archive: Path, scenario: Path, directory: Path
+    binary: Path, archive: Path, image: Path, directory: Path
 ) -> Generator[Environment, None, None]:
     with model_server() as model_url:
         environment = clean_environment()
@@ -124,7 +131,7 @@ def local_environment(
                 "HAAS_HOST": "127.0.0.1",
                 "HAAS_PORT": "0",
                 "HAAS_STATE_DIR": str(directory / "state"),
-                "HAAS_VM_SCENARIO": str(scenario),
+                **qemu_settings(image),
                 "OPENCODE_CONFIG_CONTENT": json.dumps(model_config(model_url)),
             }
         )
@@ -146,14 +153,15 @@ def remote_environment(
     binary: Path,
     workspace_binary: Path,
     archive: Path,
-    scenario: Path,
+    image: Path,
     directory: Path,
 ) -> Generator[RemoteEnvironment, None, None]:
-    workspace_state = directory / "workspace-state"
+    # QEMU binds <state>/workspaces/<id>/runtime/qmp.sock; keep it under the 108-byte socket path limit.
+    workspace_state = directory / "worker"
     harness_state = directory / "harness-state"
     database = directory / "shared.sqlite"
     worker_environment = clean_environment()
-    worker_environment["HAAS_VM_SCENARIO"] = str(scenario)
+    worker_environment.update(qemu_settings(image))
     with (
         server_process(
             [
@@ -207,11 +215,7 @@ def remote_environment(
 
 @contextmanager
 def container_environment(
-    haas_image: str,
-    archive: Path,
-    *,
-    scenario: Path | None = None,
-    image: Path | None = None,
+    haas_image: str, archive: Path, image: Path
 ) -> Generator[Environment, None, None]:
     from testcontainers.core.container import DockerContainer
     from testcontainers.core.network import Network
@@ -239,19 +243,12 @@ def container_environment(
                     "OPENCODE_CONFIG_CONTENT",
                     json.dumps(model_config("http://model:8000")),
                 )
+                .with_volume_mapping(str(image), "/app/.haas/alpine", "ro")
+                .with_env("HAAS_QEMU_ACCELERATOR", "tcg")
                 .waiting_for(
                     LogMessageWaitStrategy("HaaS listening on").with_startup_timeout(60)
                 )
             )
-            if scenario is not None:
-                server.with_volume_mapping(
-                    str(scenario), "/scenario.json", "ro"
-                ).with_env("HAAS_VM_SCENARIO", "/scenario.json")
-            else:
-                assert image is not None
-                server.with_volume_mapping(
-                    str(image), "/app/.haas/alpine", "ro"
-                ).with_env("HAAS_QEMU_ACCELERATOR", "tcg")
             with server:
                 try:
                     yield Environment(

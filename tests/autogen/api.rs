@@ -1,3 +1,6 @@
+#[path = "support/server.rs"]
+mod server;
+
 #[path = "support/sse.rs"]
 mod sse;
 
@@ -15,13 +18,14 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
-    harness::{Event, EventBatch, EventDecoder, HarnessManager, HarnessType, TurnOutcome},
+    harness::{Event, EventBatch, EventDecoder, HarnessManager, TurnOutcome},
     session::{SessionCreated, SessionManager, router as session_router},
     tools::ToolOutput,
     workspace::{WorkspaceData, WorkspaceManager},
 };
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::Barrier, task::JoinHandle};
+use server::Server;
+use tokio::sync::Barrier;
 
 struct Harness {
     next: AtomicUsize,
@@ -37,7 +41,6 @@ impl EventDecoder for Decoder {
         Ok(vec![
             Event::Compacted,
             Event::TurnFinished {
-                turn_id: None,
                 outcome: TurnOutcome::Completed,
             },
         ])
@@ -59,7 +62,7 @@ impl HarnessManager for Harness {
         let session_id = self.sessions.lock().unwrap()[id].clone();
         let session = self.database.session(&session_id).await?.unwrap();
         for thread in session.threads().await? {
-            if thread.record().await?.unwrap().harness_thread_id == id {
+            if thread.record().harness_thread_id == id {
                 thread
                     .append_events(vec![json!({"message": message})])
                     .await?;
@@ -82,17 +85,14 @@ impl HarnessManager for Harness {
     }
 }
 
-#[derive(Default)]
 struct Workspaces {
-    database: Option<Database>,
+    database: Database,
     next: AtomicUsize,
     create_barrier: Option<Barrier>,
 }
 
 #[async_trait]
 impl WorkspaceManager for Workspaces {
-    type Data = WorkspaceData;
-
     async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         assert_eq!(tokio::fs::read(data.archive).await?, b"archive");
         if let Some(barrier) = &self.create_barrier {
@@ -103,11 +103,7 @@ impl WorkspaceManager for Workspaces {
             id: self.next.fetch_add(1, Ordering::SeqCst).to_string(),
             state: WorkspaceState::Live,
         };
-        self.database
-            .as_ref()
-            .unwrap()
-            .create_workspace(record.clone())
-            .await?;
+        self.database.create_workspace(record.clone()).await?;
         Ok(record)
     }
 
@@ -128,60 +124,41 @@ impl WorkspaceManager for Workspaces {
     }
 }
 
-struct Server {
-    url: String,
-    task: JoinHandle<()>,
+async fn start(create_barrier: Option<Barrier>) -> Result<Server> {
+    let database = Database::new(SqliteStore::open(":memory:").await?);
+    let workspaces = Workspaces {
+        database: database.clone(),
+        next: AtomicUsize::new(0),
+        create_barrier,
+    };
+    let manager = Arc::new(SessionManager::new(
+        database.clone(),
+        Box::new(Harness {
+            next: AtomicUsize::new(0),
+            sessions: Mutex::new(HashMap::new()),
+            database: database.clone(),
+        }),
+        workspaces,
+    ));
+    Server::start(session_router(manager, 32)).await
 }
 
-impl Server {
-    async fn new(mut workspaces: Workspaces) -> Result<Self> {
-        let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-        workspaces.database = Some(database.clone());
-        let manager = Arc::new(SessionManager::new(
-            database.clone(),
-            HashMap::from([(
-                HarnessType::OpenCode,
-                Box::new(Harness {
-                    next: AtomicUsize::new(0),
-                    sessions: Mutex::new(HashMap::new()),
-                    database: database.clone(),
-                }) as Box<dyn HarnessManager>,
-            )]),
-            workspaces,
-        ));
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let app = session_router(manager, database, 32);
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        Ok(Self { url, task })
-    }
-
-    async fn create(&self, client: &reqwest::Client) -> Result<SessionCreated> {
-        let response = client
-            .post(format!("{}/sessions?harness=opencode", self.url))
-            .header("content-type", "application/gzip")
-            .body("archive")
-            .send()
-            .await?;
-        assert_eq!(response.status(), 201);
-        Ok(response.json().await?)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+async fn create_session(server: &Server, client: &reqwest::Client) -> Result<SessionCreated> {
+    let response = client
+        .post(format!("{}/sessions?harness=opencode", server.url))
+        .header("content-type", "application/gzip")
+        .body("archive")
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201);
+    Ok(response.json().await?)
 }
 
 #[tokio::test]
 async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
-    let server = Server::new(Workspaces::default()).await?;
+    let server = start(None).await?;
     let client = reqwest::Client::new();
-    let created = server.create(&client).await?;
+    let created = create_session(&server, &client).await?;
     let events_url = format!("{}/threads/{}/events", server.url, created.thread_id);
     let messages_url = format!("{}/threads/{}/messages", server.url, created.thread_id);
 
@@ -214,7 +191,6 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
             vec![
                 Event::Compacted,
                 Event::TurnFinished {
-                    turn_id: None,
                     outcome: TurnOutcome::Completed,
                 },
             ]
@@ -256,14 +232,13 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
 
 #[tokio::test]
 async fn creation_can_run_concurrently() -> Result<()> {
-    let server = Server::new(Workspaces {
-        create_barrier: Some(Barrier::new(2)),
-        ..Default::default()
-    })
-    .await?;
+    let server = start(Some(Barrier::new(2))).await?;
     let client = reqwest::Client::new();
     let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::try_join!(server.create(&client), server.create(&client))
+        tokio::try_join!(
+            create_session(&server, &client),
+            create_session(&server, &client)
+        )
     })
     .await??;
     assert_ne!(a.session_id, b.session_id);
@@ -273,7 +248,7 @@ async fn creation_can_run_concurrently() -> Result<()> {
 
 #[tokio::test]
 async fn invalid_requests_and_missing_records_have_http_errors() -> Result<()> {
-    let server = Server::new(Workspaces::default()).await?;
+    let server = start(None).await?;
     let client = reqwest::Client::new();
     let create = format!("{}/sessions?harness=opencode", server.url);
     assert_eq!(
@@ -335,7 +310,7 @@ async fn invalid_requests_and_missing_records_have_http_errors() -> Result<()> {
         404
     );
 
-    let created = server.create(&client).await?;
+    let created = create_session(&server, &client).await?;
     let url = format!("{}/threads/{}", server.url, created.thread_id);
     assert_eq!(
         client
@@ -359,9 +334,9 @@ async fn invalid_requests_and_missing_records_have_http_errors() -> Result<()> {
 
 #[tokio::test]
 async fn event_conversion_failure_is_reported_and_closes_the_stream() -> Result<()> {
-    let server = Server::new(Workspaces::default()).await?;
+    let server = start(None).await?;
     let client = reqwest::Client::new();
-    let created = server.create(&client).await?;
+    let created = create_session(&server, &client).await?;
     let thread = format!("{}/threads/{}", server.url, created.thread_id);
     assert_eq!(
         client

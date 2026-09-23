@@ -34,13 +34,7 @@ pub(super) async fn execute(vm: &impl Vm, operation: WorkspaceOperation) -> Resu
 }
 
 pub(super) fn prepare(operation: WorkspaceOperation) -> Result<Command> {
-    let mut prepared = Command {
-        command: String::new(),
-        input: String::new(),
-        timeout: None,
-    };
-
-    prepared.command = match operation {
+    let prepared = match operation {
         WorkspaceOperation::Shell(shell) => {
             let cwd = guest_path(
                 shell
@@ -61,12 +55,15 @@ pub(super) fn prepare(operation: WorkspaceOperation) -> Result<Command> {
                 environment.push_str(&format!("{name}={} ", quote(&value)?));
             }
 
-            prepared.timeout = shell.options.timeout;
-            format!("cd {cwd} && {environment}sh -c {}", quote(&shell.command)?)
+            Command {
+                command: format!("cd {cwd} && {environment}sh -c {}", quote(&shell.command)?),
+                input: String::new(),
+                timeout: shell.options.timeout,
+            }
         }
         WorkspaceOperation::ReadFile(read) => {
             let path = guest_path(&read.path)?;
-            match read.options.offset {
+            let command = match read.options.offset {
                 FileOffset::End(offset) => {
                     let count = if offset < 0 && read.options.limit != Some(0) {
                         offset.unsigned_abs()
@@ -98,6 +95,11 @@ pub(super) fn prepare(operation: WorkspaceOperation) -> Result<Command> {
                     };
                     format!("sed -n '{}' < {path}", range)
                 }
+            };
+            Command {
+                command,
+                input: String::new(),
+                timeout: None,
             }
         }
         WorkspaceOperation::WriteFile(write) => {
@@ -111,8 +113,11 @@ pub(super) fn prepare(operation: WorkspaceOperation) -> Result<Command> {
                 String::new()
             };
 
-            prepared.input = write.content;
-            format!("{parents}cat {redirect} {path}")
+            Command {
+                command: format!("{parents}cat {redirect} {path}"),
+                input: write.content,
+                timeout: None,
+            }
         }
     };
 

@@ -1,6 +1,6 @@
-use std::path::Path;
+use std::{io::ErrorKind, path::Path};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, bail};
 
 use crate::{
     database::WorkspaceState,
@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub(super) struct WorkspaceEntry<V: Vm> {
-    residency: Option<Residency<V>>,
+    residency: Residency<V>,
     database_workspace: crate::database::Workspace,
 }
 
@@ -29,50 +29,41 @@ impl<V: Vm> WorkspaceEntry<V> {
         workspace: Workspace<V>,
     ) -> Self {
         Self {
-            residency: Some(Residency::Resident(workspace)),
+            residency: Residency::Resident(workspace),
             database_workspace,
         }
-    }
-
-    pub(super) fn is_available(&self) -> bool {
-        self.residency.is_some()
     }
 
     pub(super) async fn resume(&mut self, checkpoint: &Path, runtime: &Path) -> Result<()> {
         self.ensure_resident(checkpoint, runtime).await
     }
 
+    /// The residency changes only after the checkpoint is published, so failure or
+    /// cancellation leaves the workspace resident. A resident workspace owns no checkpoint.
     pub(super) async fn hibernate(&mut self, checkpoint: &Path, runtime: &Path) -> Result<()> {
-        match self
-            .residency
-            .as_ref()
-            .context("Workspace residency transition is incomplete")?
-        {
-            Residency::Resident(_) => {}
-            Residency::Hibernated { .. } => return Ok(()),
-        }
-
-        let previous = self
-            .residency
-            .take()
-            .context("Workspace residency transition is incomplete")?;
-        let Residency::Resident(workspace) = previous else {
-            unreachable!("residency was checked while holding the entry lock")
+        let Residency::Resident(workspace) = &self.residency else {
+            return Ok(());
         };
-        match workspace.hibernate(checkpoint).await {
-            Ok(image) => {
-                self.residency = Some(Residency::Hibernated { image });
-                tokio::fs::remove_dir_all(runtime)
-                    .await
-                    .context("Remove stopped VM runtime")?;
-                self.database_workspace
-                    .set_state(WorkspaceState::Swapped {
-                        path: checkpoint.to_path_buf(),
-                    })
-                    .await
-            }
-            Err(error) => Err(error.context("Hibernate workspace")),
+        remove_stale(checkpoint)
+            .await
+            .context("Remove stale VM checkpoint")?;
+        let image = workspace
+            .hibernate(checkpoint)
+            .await
+            .context("Hibernate workspace")?;
+        if let Residency::Resident(workspace) =
+            std::mem::replace(&mut self.residency, Residency::Hibernated { image })
+        {
+            workspace.teardown().await.context("Stop hibernated VM")?;
         }
+        tokio::fs::remove_dir_all(runtime)
+            .await
+            .context("Remove stopped VM runtime")?;
+        self.database_workspace
+            .set_state(WorkspaceState::Swapped {
+                path: checkpoint.to_path_buf(),
+            })
+            .await
     }
 
     pub(super) async fn execute(
@@ -82,9 +73,8 @@ impl<V: Vm> WorkspaceEntry<V> {
         runtime: &Path,
     ) -> Result<ToolOutput> {
         self.ensure_resident(checkpoint, runtime).await?;
-        let workspace = match self.residency.as_ref() {
-            Some(Residency::Resident(workspace)) => workspace,
-            _ => return Err(anyhow!("Workspace is not resident")),
+        let Residency::Resident(workspace) = &self.residency else {
+            bail!("Workspace is not resident");
         };
         let operation = request.operation;
         let analysis = analyze(&operation);
@@ -105,59 +95,53 @@ impl<V: Vm> WorkspaceEntry<V> {
         runtime: &Path,
     ) -> Result<WorkspaceMetadata> {
         self.ensure_resident(checkpoint, runtime).await?;
-        match self.residency.as_ref() {
-            Some(Residency::Resident(workspace)) => workspace.metadata().await,
-            _ => Err(anyhow!("Workspace is not resident")),
-        }
-    }
-
-    pub(super) async fn close(&mut self) -> Result<()> {
-        match self.residency.take() {
-            Some(Residency::Resident(workspace)) => workspace.teardown().await,
-            Some(Residency::Hibernated { .. }) | None => Ok(()),
-        }
-    }
-
-    async fn ensure_resident(&mut self, checkpoint: &Path, runtime: &Path) -> Result<()> {
-        match self
-            .residency
-            .as_ref()
-            .context("Workspace residency transition is incomplete")?
-        {
-            Residency::Resident(_) => return Ok(()),
-            Residency::Hibernated { .. } => {}
-        }
-
-        let previous = self
-            .residency
-            .take()
-            .context("Workspace residency transition is incomplete")?;
-        let Residency::Hibernated { image } = previous else {
-            unreachable!("residency was checked while holding the entry lock")
+        let Residency::Resident(workspace) = &self.residency else {
+            bail!("Workspace is not resident");
         };
-        match Workspace::restore(checkpoint, runtime, image.clone()).await {
-            Ok(workspace) => {
-                self.residency = Some(Residency::Resident(workspace));
-                tokio::fs::remove_dir_all(checkpoint)
-                    .await
-                    .context("Remove restored VM checkpoint")?;
-                self.database_workspace
-                    .set_state(WorkspaceState::Live)
-                    .await
-            }
-            Err(error) => {
-                self.residency = Some(Residency::Hibernated { image });
-                Err(error.context("Restore workspace"))
-            }
+        workspace.metadata().await
+    }
+
+    pub(super) async fn close(self) -> Result<()> {
+        match self.residency {
+            Residency::Resident(workspace) => workspace.teardown().await,
+            Residency::Hibernated { .. } => Ok(()),
         }
+    }
+
+    /// The checkpoint stays in place until the restored VM is resident, so failure or
+    /// cancellation leaves the workspace hibernated. A hibernated workspace owns no runtime.
+    async fn ensure_resident(&mut self, checkpoint: &Path, runtime: &Path) -> Result<()> {
+        let Residency::Hibernated { image } = &self.residency else {
+            return Ok(());
+        };
+        remove_stale(runtime)
+            .await
+            .context("Remove stale VM runtime")?;
+        let workspace = Workspace::restore(checkpoint, runtime, image.clone())
+            .await
+            .context("Restore workspace")?;
+        self.residency = Residency::Resident(workspace);
+        tokio::fs::remove_dir_all(checkpoint)
+            .await
+            .context("Remove restored VM checkpoint")?;
+        self.database_workspace
+            .set_state(WorkspaceState::Live)
+            .await
     }
 }
 
 impl<V: Vm> WorkspaceResidencySource for WorkspaceEntry<V> {
-    fn residency(&self) -> Option<WorkspaceResidency> {
-        match self.residency.as_ref()? {
-            Residency::Resident(_) => Some(WorkspaceResidency::Resident),
-            Residency::Hibernated { .. } => Some(WorkspaceResidency::Hibernated),
+    fn residency(&self) -> WorkspaceResidency {
+        match self.residency {
+            Residency::Resident(_) => WorkspaceResidency::Resident,
+            Residency::Hibernated { .. } => WorkspaceResidency::Hibernated,
         }
+    }
+}
+
+async fn remove_stale(path: &Path) -> Result<()> {
+    match tokio::fs::remove_dir_all(path).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
     }
 }

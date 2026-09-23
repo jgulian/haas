@@ -59,10 +59,7 @@ impl LocalNetworkManager {
 impl NetworkManager for LocalNetworkManager {
     async fn create(&self) -> Result<NetworkSessionId> {
         let mut state = self.state.lock().await;
-        let next_id = state
-            .next_id
-            .checked_add(1)
-            .context("Network session IDs exhausted")?;
+        let next_id = state.next_id + 1;
         let id = NetworkSessionId(next_id);
         let (outbound, relay_outbound) = mpsc::channel(CHANNEL_CAPACITY);
         let (relay_inbound, inbound) = mpsc::channel(CHANNEL_CAPACITY);

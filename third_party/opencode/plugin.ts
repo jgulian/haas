@@ -1,4 +1,4 @@
-import { tool, type PluginOptions } from "@opencode-ai/plugin";
+import { tool } from "@opencode-ai/plugin";
 import type { PatchedHooks, PatchedInput } from "./hooks.ts";
 import {
   environmentBlock,
@@ -8,29 +8,11 @@ import {
   replaceEnvironment,
 } from "./bridge.ts";
 
-export const HaasPlugin = async (
-  input: PatchedInput,
-  options?: PluginOptions,
-): Promise<PatchedHooks> => {
+export const HaasPlugin = async (input: PatchedInput): Promise<PatchedHooks> => {
   if (!input.experimental_toolExecutionOverride)
     throw new Error("HaaS requires the patched OpenCode runtime. Run bun run setup.");
   const { client } = input;
   let allowedModels = new Set<string>();
-  const replayTools = tool.schema
-    .record(tool.schema.string(), tool.schema.array(tool.schema.string()))
-    .optional()
-    .parse(options?.replayTools);
-  const selectedDefinitions = replayTools
-    ? Object.fromEntries(
-        Object.entries(replayTools).map(([name, keys]) => [
-          name,
-          {
-            description: `Replay the recorded ${name} tool.`,
-            args: Object.fromEntries(keys.map((key) => [key, tool.schema.any().optional()])),
-          },
-        ]),
-      )
-    : {};
   const coordinatorURL = process.env.HAAS_COORDINATOR_URL?.replace(/\/$/, "");
   if (!coordinatorURL) throw new Error("Set HAAS_COORDINATOR_URL");
   const executorURL = `${coordinatorURL}/internal/tools`;
@@ -156,19 +138,6 @@ export const HaasPlugin = async (
       if (execution.disposition === "passthrough") delete output.result;
       else output.result = execution.result;
     },
-    // Recordings can declare tools whose original plugin/MCP server is absent.
-    // Execution still goes through the same global hook as every native tool.
-    tool: Object.fromEntries(
-      Object.entries(selectedDefinitions).map(([name, definition]) => [
-        name,
-        tool({
-          ...definition,
-          async execute() {
-            throw new Error(`Tool ${name} bypassed the HaaS execution override`);
-          },
-        }),
-      ]),
-    ),
     "experimental.chat.system.transform": async (input, output) => {
       const block = environmentBlock(output.system);
       // Auxiliary calls such as title generation have no environment block.

@@ -16,7 +16,7 @@ use crate::workspace::{
 };
 use crate::{database::WorkspaceRecord, tools::ToolOutput};
 
-type Manager = Arc<dyn WorkspaceManager<Data = WorkspaceData>>;
+type Manager = Arc<dyn WorkspaceManager>;
 
 /// Internal workspace API. The outer binary owns the HTTP listener.
 pub fn router(manager: Manager, max_archive_bytes: usize) -> Router {
@@ -95,7 +95,9 @@ async fn hint(
     Path(id): Path<String>,
     Json(hint): Json<WorkspaceHint>,
 ) -> Result<StatusCode, ApiError> {
-    manager.hint(&id, hint).await?;
+    tokio::spawn(async move { manager.hint(&id, hint).await })
+        .await
+        .map_err(anyhow::Error::from)??;
     Ok(StatusCode::NO_CONTENT)
 }
 

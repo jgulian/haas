@@ -21,9 +21,7 @@ impl WorkspaceResidencyPolicy for RefCountedTurnPolicy {
         let active_turns = self.active_turns.get(workspace_id).copied().unwrap_or(0);
         match hint {
             WorkspaceHint::TurnStarted => {
-                let started = active_turns
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow!("active turn count overflow"))?;
+                let started = active_turns + 1;
                 self.active_turns.insert(workspace_id.to_owned(), started);
                 Ok(vec![ResidencyAction::Resume {
                     workspace_id: workspace_id.to_owned(),

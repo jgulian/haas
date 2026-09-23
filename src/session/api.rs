@@ -16,22 +16,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    database::{Database, EventCursor},
+    database::EventCursor,
     harness::HarnessType,
     workspace::{WorkspaceData, WorkspaceManager},
 };
 
-use super::SessionManager;
+use super::{SessionError, SessionManager};
 
 struct AppState<W: WorkspaceManager> {
     sessions: Arc<SessionManager<W>>,
-    database: Database,
 }
 
 /// Archive uploads are buffered, capped by the caller, and copied into a temporary file.
-pub fn router<W: WorkspaceManager<Data = WorkspaceData> + 'static>(
+pub fn router<W: WorkspaceManager + 'static>(
     sessions: Arc<SessionManager<W>>,
-    database: Database,
     max_archive_bytes: usize,
 ) -> Router {
     Router::new()
@@ -42,7 +40,7 @@ pub fn router<W: WorkspaceManager<Data = WorkspaceData> + 'static>(
         .route("/sessions/{session_id}", delete(stop::<W>))
         .route("/threads/{thread_id}/messages", post(send::<W>))
         .route("/threads/{thread_id}/events", get(listen::<W>))
-        .with_state(Arc::new(AppState { sessions, database }))
+        .with_state(Arc::new(AppState { sessions }))
 }
 
 #[derive(Deserialize)]
@@ -90,13 +88,23 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl From<SessionError> for ApiError {
+    fn from(error: SessionError) -> Self {
+        match error {
+            SessionError::NotFound => Self::new(StatusCode::NOT_FOUND, "Not found"),
+            SessionError::Closed => Self::new(StatusCode::CONFLICT, "Session is closed"),
+            SessionError::Other(error) => error.into(),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(json!({"error": self.message}))).into_response()
     }
 }
 
-async fn create<W: WorkspaceManager<Data = WorkspaceData> + 'static>(
+async fn create<W: WorkspaceManager + 'static>(
     State(state): State<Arc<AppState<W>>>,
     Query(request): Query<SessionCreate>,
     headers: HeaderMap,
@@ -146,10 +154,6 @@ async fn stop<W: WorkspaceManager + 'static>(
     State(state): State<Arc<AppState<W>>>,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    if state.database.session(&session_id).await?.is_none() {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "Session not found"));
-    }
-
     state.sessions.stop_session(&session_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -166,30 +170,10 @@ async fn send<W: WorkspaceManager + 'static>(
         ));
     }
 
-    let thread = state
-        .database
-        .thread(&thread_id)
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Thread not found"))?;
-    let record = thread
-        .record()
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Thread not found"))?;
-    let session = state
-        .database
-        .session(&record.session_id)
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Session not found"))?;
-    if session
-        .record()
-        .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Session not found"))?
-        .closed
-    {
-        return Err(ApiError::new(StatusCode::CONFLICT, "Session is closed"));
-    }
-
-    state.sessions.send(&thread_id, &request.message).await?;
+    // Workspace transitions must finish even if the client disconnects.
+    tokio::spawn(async move { state.sessions.send(&thread_id, &request.message).await })
+        .await
+        .map_err(anyhow::Error::from)??;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -198,10 +182,6 @@ async fn listen<W: WorkspaceManager + 'static>(
     Path(thread_id): Path<String>,
     Query(query): Query<EventsQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, axum::Error>>>, ApiError> {
-    if state.database.thread(&thread_id).await?.is_none() {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "Thread not found"));
-    }
-
     let receiver = state.sessions.listen(&thread_id, query.after).await?;
     let stream = stream::unfold(Some(receiver), |receiver| async move {
         let mut receiver = receiver?;

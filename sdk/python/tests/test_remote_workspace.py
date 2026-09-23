@@ -1,15 +1,13 @@
-"""SDK → main/OpenCode → workspace-server → scripted VM, over two turns."""
+"""SDK → main/OpenCode → workspace-server → QEMU, over two turns."""
 
 import httpx
 import pytest
 from haas import Haas
 from support.turns import replay, send_turn, workspace_round_trip
-from support.vm import round_trip
 
 
-@pytest.mark.scripted
+@pytest.mark.qemu
 @pytest.mark.two_process
-@pytest.mark.parametrize("workspace_tools", [round_trip("remote-value")])
 def test_two_processes_execute_tools_and_preserve_history(remote_workspace_environment):
     environment = remote_workspace_environment
     client = Haas(base_url=environment.url)
@@ -18,7 +16,7 @@ def test_two_processes_execute_tools_and_preserve_history(remote_workspace_envir
         session = client.sessions.create(archive=environment.archive)
         environment.model.program(session.id, workspace_round_trip("remote-value"))
 
-        # Only the worker receives the VM scenario and owns the uploaded archive.
+        # Only the worker runs the VM and owns the uploaded archive.
         allocations = list((environment.workspace_state / "workspaces").iterdir())
         assert len(allocations) == 1
         workspace = allocations[0]

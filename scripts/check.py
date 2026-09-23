@@ -13,8 +13,6 @@ PYTHON = ["uv", "run", "--frozen", "--all-packages", "--all-extras"]
 PYTEST = [*PYTHON, "pytest", "-c", "sdk/python/pyproject.toml"]
 PYTHON_SOURCES = [
     "sdk/python",
-    "benchmark/src",
-    "tests/autogen",
     "scripts",
     "third_party/opencode/build.py",
 ]
@@ -30,7 +28,7 @@ def main():
     parser.add_argument(
         "--opencode",
         action="store_true",
-        help="Also run real OpenCode with scripted VMs (requires bun run setup)",
+        help="Also run real OpenCode integrations that need no VM (requires bun run setup)",
     )
     parser.add_argument(
         "--docker",
@@ -86,56 +84,10 @@ def main():
     run(["bun", "run", "typecheck"])
     run(["bun", "run", "test"])
     run(["cargo", "test", "--locked"])
-    run([*PYTEST, "sdk/python", "tests/autogen", "-ra"])
+    run([*PYTEST, "sdk/python", "-ra"])
 
     if opencode:
-        run(
-            [
-                "cargo",
-                "test",
-                "--locked",
-                "--test",
-                "callbacks",
-                "--test",
-                "harness",
-                "--test",
-                "session",
-                "--test",
-                "scripted_end_to_end",
-                "--test",
-                "workspace_proxy",
-                "--test",
-                "subagent",
-                "--",
-                "--ignored",
-            ]
-        )
-        run(
-            [
-                "cargo",
-                "test",
-                "--locked",
-                "--test",
-                "end_to_end",
-                "scripted_session",
-                "--",
-                "--ignored",
-            ]
-        )
-        run(
-            ["cargo", "build", "--locked", "--bin", "main", "--bin", "workspace-server"]
-        )
-        run(
-            [
-                *PYTEST,
-                "sdk/python",
-                "-m",
-                "scripted",
-                "--haas-binary",
-                str(ROOT / "target/debug/main"),
-                "-ra",
-            ]
-        )
+        run(["cargo", "test", "--locked", "--test", "harness", "--", "--ignored"])
     if args.qemu:
         run(
             [
@@ -157,14 +109,31 @@ def main():
                 "--locked",
                 "--test",
                 "end_to_end",
-                "one_session_executes_tools_and_persists_events",
+                "--test",
+                "subagent",
+                "--test",
+                "workspace_proxy",
                 "--",
                 "--ignored",
-                "--exact",
+            ]
+        )
+        run(
+            ["cargo", "build", "--locked", "--bin", "main", "--bin", "workspace-server"]
+        )
+        run(
+            [
+                *PYTEST,
+                "sdk/python",
+                "-m",
+                "qemu",
+                "--run-qemu",
+                "--haas-binary",
+                str(ROOT / "target/debug/main"),
+                "-ra",
             ]
         )
     if args.docker:
-        # QEMU-backed Python tests require both opt-ins. Docker alone stays scripted.
+        # Docker alone runs the container API tests; with --qemu it adds the QEMU SDK tests.
         run(
             [
                 *PYTEST,

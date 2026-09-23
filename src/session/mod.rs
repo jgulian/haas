@@ -3,4 +3,4 @@ mod events;
 mod manager;
 
 pub use api::{SessionCreated, router};
-pub use manager::{CreatedSession, SessionManager};
+pub use manager::{CreatedSession, SessionError, SessionManager};

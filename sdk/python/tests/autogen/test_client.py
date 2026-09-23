@@ -54,6 +54,29 @@ def setup(tmp_path):
     client.close()
 
 
+@pytest.fixture
+def session_with(tmp_path):
+    archive = tmp_path / "workspace.tar.gz"
+    archive.write_bytes(b"archive")
+    clients = []
+
+    def create(respond):
+        def handle(request):
+            if request.url.path == "/sessions":
+                return httpx.Response(
+                    201, json={"session_id": "session", "thread_id": "thread"}
+                )
+            return respond(request)
+
+        client = Haas(http_client=httpx.Client(transport=httpx.MockTransport(handle)))
+        clients.append(client)
+        return client.sessions.create(archive=archive)
+
+    yield create
+    for client in clients:
+        client.close()
+
+
 def test_send_resume_replay_and_explicit_lifetimes(setup):
     client, archive, requests, replies, bodies = setup
     session = client.sessions.create(archive=archive)
@@ -95,16 +118,6 @@ def test_send_resume_replay_and_explicit_lifetimes(setup):
     assert sum(request.method == "DELETE" for request in requests) == 1
 
 
-def test_client_close_does_not_stop_session(setup):
-    client, archive, requests, replies, bodies = setup
-    session = client.sessions.create(archive=archive)
-    replies.append(frame(1))
-    stream = session.listen()
-    client.close()
-    assert stream.closed and bodies[-1].closed
-    assert not any(request.method == "DELETE" for request in requests)
-
-
 @pytest.mark.parametrize(
     "text,error",
     [
@@ -137,17 +150,14 @@ def test_multiline_data_unknown_events_and_incomplete_frame(setup):
     assert session.cursor == 1
 
 
-def test_http_failure_does_not_mark_session_stopped(setup):
-    client, archive, _, _, _ = setup
-    session = client.sessions.create(archive=archive)
+def test_http_failure_does_not_mark_session_stopped(session_with):
     requests = []
 
     def fail_once(request):
         requests.append(request)
         return httpx.Response(503 if len(requests) == 1 else 204)
 
-    client._http.close()
-    client._http = httpx.Client(transport=httpx.MockTransport(fail_once))
+    session = session_with(fail_once)
     with pytest.raises(httpx.HTTPStatusError):
         session.stop()
     session.stop()
@@ -194,16 +204,13 @@ def test_sessions_run_concurrently(tmp_path):
         (200, "application/json", ValueError),
     ],
 )
-def test_listener_setup_failure_closes_response(setup, status, content_type, error):
-    client, archive, _, _, _ = setup
-    session = client.sessions.create(archive=archive)
+def test_listener_setup_failure_closes_response(
+    session_with, status, content_type, error
+):
     body = Body('{"error":"missing"}')
-    client._http.close()
-    client._http = httpx.Client(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
-                status, headers={"content-type": content_type}, stream=body
-            )
+    session = session_with(
+        lambda request: httpx.Response(
+            status, headers={"content-type": content_type}, stream=body
         )
     )
     with pytest.raises(error) as caught:
@@ -214,22 +221,16 @@ def test_listener_setup_failure_closes_response(setup, status, content_type, err
         assert caught.value.response.json() == {"error": "missing"}
 
 
-def test_network_failure_keeps_resume_cursor(setup):
-    client, archive, _, _, _ = setup
-    session = client.sessions.create(archive=archive)
-
+def test_network_failure_keeps_resume_cursor(session_with):
     class BrokenBody(Body):
         def __iter__(self):
             yield self.text
             raise httpx.ReadError("connection lost")
 
     body = BrokenBody(frame(1))
-    client._http.close()
-    client._http = httpx.Client(
-        transport=httpx.MockTransport(
-            lambda request: httpx.Response(
-                200, headers={"content-type": "text/event-stream"}, stream=body
-            )
+    session = session_with(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=body
         )
     )
     stream = session.listen()

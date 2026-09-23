@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use haas::workspace::remote::api;
+use haas::workspace::{LocalWorkspaceManager, Qemu, remote_router};
 use server_options::{DatabaseOptions, LocalWorkspaceOptions};
 use tokio::net::TcpListener;
 
@@ -30,20 +30,19 @@ struct Options {
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
-    let local = options.local.into_config().await?;
-
     let database = options.database.open(None, true).await?;
-    let manager = local
-        .create(&options.state_dir.join("workspaces"), database)
-        .await?;
-    let manager = Arc::new(manager);
+    let manager = Arc::new(LocalWorkspaceManager::<Qemu>::new(
+        database,
+        options.state_dir.join("workspaces"),
+        options.local.qemu(),
+    )?);
     let listener = TcpListener::bind((options.host, options.port)).await?;
     println!(
         "Haas workspace server listening on http://{}",
         listener.local_addr()?
     );
 
-    axum::serve(listener, api::router(manager, 64 * 1024 * 1024))
+    axum::serve(listener, remote_router(manager, 64 * 1024 * 1024))
         .with_graceful_shutdown(async {
             if let Err(error) = tokio::signal::ctrl_c().await {
                 eprintln!("Failed to listen for shutdown: {error}");

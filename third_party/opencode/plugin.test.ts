@@ -19,27 +19,28 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-test("plugin forwards tools and replaces only the environment, using real HTTP", async () => {
+type Plugin = Awaited<ReturnType<typeof HaasPlugin>>;
+
+async function start() {
   const requests: Array<{
     path: string | undefined;
     body: Record<string, unknown>;
   }> = [];
-  let status = 200;
-  let invalidToolResponse: unknown;
+  const coordinator: { status: number; invalidToolResponse?: unknown } = { status: 200 };
   const modelConfig = { model: "test/parent", small_model: "test/small" };
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
     const parsed = JSON.parse(body);
     requests.push({ path: req.url, body: parsed });
-    res.writeHead(req.url === "/internal/events" ? 204 : status, {
+    res.writeHead(req.url === "/internal/events" ? 204 : coordinator.status, {
       "Content-Type": "application/json",
     });
     res.end(
       JSON.stringify(
         req.url === "/internal/metadata"
           ? remote
-          : (invalidToolResponse ??
+          : (coordinator.invalidToolResponse ??
               (parsed.tool === "todowrite" && parsed.origin?.type === "local"
                 ? { disposition: "passthrough" }
                 : {
@@ -63,14 +64,13 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   );
   const address = server.address();
   assert.ok(address && typeof address !== "string");
-  const base = `http://127.0.0.1:${address.port}`;
   const previous = process.env.HAAS_COORDINATOR_URL;
-  process.env.HAAS_COORDINATOR_URL = base;
+  process.env.HAAS_COORDINATOR_URL = `http://127.0.0.1:${address.port}`;
   cleanups.push(() => {
     if (previous === undefined) delete process.env.HAAS_COORDINATOR_URL;
     else process.env.HAAS_COORDINATOR_URL = previous;
   });
-  const plugin = await HaasPlugin({
+  const plugin: Plugin = await HaasPlugin({
     experimental_toolExecutionOverride: true,
     client: {
       app: {
@@ -103,6 +103,35 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   } as unknown as Parameters<typeof HaasPlugin>[0]);
   assert.ok(plugin.config);
   await plugin.config(modelConfig);
+  const transform = plugin["experimental.chat.system.transform"];
+  assert.ok(transform);
+  return {
+    plugin,
+    requests,
+    coordinator,
+    modelConfig,
+    transform,
+    override: plugin["tool.execute.override"],
+  };
+}
+
+const input = {
+  sessionID: "session-1",
+  model: {} as Parameters<NonNullable<Plugin["experimental.chat.system.transform"]>>[0]["model"],
+};
+
+const context: OverrideInput = {
+  tool: "read",
+  origin: { type: "local" },
+  args: { example: "unchanged" },
+  sessionID: "session-1",
+  messageID: "message-2",
+  callID: "call-3",
+  abort: new AbortController().signal,
+};
+
+test("chat headers carry the coordinator session and reject unbound sessions", async () => {
+  const { plugin } = await start();
   const headers = plugin["chat.headers"];
   assert.ok(headers);
   const outputs = await Promise.all(
@@ -125,9 +154,10 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     headers({ sessionID: "missing" } as Parameters<typeof headers>[0], childOutput),
     /coordinator-assigned identity/,
   );
-  const transform = plugin["experimental.chat.system.transform"];
-  assert.ok(transform && plugin.tool);
-  const input = { sessionID: "session-1", model: {} as Parameters<typeof transform>[0]["model"] };
+});
+
+test("system transform replaces only the environment", async () => {
+  const { requests, transform } = await start();
   const output = { system: [host] };
   await transform(input, output);
   assert.deepEqual(requests[0].body, { session_id: "1" });
@@ -137,6 +167,19 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   assert.ok(output.system[0].startsWith("Instructions before\n"));
   assert.ok(output.system[0].endsWith("\nInstructions after"));
 
+  const count = requests.length;
+  const auxiliary = { system: ["Summarize this conversation."] };
+  await transform(input, auxiliary);
+  assert.deepEqual(auxiliary.system, ["Summarize this conversation."]);
+  assert.equal(requests.length, count);
+  await assert.rejects(
+    transform(input, { system: ["<env>\nUnknown format\n</env>"] }),
+    /Unrecognized/,
+  );
+});
+
+test("native events are forwarded in order", async () => {
+  const { plugin, requests } = await start();
   assert.ok(plugin.event);
   const nativeEvent = {
     id: "evt-1",
@@ -159,18 +202,10 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     requests.slice(-2).map((request) => (request.body.event as { id: string }).id),
     ["evt-2", "evt-3"],
   );
+});
 
-  const context: OverrideInput = {
-    tool: "read",
-    origin: { type: "local" },
-    args: { example: "unchanged" },
-    sessionID: "session-1",
-    messageID: "message-2",
-    callID: "call-3",
-    abort: new AbortController().signal,
-  };
-  const override = plugin["tool.execute.override"];
-  assert.deepEqual(plugin.tool, {});
+test("tool calls are forwarded with their native arguments", async () => {
+  const { requests, override } = await start();
   for (const name of ["read", "question", "custom", "mcp_example"]) {
     const output: OverrideOutput = {};
     const origin: OverrideInput["origin"] =
@@ -213,19 +248,11 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     mcpOutput,
   );
   assert.equal(mcpOutput.result?.output, "remote result");
+  await assert.rejects(override({ ...context, callID: "" }, {}), /call ID/);
+});
 
-  const count = requests.length;
-  const auxiliary = { system: ["Summarize this conversation."] };
-  await transform(input, auxiliary);
-  assert.deepEqual(auxiliary.system, ["Summarize this conversation."]);
-  assert.equal(requests.length, count);
-  const missingCallID = { ...context, callID: "" };
-  await assert.rejects(override(missingCallID, {}), /call ID/);
-  await assert.rejects(
-    transform(input, { system: ["<env>\nUnknown format\n</env>"] }),
-    /Unrecognized/,
-  );
-
+test("task calls use trusted agent prompts and models", async () => {
+  const { requests, override } = await start();
   for (const [agent, prompt, model] of [
     ["explore", "Explore the code", "test/parent"],
     ["general", null, "test/parent"],
@@ -266,15 +293,17 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     override({ ...context, tool: "task", args: { subagent_type: "missing" } }, {}),
     /Unknown OpenCode agent/,
   );
+});
 
-  for (const subagent_type of ["different"]) {
-    const before = requests.length;
-    await assert.rejects(
-      override({ ...context, tool: "task", args: { subagent_type } }, {}),
-      /not the configured main or small model/,
-    );
-    assert.equal(requests.length, before);
-  }
+test("task calls reject models outside the configured pair", async () => {
+  const { plugin, requests, modelConfig, override } = await start();
+  assert.ok(plugin.config);
+  let before = requests.length;
+  await assert.rejects(
+    override({ ...context, tool: "task", args: { subagent_type: "different" } }, {}),
+    /not the configured main or small model/,
+  );
+  assert.equal(requests.length, before);
 
   modelConfig.small_model = modelConfig.model;
   await plugin.config(modelConfig);
@@ -285,7 +314,7 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
   );
 
   // A refreshed config replaces the allowed pair, with no SDK config endpoint.
-  let before = requests.length;
+  before = requests.length;
   await assert.rejects(
     override({ ...context, tool: "task", args: { subagent_type: "small" } }, {}),
     /not the configured main or small model/,
@@ -298,15 +327,18 @@ test("plugin forwards tools and replaces only the environment, using real HTTP",
     /not the configured main or small model/,
   );
   assert.equal(requests.length, before);
+});
 
-  invalidToolResponse = {
+test("invalid responses, HTTP failures, and aborts are rejected", async () => {
+  const { coordinator, transform, override } = await start();
+  coordinator.invalidToolResponse = {
     disposition: "handled",
     result: { output: "unsupported", attachments: [{ mime: "text/plain" }] },
   };
   await assert.rejects(override(context, {}), /attachments/);
-  invalidToolResponse = undefined;
+  coordinator.invalidToolResponse = undefined;
 
-  status = 503;
+  coordinator.status = 503;
   await assert.rejects(override({ ...context, tool: "todowrite" }, {}), /HTTP 503/);
   await assert.rejects(override(context, {}), /HTTP 503/);
   const unchanged = { system: [host] };

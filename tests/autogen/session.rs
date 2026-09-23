@@ -1,6 +1,12 @@
 #[path = "support/opencode.rs"]
 mod opencode_support;
 
+#[path = "support/server.rs"]
+mod server;
+
+#[path = "support/unavailable_harness.rs"]
+mod unavailable_harness;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use axum::{
@@ -9,14 +15,15 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use haas::harness::{HarnessManager, HarnessType, ThreadId};
+use haas::harness::{HarnessManager, HarnessType, Model, ThreadId, opencode_router};
 use haas::{
-    database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
+    database::{Database, SqliteStore, Thread, WorkspaceRecord, WorkspaceState},
     harness::{Event, TurnOutcome},
     session::SessionManager,
-    workspace::WorkspaceManager,
+    workspace::{WorkspaceData, WorkspaceHint, WorkspaceManager},
 };
 use serde_json::{Value, json};
+use server::Server;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -26,55 +33,43 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{task::JoinHandle, time::timeout};
+use tempfile::TempDir;
+use tokio::time::timeout;
+use unavailable_harness::UnavailableHarness;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-struct Server {
-    url: String,
-    task: JoinHandle<()>,
-}
-
-impl Server {
-    async fn new(router: Router) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        Ok(Self { url, task })
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-#[derive(Clone)]
 struct Workspaces {
     database: Database,
     fail_cleanup: bool,
-    stopped: Arc<Mutex<Vec<String>>>,
-    hints: Arc<Mutex<Vec<(String, haas::workspace::WorkspaceHint)>>>,
+    stopped: Mutex<Vec<String>>,
+    hints: Mutex<Vec<(String, WorkspaceHint)>>,
+}
+
+impl Workspaces {
+    fn new(database: Database, fail_cleanup: bool) -> Arc<Self> {
+        Arc::new(Self {
+            database,
+            fail_cleanup,
+            stopped: Default::default(),
+            hints: Default::default(),
+        })
+    }
 }
 
 #[async_trait]
 impl WorkspaceManager for Workspaces {
-    type Data = String;
-
-    async fn create_workspace(&self, id: String) -> Result<WorkspaceRecord> {
+    async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         let record = WorkspaceRecord {
-            id,
+            id: data.archive.display().to_string(),
             state: WorkspaceState::Live,
         };
         self.database.create_workspace(record.clone()).await?;
         Ok(record)
     }
 
-    async fn hint(&self, id: &str, hint: haas::workspace::WorkspaceHint) -> Result<()> {
+    async fn hint(&self, id: &str, hint: WorkspaceHint) -> Result<()> {
         self.hints.lock().unwrap().push((id.to_owned(), hint));
         Ok(())
     }
@@ -104,24 +99,23 @@ impl WorkspaceManager for Workspaces {
     }
 }
 
-#[derive(Clone)]
 struct Fake {
-    callback_url: Arc<Mutex<Option<String>>>,
-    next: Arc<AtomicUsize>,
-    live: Arc<Mutex<HashSet<String>>>,
-    metadata: Arc<Mutex<HashMap<String, Value>>>,
-    messages: Arc<Mutex<Vec<(String, Value)>>>,
+    callback_url: Mutex<Option<String>>,
+    next: AtomicUsize,
+    live: Mutex<HashSet<String>>,
+    metadata: Mutex<HashMap<String, Value>>,
+    messages: Mutex<Vec<(String, Value)>>,
 }
 
 impl Fake {
-    fn new() -> Self {
-        Self {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
             callback_url: Default::default(),
-            next: Arc::new(AtomicUsize::new(1)),
+            next: AtomicUsize::new(1),
             live: Default::default(),
             metadata: Default::default(),
             messages: Default::default(),
-        }
+        })
     }
 
     async fn emit_raw(&self, event: Value) -> Result<()> {
@@ -159,11 +153,7 @@ impl Fake {
             .await
     }
 
-    fn forward_to(&self, base: &str) {
-        *self.callback_url.lock().unwrap() = Some(base.to_owned());
-    }
-
-    fn router(&self) -> Router {
+    fn router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/session", post(create))
             .route("/session/{id}", get(lookup).patch(update).delete(remove))
@@ -176,7 +166,7 @@ impl Fake {
     }
 }
 
-async fn create(State(fake): State<Fake>, Json(body): Json<Value>) -> Json<Value> {
+async fn create(State(fake): State<Arc<Fake>>, Json(body): Json<Value>) -> Json<Value> {
     let id = format!("native-{}", fake.next.fetch_add(1, Ordering::SeqCst));
     fake.live.lock().unwrap().insert(id.clone());
     fake.metadata
@@ -187,7 +177,7 @@ async fn create(State(fake): State<Fake>, Json(body): Json<Value>) -> Json<Value
 }
 
 async fn lookup(
-    State(fake): State<Fake>,
+    State(fake): State<Arc<Fake>>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Value>, StatusCode> {
     if fake.live.lock().unwrap().contains(&id) {
@@ -200,7 +190,7 @@ async fn lookup(
 }
 
 async fn update(
-    State(fake): State<Fake>,
+    State(fake): State<Arc<Fake>>,
     ApiPath(id): ApiPath<String>,
     Json(body): Json<Value>,
 ) -> StatusCode {
@@ -212,7 +202,7 @@ async fn update(
 }
 
 async fn remove(
-    State(fake): State<Fake>,
+    State(fake): State<Arc<Fake>>,
     ApiPath(id): ApiPath<String>,
 ) -> Result<StatusCode, StatusCode> {
     fake.live.lock().unwrap().remove(&id);
@@ -223,7 +213,7 @@ async fn remove(
 }
 
 async fn send(
-    State(fake): State<Fake>,
+    State(fake): State<Arc<Fake>>,
     ApiPath(id): ApiPath<String>,
     Json(body): Json<Value>,
 ) -> Result<StatusCode, StatusCode> {
@@ -288,7 +278,7 @@ fn fake_binary(directory: &Path, url: &str) -> Result<std::path::PathBuf> {
 }
 
 async fn turn(
-    manager: &SessionManager<Workspaces>,
+    manager: &SessionManager<Arc<Workspaces>>,
     id: &str,
     message: &str,
 ) -> Result<Vec<haas::harness::EventBatch>> {
@@ -316,51 +306,108 @@ async fn turn(
     .await?
 }
 
+struct Setup {
+    directory: TempDir,
+    database: Database,
+    fake: Arc<Fake>,
+    workspaces: Arc<Workspaces>,
+    manager: SessionManager<Arc<Workspaces>>,
+    _servers: (Server, Server),
+}
+
 #[cfg(unix)]
-#[tokio::test]
-async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Result<()> {
+async fn setup() -> Result<Setup> {
     let directory = tempfile::tempdir()?;
     let fake = Fake::new();
-    let server = Server::new(fake.router()).await?;
+    let fake_server = Server::start(fake.router()).await?;
 
-    let database = Database::new(Arc::new(
-        SqliteStore::open(directory.path().join("db")).await?,
-    ));
-    let workspaces = Workspaces {
-        database: database.clone(),
-        fail_cleanup: false,
-        stopped: Default::default(),
-        hints: Default::default(),
-    };
-    let (harness, _plugin_server, callback_url) = opencode_support::start(
-        fake_binary(directory.path(), &server.url)?,
+    let database = Database::new(SqliteStore::open(directory.path().join("db")).await?);
+    let workspaces = Workspaces::new(database.clone(), false);
+    let (harness, plugin_server) = opencode_support::start(
+        fake_binary(directory.path(), &fake_server.url)?,
         directory.path(),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
         database.clone(),
-        Arc::new(workspaces.clone()),
+        workspaces.clone(),
     )
     .await?;
-    fake.forward_to(&callback_url);
-    let manager = SessionManager::new(
-        database.clone(),
-        HashMap::from([(
-            HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
-        )]),
-        workspaces.clone(),
-    );
+    *fake.callback_url.lock().unwrap() = Some(plugin_server.url.clone());
+    let manager = SessionManager::new(database.clone(), Box::new(harness), workspaces.clone());
+
+    Ok(Setup {
+        directory,
+        database,
+        fake,
+        workspaces,
+        manager,
+        _servers: (fake_server, plugin_server),
+    })
+}
+
+impl Setup {
+    async fn start_session(&self) -> Result<(String, Thread)> {
+        let created = self
+            .manager
+            .start_session(
+                HarnessType::OpenCode,
+                WorkspaceData {
+                    archive: "workspace".into(),
+                },
+            )
+            .await?;
+        let thread = self
+            .database
+            .thread(&created.initial_thread_id)
+            .await?
+            .context("Initial thread missing")?;
+        Ok((created.session_id, thread))
+    }
+
+    async fn closed(&self, session: &str) -> Result<bool> {
+        Ok(self
+            .database
+            .session(session)
+            .await?
+            .context("Session missing")?
+            .record()
+            .closed)
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Result<()> {
+    let setup = setup().await?;
+    let Setup {
+        directory,
+        database,
+        fake,
+        workspaces,
+        manager,
+        ..
+    } = &setup;
     let created_a = manager
-        .start_session(HarnessType::OpenCode, "a".into())
+        .start_session(
+            HarnessType::OpenCode,
+            WorkspaceData {
+                archive: "a".into(),
+            },
+        )
         .await?;
     let b = manager
-        .start_session(HarnessType::OpenCode, "b".into())
+        .start_session(
+            HarnessType::OpenCode,
+            WorkspaceData {
+                archive: "b".into(),
+            },
+        )
         .await?
         .session_id;
     let at = database
         .thread(&created_a.initial_thread_id)
         .await?
         .expect("initial thread returned by session creation");
-    assert_eq!(at.record().await?.unwrap().session_id, created_a.session_id);
+    assert_eq!(at.record().session_id, created_a.session_id);
     let a = created_a.session_id;
     let bt = database
         .session(&b)
@@ -380,29 +427,29 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
             at.id(),
             haas::harness::ThreadOptions {
                 system_prompt: Some("Child instructions".into()),
-                model: Some("provider/child".into()),
+                model: Some(Model {
+                    provider: "provider".into(),
+                    id: "child".into(),
+                }),
             },
         )
         .await?;
     let child = database.thread(&child_id).await?.unwrap();
-    let child_record = child.record().await?.unwrap();
+    let child_record = child.record();
     assert_eq!(child_record.session_id, a);
     assert_eq!(child_record.parent_thread_id.as_deref(), Some(at.id()));
     assert_eq!(
         database.session(&a).await?.unwrap().threads().await?.len(),
         2
     );
-    assert_eq!(
-        database
-            .session(&a)
-            .await?
-            .unwrap()
-            .workspace()
-            .await?
-            .unwrap()
-            .id(),
-        "a"
-    );
+    let workspace_id = database
+        .session(&a)
+        .await?
+        .unwrap()
+        .record()
+        .workspace_id
+        .clone();
+    assert_eq!(database.workspace(&workspace_id).await?.unwrap().id(), "a");
 
     // Failed registration must clean up only the new native thread.
     let connection = rusqlite::Connection::open(directory.path().join("db"))?;
@@ -418,9 +465,9 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
     assert!(workspaces.stopped.lock().unwrap().is_empty());
 
     let (ae, be, ce) = tokio::try_join!(
-        turn(&manager, at.id(), "alpha"),
-        turn(&manager, bt.id(), "beta"),
-        turn(&manager, child.id(), "child"),
+        turn(manager, at.id(), "alpha"),
+        turn(manager, bt.id(), "beta"),
+        turn(manager, child.id(), "child"),
     )?;
     for (events, expected, thread) in [
         (&ae, "alpha", &at),
@@ -460,20 +507,20 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
     assert_eq!(
         hints
             .iter()
-            .filter(|(_, hint)| *hint == haas::workspace::WorkspaceHint::TurnStarted)
+            .filter(|(_, hint)| *hint == WorkspaceHint::TurnStarted)
             .count(),
         3
     );
     assert_eq!(
         hints
             .iter()
-            .filter(|(_, hint)| *hint == haas::workspace::WorkspaceHint::TurnFinished)
+            .filter(|(_, hint)| *hint == WorkspaceHint::TurnFinished)
             .count(),
         3
     );
     // Sending again reuses the creation-time settings without supplying options.
     manager.send(child.id(), "another child message").await?;
-    let native_child = child.record().await?.unwrap().harness_thread_id;
+    let native_child = child.record().harness_thread_id.clone();
     {
         let messages = fake.messages.lock().unwrap();
         let child_messages: Vec<_> = messages
@@ -499,32 +546,14 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
     );
 
     manager.stop_session(&a).await?;
-    assert!(
-        database
-            .session(&a)
-            .await?
-            .unwrap()
-            .record()
-            .await?
-            .unwrap()
-            .closed
-    );
+    assert!(setup.closed(&a).await?);
     assert!(
         manager
             .create_child_thread(at.id(), Default::default())
             .await
             .is_err()
     );
-    assert!(
-        !database
-            .session(&b)
-            .await?
-            .unwrap()
-            .record()
-            .await?
-            .unwrap()
-            .closed
-    );
+    assert!(!setup.closed(&b).await?);
     assert!(manager.send(at.id(), "no").await.is_err());
     let mut replay = manager.listen(at.id(), 4).await?;
     let mut cursors = vec![];
@@ -546,184 +575,36 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
 #[cfg(unix)]
 #[tokio::test]
 async fn persistence_failure_cleans_up_allocations() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let fake = Fake::new();
-    let server = Server::new(fake.router()).await?;
-
-    let path = directory.path().join("db");
-    let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
-    let connection = rusqlite::Connection::open(path)?;
+    let setup = setup().await?;
+    let connection = rusqlite::Connection::open(setup.directory.path().join("db"))?;
     connection.execute_batch(
         "CREATE TRIGGER fail BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT,'fail'); END;",
     )?;
-    let workspaces = Workspaces {
-        database: database.clone(),
-        fail_cleanup: false,
-        stopped: Default::default(),
-        hints: Default::default(),
-    };
-    let (harness, _plugin_server, callback_url) = opencode_support::start(
-        fake_binary(directory.path(), &server.url)?,
-        directory.path(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
-        database.clone(),
-        Arc::new(workspaces.clone()),
-    )
-    .await?;
-    fake.forward_to(&callback_url);
-    let manager = SessionManager::new(
-        database.clone(),
-        HashMap::from([(
-            HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
-        )]),
-        workspaces.clone(),
-    );
     assert!(
-        manager
-            .start_session(HarnessType::OpenCode, "a".into())
+        setup
+            .manager
+            .start_session(
+                HarnessType::OpenCode,
+                WorkspaceData {
+                    archive: "a".into()
+                }
+            )
             .await
             .is_err()
     );
-    assert!(fake.live.lock().unwrap().is_empty());
-    assert_eq!(workspaces.stopped.lock().unwrap().as_slice(), ["a"]);
-    assert!(database.workspace("a").await?.is_some());
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires .haas/bin/opencode; runs a local fake LLM, no provider credentials"]
-async fn real_opencode_turn_persists_events() -> Result<()> {
-    async fn completion() -> impl axum::response::IntoResponse {
-        let chunks = [
-            json!({"id":"test","object":"chat.completion.chunk","model":"mock","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello from mock"},"finish_reason":null}]}),
-            json!({"id":"test","object":"chat.completion.chunk","model":"mock","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}}),
-        ];
-        let body = chunks
-            .iter()
-            .map(|chunk| format!("data: {chunk}\n\n"))
-            .collect::<String>()
-            + "data: [DONE]\n\n";
-        ([("content-type", "text/event-stream")], body)
-    }
-    let provider =
-        Server::new(Router::new().route("/v1/chat/completions", post(completion))).await?;
-    let directory = tempfile::tempdir()?;
-    std::fs::write(
-        directory.path().join("opencode.json"),
-        serde_json::to_vec(&json!({
-            "autoupdate":false,"share":"disabled","model":"mock/mock","small_model":"mock/mock",
-            "provider":{"mock":{"npm":"@ai-sdk/openai-compatible","name":"mock","options":{"baseURL":format!("{}/v1",provider.url),"apiKey":"mock"},"models":{"mock":{"name":"mock","limit":{"context":32000,"output":1000}}}}}
-        }))?,
-    )?;
-
-    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-    let workspaces = Workspaces {
-        database: database.clone(),
-        fail_cleanup: false,
-        stopped: Default::default(),
-        hints: Default::default(),
-    };
-    let (harness, _plugin_server, _callback_url) = opencode_support::start(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(".haas/bin/opencode"),
-        directory.path(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(".haas/build/plugin.js"),
-        database.clone(),
-        Arc::new(workspaces.clone()),
-    )
-    .await?;
-    let manager = SessionManager::new(
-        database.clone(),
-        HashMap::from([(
-            HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
-        )]),
-        workspaces.clone(),
-    );
-    let session = manager
-        .start_session(HarnessType::OpenCode, "workspace".into())
-        .await?
-        .session_id;
-    let thread = database
-        .session(&session)
-        .await?
-        .unwrap()
-        .threads()
-        .await?
-        .remove(0);
-    let events = turn(&manager, thread.id(), "Say hello").await?;
-    assert!(
-        events
-            .iter()
-            .flat_map(|batch| &batch.events)
-            .any(|e| match e {
-                Event::ContentUpdated {
-                    update:
-                        haas::harness::TextUpdate::Delta(text)
-                        | haas::harness::TextUpdate::Snapshot(text),
-                    ..
-                } => text.contains("Hello from mock"),
-                _ => false,
-            })
-    );
-    manager.stop_session(&session).await?;
-    assert!(
-        database
-            .session(&session)
-            .await?
-            .unwrap()
-            .record()
-            .await?
-            .unwrap()
-            .closed
-    );
+    assert!(setup.fake.live.lock().unwrap().is_empty());
+    assert_eq!(setup.workspaces.stopped.lock().unwrap().as_slice(), ["a"]);
+    assert!(setup.database.workspace("a").await?.is_some());
     Ok(())
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let fake = Fake::new();
-    let server = Server::new(fake.router()).await?;
-
-    let path = directory.path().join("db");
-    let database = Database::new(Arc::new(SqliteStore::open(&path).await?));
-    let workspaces = Workspaces {
-        database: database.clone(),
-        fail_cleanup: false,
-        stopped: Default::default(),
-        hints: Default::default(),
-    };
-    let (harness, _plugin_server, callback_url) = opencode_support::start(
-        fake_binary(directory.path(), &server.url)?,
-        directory.path(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
-        database.clone(),
-        Arc::new(workspaces.clone()),
-    )
-    .await?;
-    fake.forward_to(&callback_url);
-    let manager = SessionManager::new(
-        database.clone(),
-        HashMap::from([(
-            HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
-        )]),
-        workspaces.clone(),
-    );
-    let session = manager
-        .start_session(HarnessType::OpenCode, "workspace".into())
-        .await?
-        .session_id;
-    let thread = database
-        .session(&session)
-        .await?
-        .unwrap()
-        .threads()
-        .await?
-        .remove(0);
-    let connection = rusqlite::Connection::open(path)?;
+    let setup = setup().await?;
+    let (session, thread) = setup.start_session().await?;
+    let manager = &setup.manager;
+    let connection = rusqlite::Connection::open(setup.directory.path().join("db"))?;
     connection.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'failed commit'); END;")?;
     let mut listener = manager.listen(thread.id(), 0).await?;
     assert!(manager.send(thread.id(), "hello").await.is_err());
@@ -733,19 +614,13 @@ async fn failed_event_commit_is_not_forwarded_and_workspace_can_be_stopped() -> 
             .is_err()
     );
     assert!(thread.events(0, 10).await?.is_empty());
-    assert!(
-        !database
-            .session(&session)
-            .await?
-            .unwrap()
-            .record()
-            .await?
-            .unwrap()
-            .closed
-    );
+    assert!(!setup.closed(&session).await?);
     assert!(manager.stop_session(&session).await.is_err());
-    assert!(fake.live.lock().unwrap().is_empty());
-    assert_eq!(workspaces.stopped.lock().unwrap().as_slice(), ["workspace"]);
+    assert!(setup.fake.live.lock().unwrap().is_empty());
+    assert_eq!(
+        setup.workspaces.stopped.lock().unwrap().as_slice(),
+        ["workspace"]
+    );
     connection.execute_batch("DROP TRIGGER fail")?;
     manager.stop_session(&session).await?;
     Ok(())
@@ -796,24 +671,17 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
                 fail_cleanup,
                 stopped: stopped.clone(),
             };
-            let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-            let workspaces = Workspaces {
-                database: database.clone(),
-                fail_cleanup,
-                stopped: Default::default(),
-                hints: Default::default(),
-            };
-            let manager = SessionManager::new(
-                database,
-                HashMap::from([(
-                    HarnessType::OpenCode,
-                    Box::new(harness) as Box<dyn HarnessManager>,
-                )]),
-                workspaces.clone(),
-            );
+            let database = Database::new(SqliteStore::open(":memory:").await?);
+            let workspaces = Workspaces::new(database.clone(), fail_cleanup);
+            let manager = SessionManager::new(database, Box::new(harness), workspaces.clone());
 
             let error = manager
-                .start_session(HarnessType::OpenCode, "workspace".into())
+                .start_session(
+                    HarnessType::OpenCode,
+                    WorkspaceData {
+                        archive: "workspace".into(),
+                    },
+                )
                 .await
                 .unwrap_err();
             assert_eq!(
@@ -840,46 +708,10 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
 #[cfg(unix)]
 #[tokio::test]
 async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let fake = Fake::new();
-    let server = Server::new(fake.router()).await?;
-
-    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-    let workspaces = Workspaces {
-        database: database.clone(),
-        fail_cleanup: false,
-        stopped: Default::default(),
-        hints: Default::default(),
-    };
-    let (harness, _plugin_server, callback_url) = opencode_support::start(
-        fake_binary(directory.path(), &server.url)?,
-        directory.path(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
-        database.clone(),
-        Arc::new(workspaces.clone()),
-    )
-    .await?;
-    fake.forward_to(&callback_url);
-    let manager = SessionManager::new(
-        database.clone(),
-        HashMap::from([(
-            HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
-        )]),
-        workspaces.clone(),
-    );
-    let session = manager
-        .start_session(HarnessType::OpenCode, "workspace".into())
-        .await?
-        .session_id;
-    let thread = database
-        .session(&session)
-        .await?
-        .unwrap()
-        .threads()
-        .await?
-        .remove(0);
-    let id = thread.record().await?.unwrap().harness_thread_id;
+    let setup = setup().await?;
+    let (session, thread) = setup.start_session().await?;
+    let (manager, fake) = (&setup.manager, &setup.fake);
+    let id = thread.record().harness_thread_id.clone();
     let mut listener = manager.listen(thread.id(), 0).await?;
     fake.event(
         "message.updated",
@@ -920,46 +752,10 @@ async fn raw_event_batches_resume_with_decoder_state() -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let fake = Fake::new();
-    let server = Server::new(fake.router()).await?;
-
-    let database = Database::new(Arc::new(SqliteStore::open(":memory:").await?));
-    let workspaces = Workspaces {
-        database: database.clone(),
-        fail_cleanup: false,
-        stopped: Default::default(),
-        hints: Default::default(),
-    };
-    let (harness, _plugin_server, callback_url) = opencode_support::start(
-        fake_binary(directory.path(), &server.url)?,
-        directory.path(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/opencode/plugin.ts"),
-        database.clone(),
-        Arc::new(workspaces.clone()),
-    )
-    .await?;
-    fake.forward_to(&callback_url);
-    let manager = SessionManager::new(
-        database.clone(),
-        HashMap::from([(
-            HarnessType::OpenCode,
-            Box::new(harness) as Box<dyn haas::harness::HarnessManager>,
-        )]),
-        workspaces.clone(),
-    );
-    let session = manager
-        .start_session(HarnessType::OpenCode, "workspace".into())
-        .await?
-        .session_id;
-    let thread = database
-        .session(&session)
-        .await?
-        .unwrap()
-        .threads()
-        .await?
-        .remove(0);
-    let id = thread.record().await?.unwrap().harness_thread_id;
+    let setup = setup().await?;
+    let (session, thread) = setup.start_session().await?;
+    let (manager, fake) = (&setup.manager, &setup.fake);
+    let id = thread.record().harness_thread_id.clone();
     let mut listener = manager.listen(thread.id(), 0).await?;
     let raw = json!({"id":"native-event","type":"message.updated","extra":{"preserve":true},"properties":{"info":{"sessionID":id,"id":"m","role":"future-role"}}});
     fake.emit_raw(raw.clone()).await?;
@@ -970,16 +766,7 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
         .context("Expected conversion error")?;
     assert!(format!("{error:#}").contains("cursor 1"));
     assert_eq!(thread.events(0, 10).await?[0].data, raw);
-    assert!(
-        !database
-            .session(&session)
-            .await?
-            .unwrap()
-            .record()
-            .await?
-            .unwrap()
-            .closed
-    );
+    assert!(!setup.closed(&session).await?);
 
     let unknown = json!({"type":"future.event","properties":{"sessionID":id,"opaque":[1,2,3]}});
     fake.emit_raw(unknown.clone()).await?;
@@ -987,15 +774,211 @@ async fn conversion_failure_preserves_raw_data_and_does_not_stop_ingestion() -> 
     let records = thread.events(0, 10).await?;
     assert_eq!(records[1].data, unknown);
     assert_eq!(records[2].data["type"], "session.deleted");
-    assert!(
-        database
-            .session(&session)
+    assert!(setup.closed(&session).await?);
+    Ok(())
+}
+
+/// OpenCode's own `halt` path (packages/opencode/src/session/processor.ts) always publishes
+/// `session.error` and then, via `status.set(sessionID, {type: "idle"})`
+/// (packages/opencode/src/session/status.ts), both `session.status: idle` and `session.idle`
+/// for the same turn. The error must end the turn immediately (so a waiting subagent caller
+/// sees the failure), and the guaranteed trailing idle must not send a second hint.
+#[cfg(unix)]
+#[tokio::test]
+async fn session_error_ends_the_turn_with_a_single_hint() -> Result<()> {
+    let setup = setup().await?;
+    let (session, thread) = setup.start_session().await?;
+    let id = thread.record().harness_thread_id.clone();
+    let mut listener = setup.manager.listen(thread.id(), 0).await?;
+
+    setup
+        .fake
+        .event(
+            "session.error",
+            json!({"sessionID": id, "error": {"name": "ProviderError", "message": "boom"}}),
+        )
+        .await?;
+    setup
+        .fake
+        .event(
+            "session.status",
+            json!({"sessionID": id, "status": {"type": "idle"}}),
+        )
+        .await?;
+    setup
+        .fake
+        .event("session.idle", json!({"sessionID": id}))
+        .await?;
+
+    let finished = timeout(Duration::from_secs(5), listener.recv())
+        .await?
+        .unwrap()?;
+    assert!(matches!(
+        finished.events.as_slice(),
+        [Event::TurnFinished {
+            outcome: TurnOutcome::Failed { .. },
+            ..
+        }]
+    ));
+    // The trailing `session.status: idle` and `session.idle` decode to no display events each;
+    // neither must send another hint.
+    for _ in 0..2 {
+        let redundant = timeout(Duration::from_secs(5), listener.recv())
             .await?
-            .unwrap()
-            .record()
-            .await?
-            .unwrap()
-            .closed
+            .unwrap()?;
+        assert!(redundant.events.is_empty());
+    }
+
+    let hints = setup.workspaces.hints.lock().unwrap().clone();
+    assert_eq!(
+        hints
+            .iter()
+            .filter(|(_, hint)| *hint == WorkspaceHint::TurnFinished)
+            .count(),
+        1
     );
+
+    setup.manager.stop_session(&session).await?;
+    Ok(())
+}
+
+/// OpenCode reports idle both through `session.status` and through a separate `session.idle`
+/// event for the same turn. The workspace hint must fire once, not twice.
+#[cfg(unix)]
+#[tokio::test]
+async fn status_idle_then_session_idle_sends_a_single_hint() -> Result<()> {
+    let setup = setup().await?;
+    let (session, thread) = setup.start_session().await?;
+    let id = thread.record().harness_thread_id.clone();
+    let mut listener = setup.manager.listen(thread.id(), 0).await?;
+
+    setup
+        .fake
+        .event(
+            "session.status",
+            json!({"sessionID": id, "status": {"type": "busy"}}),
+        )
+        .await?;
+    setup
+        .fake
+        .event(
+            "session.status",
+            json!({"sessionID": id, "status": {"type": "idle"}}),
+        )
+        .await?;
+    setup
+        .fake
+        .event("session.idle", json!({"sessionID": id}))
+        .await?;
+
+    let started = timeout(Duration::from_secs(5), listener.recv())
+        .await?
+        .unwrap()?;
+    assert!(matches!(started.events.as_slice(), [Event::TurnStarted]));
+    let finished = timeout(Duration::from_secs(5), listener.recv())
+        .await?
+        .unwrap()?;
+    assert!(matches!(
+        finished.events.as_slice(),
+        [Event::TurnFinished {
+            outcome: TurnOutcome::Completed,
+            ..
+        }]
+    ));
+    // The trailing `session.idle` decodes to no display events; it must not send another hint.
+    let redundant = timeout(Duration::from_secs(5), listener.recv())
+        .await?
+        .unwrap()?;
+    assert!(redundant.events.is_empty());
+
+    let hints = setup.workspaces.hints.lock().unwrap().clone();
+    assert_eq!(
+        hints
+            .iter()
+            .filter(|(_, hint)| *hint == WorkspaceHint::TurnFinished)
+            .count(),
+        1
+    );
+
+    setup.manager.stop_session(&session).await?;
+    Ok(())
+}
+
+/// A restarted coordinator process has no memory of the turn going busy, so ending it must
+/// come from the thread's persisted event log rather than a decoder cached in the old process.
+#[cfg(unix)]
+#[tokio::test]
+async fn restart_mid_turn_still_sends_a_single_hint() -> Result<()> {
+    let setup = setup().await?;
+    let (session, thread) = setup.start_session().await?;
+    let id = thread.record().harness_thread_id.clone();
+    let mut listener = setup.manager.listen(thread.id(), 0).await?;
+
+    setup
+        .fake
+        .event(
+            "session.status",
+            json!({"sessionID": id, "status": {"type": "busy"}}),
+        )
+        .await?;
+
+    let started = timeout(Duration::from_secs(5), listener.recv())
+        .await?
+        .unwrap()?;
+    assert!(matches!(started.events.as_slice(), [Event::TurnStarted]));
+
+    // Simulate a coordinator restart: point the harness's event callback at a brand-new router
+    // with its own empty AppState, as a freshly booted process would serve.
+    let sessions = Arc::new(SessionManager::new(
+        setup.database.clone(),
+        Box::new(UnavailableHarness),
+        setup.workspaces.clone(),
+    ));
+    let restarted = Server::start(opencode_router(
+        setup.database.clone(),
+        setup.workspaces.clone(),
+        sessions,
+    ))
+    .await?;
+    *setup.fake.callback_url.lock().unwrap() = Some(restarted.url.clone());
+
+    setup
+        .fake
+        .event(
+            "session.status",
+            json!({"sessionID": id, "status": {"type": "idle"}}),
+        )
+        .await?;
+    setup
+        .fake
+        .event("session.idle", json!({"sessionID": id}))
+        .await?;
+
+    let finished = timeout(Duration::from_secs(5), listener.recv())
+        .await?
+        .unwrap()?;
+    assert!(matches!(
+        finished.events.as_slice(),
+        [Event::TurnFinished {
+            outcome: TurnOutcome::Completed,
+            ..
+        }]
+    ));
+    // The trailing `session.idle` decodes to no display events; it must not send another hint.
+    let redundant = timeout(Duration::from_secs(5), listener.recv())
+        .await?
+        .unwrap()?;
+    assert!(redundant.events.is_empty());
+
+    let hints = setup.workspaces.hints.lock().unwrap().clone();
+    assert_eq!(
+        hints
+            .iter()
+            .filter(|(_, hint)| *hint == WorkspaceHint::TurnFinished)
+            .count(),
+        1
+    );
+
+    setup.manager.stop_session(&session).await?;
     Ok(())
 }

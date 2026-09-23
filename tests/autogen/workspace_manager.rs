@@ -1,0 +1,795 @@
+use super::{inspect, invocations};
+
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use haas::{
+    database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState, WorkspaceToolCall},
+    tools::{ReadFile, Shell, WorkspaceOperation, analyze},
+    workspace::{
+        CommandOutput, ImageMetadata, LocalWorkspaceManager, OfflineDisk, RefCountedTurnPolicy,
+        ResidencyAction, Vm, WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceResidency,
+        WorkspaceResidencyPolicy, WorkspaceResidencySource,
+    },
+};
+use tempfile::TempDir;
+use tokio::sync::Notify;
+
+tokio::task_local! {
+    /// `Vm::restore` receives only paths, so each test scopes its controls to its own task.
+    static CONTROLS: Arc<TrackingControls>;
+}
+
+struct Setup<P: WorkspaceResidencyPolicy = RefCountedTurnPolicy> {
+    root: TempDir,
+    archive: PathBuf,
+    database: Database,
+    manager: LocalWorkspaceManager<TrackingVm, P>,
+}
+
+async fn setup<P: WorkspaceResidencyPolicy + Default>() -> Result<Setup<P>> {
+    let root = tempfile::tempdir()?;
+    let archive = root.path().join("input.tar.gz");
+    std::fs::write(&archive, b"archive fixture")?;
+    let database = Database::new(SqliteStore::open(root.path().join("db.sqlite")).await?);
+    let manager = LocalWorkspaceManager::new(database.clone(), root.path().join("work"), ())?;
+
+    Ok(Setup {
+        root,
+        archive,
+        database,
+        manager,
+    })
+}
+
+async fn tracked<F>(test: impl FnOnce(Arc<TrackingControls>) -> F) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    let controls = Arc::new(TrackingControls::default());
+    CONTROLS.scope(controls.clone(), test(controls)).await
+}
+
+async fn state(database: &Database, id: &str) -> Result<WorkspaceState> {
+    Ok(database
+        .workspace(id)
+        .await?
+        .context("Workspace missing")?
+        .record()
+        .state
+        .clone())
+}
+
+fn tool_calls(database_path: &Path, id: &str) -> Result<Vec<WorkspaceToolCall>> {
+    inspect::tool_calls(database_path, id)
+}
+
+fn shell(command: &str) -> WorkspaceOperation {
+    WorkspaceOperation::Shell(Shell {
+        command: command.into(),
+        options: Default::default(),
+    })
+}
+
+fn output(stdout: &str, stderr: &str, exit_code: i32) -> Result<CommandOutput, String> {
+    Ok(CommandOutput {
+        stdout: stdout.into(),
+        stderr: stderr.into(),
+        exit_code,
+    })
+}
+
+#[derive(Default)]
+struct EvictAnotherWorkspace;
+
+impl WorkspaceResidencyPolicy for EvictAnotherWorkspace {
+    fn on_hint<W: WorkspaceResidencySource>(
+        &mut self,
+        workspace_id: &str,
+        hint: WorkspaceHint,
+        workspaces: &HashMap<String, W>,
+    ) -> Result<Vec<ResidencyAction>> {
+        match hint {
+            WorkspaceHint::TurnStarted => Ok(vec![ResidencyAction::Resume {
+                workspace_id: workspace_id.into(),
+            }]),
+            WorkspaceHint::TurnFinished => {
+                let mut target: Option<&String> = None;
+                for (id, workspace) in workspaces {
+                    if id != workspace_id
+                        && workspace.residency() == WorkspaceResidency::Resident
+                        && target.is_none_or(|current| id < current)
+                    {
+                        target = Some(id);
+                    }
+                }
+                Ok(target
+                    .map(|id| {
+                        vec![ResidencyAction::Hibernate {
+                            workspace_id: id.clone(),
+                        }]
+                    })
+                    .unwrap_or_default())
+            }
+        }
+    }
+
+    fn forget(&mut self, _workspace_id: &str) {}
+}
+
+#[derive(Default)]
+struct TrackingControls {
+    spawned: AtomicUsize,
+    killed: AtomicBool,
+    fail_hibernate: AtomicBool,
+    block_hibernate: AtomicBool,
+    block_restore: AtomicBool,
+    blocked: Notify,
+    /// Answers the next commands of any VM in order; unqueued commands print the VM's label.
+    responses: Mutex<VecDeque<Result<CommandOutput, String>>>,
+}
+
+impl TrackingControls {
+    /// Parks the caller forever once it reaches a blocked transition, so a test can cancel it there.
+    async fn pause(&self, block: &AtomicBool) {
+        if block.load(Ordering::SeqCst) {
+            self.blocked.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn respond(&self, response: Result<CommandOutput, String>) {
+        self.responses.lock().unwrap().push_back(response);
+    }
+}
+
+struct TrackingDisk;
+
+#[async_trait]
+impl OfflineDisk for TrackingDisk {
+    async fn read_file(&self, _path: &Path) -> Result<Vec<u8>> {
+        bail!("unused")
+    }
+}
+
+struct TrackingVm {
+    label: String,
+    controls: Arc<TrackingControls>,
+}
+
+#[async_trait]
+impl Vm for TrackingVm {
+    type Config = ();
+    type OfflineDisk = TrackingDisk;
+
+    async fn persist(&self, _checkpoint: &Path) -> Result<()> {
+        bail!("unused")
+    }
+
+    async fn hibernate(&self, checkpoint: &Path) -> Result<()> {
+        if self.controls.fail_hibernate.load(Ordering::SeqCst) {
+            bail!("injected hibernation failure");
+        }
+        tokio::fs::create_dir(checkpoint).await?;
+        tokio::fs::write(checkpoint.join("label"), &self.label).await?;
+        self.controls.pause(&self.controls.block_hibernate).await;
+
+        Ok(())
+    }
+
+    async fn restore(checkpoint: &Path, work_dir: &Path) -> Result<Self> {
+        let label = tokio::fs::read_to_string(checkpoint.join("label")).await?;
+        let controls = CONTROLS.get();
+        tokio::fs::create_dir(work_dir).await?;
+        controls.pause(&controls.block_restore).await;
+
+        Ok(Self { label, controls })
+    }
+
+    async fn open_offline_disk(_checkpoint: &Path) -> Result<Self::OfflineDisk> {
+        bail!("unused")
+    }
+
+    async fn spawn(_config: (), work_dir: &Path) -> Result<(Self, ImageMetadata)> {
+        let controls = CONTROLS.get();
+        let number = controls.spawned.fetch_add(1, Ordering::SeqCst) + 1;
+        tokio::fs::create_dir(work_dir).await?;
+
+        Ok((
+            Self {
+                label: format!("vm-{number}"),
+                controls,
+            },
+            ImageMetadata {
+                platform: "tracking-linux".into(),
+            },
+        ))
+    }
+
+    async fn wait_until_ready(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn exec_with_input(
+        &self,
+        _command: &str,
+        _input: &[u8],
+        _timeout: Option<Duration>,
+    ) -> Result<CommandOutput> {
+        let response = self.controls.responses.lock().unwrap().pop_front();
+        match response {
+            Some(Ok(output)) => Ok(output),
+            Some(Err(message)) => bail!("{message}"),
+            None => Ok(CommandOutput {
+                stdout: self.label.clone(),
+                stderr: String::new(),
+                exit_code: 0,
+            }),
+        }
+    }
+
+    async fn scp_to(&self, source: &Path, _destination: &str) -> Result<()> {
+        tokio::fs::read(source).await?;
+
+        Ok(())
+    }
+
+    async fn kill(self) -> Result<()> {
+        self.controls.killed.store(true, Ordering::SeqCst);
+
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn failed_archive_copy_is_not_published_or_routable() -> Result<()> {
+    tracked(|controls| async move {
+        let setup = setup::<RefCountedTurnPolicy>().await?;
+        assert!(
+            setup
+                .manager
+                .create_workspace(WorkspaceData {
+                    archive: setup.root.path().join("missing.tar.gz"),
+                })
+                .await
+                .is_err()
+        );
+        assert!(setup.database.workspace("1").await?.is_none());
+        assert!(setup.manager.metadata("1").await.is_err());
+        assert_eq!(controls.spawned.load(Ordering::SeqCst), 0);
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn failed_setup_is_not_published_or_routable() -> Result<()> {
+    tracked(|controls| async move {
+        let setup = setup::<RefCountedTurnPolicy>().await?;
+        controls.respond(Err("injected setup failure".into()));
+        assert!(
+            setup
+                .manager
+                .create_workspace(WorkspaceData {
+                    archive: setup.archive,
+                })
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("injected setup failure")
+        );
+        assert!(controls.killed.load(Ordering::SeqCst));
+        assert!(setup.database.workspace("1").await?.is_none());
+        assert!(setup.manager.metadata("1").await.is_err());
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn successful_setup_publishes_and_routes_workspace() -> Result<()> {
+    tracked(|_| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let record = manager.create_workspace(WorkspaceData { archive }).await?;
+
+        assert_eq!(record.state, WorkspaceState::Live);
+        assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
+        assert!(root.path().join("work").join(&record.id).is_dir());
+        manager.close_workspace(&record.id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn turn_reference_count_hibernates_on_zero_and_restores_on_start() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let record = manager.create_workspace(WorkspaceData { archive }).await?;
+        let directory = root.path().join("work").join(&record.id);
+        let thread = invocations::thread(&database, &record.id).await?;
+
+        manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+        manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await?;
+        assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
+
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await?;
+        let checkpoint = directory.join("checkpoint");
+        assert!(checkpoint.is_dir());
+        assert!(controls.killed.load(Ordering::SeqCst));
+        assert!(!directory.join("runtime").exists());
+        assert_eq!(
+            state(&database, &record.id).await?,
+            WorkspaceState::Swapped {
+                path: checkpoint.clone()
+            }
+        );
+
+        manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+        assert!(directory.join("runtime").is_dir());
+        assert!(!checkpoint.exists());
+        assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
+        assert_eq!(
+            manager
+                .execute(
+                    &record.id,
+                    invocations::request(&thread, shell("hello")).await?
+                )
+                .await?
+                .output,
+            "vm-1"
+        );
+        assert_eq!(
+            manager.metadata(&record.id).await?.platform,
+            "tracking-linux"
+        );
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await?;
+        assert!(checkpoint.is_dir());
+        assert!(!directory.join("runtime").exists());
+        assert!(
+            manager
+                .hint(&record.id, WorkspaceHint::TurnFinished)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("without an active turn")
+        );
+        manager.close_workspace(&record.id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+/// The manager serializes `hint` and `close_workspace` on the same lock pair, so a hint
+/// can never observe a workspace mid-teardown; it either runs entirely before the close or
+/// entirely after it. A `TurnFinished` hint dispatched by a harness event callback races a
+/// session stop closing the same workspace over independent HTTP requests, so the callback's
+/// hint can lose that race and reach the manager after `close_workspace` already won it and
+/// removed the entry. That must not be an error.
+#[tokio::test]
+async fn hint_for_an_already_closed_workspace_is_a_no_op() -> Result<()> {
+    tracked(|_| async move {
+        let Setup {
+            root: _root,
+            archive,
+            manager,
+            ..
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let record = manager.create_workspace(WorkspaceData { archive }).await?;
+        manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+
+        // Session stop wins the race and closes the workspace out from under the turn.
+        manager.close_workspace(&record.id).await?;
+
+        // The lagging TurnFinished hint from the harness event callback arrives after.
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await?;
+        manager.close_workspace(&record.id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn policy_can_hibernate_another_workspace_from_scope() -> Result<()> {
+    tracked(|_| async move {
+        let Setup {
+            root: _root,
+            archive,
+            database,
+            manager,
+        } = setup::<EvictAnotherWorkspace>().await?;
+        let first = manager
+            .create_workspace(WorkspaceData {
+                archive: archive.clone(),
+            })
+            .await?;
+        let second = manager.create_workspace(WorkspaceData { archive }).await?;
+
+        manager.hint(&first.id, WorkspaceHint::TurnFinished).await?;
+        assert_eq!(state(&database, &first.id).await?, WorkspaceState::Live);
+        assert!(matches!(
+            state(&database, &second.id).await?,
+            WorkspaceState::Swapped { .. }
+        ));
+
+        manager.hint(&second.id, WorkspaceHint::TurnStarted).await?;
+        assert_eq!(state(&database, &second.id).await?, WorkspaceState::Live);
+        manager.close_workspace(&first.id).await?;
+        manager.close_workspace(&second.id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn failed_hibernation_keeps_workspace_resident() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let record = manager.create_workspace(WorkspaceData { archive }).await?;
+        let directory = root.path().join("work").join(&record.id);
+        let thread = invocations::thread(&database, &record.id).await?;
+        controls.fail_hibernate.store(true, Ordering::SeqCst);
+
+        manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+        let error = manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("injected hibernation failure"));
+        assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
+        assert!(!controls.killed.load(Ordering::SeqCst));
+        assert!(directory.join("runtime").is_dir());
+        assert!(
+            manager
+                .hint(&record.id, WorkspaceHint::TurnFinished)
+                .await
+                .is_err(),
+            "the failed hibernation must not make the completed turn active again"
+        );
+        let output = manager
+            .execute(
+                &record.id,
+                invocations::request(&thread, shell("hello")).await?,
+            )
+            .await?;
+        assert_eq!(output.exit_code, Some(0));
+        assert_eq!(
+            manager.metadata(&record.id).await?.platform,
+            "tracking-linux"
+        );
+
+        controls.fail_hibernate.store(false, Ordering::SeqCst);
+        manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await?;
+        assert_eq!(
+            state(&database, &record.id).await?,
+            WorkspaceState::Swapped {
+                path: directory.join("checkpoint")
+            }
+        );
+        assert!(controls.killed.load(Ordering::SeqCst));
+        assert!(!directory.join("runtime").exists());
+        manager.close_workspace(&record.id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cancelled_hibernation_keeps_workspace_resident() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let manager = Arc::new(manager);
+        let record = manager.create_workspace(WorkspaceData { archive }).await?;
+        let directory = root.path().join("work").join(&record.id);
+        manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+        controls.block_hibernate.store(true, Ordering::SeqCst);
+
+        let hint = tokio::spawn(CONTROLS.scope(controls.clone(), {
+            let manager = manager.clone();
+            let id = record.id.clone();
+            async move { manager.hint(&id, WorkspaceHint::TurnFinished).await }
+        }));
+        controls.blocked.notified().await;
+        hint.abort();
+        assert!(hint.await.unwrap_err().is_cancelled());
+        assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
+        assert!(!controls.killed.load(Ordering::SeqCst));
+        assert!(directory.join("runtime").is_dir());
+        assert!(directory.join("checkpoint").is_dir());
+        assert_eq!(
+            manager.metadata(&record.id).await?.platform,
+            "tracking-linux"
+        );
+
+        controls.block_hibernate.store(false, Ordering::SeqCst);
+        manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await?;
+        assert!(matches!(
+            state(&database, &record.id).await?,
+            WorkspaceState::Swapped { .. }
+        ));
+        assert!(controls.killed.load(Ordering::SeqCst));
+        assert!(!directory.join("runtime").exists());
+        manager.close_workspace(&record.id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn cancelled_restore_keeps_workspace_hibernated() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let manager = Arc::new(manager);
+        let record = manager.create_workspace(WorkspaceData { archive }).await?;
+        let directory = root.path().join("work").join(&record.id);
+        let checkpoint = directory.join("checkpoint");
+        manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+        manager
+            .hint(&record.id, WorkspaceHint::TurnFinished)
+            .await?;
+        controls.block_restore.store(true, Ordering::SeqCst);
+
+        let hint = tokio::spawn(CONTROLS.scope(controls.clone(), {
+            let manager = manager.clone();
+            let id = record.id.clone();
+            async move { manager.hint(&id, WorkspaceHint::TurnStarted).await }
+        }));
+        controls.blocked.notified().await;
+        hint.abort();
+        assert!(hint.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            state(&database, &record.id).await?,
+            WorkspaceState::Swapped {
+                path: checkpoint.clone()
+            }
+        );
+        assert!(checkpoint.is_dir());
+
+        controls.block_restore.store(false, Ordering::SeqCst);
+        assert_eq!(
+            manager.metadata(&record.id).await?.platform,
+            "tracking-linux"
+        );
+        assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
+        assert!(!checkpoint.exists());
+        assert!(directory.join("runtime").is_dir());
+        manager.close_workspace(&record.id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn database_publication_failure_tears_down_initialized_vm() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        database
+            .create_workspace(WorkspaceRecord {
+                id: "1".into(),
+                state: WorkspaceState::Live,
+            })
+            .await?;
+
+        let error = manager
+            .create_workspace(WorkspaceData { archive })
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("UNIQUE constraint failed"));
+        assert!(controls.killed.load(Ordering::SeqCst));
+        assert!(manager.metadata("1").await.is_err());
+        assert!(root.path().join("work/1/workspace.tar.gz").is_file());
+        assert!(root.path().join("work/1/runtime").is_dir());
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn manager_routes_independent_workspaces() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let database_path = root.path().join("db.sqlite");
+        let first = manager
+            .create_workspace(WorkspaceData {
+                archive: archive.clone(),
+            })
+            .await?;
+        let second = manager.create_workspace(WorkspaceData { archive }).await?;
+        assert_ne!(first.id, second.id);
+        let first_thread = invocations::thread(&database, &first.id).await?;
+        let second_thread = invocations::thread(&database, &second.id).await?;
+        let tool = || shell("hello");
+        assert_eq!(
+            manager
+                .execute(
+                    &first.id,
+                    invocations::request(&first_thread, tool()).await?
+                )
+                .await?
+                .output,
+            "vm-1"
+        );
+        controls.respond(output("", "command failed", 7));
+        let nonzero = manager
+            .execute(
+                &first.id,
+                invocations::request(&first_thread, tool()).await?,
+            )
+            .await?;
+        assert_eq!(nonzero.exit_code, Some(7));
+        assert_eq!(nonzero.output, "command failed");
+        controls.respond(Err("transport failed".into()));
+        assert!(
+            manager
+                .execute(
+                    &first.id,
+                    invocations::request(&first_thread, tool()).await?
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            manager
+                .execute(
+                    &second.id,
+                    invocations::request(&second_thread, tool()).await?
+                )
+                .await?
+                .output,
+            "vm-2"
+        );
+        let calls = tool_calls(&database_path, &first.id)?;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            (calls[0].number, calls[1].number, calls[2].number),
+            (1, 2, 3)
+        );
+        assert!(calls[0].committed);
+        assert!(calls[1].committed);
+        assert!(!calls[2].committed);
+        assert_eq!(calls[0].call, tool());
+        assert_eq!(calls[0].analysis, analyze(&tool()));
+        assert_eq!(tool_calls(&database_path, &second.id)?[0].number, 1);
+
+        let metadata = manager.metadata(&first.id).await?;
+        assert_eq!(metadata.platform, "tracking-linux");
+        assert!(metadata.is_git_repo);
+        let directory = root.path().join("work").join(&first.id);
+        assert!(directory.join("runtime").is_dir());
+        manager.close_workspace(&first.id).await?;
+        manager.close_workspace(&first.id).await?;
+        assert!(manager.metadata(&first.id).await.is_err());
+        assert_eq!(tool_calls(&database_path, &first.id)?.len(), 3);
+        assert_eq!(
+            std::fs::read(directory.join("workspace.tar.gz"))?,
+            b"archive fixture"
+        );
+        assert!(
+            manager
+                .execute(
+                    &first.id,
+                    invocations::request(&first_thread, tool()).await?
+                )
+                .await
+                .is_err()
+        );
+        manager.close_workspace(&second.id).await?;
+        drop(manager);
+        assert!(directory.join("runtime").is_dir());
+        assert!(directory.join("workspace.tar.gz").is_file());
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn failed_file_operations_report_output_and_errors() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root: _root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let record = manager.create_workspace(WorkspaceData { archive }).await?;
+        let thread = invocations::thread(&database, &record.id).await?;
+        let read = WorkspaceOperation::ReadFile(ReadFile {
+            path: "file".into(),
+            options: Default::default(),
+        });
+
+        controls.respond(output("two\r\nthree\nfour", "", 0));
+        let result = manager
+            .execute(
+                &record.id,
+                invocations::request(&thread, read.clone()).await?,
+            )
+            .await?;
+        assert_eq!(result.output, "two\r\nthree\nfour");
+        assert_eq!(result.exit_code, Some(0));
+        controls.respond(output("partial\n", "read failed", 1));
+        assert!(
+            manager
+                .execute(&record.id, invocations::request(&thread, read).await?)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("read failed")
+        );
+        manager.close_workspace(&record.id).await?;
+
+        Ok(())
+    })
+    .await
+}

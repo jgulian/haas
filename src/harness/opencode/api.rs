@@ -1,9 +1,9 @@
 use crate::{
     database::{
-        Database, Thread, ThreadId, ToolInvocationInput, ToolInvocationOutcome,
-        ToolInvocationPreparation, ToolInvocationStart,
+        Database, EventRecord, Thread, ToolInvocationInput, ToolInvocationOutcome,
+        ToolInvocationPreparation, ToolInvocationRecord, ToolInvocationStart,
     },
-    harness::{ContentKind, Event, TextUpdate, ThreadOptions, TurnOutcome},
+    harness::{ContentKind, Event, Model, TextUpdate, ThreadOptions, TurnOutcome},
     session::SessionManager,
     tools::{
         FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, ToolOutput, WorkspaceOperation,
@@ -55,10 +55,17 @@ struct CallbackMetadata {
     exit_code: Option<i32>,
 }
 
+/// Subagent text accumulated per part; the answer is the most recently started part.
+struct TextPart {
+    message_id: String,
+    part_id: String,
+    text: String,
+}
+
 struct SubagentRequest {
     prompt: String,
     system_prompt: Option<String>,
-    model: String,
+    model: Model,
 }
 
 /// Routes contributed to the application's single HTTP server.
@@ -86,7 +93,6 @@ async fn receive_event<W: WorkspaceManager + ?Sized + 'static>(
     Json(request): Json<EventRequest>,
 ) -> Response {
     let event = request.event;
-    let turn_finished = event["type"] == "session.idle";
     if request.session_id.is_empty() || request.native_thread_id.is_empty() {
         return failure(
             StatusCode::BAD_REQUEST,
@@ -102,37 +108,42 @@ async fn receive_event<W: WorkspaceManager + ?Sized + 'static>(
             "Event thread ID does not match callback",
         );
     }
-    let id = match coordinator_thread_id(
+    let thread = match coordinator_thread(
         &state.database,
         &request.session_id,
         &request.native_thread_id,
     )
     .await
     {
-        Ok(id) => id,
+        Ok(thread) => thread,
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
     };
-    let thread = match state.database.thread(&id).await {
-        Ok(Some(thread)) => thread,
-        Ok(None) => return failure(StatusCode::BAD_GATEWAY, "Thread not found"),
+    let history = match thread.events(0, usize::MAX).await {
+        Ok(history) => history,
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
     };
-    if let Err(error) = thread.append_events(vec![event]).await {
+    if let Err(error) = thread.append_events(vec![event.clone()]).await {
         return failure(
             StatusCode::BAD_GATEWAY,
             format!("Persist OpenCode event: {error:#}"),
         );
     }
+    let turn_finished = ends_turn(&history, &request.native_thread_id, &event);
     if turn_finished {
         let workspace_id = match workspace_id(&state.database, &request.session_id).await {
             Ok(id) => id,
             Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
         };
-        if let Err(error) = state
-            .workspaces
-            .hint(&workspace_id, WorkspaceHint::TurnFinished)
-            .await
-        {
+        let workspaces = state.workspaces.clone();
+        let finished = tokio::spawn(async move {
+            workspaces
+                .hint(&workspace_id, WorkspaceHint::TurnFinished)
+                .await
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+        if let Err(error) = finished {
             return failure(
                 StatusCode::BAD_GATEWAY,
                 format!("Finish workspace turn: {error:#}"),
@@ -148,6 +159,20 @@ struct EventRequest {
     #[serde(rename = "thread_id")]
     native_thread_id: String,
     event: Value,
+}
+
+fn ends_turn(history: &[EventRecord], native_thread_id: &str, event: &Value) -> bool {
+    let mut decoder = decoder::decoder(native_thread_id);
+
+    for record in history {
+        let _ = decoder.decode(&record.data);
+    }
+
+    decoder
+        .decode(event)
+        .unwrap_or_default()
+        .iter()
+        .any(|event| matches!(event, Event::TurnFinished { .. }))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -182,18 +207,14 @@ async fn execute<W: WorkspaceManager + ?Sized + 'static>(
             "Session, thread, message, call and tool IDs are required",
         );
     }
-    let thread = match coordinator_thread_id(
+    let thread = match coordinator_thread(
         &state.database,
         &request.session_id,
         &request.native_thread_id,
     )
     .await
     {
-        Ok(id) => match state.database.thread(&id).await {
-            Ok(Some(thread)) => thread,
-            Ok(None) => return failure(StatusCode::BAD_GATEWAY, "Thread not found"),
-            Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
-        },
+        Ok(thread) => thread,
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
     };
     // Once admitted, callback recording and completion survive a dropped HTTP request.
@@ -208,23 +229,59 @@ async fn execute_recorded<W: WorkspaceManager + ?Sized + 'static>(
     thread: Thread,
     request: ToolRequest,
 ) -> Response {
-    let prepared = prepare(&state, &request).await;
-    let start = match &prepared {
-        Ok((action, _)) => ToolInvocationStart::Prepared(match action {
-            CallbackAction::Workspace(operation) => ToolInvocationPreparation::Workspace {
-                operation: operation.clone(),
-            },
-            CallbackAction::Subagent(_) => ToolInvocationPreparation::Subagent,
-            CallbackAction::Harness => ToolInvocationPreparation::Harness {
-                metadata: json!(&request),
-            },
-        }),
-        Err((status, error)) => ToolInvocationStart::Rejected {
-            http_status: status.as_u16(),
-            error: error.clone(),
-        },
+    let (action, workspace_id) = match prepare(&state, &request).await {
+        Ok(prepared) => prepared,
+        Err((status, error)) => {
+            let rejected = ToolInvocationStart::Rejected {
+                http_status: status.as_u16(),
+                error: error.clone(),
+            };
+            return match record_start(&thread, &request, rejected).await {
+                Ok(_) => failure(status, error),
+                Err(response) => response,
+            };
+        }
     };
-    let invocation = match thread
+    let prepared = ToolInvocationStart::Prepared(preparation(&action, &request));
+    let invocation = match record_start(&thread, &request, prepared).await {
+        Ok(invocation) => invocation,
+        Err(response) => return response,
+    };
+
+    let result = dispatch(&state, request, action, &workspace_id, &invocation.id)
+        .await
+        .and_then(|response| {
+            serde_json::to_value(response)
+                .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
+        });
+    if let Err(response) = record_finish(&state.database, &invocation.id, &result).await {
+        return response;
+    }
+
+    match result {
+        Ok(response) => Json(response).into_response(),
+        Err((status, error)) => failure(status, error),
+    }
+}
+
+fn preparation(action: &CallbackAction, request: &ToolRequest) -> ToolInvocationPreparation {
+    match action {
+        CallbackAction::Workspace(operation) => ToolInvocationPreparation::Workspace {
+            operation: operation.clone(),
+        },
+        CallbackAction::Subagent(_) => ToolInvocationPreparation::Subagent,
+        CallbackAction::Harness => ToolInvocationPreparation::Harness {
+            metadata: json!(request),
+        },
+    }
+}
+
+async fn record_start(
+    thread: &Thread,
+    request: &ToolRequest,
+    start: ToolInvocationStart,
+) -> Result<ToolInvocationRecord, Response> {
+    thread
         .insert_tool_invocation(
             ToolInvocationInput {
                 call_id: request.call_id.clone(),
@@ -239,26 +296,20 @@ async fn execute_recorded<W: WorkspaceManager + ?Sized + 'static>(
             start,
         )
         .await
-    {
-        Ok(invocation) => invocation,
-        Err(error) => {
-            return failure(
+        .map_err(|error| {
+            failure(
                 StatusCode::BAD_GATEWAY,
                 format!("Record tool invocation: {error:#}"),
-            );
-        }
-    };
-    let (action, workspace_id) = match prepared {
-        Ok(prepared) => prepared,
-        Err((status, error)) => return failure(status, error),
-    };
-    let result = dispatch(&state, request, action, &workspace_id, &invocation.id)
-        .await
-        .and_then(|response| {
-            serde_json::to_value(response)
-                .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
-        });
-    let outcome = match &result {
+            )
+        })
+}
+
+async fn record_finish(
+    database: &Database,
+    invocation_id: &str,
+    result: &Result<Value, (StatusCode, String)>,
+) -> Result<(), Response> {
+    let outcome = match result {
         Ok(response) => ToolInvocationOutcome::Completed {
             response: response.clone(),
         },
@@ -267,21 +318,16 @@ async fn execute_recorded<W: WorkspaceManager + ?Sized + 'static>(
             error: error.clone(),
         },
     };
-    if let Err(error) = state
-        .database
-        .finish_tool_invocation(&invocation.id, outcome)
+    database
+        .finish_tool_invocation(invocation_id, outcome)
         .await
-    {
-        let message = match &result {
-            Err((_, primary)) => format!("{primary}; recording failure also failed: {error:#}"),
-            Ok(_) => format!("Record tool completion: {error:#}"),
-        };
-        return failure(StatusCode::BAD_GATEWAY, message);
-    }
-    match result {
-        Ok(response) => Json(response).into_response(),
-        Err((status, error)) => failure(status, error),
-    }
+        .map_err(|error| {
+            let message = match result {
+                Err((_, primary)) => format!("{primary}; recording failure also failed: {error:#}"),
+                Ok(_) => format!("Record tool completion: {error:#}"),
+            };
+            failure(StatusCode::BAD_GATEWAY, message)
+        })
 }
 
 async fn prepare<W: WorkspaceManager + ?Sized>(
@@ -298,17 +344,13 @@ async fn prepare<W: WorkspaceManager + ?Sized>(
         }
         _ => return Err((StatusCode::BAD_REQUEST, "Unknown tool origin".into())),
     }
-    if !matches!(
-        request.tool.as_str(),
-        "bash" | "read" | "write" | "todowrite" | "task"
-    ) {
-        return Err((
+    let action = translate(&request.tool, request.args.clone()).map_err(|error| match error {
+        TranslateError::Unsupported(tool) => (
             StatusCode::NOT_IMPLEMENTED,
-            format!("Unsupported tool: {}", request.tool),
-        ));
-    }
-    let action = translate(&request.tool, request.args.clone())
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+            format!("Unsupported tool: {tool}"),
+        ),
+        TranslateError::Invalid(error) => (StatusCode::BAD_REQUEST, error.to_string()),
+    })?;
     let workspace_id = workspace_id(&state.database, &request.session_id)
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
@@ -363,12 +405,11 @@ async fn run_foreground_subagent<W: WorkspaceManager + ?Sized + 'static>(
     parent_native_id: &str,
     request: SubagentRequest,
 ) -> Result<ToolOutput> {
-    let parent_thread_id =
-        coordinator_thread_id(&state.database, session_id, parent_native_id).await?;
+    let parent = coordinator_thread(&state.database, session_id, parent_native_id).await?;
     let id = state
         .sessions
         .create_child_thread(
-            &parent_thread_id,
+            parent.id(),
             ThreadOptions {
                 system_prompt: request.system_prompt,
                 model: Some(request.model),
@@ -381,7 +422,7 @@ async fn run_foreground_subagent<W: WorkspaceManager + ?Sized + 'static>(
     // This adapter implements OpenCode's foreground `task` tool. The session layer only
     // provides child-thread lifecycle primitives, so other adapters can choose a different
     // completion policy without acquiring an OpenCode-shaped API.
-    let mut parts: Vec<(String, String, String)> = Vec::new();
+    let mut parts: Vec<TextPart> = Vec::new();
     while let Some(batch) = events.recv().await {
         for event in batch?.events {
             match event {
@@ -393,14 +434,19 @@ async fn run_foreground_subagent<W: WorkspaceManager + ?Sized + 'static>(
                 } => {
                     let index = parts
                         .iter()
-                        .position(|(message, part, _)| *message == message_id && *part == part_id)
+                        .position(|part| part.message_id == message_id && part.part_id == part_id)
                         .unwrap_or_else(|| {
-                            parts.push((message_id, part_id, String::new()));
+                            parts.push(TextPart {
+                                message_id,
+                                part_id,
+                                text: String::new(),
+                            });
                             parts.len() - 1
                         });
+                    let text = &mut parts[index].text;
                     match update {
-                        TextUpdate::Snapshot(text) => parts[index].2 = text,
-                        TextUpdate::Delta(text) => parts[index].2.push_str(&text),
+                        TextUpdate::Snapshot(snapshot) => *text = snapshot,
+                        TextUpdate::Delta(delta) => text.push_str(&delta),
                     }
                 }
                 Event::TurnFinished {
@@ -409,7 +455,7 @@ async fn run_foreground_subagent<W: WorkspaceManager + ?Sized + 'static>(
                 } => {
                     let answer = parts
                         .last()
-                        .map(|(_, _, text)| text.as_str())
+                        .map(|part| part.text.as_str())
                         .unwrap_or_default();
                     return Ok(ToolOutput {
                         output: format!("task_id: {id}\n\n<task_result>\n{answer}\n</task_result>"),
@@ -427,24 +473,22 @@ async fn run_foreground_subagent<W: WorkspaceManager + ?Sized + 'static>(
     anyhow::bail!("Subagent {id} event stream ended before completion")
 }
 
-async fn coordinator_thread_id(
+async fn coordinator_thread(
     database: &Database,
     session_id: &str,
     native_thread_id: &str,
-) -> Result<ThreadId> {
+) -> Result<Thread> {
     let session = database
         .session(session_id)
         .await?
         .context("Session not found")?;
 
-    for thread in session.threads().await? {
-        let record = thread.record().await?.context("Thread not found")?;
-        if record.harness_thread_id == native_thread_id {
-            return Ok(record.id);
-        }
-    }
-
-    anyhow::bail!("Parent thread not found in session")
+    session
+        .threads()
+        .await?
+        .into_iter()
+        .find(|thread| thread.record().harness_thread_id == native_thread_id)
+        .context("Parent thread not found in session")
 }
 
 #[derive(Deserialize)]
@@ -496,22 +540,36 @@ struct OpenCodeWriteArgs {
     content: String,
 }
 
-fn translate(name: &str, args: Value) -> Result<CallbackAction> {
+/// Distinguishes an unrecognized tool name (501) from bad arguments for a known one (400).
+enum TranslateError {
+    Unsupported(String),
+    Invalid(anyhow::Error),
+}
+
+impl From<serde_json::Error> for TranslateError {
+    fn from(error: serde_json::Error) -> Self {
+        TranslateError::Invalid(error.into())
+    }
+}
+
+impl From<anyhow::Error> for TranslateError {
+    fn from(error: anyhow::Error) -> Self {
+        TranslateError::Invalid(error)
+    }
+}
+
+/// The single allow-list of tools this callback handles.
+fn translate(name: &str, args: Value) -> Result<CallbackAction, TranslateError> {
     Ok(match name {
         "todowrite" => CallbackAction::Harness,
         "task" => {
             let args: OpenCodeTaskArgs = serde_json::from_value(args)?;
-            ensure!(
-                args.model
-                    .split_once('/')
-                    .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty()),
-                "Expected provider/model"
-            );
+            let model: Model = args.model.parse()?;
 
             CallbackAction::Subagent(SubagentRequest {
                 prompt: args.prompt,
                 system_prompt: args.system_prompt,
-                model: args.model,
+                model,
             })
         }
         "bash" => {
@@ -550,7 +608,7 @@ fn translate(name: &str, args: Value) -> Result<CallbackAction> {
                 },
             }))
         }
-        _ => anyhow::bail!("Unsupported tool: {name}"),
+        _ => return Err(TranslateError::Unsupported(name.to_owned())),
     })
 }
 
@@ -559,13 +617,8 @@ async fn workspace_id(database: &Database, session_id: &str) -> Result<String> {
         .session(session_id)
         .await?
         .context("Session not found")?;
-    ensure!(
-        !session.record().await?.context("Session not found")?.closed,
-        "Session is closed"
-    );
-    let workspace = session.workspace().await?.context("Workspace not found")?;
+    let record = session.record();
+    ensure!(!record.closed, "Session is closed");
 
-    workspace.record().await?.context("Workspace not found")?;
-
-    Ok(workspace.id().to_owned())
+    Ok(record.workspace_id.clone())
 }

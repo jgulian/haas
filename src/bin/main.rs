@@ -1,18 +1,14 @@
 mod server_options;
 
-use haas::harness::HarnessType;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use haas::{
     database::Database,
-    harness::{
-        HarnessManager,
-        opencode::{OpenCode, OpenCodeConfig},
-    },
+    harness::{OpenCode, OpenCodeConfig, opencode_router},
     session::{SessionManager, router as session_router},
-    workspace::{WorkspaceData, WorkspaceManager, remote::proxy::ProxyWorkspaceManager},
+    workspace::{LocalWorkspaceManager, ProxyWorkspaceManager, Qemu, WorkspaceManager},
 };
 use server_options::{DatabaseOptions, LocalWorkspaceOptions};
 use tokio::net::TcpListener;
@@ -49,49 +45,39 @@ struct Options {
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
-    let local = if options.workspace_url.is_none() {
-        Some(options.local.into_config().await?)
-    } else {
-        None
-    };
-
-    let database = options
-        .database
-        .open(
-            Some(options.state_dir.join("haas.sqlite")),
-            options.workspace_url.is_some(),
-        )
-        .await?;
-    let workspaces: Arc<dyn WorkspaceManager<Data = WorkspaceData>> = match options.workspace_url {
-        Some(ref url) => Arc::new(ProxyWorkspaceManager::new(url.clone())?),
+    let database_path = Some(options.state_dir.join("haas.sqlite"));
+    let (database, workspaces): (Database, Arc<dyn WorkspaceManager>) = match &options.workspace_url
+    {
+        Some(url) => {
+            let database = options.database.open(database_path, true).await?;
+            (database, Arc::new(ProxyWorkspaceManager::new(url.clone())?))
+        }
         None => {
-            local
-                .context("Missing local workspace configuration")?
-                .create(&options.state_dir.join("workspaces"), database.clone())
-                .await?
+            let database = options.database.open(database_path, false).await?;
+            let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
+                database.clone(),
+                options.state_dir.join("workspaces"),
+                options.local.qemu(),
+            )?);
+            (database, workspaces)
         }
     };
-    serve(
-        database,
-        options.state_dir,
-        options.host,
-        options.port,
-        options.opencode_binary,
-        options.opencode_plugin,
-        workspaces,
-    )
-    .await
+    serve(options, database, workspaces).await
 }
 
 async fn serve(
+    options: Options,
     database: Database,
-    state_dir: PathBuf,
-    host: std::net::Ipv4Addr,
-    port: u16,
-    opencode_binary: PathBuf,
-    opencode_plugin: PathBuf,
-    workspaces: Arc<dyn WorkspaceManager<Data = WorkspaceData>>,
+    workspaces: Arc<dyn WorkspaceManager>,
 ) -> Result<()> {
+    let Options {
+        host,
+        port,
+        state_dir,
+        opencode_binary,
+        opencode_plugin,
+        ..
+    } = options;
     let harness_dir = state_dir.join("opencode");
     tokio::fs::create_dir_all(&harness_dir).await?;
 
@@ -111,18 +97,16 @@ async fn serve(
         service_url: service_url.parse()?,
     })
     .await?;
-    let harnesses: HashMap<HarnessType, Box<dyn HarnessManager>> = HashMap::from([(
-        HarnessType::OpenCode,
-        Box::new(opencode) as Box<dyn HarnessManager>,
-    )]);
     let sessions = Arc::new(SessionManager::new(
         database.clone(),
-        harnesses,
+        Box::new(opencode),
         workspaces.clone(),
     ));
-    let app = session_router(sessions.clone(), database.clone(), 64 * 1024 * 1024).merge(
-        haas::harness::opencode::api::router(database, workspaces, sessions.clone()),
-    );
+    let app = session_router(sessions.clone(), 64 * 1024 * 1024).merge(opencode_router(
+        database,
+        workspaces,
+        sessions.clone(),
+    ));
 
     println!("HaaS listening on http://{address}");
     let result = axum::serve(listener, app)

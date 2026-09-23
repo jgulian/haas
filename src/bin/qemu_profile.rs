@@ -11,8 +11,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use haas::workspace::qemu::{Accelerator, Qemu, SshConfig};
-use serde_json::{Map, Value, json};
+use haas::workspace::{Accelerator, Qemu, SshConfig, Vm};
+use serde::Serialize;
+use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, process::Command};
 
 const WORKLOAD: &str = include_str!("qemu_profile/guest.py");
@@ -131,125 +132,157 @@ async fn probe(vm: &Qemu) -> Result<Value> {
     Ok(serde_json::from_str(&output.stdout)?)
 }
 
-async fn trial(options: &Options, directory: &Path, record: &mut Map<String, Value>) -> Result<()> {
-    tokio::fs::create_dir(directory).await?;
-
-    let timer = Instant::now();
-    let vm = Qemu::builder()
-        .memory_mib(2048)
-        .cpus(2)
-        .disk(options.image.join("base.qcow2"))
-        .seed(options.image.join("seed.img"))
-        .ssh(SshConfig {
-            identity_file: Some(options.image.join("id_ed25519")),
-            ..Default::default()
-        })
-        .accelerator(options.accelerator)
-        .spawn(directory.join("initial"), None)
-        .await?;
-    record.insert("spawn_seconds".into(), json!(timer.elapsed().as_secs_f64()));
-
-    vm.wait_until_ready().await?;
-    record.insert(
-        "boot_to_ssh_seconds".into(),
-        json!(timer.elapsed().as_secs_f64()),
-    );
-    record.insert(
-        "migration_parameters".into(),
-        tokio::time::timeout(Duration::from_secs(10), qmp::configure(&vm)).await??,
-    );
-
-    let output = vm
-        .exec_with_input("cat > /tmp/haas-profile.py", WORKLOAD.as_bytes(), None)
-        .await?;
-    ensure!(output.success(), "upload workload: {}", output.stderr);
-
-    let output = vm
-        .exec("nohup python3 /tmp/haas-profile.py >/tmp/haas-profile.log 2>&1 </dev/null &")
-        .await?;
-    ensure!(output.success(), "start workload: {}", output.stderr);
-
-    let before = tokio::time::timeout(READY, async {
-        loop {
-            match probe(&vm).await {
-                Ok(value) => return value,
-                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
-            }
-        }
-    })
-    .await
-    .context("workload readiness timed out")?;
-    record.insert("before".into(), before.clone());
-
-    let timer = Instant::now();
-    let flushed = vm.exec("sync").await?;
-    ensure!(flushed.success(), "guest sync failed");
-    record.insert(
-        "guest_flush_seconds".into(),
-        json!(timer.elapsed().as_secs_f64()),
-    );
-
-    let checkpoint = directory.join("checkpoint");
-    let timer = Instant::now();
-    vm.hibernate(&checkpoint).await?;
-    record.insert(
-        "hibernate_seconds".into(),
-        json!(timer.elapsed().as_secs_f64()),
-    );
-
-    let timer = Instant::now();
-    let restored = Qemu::restore(&checkpoint, directory.join("restored"), None).await?;
-    record.insert(
-        "restore_seconds".into(),
-        json!(timer.elapsed().as_secs_f64()),
-    );
-
-    restored.wait_until_ready().await?;
-    record.insert(
-        "restore_to_first_command_seconds".into(),
-        json!(timer.elapsed().as_secs_f64()),
-    );
-
-    let after = probe(&restored).await?;
-    record.insert(
-        "restore_to_service_after_ssh_seconds".into(),
-        json!(timer.elapsed().as_secs_f64()),
-    );
-    record.insert("after".into(), after.clone());
-    ensure!(
-        before == after,
-        "guest process, memory or file continuity failed"
-    );
-    restored.kill().await?;
-
-    for name in ["memory.bin", "disk.qcow2"] {
-        let metadata = tokio::fs::metadata(checkpoint.join(name)).await?;
-        record.insert(
-            name.into(),
-            json!({
-                "logical_bytes": metadata.len(),
-                "allocated_bytes": metadata.blocks() * 512,
-            }),
-        );
-    }
-
-    Ok(())
+/// One line of trials.jsonl; fields a failed trial never reached are omitted.
+#[derive(Default, Serialize)]
+struct TrialRecord {
+    index: u32,
+    warmup: bool,
+    host_io_pressure_before: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spawn_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_to_ssh_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration_parameters: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    guest_flush_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hibernate_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_to_first_command_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_to_service_after_ssh_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<Value>,
+    #[serde(rename = "memory.bin", skip_serializing_if = "Option::is_none")]
+    memory: Option<FileSize>,
+    #[serde(rename = "disk.qcow2", skip_serializing_if = "Option::is_none")]
+    disk: Option<FileSize>,
+    success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
-fn summary(records: &[Value]) -> Value {
-    let measured: Vec<_> = records.iter().filter(|r| r["warmup"] == false).collect();
+#[derive(Serialize)]
+struct FileSize {
+    logical_bytes: u64,
+    allocated_bytes: u64,
+}
+
+impl TrialRecord {
+    /// Records each measurement as it completes so a failed trial keeps its partial timings.
+    async fn run(&mut self, options: &Options, directory: &Path) -> Result<()> {
+        tokio::fs::create_dir(directory).await?;
+
+        let timer = Instant::now();
+        let vm = Qemu::builder(options.image.join("base.qcow2"))
+            .memory_mib(2048)
+            .cpus(2)
+            .seed(options.image.join("seed.img"))
+            .ssh(SshConfig {
+                identity_file: Some(options.image.join("id_ed25519")),
+                ..Default::default()
+            })
+            .accelerator(options.accelerator)
+            .spawn(directory.join("initial"), None)
+            .await?;
+        self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
+
+        vm.wait_until_ready().await?;
+        self.boot_to_ssh_seconds = Some(timer.elapsed().as_secs_f64());
+        self.migration_parameters =
+            Some(tokio::time::timeout(Duration::from_secs(10), qmp::configure(&vm)).await??);
+
+        let output = vm
+            .exec_with_input("cat > /tmp/haas-profile.py", WORKLOAD.as_bytes(), None)
+            .await?;
+        ensure!(output.success(), "upload workload: {}", output.stderr);
+
+        let output = vm
+            .exec("nohup python3 /tmp/haas-profile.py >/tmp/haas-profile.log 2>&1 </dev/null &")
+            .await?;
+        ensure!(output.success(), "start workload: {}", output.stderr);
+
+        let before = tokio::time::timeout(READY, async {
+            loop {
+                match probe(&vm).await {
+                    Ok(value) => return value,
+                    Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                }
+            }
+        })
+        .await
+        .context("workload readiness timed out")?;
+        self.before = Some(before.clone());
+
+        let timer = Instant::now();
+        let flushed = vm.exec("sync").await?;
+        ensure!(flushed.success(), "guest sync failed");
+        self.guest_flush_seconds = Some(timer.elapsed().as_secs_f64());
+
+        let checkpoint = directory.join("checkpoint");
+        let timer = Instant::now();
+        vm.hibernate(&checkpoint).await?;
+        vm.kill().await?;
+        self.hibernate_seconds = Some(timer.elapsed().as_secs_f64());
+
+        let timer = Instant::now();
+        let restored = Qemu::restore(&checkpoint, &directory.join("restored")).await?;
+        self.restore_seconds = Some(timer.elapsed().as_secs_f64());
+
+        restored.wait_until_ready().await?;
+        self.restore_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());
+
+        let after = probe(&restored).await?;
+        self.restore_to_service_after_ssh_seconds = Some(timer.elapsed().as_secs_f64());
+        self.after = Some(after.clone());
+        ensure!(
+            before == after,
+            "guest process, memory or file continuity failed"
+        );
+        restored.kill().await?;
+
+        self.memory = Some(file_size(&checkpoint.join("memory.bin")).await?);
+        self.disk = Some(file_size(&checkpoint.join("disk.qcow2")).await?);
+
+        Ok(())
+    }
+}
+
+async fn file_size(path: &Path) -> Result<FileSize> {
+    let metadata = tokio::fs::metadata(path).await?;
+
+    Ok(FileSize {
+        logical_bytes: metadata.len(),
+        allocated_bytes: metadata.blocks() * 512,
+    })
+}
+
+type Metric = fn(&TrialRecord) -> Option<f64>;
+
+fn summary(records: &[TrialRecord]) -> Value {
+    let measured: Vec<_> = records.iter().filter(|r| !r.warmup).collect();
     let mut metrics = serde_json::Map::new();
 
-    for metric in [
-        "hibernate_seconds",
-        "restore_seconds",
-        "restore_to_first_command_seconds",
-        "restore_to_service_after_ssh_seconds",
-    ] {
+    let fields: [(&str, Metric); 4] = [
+        ("hibernate_seconds", |r| r.hibernate_seconds),
+        ("restore_seconds", |r| r.restore_seconds),
+        ("restore_to_first_command_seconds", |r| {
+            r.restore_to_first_command_seconds
+        }),
+        ("restore_to_service_after_ssh_seconds", |r| {
+            r.restore_to_service_after_ssh_seconds
+        }),
+    ];
+    for (metric, field) in fields {
         let mut values: Vec<_> = measured
             .iter()
-            .filter(|r| r["success"] == true)
-            .filter_map(|r| r[metric].as_f64())
+            .filter(|r| r.success)
+            .filter_map(|r| field(r))
             .collect();
         values.sort_by(f64::total_cmp);
 
@@ -271,7 +304,7 @@ fn summary(records: &[Value]) -> Value {
     json!({
         "schema_version": 1,
         "measured_trials": measured.len(),
-        "failures": measured.iter().filter(|r| r["success"] != true).count(),
+        "failures": measured.iter().filter(|r| !r.success).count(),
         "metrics_seconds": metrics,
     })
 }
@@ -297,36 +330,27 @@ async fn main() -> Result<()> {
 
     for index in 0..options.warmups + options.trials {
         println!("Trial {index}: starting fresh VM ({})", options.accelerator);
-        let mut record = Map::from_iter([
-            ("index".into(), json!(index)),
-            ("warmup".into(), json!(index < options.warmups)),
-        ]);
-        record.insert(
-            "host_io_pressure_before".into(),
-            json!(
-                tokio::fs::read_to_string("/proc/pressure/io")
-                    .await
-                    .unwrap_or_default()
-            ),
-        );
+        let mut record = TrialRecord {
+            index,
+            warmup: index < options.warmups,
+            host_io_pressure_before: tokio::fs::read_to_string("/proc/pressure/io")
+                .await
+                .unwrap_or_default(),
+            ..Default::default()
+        };
 
-        let result = trial(
-            &options,
-            &options.output.join(format!("trial-{index}")),
-            &mut record,
-        )
-        .await;
-        record.insert("success".into(), json!(result.is_ok()));
-        if let Err(error) = result {
-            record.insert("error".into(), json!(format!("{error:#}")));
-        }
+        let result = record
+            .run(&options, &options.output.join(format!("trial-{index}")))
+            .await;
+        record.success = result.is_ok();
+        record.error = result.err().map(|error| format!("{error:#}"));
 
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
         output.write_all(&line).await?;
         output.sync_all().await?;
         println!("{}", serde_json::to_string(&record)?);
-        records.push(Value::Object(record));
+        records.push(record);
 
         tokio::fs::write(
             options.output.join("summary.json"),
@@ -337,7 +361,7 @@ async fn main() -> Result<()> {
     }
 
     ensure!(
-        records.iter().all(|r| r["success"] == true),
+        records.iter().all(|r| r.success),
         "profiling trials failed; inspect trials.jsonl"
     );
 

@@ -6,21 +6,9 @@ use crate::tools::{ToolOutput, WorkspaceOperation};
 
 use crate::workspace::{
     manager::{WorkspaceData, WorkspaceMetadata},
-    qemu::{ImageMetadata, Qemu, QemuBuilder},
+    qemu::{ImageMetadata, Qemu},
     vm::Vm,
 };
-
-/// Host-side startup settings shared by a local manager's workspaces.
-#[derive(Clone, Debug)]
-pub struct WorkspaceConfig<C = QemuBuilder> {
-    pub vm: C,
-}
-
-impl<C: Default> Default for WorkspaceConfig<C> {
-    fn default() -> Self {
-        Self { vm: C::default() }
-    }
-}
 
 /// One initialized VM. QEMU remains the default implementation.
 pub struct Workspace<V: Vm = Qemu> {
@@ -30,15 +18,11 @@ pub struct Workspace<V: Vm = Qemu> {
 
 impl<V: Vm> Workspace<V> {
     /// Start a VM in manager-owned storage and initialize the guest workspace.
-    pub async fn setup(
-        config: WorkspaceConfig<V::Config>,
-        data: WorkspaceData,
-        work_dir: &Path,
-    ) -> Result<Self> {
+    pub async fn setup(config: V::Config, data: WorkspaceData, work_dir: &Path) -> Result<Self> {
         let archive = tokio::fs::canonicalize(&data.archive)
             .await
             .context("Find workspace archive")?;
-        let (vm, image) = V::spawn(config.vm, work_dir).await?;
+        let (vm, image) = V::spawn(config, work_dir).await?;
         let initialized = async {
             vm.wait_until_ready().await?;
             super::metadata::wait_for_git(&vm).await?;
@@ -76,11 +60,11 @@ impl<V: Vm> Workspace<V> {
         Ok(Self { vm, image })
     }
 
-    /// Save and terminate this VM, returning metadata needed to restore the workspace.
-    pub async fn hibernate(self, path: &Path) -> Result<ImageMetadata> {
-        let Self { vm, image } = self;
-        vm.hibernate(path).await?;
-        Ok(image)
+    /// Save this VM for `teardown`, returning metadata needed to restore the workspace.
+    /// After failure or cancellation the workspace remains usable.
+    pub async fn hibernate(&self, path: &Path) -> Result<ImageMetadata> {
+        self.vm.hibernate(path).await?;
+        Ok(self.image.clone())
     }
 
     /// Restore saved execution state without repeating workspace initialization.
@@ -109,7 +93,3 @@ impl<V: Vm> Workspace<V> {
         self.vm.kill().await
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/autogen/workspace_hibernation.rs"]
-mod hibernation_tests;

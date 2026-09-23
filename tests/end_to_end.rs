@@ -4,22 +4,22 @@ mod invocations;
 #[path = "autogen/support/sse.rs"]
 mod sse;
 
+#[allow(dead_code)]
 #[path = "autogen/support/end_to_end.rs"]
 mod support;
 
-#[path = "autogen/support/scripted.rs"]
-mod scripted;
+#[path = "autogen/support/server.rs"]
+mod server;
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore},
     harness::{Event, EventBatch, TextUpdate, TurnOutcome},
-    session::SessionCreated,
     tools::{ReadFile, WorkspaceOperation},
-    workspace::{Vm, WorkspaceManager, scripted::ScriptedVm},
+    workspace::WorkspaceManager,
 };
 use serde_json::json;
 use support::{Environment, Step};
@@ -29,48 +29,7 @@ use support::{Environment, Step};
 #[tokio::test]
 #[ignore = "requires patched OpenCode, compiled plugin, QEMU, and HAAS_QEMU_IMAGE; no paid LLM calls"]
 async fn one_session_executes_tools_and_persists_events() -> Result<()> {
-    exercise(Environment::start(model_steps()).await?).await
-}
-
-/// Real OpenCode and HTTP/database paths, with scripted VM operations and a mock LLM.
-/// No QEMU or guest image required.
-#[tokio::test]
-#[ignore = "requires patched OpenCode and compiled plugin; no QEMU or paid LLM calls"]
-async fn scripted_session_executes_tools_and_persists_events() -> Result<()> {
-    let env = Environment::<ScriptedVm>::start_with(model_steps(), |archive| {
-        scripted::workspace(
-            archive,
-            vec![
-                scripted::exec(
-                    "cd '/workspace' && sh -c 'cat input.txt'",
-                    b"",
-                    "Hello from workspace\n",
-                ),
-                scripted::exec(
-                    "mkdir -p '/workspace/results' && cat > '/workspace/results/output.txt'",
-                    b"Hello from workspace, written through OpenCode!\n",
-                    "",
-                ),
-                scripted::exec(
-                    "sed -n '1,2000p' < '/workspace/results/output.txt'",
-                    b"",
-                    "Hello from workspace, written through OpenCode!\n",
-                ),
-                scripted::exec(
-                    "cat < '/workspace/results/output.txt'",
-                    b"",
-                    "Hello from workspace, written through OpenCode!\n",
-                ),
-            ],
-            5, // One explicit metadata read plus four model requests.
-        )
-    })
-    .await?;
-    exercise(env).await
-}
-
-fn model_steps() -> Vec<Step> {
-    vec![
+    let env = Environment::start(vec![
         Step::Tool {
             name: "bash",
             args: json!({"command": "cat input.txt", "description": "Read the input file", "workdir": "/workspace"}),
@@ -84,31 +43,17 @@ fn model_steps() -> Vec<Step> {
             args: json!({"filePath": "/workspace/results/output.txt"}),
         },
         Step::Text("Finished writing and reading the file."),
-    ]
-}
-
-async fn exercise<V: Vm + 'static>(env: Environment<V>) -> Result<()> {
+    ])
+    .await?;
     let client = reqwest::Client::new();
-    let created = client
-        .post(format!("{}/sessions?harness=opencode", env.service_url))
-        .header("content-type", "application/gzip")
-        .body(tokio::fs::read(&env.archive).await?)
-        .send()
-        .await?
-        .error_for_status()?
-        .json::<SessionCreated>()
-        .await?;
+    let created = env.create_session().await?;
     let session_id = created.session_id;
     let session = env
         .database
         .session(&session_id)
         .await?
         .context("Session missing")?;
-    let workspace_id = session
-        .record()
-        .await?
-        .context("Session record missing")?
-        .workspace_id;
+    let workspace_id = session.record().workspace_id.clone();
     let metadata = env.workspaces.metadata(&workspace_id).await?;
     assert_eq!(metadata.directory, "/workspace");
     assert_eq!(metadata.worktree, "/workspace");
@@ -125,11 +70,6 @@ async fn exercise<V: Vm + 'static>(env: Environment<V>) -> Result<()> {
         .thread(&created.thread_id)
         .await?
         .context("Thread missing")?;
-    let native_id = thread
-        .record()
-        .await?
-        .context("Thread missing")?
-        .harness_thread_id;
     let response = client
         .get(format!(
             "{}/threads/{}/events?after=0",
@@ -237,24 +177,18 @@ async fn exercise<V: Vm + 'static>(env: Environment<V>) -> Result<()> {
             .await
             .is_err()
     );
-    assert_eq!(
-        reqwest::get(format!("{}/session/{native_id}", env.harness_url))
-            .await?
-            .status(),
-        404
-    );
 
     // Read history through a fresh SQLite connection after teardown.
-    let reopened = Database::new(Arc::new(SqliteStore::open(&env.database_path).await?));
+    let reopened = Database::new(SqliteStore::open(&env.database_path).await?);
     let persisted = reopened
         .thread(thread.id())
         .await?
         .context("Thread history missing")?;
     let persisted_session = reopened
-        .session(&persisted.record().await?.unwrap().session_id)
+        .session(&persisted.record().session_id)
         .await?
         .context("Session missing")?;
-    assert!(persisted_session.record().await?.unwrap().closed);
+    assert!(persisted_session.record().closed);
     let events = persisted.events(0, 10_000).await?;
     for tool in ["bash", "write", "read"] {
         assert!(

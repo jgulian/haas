@@ -9,7 +9,7 @@ use tokio::{sync::mpsc, time::sleep};
 
 pub(super) fn listen(
     thread: Thread,
-    session: Session,
+    mut session: Session,
     after: EventCursor,
     mut decoder: Box<dyn EventDecoder>,
 ) -> EventStream {
@@ -27,7 +27,8 @@ pub(super) fn listen(
 
                 let events = thread.events(cursor, 100).await?;
                 if events.is_empty() {
-                    if session.record().await?.context("Session not found")?.closed {
+                    session.refresh().await?;
+                    if session.record().closed {
                         return Ok(());
                     }
                     sleep(Duration::from_millis(50)).await;

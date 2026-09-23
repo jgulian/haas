@@ -1,5 +1,12 @@
-use super::*;
-use tokio::net::UnixListener;
+use anyhow::Result;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixListener,
+};
+
+use super::{network::forwarded_ssh_port, qmp::qmp_request};
+use crate::workspace::helpers::publish;
 
 #[tokio::test]
 async fn qmp_skips_events_and_propagates_errors() -> Result<()> {
@@ -40,7 +47,7 @@ async fn qmp_skips_events_and_propagates_errors() -> Result<()> {
             }
             Ok::<_, anyhow::Error>(())
         });
-        let result = qmp_request(path, "query-status", json!({})).await;
+        let result = qmp_request(&path, "query-status", json!({})).await;
         if fail {
             assert!(result.unwrap_err().to_string().contains("test failure"));
         } else {
@@ -68,5 +75,18 @@ fn publish_never_replaces_existing_directory() -> Result<()> {
 
     publish(&from, &to)?;
     assert!(to.join("manifest").exists());
+    Ok(())
+}
+
+#[test]
+fn ssh_forward_port_is_read_from_usernet_table() -> Result<()> {
+    let table = "Hub -1 (net0):
+  Protocol[State]    FD  Source Address  Port   Dest. Address  Port RecvQ SendQ
+  TCP[ESTABLISHED]   12       10.0.2.15 40000       10.0.2.2    22     0     0
+  TCP[HOST_FORWARD]   8       127.0.0.1 34009       10.0.2.15    22     0     0
+";
+    assert_eq!(forwarded_ssh_port(table)?, 34009);
+    assert!(forwarded_ssh_port("Hub -1 (net0):\n").is_err());
+
     Ok(())
 }

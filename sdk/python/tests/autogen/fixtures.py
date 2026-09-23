@@ -1,5 +1,4 @@
 import io
-import json
 import os
 import subprocess
 import tarfile
@@ -14,7 +13,6 @@ from support.environment import (
     local_environment,
     remote_environment,
 )
-from support.vm import read_input, workspace_scenario
 
 
 def pytest_addoption(parser):
@@ -24,7 +22,7 @@ def pytest_addoption(parser):
     )
     parser.addoption(
         "--haas-binary",
-        help="Run scripted integrations with a local Haas binary instead of Docker",
+        help="Run QEMU integrations with a local Haas binary instead of Docker",
     )
     parser.addoption(
         "--run-containers", action="store_true", help="Run Docker-backed SDK tests"
@@ -48,9 +46,7 @@ def pytest_collection_modifyitems(config, items):
                 pytest.mark.skip(reason="Pass --run-qemu and set HAAS_QEMU_IMAGE")
             )
         elif "containers" in item.keywords and not (
-            config.getoption("--run-containers")
-            or config.getoption("--run-qemu")
-            or (config.getoption("--haas-binary") and "scripted" in item.keywords)
+            config.getoption("--run-containers") or config.getoption("--run-qemu")
         ):
             item.add_marker(pytest.mark.skip(reason="Pass --run-containers"))
 
@@ -101,8 +97,7 @@ def workspace_archive(tmp_path):
     return archive
 
 
-@pytest.fixture
-def qemu_environment(request, workspace_archive):
+def qemu_image():
     image = os.environ.get("HAAS_QEMU_IMAGE")
     if not image:
         pytest.fail(
@@ -112,42 +107,27 @@ def qemu_environment(request, workspace_archive):
     for name in ("base.qcow2", "seed.img", "id_ed25519", "metadata.json"):
         if not (image / name).is_file():
             pytest.fail(f"Missing QEMU image input: {image / name}")
-    with container_environment(
-        request.getfixturevalue("haas_image"), workspace_archive, image=image
-    ) as environment:
-        yield environment
+    return image
 
 
 @pytest.fixture
-def scripted_environment(request, workspace_archive, workspace_tools, tmp_path):
-    tools = getattr(request, "param", workspace_tools)
-    scenario = tmp_path / "scenario.json"
-    scenario.write_text(json.dumps(workspace_scenario(workspace_archive, tools)))
+def qemu_environment(request, workspace_archive, tmp_path):
+    image = qemu_image()
     binary = request.config.getoption("--haas-binary")
     if binary:
         run = local_environment(
-            Path(binary).resolve(), workspace_archive, scenario, tmp_path
+            Path(binary).resolve(), workspace_archive, image, tmp_path
         )
     else:
         run = container_environment(
-            request.getfixturevalue("haas_image"), workspace_archive, scenario=scenario
+            request.getfixturevalue("haas_image"), workspace_archive, image
         )
     with run as environment:
         yield environment
 
 
 @pytest.fixture
-def workspace_tools():
-    return [read_input()]
-
-
-@pytest.fixture
-def workspace_environment(request, workspace_tools):
-    return request.getfixturevalue(f"{request.param}_environment")
-
-
-@pytest.fixture
-def remote_workspace_environment(request, workspace_archive, workspace_tools, tmp_path):
+def remote_workspace_environment(request, workspace_archive, tmp_path):
     binary = Path(request.config.getoption("--haas-binary")).resolve()
     configured = request.config.getoption("--workspace-binary")
     worker = (
@@ -160,11 +140,7 @@ def remote_workspace_environment(request, workspace_archive, workspace_tools, tm
             pytest.fail(
                 f"Missing executable: {executable}; build main and workspace-server first"
             )
-    scenario = tmp_path / "scenario.json"
-    scenario.write_text(
-        json.dumps(workspace_scenario(workspace_archive, workspace_tools))
-    )
     with remote_environment(
-        binary, worker, workspace_archive, scenario, tmp_path
+        binary, worker, workspace_archive, qemu_image(), tmp_path
     ) as environment:
         yield environment

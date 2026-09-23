@@ -7,23 +7,17 @@ import pytest
 from haas import Haas
 from support.llm import Step, Text, ToolCall, ToolResult, UserMessage
 from support.turns import replay, send_turn, workspace_round_trip
-from support.vm import round_trip
 
-BACKENDS = [
-    pytest.param("scripted", marks=[pytest.mark.containers, pytest.mark.scripted]),
-    pytest.param("qemu", marks=[pytest.mark.containers, pytest.mark.qemu]),
-]
+pytestmark = [pytest.mark.containers, pytest.mark.qemu]
 TOKENS = ("alpha-session-value", "beta-session-value")
 
 
-@pytest.mark.parametrize("workspace_environment", BACKENDS, indirect=True)
-def test_session_executes_tool_and_replays_history(workspace_environment):
-    client = Haas(base_url=workspace_environment.url)
+def test_session_executes_tool_and_replays_history(qemu_environment):
+    client = Haas(base_url=qemu_environment.url)
     session = None
-    stream = None
     try:
-        session = client.sessions.create(archive=workspace_environment.archive)
-        model = workspace_environment.model
+        session = client.sessions.create(archive=qemu_environment.archive)
+        model = qemu_environment.model
         model.program(
             session.id,
             {
@@ -54,25 +48,14 @@ def test_session_executes_tool_and_replays_history(workspace_environment):
                 "title": [Step(parts=(Text(text="Read input file"),), optional=True)],
             },
         )
-        session.send("Read input.txt using bash.")
-        stream = session.listen()
-        batches = []
-        for batch in stream:
-            batches.append(batch)
-            if batch.turn_done:
-                break
-        else:
-            pytest.fail("Stream ended before the turn finished")
-        stream.close()
+        batches = send_turn(
+            session, "Read input.txt using bash.", "Finished reading the file."
+        )
 
         events = [event for batch in batches for event in batch.events]
         assert any(
             event["type"] == "content_updated"
             and "Finished reading the file." in event["update"]["text"]
-            for event in events
-        )
-        assert any(
-            event["type"] == "turn_finished" and event["outcome"]["type"] == "completed"
             for event in events
         )
 
@@ -91,14 +74,9 @@ def test_session_executes_tool_and_replays_history(workspace_environment):
         cursor = session.cursor
         session.stop()
         model.assert_done(session.id)
-        stream = session.listen(after=0)
-        history = list(stream)
-        assert history[: len(batches)] == batches
-        stream = session.listen(after=cursor)
-        assert all(batch.cursor > cursor for batch in stream)
+        assert replay(session)[: len(batches)] == batches
+        assert all(batch.cursor > cursor for batch in replay(session, after=cursor))
     finally:
-        if stream is not None:
-            stream.close()
         try:
             if session is not None:
                 session.stop()
@@ -106,14 +84,12 @@ def test_session_executes_tool_and_replays_history(workspace_environment):
             client.close()
 
 
-@pytest.mark.parametrize("workspace_environment", BACKENDS, indirect=True)
-@pytest.mark.parametrize("workspace_tools", [round_trip("two-turn-value")])
-def test_two_turns_preserve_workspace_and_conversation(workspace_environment):
-    client = Haas(base_url=workspace_environment.url)
+def test_two_turns_preserve_workspace_and_conversation(qemu_environment):
+    client = Haas(base_url=qemu_environment.url)
     session = None
     try:
-        session = client.sessions.create(archive=workspace_environment.archive)
-        model = workspace_environment.model
+        session = client.sessions.create(archive=qemu_environment.archive)
+        model = qemu_environment.model
         model.program(session.id, workspace_round_trip("two-turn-value"))
 
         first = send_turn(session, "Store two-turn-value", "Stored two-turn-value.")
@@ -163,12 +139,8 @@ def test_two_turns_preserve_workspace_and_conversation(workspace_environment):
             client.close()
 
 
-@pytest.mark.parametrize("workspace_environment", BACKENDS, indirect=True)
-@pytest.mark.parametrize(
-    "workspace_tools", [{token: round_trip(token) for token in TOKENS}]
-)
-def test_concurrent_sessions_keep_workspaces_and_events_isolated(workspace_environment):
-    client = Haas(base_url=workspace_environment.url)
+def test_concurrent_sessions_keep_workspaces_and_events_isolated(qemu_environment):
+    client = Haas(base_url=qemu_environment.url)
     rendezvous = Barrier(2)
     tokens = TOKENS
 
@@ -176,8 +148,8 @@ def test_concurrent_sessions_keep_workspaces_and_events_isolated(workspace_envir
         session = None
         try:
             rendezvous.wait(timeout=30)
-            session = client.sessions.create(archive=workspace_environment.archive)
-            model = workspace_environment.model
+            session = client.sessions.create(archive=qemu_environment.archive)
+            model = qemu_environment.model
             model.program(session.id, workspace_round_trip(token))
             rendezvous.wait(timeout=300)
 

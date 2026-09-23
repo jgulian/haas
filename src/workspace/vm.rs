@@ -14,10 +14,9 @@ pub trait Vm: Send + Sync {
     /// Publish a new checkpoint directory while continuing to run.
     async fn persist(&self, checkpoint: &Path) -> Result<()>;
 
-    /// Publish a checkpoint and terminate this instance. Failure consumes it.
-    async fn hibernate(self, checkpoint: &Path) -> Result<()>
-    where
-        Self: Sized;
+    /// Publish a checkpoint and leave the guest stopped for `kill`; after failure or
+    /// cancellation the instance remains usable.
+    async fn hibernate(&self, checkpoint: &Path) -> Result<()>;
 
     async fn restore(checkpoint: &Path, work_dir: &Path) -> Result<Self>
     where

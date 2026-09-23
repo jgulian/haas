@@ -36,9 +36,7 @@ pub struct WorkspaceRequest {
 /// allocations across them, and route later operations to the assigned worker.
 #[async_trait]
 pub trait WorkspaceManager: Send + Sync {
-    type Data: Send;
-
-    async fn create_workspace(&self, data: Self::Data) -> Result<WorkspaceRecord>;
+    async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord>;
 
     async fn hint(&self, id: &str, hint: WorkspaceHint) -> Result<()>;
 
@@ -63,9 +61,7 @@ pub struct WorkspaceMetadata {
 
 #[async_trait]
 impl<W: WorkspaceManager + ?Sized> WorkspaceManager for Arc<W> {
-    type Data = W::Data;
-
-    async fn create_workspace(&self, data: Self::Data) -> Result<WorkspaceRecord> {
+    async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         (**self).create_workspace(data).await
     }
 

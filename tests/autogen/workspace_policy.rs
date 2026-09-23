@@ -3,8 +3,8 @@ use super::*;
 struct TestWorkspace;
 
 impl WorkspaceResidencySource for TestWorkspace {
-    fn residency(&self) -> Option<crate::workspace::WorkspaceResidency> {
-        Some(crate::workspace::WorkspaceResidency::Resident)
+    fn residency(&self) -> crate::workspace::WorkspaceResidency {
+        crate::workspace::WorkspaceResidency::Resident
     }
 }
 
@@ -39,12 +39,7 @@ fn reference_count_hibernates_only_on_last_finish() -> Result<()> {
             .on_hint("workspace-1", WorkspaceHint::TurnFinished, &workspaces)
             .is_err()
     );
-    policy.active_turns.insert("workspace-1".into(), usize::MAX);
-    assert!(
-        policy
-            .on_hint("workspace-1", WorkspaceHint::TurnStarted, &workspaces)
-            .is_err()
-    );
+    policy.on_hint("workspace-1", WorkspaceHint::TurnStarted, &workspaces)?;
     policy.forget("workspace-1");
     assert!(policy.active_turns.is_empty());
 

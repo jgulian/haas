@@ -48,41 +48,6 @@ class Step:
     chunk_size: int = 8
     optional: bool = False
 
-    def __post_init__(self):
-        if type(self.chunk_size) is not int or self.chunk_size < 1:
-            raise ValueError("chunk_size must be a positive integer")
-        if type(self.optional) is not bool:
-            raise ValueError("optional must be a boolean")
-        if any(
-            not isinstance(part, (Text, Reasoning, ToolCall)) for part in self.parts
-        ):
-            raise ValueError("Unknown response part")
-        if any(not isinstance(item, (UserMessage, ToolResult)) for item in self.expect):
-            raise ValueError("Unknown request expectation")
-        for part in self.parts:
-            if isinstance(part, (Text, Reasoning)) and not isinstance(part.text, str):
-                raise TypeError("Response text must be a string")
-            if isinstance(part, ToolCall) and (
-                not isinstance(part.arguments, dict)
-                or not isinstance(part.name, str)
-                or not part.name
-                or not isinstance(part.call_id, str)
-                or not part.call_id
-            ):
-                raise ValueError(
-                    "Tool calls need a name, call ID, and arguments object"
-                )
-        for item in self.expect:
-            if not isinstance(item.contains, str):
-                raise TypeError("Expected content must be a string")
-            if isinstance(item, ToolResult) and (
-                not isinstance(item.call_id, str) or not item.call_id
-            ):
-                raise ValueError("Expected tool results need a call ID")
-        calls = [part.call_id for part in self.parts if isinstance(part, ToolCall)]
-        if len(set(calls)) != len(calls):
-            raise ValueError("Tool call IDs must be unique within a step")
-
     def to_dict(self) -> dict:
         return asdict(self)
 

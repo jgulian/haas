@@ -1,27 +1,26 @@
 use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore},
-    harness::{
-        HarnessManager, HarnessType,
-        opencode::{OpenCode, OpenCodeConfig},
-    },
-    session::{SessionManager, router as session_router},
+    harness::{Event, EventBatch, OpenCode, OpenCodeConfig, TurnOutcome, opencode_router},
+    session::{SessionCreated, SessionManager, router as session_router},
     workspace::{
-        LocalWorkspaceManager, Vm, WorkspaceConfig, WorkspaceData, WorkspaceManager,
-        qemu::{Accelerator, Qemu, SshConfig},
-        remote::proxy::ProxyWorkspaceManager,
+        Accelerator, LocalWorkspaceManager, ProxyWorkspaceManager, Qemu, SshConfig,
+        WorkspaceManager, remote_router,
     },
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::net::TcpListener;
+
+use crate::{server::Server, sse};
 
 pub(crate) enum Step {
     Tool { name: &'static str, args: Value },
@@ -76,71 +75,32 @@ async fn completion(
     ([("content-type", "text/event-stream")], stream)
 }
 
-pub(crate) struct Environment<V: Vm = Qemu> {
+pub(crate) struct Environment {
     pub(crate) service_url: String,
     pub(crate) database: Database,
     pub(crate) database_path: PathBuf,
-    pub(crate) workspaces: Arc<LocalWorkspaceManager<V>>,
+    pub(crate) workspaces: Arc<LocalWorkspaceManager<Qemu>>,
     pub(crate) model: Arc<Model>,
     pub(crate) archive: PathBuf,
-    pub(crate) harness_url: String,
     _server: Server,
     _workspace_server: Option<Server>,
     _directory: TempDir,
 }
 
-struct Server(JoinHandle<()>);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 impl Environment {
     pub(crate) async fn start(steps: Vec<Step>) -> Result<Self> {
+        Self::start_configured(steps, false).await
+    }
+
+    pub(crate) async fn start_remote(steps: Vec<Step>) -> Result<Self> {
+        Self::start_configured(steps, true).await
+    }
+
+    async fn start_configured(steps: Vec<Step>, remote: bool) -> Result<Self> {
         let image = PathBuf::from(
             std::env::var("HAAS_QEMU_IMAGE")
                 .context("Set HAAS_QEMU_IMAGE to the prepared Alpine image directory")?,
         );
-        Self::start_with(steps, |_| {
-            Ok(WorkspaceConfig {
-                vm: Qemu::builder()
-                    .disk(image.join("base.qcow2"))
-                    .seed(image.join("seed.img"))
-                    .ssh(SshConfig {
-                        identity_file: Some(image.join("id_ed25519")),
-                        ..Default::default()
-                    })
-                    .accelerator(Accelerator::Tcg),
-                ..Default::default()
-            })
-        })
-        .await
-    }
-}
-
-impl<V: Vm + 'static> Environment<V> {
-    pub(crate) async fn start_with(
-        steps: Vec<Step>,
-        configure: impl FnOnce(&Path) -> Result<WorkspaceConfig<V::Config>>,
-    ) -> Result<Self> {
-        Self::start_configured(steps, configure, false).await
-    }
-
-    #[allow(dead_code)] // This helper is shared by local-only test binaries too.
-    pub(crate) async fn start_remote(
-        steps: Vec<Step>,
-        configure: impl FnOnce(&Path) -> Result<WorkspaceConfig<V::Config>>,
-    ) -> Result<Self> {
-        Self::start_configured(steps, configure, true).await
-    }
-
-    async fn start_configured(
-        steps: Vec<Step>,
-        configure: impl FnOnce(&Path) -> Result<WorkspaceConfig<V::Config>>,
-        remote: bool,
-    ) -> Result<Self> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let directory = tempfile::tempdir()?;
         let harness_directory = directory.path().join("harness");
@@ -164,32 +124,31 @@ impl<V: Vm + 'static> Environment<V> {
             String::from_utf8_lossy(&archived.stderr)
         );
 
-        let config = configure(&archive)?;
+        let config = Qemu::builder(image.join("base.qcow2"))
+            .seed(image.join("seed.img"))
+            .ssh(SshConfig {
+                identity_file: Some(image.join("id_ed25519")),
+                ..Default::default()
+            })
+            .accelerator(Accelerator::Tcg);
 
         let database_path = directory.path().join("haas.sqlite");
-        let database = Database::new(Arc::new(SqliteStore::open(&database_path).await?));
-        let workspaces = Arc::new(LocalWorkspaceManager::<V>::new(
+        let database = Database::new(SqliteStore::open(&database_path).await?);
+        let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
             database.clone(),
             directory.path().join("workspaces"),
             config,
         )?);
 
-        let (manager, workspace_server): (Arc<dyn WorkspaceManager<Data = WorkspaceData>>, _) =
-            if remote {
-                let listener = TcpListener::bind("127.0.0.1:0").await?;
-                let url = format!("http://{}", listener.local_addr()?);
-                let app =
-                    haas::workspace::remote::api::router(workspaces.clone(), 64 * 1024 * 1024);
-                let server = Server(tokio::spawn(async move {
-                    axum::serve(listener, app).await.unwrap();
-                }));
-                (
-                    Arc::new(ProxyWorkspaceManager::new(url.parse()?)?),
-                    Some(server),
-                )
-            } else {
-                (workspaces.clone(), None)
-            };
+        let (manager, workspace_server): (Arc<dyn WorkspaceManager>, _) = if remote {
+            let server = Server::start(remote_router(workspaces.clone(), 64 * 1024 * 1024)).await?;
+            (
+                Arc::new(ProxyWorkspaceManager::new(server.url.parse()?)?),
+                Some(server),
+            )
+        } else {
+            (workspaces.clone(), None)
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let service_url = format!("http://{}", listener.local_addr()?);
@@ -220,29 +179,15 @@ impl<V: Vm + 'static> Environment<V> {
             service_url: service_url.parse()?,
         })
         .await?;
-        let harness_url = harness.server_url().to_owned();
         let sessions = Arc::new(SessionManager::new(
             database.clone(),
-            HashMap::from([(
-                HarnessType::OpenCode,
-                Box::new(harness) as Box<dyn HarnessManager>,
-            )]),
+            Box::new(harness),
             manager.clone(),
         ));
         app = app
-            .merge(session_router(
-                sessions.clone(),
-                database.clone(),
-                64 * 1024 * 1024,
-            ))
-            .merge(haas::harness::opencode::api::router(
-                database.clone(),
-                manager,
-                sessions,
-            ));
-        let server = Server(tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        }));
+            .merge(session_router(sessions.clone(), 64 * 1024 * 1024))
+            .merge(opencode_router(database.clone(), manager, sessions));
+        let server = Server::serve(listener, app)?;
 
         Ok(Self {
             service_url,
@@ -251,10 +196,65 @@ impl<V: Vm + 'static> Environment<V> {
             workspaces,
             model,
             archive,
-            harness_url,
             _server: server,
             _workspace_server: workspace_server,
             _directory: directory,
         })
+    }
+
+    pub(crate) async fn create_session(&self) -> Result<SessionCreated> {
+        Ok(reqwest::Client::new()
+            .post(format!("{}/sessions?harness=opencode", self.service_url))
+            .header("content-type", "application/gzip")
+            .body(tokio::fs::read(&self.archive).await?)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    pub(crate) async fn run_turn(&self, thread_id: &str, message: &str) -> Result<()> {
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("{}/threads/{thread_id}/events", self.service_url))
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut events = Box::pin(sse::events(response));
+        client
+            .post(format!("{}/threads/{thread_id}/messages", self.service_url))
+            .json(&json!({"message": message}))
+            .send()
+            .await?
+            .error_for_status()?;
+
+        tokio::time::timeout(Duration::from_secs(90), async {
+            while let Some(event) = events.next().await {
+                let event = event?;
+                ensure!(event.event == "events", "{}", event.data);
+                let batch: EventBatch = serde_json::from_str(&event.data)?;
+                for event in batch.events {
+                    if let Event::TurnFinished { outcome, .. } = event {
+                        ensure!(
+                            outcome == TurnOutcome::Completed,
+                            "Turn failed: {outcome:?}"
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            bail!("Event stream ended before the turn finished")
+        })
+        .await?
+    }
+
+    pub(crate) async fn delete_session(&self, session_id: &str) -> Result<()> {
+        reqwest::Client::new()
+            .delete(format!("{}/sessions/{session_id}", self.service_url))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 }

@@ -1,5 +1,11 @@
 //! Prepare a verified Alpine qcow2 base, cloud-init seed and SSH identity.
-use super::*;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+use super::process::checked;
+use crate::workspace::helpers::{publish, sync_file};
 
 const URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2";
 const SHA512: &str = "8d756f6fc7653daa4fb4e2e213d8a66007bcb1e5a846e28891af62c47b90685c694486c2746099ad99e9e8f5278db76b69d11dfe1e9361aa4c8406df16929a9c";
@@ -36,15 +42,6 @@ pub struct Image {
     pub disk: PathBuf,
     pub seed: PathBuf,
     pub identity_file: PathBuf,
-}
-
-impl Image {
-    pub fn ssh(&self) -> SshConfig {
-        SshConfig {
-            identity_file: Some(self.identity_file.clone()),
-            ..Default::default()
-        }
-    }
 }
 
 /// Creates a new directory; never overwrites an existing image or identity.

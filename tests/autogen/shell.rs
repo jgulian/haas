@@ -172,10 +172,9 @@ fn dynamic_words_redirect_effects_and_syntax_errors_are_not_reads() {
 fn analysis_is_versioned_and_recognizes_supported_shell() {
     let analysis = analyze(&shell("cat file"));
 
-    assert_eq!(analysis.version(), AnalyzerVersion::CURRENT);
-    assert_eq!(analysis.version().get(), 1);
+    assert_eq!(analysis.version, AnalyzerVersion::CURRENT);
     assert_eq!(
-        analysis.recognized_operation(),
+        analysis.recognized.as_ref().map(|tool| &tool.tool),
         Some(&WorkspaceOperation::ReadFile(ReadFile {
             path: "file".into(),
             options: ReadFileOptions::default(),
@@ -192,7 +191,7 @@ fn analysis_is_total_for_unrecognized_malformed_and_non_shell_operations() {
 
     for operation in [shell("unknown file"), shell("cat 'unfinished"), read] {
         let analysis = analyze(&operation);
-        assert_eq!(analysis.version().get(), 1);
-        assert_eq!(analysis.recognized_operation(), None);
+        assert_eq!(analysis.version, AnalyzerVersion::CURRENT);
+        assert!(analysis.recognized.is_none());
     }
 }

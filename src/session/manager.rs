@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::fmt;
 
 use crate::{
     database::{
-        Database, EventCursor, SessionId, SessionRecord, Thread, ThreadId, ThreadRecord,
+        Database, EventCursor, Session, SessionId, SessionRecord, Thread, ThreadId, ThreadRecord,
     },
     harness::{EventStream, HarnessManager, HarnessType, ThreadOptions},
-    workspace::{WorkspaceHint, WorkspaceManager},
+    workspace::{WorkspaceData, WorkspaceHint, WorkspaceManager},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -13,7 +13,7 @@ use super::events;
 
 pub struct SessionManager<W: WorkspaceManager> {
     database: Database,
-    harness_managers: HashMap<HarnessType, Box<dyn HarnessManager>>,
+    harness: Box<dyn HarnessManager>,
     workspace_manager: W,
 }
 
@@ -23,15 +23,44 @@ pub struct CreatedSession {
     pub initial_thread_id: ThreadId,
 }
 
+/// Boundary error for session/thread lookups, distinct from opaque internal failures.
+#[derive(Debug)]
+pub enum SessionError {
+    NotFound,
+    Closed,
+    Other(anyhow::Error),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SessionError::NotFound => write!(f, "Not found"),
+            SessionError::Closed => write!(f, "Session is closed"),
+            SessionError::Other(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SessionError::Other(error) => error.source(),
+            SessionError::NotFound | SessionError::Closed => None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for SessionError {
+    fn from(error: anyhow::Error) -> Self {
+        SessionError::Other(error)
+    }
+}
+
 impl<W: WorkspaceManager + 'static> SessionManager<W> {
-    pub fn new(
-        database: Database,
-        harness_managers: HashMap<HarnessType, Box<dyn HarnessManager>>,
-        workspace_manager: W,
-    ) -> Self {
+    pub fn new(database: Database, harness: Box<dyn HarnessManager>, workspace_manager: W) -> Self {
         Self {
             database,
-            harness_managers,
+            harness,
             workspace_manager,
         }
     }
@@ -39,24 +68,31 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
     pub async fn start_session(
         &self,
         harness_type: HarnessType,
-        data: W::Data,
+        data: WorkspaceData,
     ) -> Result<CreatedSession> {
-        let harness = self
-            .harness_managers
-            .get(&harness_type)
-            .context("Unknown harness type")?;
         let workspaces = &self.workspace_manager;
         let workspace = workspaces.create_workspace(data).await?;
         let workspace_id = workspace.id.clone();
 
-        let mut native_id = None;
+        let native_id = match self
+            .harness
+            .start_thread(Default::default())
+            .await
+            .context("Create harness thread")
+        {
+            Ok(id) => id,
+            Err(error) => {
+                return Err(cleanup_setup(
+                    error,
+                    self.harness.as_ref(),
+                    workspaces,
+                    &workspace_id,
+                    None,
+                )
+                .await);
+            }
+        };
         let setup = async {
-            let id = harness
-                .start_thread(Default::default())
-                .await
-                .context("Create harness thread")?;
-            native_id = Some(id.clone());
-
             let session = self
                 .database
                 .create_session(SessionRecord {
@@ -64,21 +100,14 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
                     first_thread: ThreadRecord {
                         parent_thread_id: None,
                         harness_type,
-                        harness_thread_id: id.clone(),
+                        harness_thread_id: native_id.clone(),
                     },
                 })
                 .await
                 .context("Persist session")?;
 
-            let thread = session
-                .threads()
-                .await?
-                .into_iter()
-                .next()
-                .context("Session has no initial thread")?;
-            let initial_thread_id = self
-                .activate_thread(harness.as_ref(), session.id(), thread)
-                .await?;
+            let thread = session.threads().await?.remove(0);
+            let initial_thread_id = self.activate_thread(session.id(), thread).await?;
 
             Ok::<_, anyhow::Error>((session, initial_thread_id))
         }
@@ -89,10 +118,10 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
             Err(error) => {
                 return Err(cleanup_setup(
                     error,
-                    harness.as_ref(),
+                    self.harness.as_ref(),
                     workspaces,
                     &workspace_id,
-                    native_id.as_deref(),
+                    Some(&native_id),
                 )
                 .await);
             }
@@ -112,21 +141,11 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
         options: ThreadOptions,
     ) -> Result<ThreadId> {
         let parent = self.thread(parent_thread_id).await?;
-        let parent_record = parent.record().await?.context("Parent thread not found")?;
-        let session = self
-            .database
-            .session(&parent_record.session_id)
-            .await?
-            .context("Session not found")?;
-        ensure!(
-            !session.record().await?.context("Session not found")?.closed,
-            "Session is closed"
-        );
-        let harness = self
-            .harness_managers
-            .get(&parent_record.harness_type)
-            .context("Unknown harness type")?;
-        let native_id = harness
+        let parent_record = parent.record();
+        let session = self.session(&parent_record.session_id).await?;
+        ensure!(!session.record().closed, "Session is closed");
+        let native_id = self
+            .harness
             .start_thread(options)
             .await
             .context("Create harness thread")?;
@@ -139,8 +158,7 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
                 })
                 .await
                 .context("Persist thread")?;
-            self.activate_thread(harness.as_ref(), session.id(), thread)
-                .await
+            self.activate_thread(session.id(), thread).await
         }
         .await;
 
@@ -148,7 +166,7 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
             Ok(id) => Ok(id),
             Err(error) => {
                 // The shared workspace and other threads belong to the existing session.
-                match harness.stop_thread(&native_id).await {
+                match self.harness.stop_thread(&native_id).await {
                     Ok(()) => Err(error),
                     Err(cleanup) => {
                         Err(error.context(format!("Thread cleanup failed: {cleanup:#}")))
@@ -158,52 +176,39 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
         }
     }
 
-    async fn activate_thread(
-        &self,
-        harness: &dyn HarnessManager,
-        session_id: &str,
-        thread: Thread,
-    ) -> Result<ThreadId> {
-        let record = thread.record().await?.context("Thread not found")?;
-        harness
-            .bind_session(&record.harness_thread_id, session_id)
+    async fn activate_thread(&self, session_id: &str, thread: Thread) -> Result<ThreadId> {
+        self.harness
+            .bind_session(&thread.record().harness_thread_id, session_id)
             .await
             .context("Bind harness session identity")?;
 
         Ok(thread.id().to_owned())
     }
 
-    pub async fn stop_session(&self, session_id: &str) -> Result<()> {
-        let session = self
-            .database
-            .session(session_id)
-            .await?
-            .context("Session not found")?;
-        if session.record().await?.context("Session not found")?.closed {
+    pub async fn stop_session(&self, session_id: &str) -> Result<(), SessionError> {
+        let mut session = self.session(session_id).await?;
+        if session.record().closed {
             return Ok(());
         }
         let workspaces = &self.workspace_manager;
         let mut failures = Vec::new();
 
         for thread in session.threads().await? {
-            let record = thread.record().await?.context("Thread not found")?;
-
-            let harness = self
-                .harness_managers
-                .get(&record.harness_type)
-                .context("Unknown harness type")?;
-            if let Err(error) = harness.stop_thread(&record.harness_thread_id).await {
+            let record = thread.record();
+            if let Err(error) = self.harness.stop_thread(&record.harness_thread_id).await {
                 failures.push(format!("Stop thread {}: {error:#}", thread.id()));
             }
         }
 
-        let record = session.record().await?.context("Session not found")?;
-        if let Err(error) = workspaces.close_workspace(&record.workspace_id).await {
+        if let Err(error) = workspaces
+            .close_workspace(&session.record().workspace_id)
+            .await
+        {
             failures.push(format!("Close workspace: {error:#}"));
         }
 
         if !failures.is_empty() {
-            anyhow::bail!(failures.join("; "));
+            return Err(anyhow::anyhow!(failures.join("; ")).into());
         }
 
         session.close().await?;
@@ -212,79 +217,63 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
     }
 
     /// Uses the database thread ID, not OpenCode's native session ID.
-    pub async fn send(&self, thread_id: &str, message: &str) -> Result<()> {
+    pub async fn send(&self, thread_id: &str, message: &str) -> Result<(), SessionError> {
         let thread = self.thread(thread_id).await?;
-        let record = thread.record().await?.context("Thread not found")?;
-        ensure!(
-            !self
-                .database
-                .session(&record.session_id)
-                .await?
-                .context("Session not found")?
-                .record()
-                .await?
-                .context("Session not found")?
-                .closed,
-            "Session is closed"
-        );
-        let session = self
-            .database
-            .session(&record.session_id)
-            .await?
-            .context("Session not found")?;
-        let workspace = session.workspace().await?.context("Workspace not found")?;
+        let record = thread.record();
+        let session = self.session(&record.session_id).await?;
+        let session_record = session.record();
+        if session_record.closed {
+            return Err(SessionError::Closed);
+        }
         if let Err(error) = self
             .workspace_manager
-            .hint(workspace.id(), WorkspaceHint::TurnStarted)
+            .hint(&session_record.workspace_id, WorkspaceHint::TurnStarted)
             .await
         {
-            return Err(error.context("Prepare workspace for turn"));
+            return Err(error.context("Prepare workspace for turn").into());
         }
 
-        let result = self
-            .harness_managers
-            .get(&record.harness_type)
-            .context("Unknown harness type")?
-            .send(&record.harness_thread_id, message)
-            .await;
+        let result = self.harness.send(&record.harness_thread_id, message).await;
         if let Err(error) = result {
             return match self
                 .workspace_manager
-                .hint(workspace.id(), WorkspaceHint::TurnFinished)
+                .hint(&session_record.workspace_id, WorkspaceHint::TurnFinished)
                 .await
             {
-                Ok(()) => Err(error),
-                Err(cleanup) => {
-                    Err(error.context(format!("Release workspace after failed send: {cleanup:#}")))
-                }
+                Ok(()) => Err(error.into()),
+                Err(cleanup) => Err(error
+                    .context(format!("Release workspace after failed send: {cleanup:#}"))
+                    .into()),
             };
         }
 
         Ok(())
     }
 
-    pub async fn listen(&self, thread_id: &str, after: EventCursor) -> Result<EventStream> {
+    pub async fn listen(
+        &self,
+        thread_id: &str,
+        after: EventCursor,
+    ) -> Result<EventStream, SessionError> {
         let thread = self.thread(thread_id).await?;
-        let record = thread.record().await?.context("Thread not found")?;
-        let harness = self
-            .harness_managers
-            .get(&record.harness_type)
-            .context("Unknown harness type")?;
-        let session = self
-            .database
-            .session(&record.session_id)
-            .await?
-            .context("Session not found")?;
-        Ok(events::listen(
-            thread,
-            session,
-            after,
-            harness.decoder(&record.harness_thread_id),
-        ))
+        let record = thread.record();
+        let session = self.session(&record.session_id).await?;
+        let decoder = self.harness.decoder(&record.harness_thread_id);
+        Ok(events::listen(thread, session, after, decoder))
     }
 
-    async fn thread(&self, id: &str) -> Result<Thread> {
-        self.database.thread(id).await?.context("Thread not found")
+    async fn thread(&self, id: &str) -> Result<Thread, SessionError> {
+        self.database
+            .thread(id)
+            .await?
+            .ok_or(SessionError::NotFound)
+    }
+
+    async fn session(&self, id: &str) -> Result<Session, SessionError> {
+        self.database
+            .session(id)
+            .await?
+            .ok_or(SessionError::NotFound)
     }
 }
 
