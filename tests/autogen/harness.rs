@@ -145,7 +145,7 @@ async fn start(
     directory: &Path,
     real: bool,
 ) -> Result<(OpenCode, server::Server)> {
-    let database = Database::new(SqliteStore::open(":memory:").await?);
+    let database = Database::new(SqliteStore::open(directory.join("haas.sqlite")).await?);
     let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
         database.clone(),
         directory.join("workspaces"),

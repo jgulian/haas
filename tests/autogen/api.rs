@@ -25,6 +25,7 @@ use haas::{
 };
 use serde_json::{Value, json};
 use server::Server;
+use tempfile::TempDir;
 use tokio::sync::Barrier;
 
 struct Harness {
@@ -124,8 +125,9 @@ impl WorkspaceManager for Workspaces {
     }
 }
 
-async fn start(create_barrier: Option<Barrier>) -> Result<Server> {
-    let database = Database::new(SqliteStore::open(":memory:").await?);
+async fn start(create_barrier: Option<Barrier>) -> Result<(Server, TempDir)> {
+    let directory = tempfile::tempdir()?;
+    let database = Database::new(SqliteStore::open(directory.path().join("haas.sqlite")).await?);
     let workspaces = Workspaces {
         database: database.clone(),
         next: AtomicUsize::new(0),
@@ -140,7 +142,8 @@ async fn start(create_barrier: Option<Barrier>) -> Result<Server> {
         }),
         workspaces,
     ));
-    Server::start(session_router(manager, 32)).await
+    let server = Server::start(session_router(manager, 32)).await?;
+    Ok((server, directory))
 }
 
 async fn create_session(server: &Server, client: &reqwest::Client) -> Result<SessionCreated> {
@@ -156,7 +159,7 @@ async fn create_session(server: &Server, client: &reqwest::Client) -> Result<Ses
 
 #[tokio::test]
 async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
-    let server = start(None).await?;
+    let (server, _directory) = start(None).await?;
     let client = reqwest::Client::new();
     let created = create_session(&server, &client).await?;
     let events_url = format!("{}/threads/{}/events", server.url, created.thread_id);
@@ -232,7 +235,7 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
 
 #[tokio::test]
 async fn creation_can_run_concurrently() -> Result<()> {
-    let server = start(Some(Barrier::new(2))).await?;
+    let (server, _directory) = start(Some(Barrier::new(2))).await?;
     let client = reqwest::Client::new();
     let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::try_join!(
@@ -248,7 +251,7 @@ async fn creation_can_run_concurrently() -> Result<()> {
 
 #[tokio::test]
 async fn invalid_requests_and_missing_records_have_http_errors() -> Result<()> {
-    let server = start(None).await?;
+    let (server, _directory) = start(None).await?;
     let client = reqwest::Client::new();
     let create = format!("{}/sessions?harness=opencode", server.url);
     assert_eq!(
@@ -334,7 +337,7 @@ async fn invalid_requests_and_missing_records_have_http_errors() -> Result<()> {
 
 #[tokio::test]
 async fn event_conversion_failure_is_reported_and_closes_the_stream() -> Result<()> {
-    let server = start(None).await?;
+    let (server, _directory) = start(None).await?;
     let client = reqwest::Client::new();
     let created = create_session(&server, &client).await?;
     let thread = format!("{}/threads/{}", server.url, created.thread_id);

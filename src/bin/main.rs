@@ -51,15 +51,18 @@ async fn main() -> Result<()> {
         )
         .init();
     let options = Options::parse();
+    tokio::fs::create_dir_all(&options.state_dir)
+        .await
+        .context("Create state directory")?;
     let database_path = Some(options.state_dir.join("haas.sqlite"));
     let (database, workspaces): (Database, Arc<dyn WorkspaceManager>) = match &options.workspace_url
     {
         Some(url) => {
-            let database = options.database.open(database_path, true).await?;
+            let database = options.database.open(database_path).await?;
             (database, Arc::new(ProxyWorkspaceManager::new(url.clone())?))
         }
         None => {
-            let database = options.database.open(database_path, false).await?;
+            let database = options.database.open(database_path).await?;
             let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
                 database.clone(),
                 options.state_dir.join("workspaces"),

@@ -47,8 +47,9 @@ async fn image_metadata_comes_from_the_sidecar() -> Result<()> {
 async fn real_local_workspaces() -> Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let root = tempfile::tempdir()?;
-    let database =
-        haas::database::Database::new(haas::database::SqliteStore::open(":memory:").await?);
+    let database = haas::database::Database::new(
+        haas::database::SqliteStore::open(root.path().join("haas.sqlite")).await?,
+    );
     let manager = LocalWorkspaceManager::<Qemu>::new(
         database.clone(),
         root.path(),

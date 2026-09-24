@@ -1,10 +1,7 @@
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use deadpool_sqlite::{Config, Hook, HookError, Pool, Runtime};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::Value;
 
@@ -15,46 +12,68 @@ use crate::{
 
 use super::records::*;
 
-/// One connection per store. SQLite work runs on Tokio's blocking pool.
+const MAX_CONNECTIONS: usize = 4;
+
+/// Pooled SQLite connections. Each operation runs on Tokio's blocking pool.
 #[derive(Clone)]
 pub struct SqliteStore {
-    connection: Arc<Mutex<Connection>>,
+    pool: Pool,
 }
 
 impl SqliteStore {
+    /// Opens a file-backed database. In-memory, temporary, and URI databases are
+    /// rejected because every pooled connection must see the same database.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_owned();
-        tokio::task::spawn_blocking(move || {
-            let mut connection = Connection::open(path)?;
-            connection.busy_timeout(Duration::from_secs(30))?;
-            connection.execute_batch(
-                "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
-            )?;
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(include_str!("schema.sql"))?;
+        let path = path.as_ref();
+        let name = path.to_string_lossy();
+        ensure!(
+            !name.is_empty() && name != ":memory:" && !name.starts_with("file:"),
+            "Use a SQLite file path, not an in-memory or temporary database or URI"
+        );
 
-            transaction.commit()?;
-            Ok(Self {
-                connection: Arc::new(Mutex::new(connection)),
+        let pool = Config::new(path)
+            .builder(Runtime::Tokio1)?
+            .max_size(MAX_CONNECTIONS)
+            .post_create(Hook::async_fn(|connection, _| {
+                Box::pin(async move {
+                    connection
+                        .interact(configure_connection)
+                        .await
+                        .map_err(|error| HookError::message(error.to_string()))?
+                        .map_err(HookError::Backend)
+                })
+            }))
+            .build()?;
+        let store = Self { pool };
+        store
+            .run(|connection| {
+                connection.execute_batch("PRAGMA journal_mode = WAL;")?;
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                transaction.execute_batch(include_str!("schema.sql"))?;
+
+                transaction.commit()?;
+                Ok(())
             })
-        })
-        .await?
+            .await?;
+        Ok(store)
     }
 
     async fn run<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let connection = self.connection.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut connection = connection
-                .lock()
-                .map_err(|_| anyhow!("SQLite connection lock poisoned"))?;
-            operation(&mut connection)
-        })
-        .await?
+        let connection = self.pool.get().await?;
+        connection
+            .interact(operation)
+            .await
+            .map_err(|error| anyhow!("SQLite operation failed: {error}"))?
     }
+}
+
+fn configure_connection(connection: &mut Connection) -> rusqlite::Result<()> {
+    connection.busy_timeout(Duration::from_secs(30))?;
+    connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
 }
 
 fn workspace_columns(state: WorkspaceState) -> Result<(&'static str, Option<String>)> {

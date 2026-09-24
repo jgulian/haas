@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
         )
         .init();
     let options = Options::parse();
-    let database = options.database.open(None, true).await?;
+    let database = options.database.open(None).await?;
     let manager = Arc::new(LocalWorkspaceManager::<Qemu>::new(
         database,
         options.state_dir.join("workspaces"),

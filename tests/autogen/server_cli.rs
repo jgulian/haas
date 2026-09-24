@@ -104,22 +104,42 @@ fn invalid_accelerator_is_rejected_by_cli() -> Result<()> {
 }
 
 #[test]
-fn separate_processes_reject_memory_databases() -> Result<()> {
+fn memory_databases_are_rejected() -> Result<()> {
+    let directory = tempfile::tempdir()?;
     let output = main_command()
-        .args([
-            "--workspace-url",
-            "http://localhost:8788",
-            "--database",
-            ":memory:",
-        ])
+        .args(["--database", ":memory:", "--state-dir"])
+        .arg(directory.path())
         .output()?;
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be shared"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Use a SQLite file path"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_workspace-server"))
         .args(["--database", ":memory:"])
         .output()?;
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be shared"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Use a SQLite file path"));
+    Ok(())
+}
+
+#[test]
+fn missing_database_directories_are_not_created() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("missing/haas.sqlite");
+    let output = main_command()
+        .arg("--database")
+        .arg(&database)
+        .arg("--state-dir")
+        .arg(directory.path().join("state"))
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not exist"));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_workspace-server"))
+        .arg("--database")
+        .arg(&database)
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not exist"));
+    assert!(!directory.path().join("missing").exists());
     Ok(())
 }

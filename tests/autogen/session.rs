@@ -671,7 +671,9 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
                 fail_cleanup,
                 stopped: stopped.clone(),
             };
-            let database = Database::new(SqliteStore::open(":memory:").await?);
+            let directory = tempfile::tempdir()?;
+            let database =
+                Database::new(SqliteStore::open(directory.path().join("haas.sqlite")).await?);
             let workspaces = Workspaces::new(database.clone(), fail_cleanup);
             let manager = SessionManager::new(database, Box::new(harness), workspaces.clone());
 

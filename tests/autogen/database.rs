@@ -103,7 +103,8 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
 
 #[tokio::test]
 async fn child_thread_parent_must_belong_to_the_same_session() -> Result<()> {
-    let store = SqliteStore::open(":memory:").await?;
+    let directory = tempfile::tempdir()?;
+    let store = SqliteStore::open(directory.path().join("sessions.sqlite")).await?;
     let database = Database::new(store);
     for workspace in ["a", "b"] {
         database
@@ -243,8 +244,18 @@ async fn concurrent_batches_are_atomic_and_sessions_are_isolated() -> Result<()>
 }
 
 #[tokio::test]
+async fn in_memory_temporary_and_uri_databases_are_rejected() -> Result<()> {
+    for name in [":memory:", "", "file:sessions.sqlite?mode=memory"] {
+        let error = SqliteStore::open(name).await.err().expect("rejected");
+        assert!(error.to_string().contains("Use a SQLite file path"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_records_do_not_silently_succeed() -> Result<()> {
-    let store = SqliteStore::open(":memory:").await?;
+    let directory = tempfile::tempdir()?;
+    let store = SqliteStore::open(directory.path().join("sessions.sqlite")).await?;
     assert!(store.get_session("missing").await?.is_none());
     assert!(store.get_thread("missing").await?.is_none());
     assert!(store.get_workspace("missing").await?.is_none());

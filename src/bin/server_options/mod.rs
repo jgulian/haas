@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
@@ -33,37 +33,26 @@ impl LocalWorkspaceOptions {
 
 #[derive(Args)]
 pub(super) struct DatabaseOptions {
-    /// SQLite file shared by coordinator and worker. :memory: is local-process only.
+    /// SQLite file shared by coordinator and worker.
     #[arg(long, env = "HAAS_DATABASE")]
     database: Option<PathBuf>,
 }
 
 impl DatabaseOptions {
-    pub(super) async fn open(
-        &self,
-        default: Option<PathBuf>,
-        separate_processes: bool,
-    ) -> Result<Database> {
+    pub(super) async fn open(&self, default: Option<PathBuf>) -> Result<Database> {
         let path = self.database.clone().or(default).context(
             "--database is required for the workspace server; use the coordinator's SQLite file",
         )?;
-        let name = path.to_string_lossy();
+        // Configured paths are used as given, so a typo fails instead of starting an empty database.
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         ensure!(
-            !name.is_empty() && !name.starts_with("file:"),
-            "Use a SQLite file path, not a temporary database or URI"
+            parent.is_dir(),
+            "Database directory {} does not exist",
+            parent.display()
         );
-        ensure!(
-            !separate_processes || name != ":memory:",
-            "In-memory databases cannot be shared between coordinator and worker processes"
-        );
-
-        if name != ":memory:"
-            && let Some(parent) = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            tokio::fs::create_dir_all(parent).await?;
-        }
 
         Ok(Database::new(SqliteStore::open(path).await?))
     }
