@@ -7,6 +7,7 @@ use clap::Parser;
 use haas::workspace::{LocalWorkspaceManager, Qemu, remote_router};
 use server_options::{DatabaseOptions, LocalWorkspaceOptions};
 use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(about = "Run the Haas workspace server")]
@@ -29,6 +30,11 @@ struct Options {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
     let options = Options::parse();
     let database = options.database.open(None, true).await?;
     let manager = Arc::new(LocalWorkspaceManager::<Qemu>::new(
@@ -37,7 +43,7 @@ async fn main() -> Result<()> {
         options.local.qemu(),
     )?);
     let listener = TcpListener::bind((options.host, options.port)).await?;
-    println!(
+    tracing::info!(
         "Haas workspace server listening on http://{}",
         listener.local_addr()?
     );
@@ -45,7 +51,7 @@ async fn main() -> Result<()> {
     axum::serve(listener, remote_router(manager, 64 * 1024 * 1024))
         .with_graceful_shutdown(async {
             if let Err(error) = tokio::signal::ctrl_c().await {
-                eprintln!("Failed to listen for shutdown: {error}");
+                tracing::error!("Failed to listen for shutdown: {error}");
             }
         })
         .await

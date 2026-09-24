@@ -12,6 +12,7 @@ use haas::{
 };
 use server_options::{DatabaseOptions, LocalWorkspaceOptions};
 use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(about = "Run the Haas session and harness server")]
@@ -44,6 +45,11 @@ struct Options {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
     let options = Options::parse();
     let database_path = Some(options.state_dir.join("haas.sqlite"));
     let (database, workspaces): (Database, Arc<dyn WorkspaceManager>) = match &options.workspace_url
@@ -108,11 +114,11 @@ async fn serve(
         sessions.clone(),
     ));
 
-    println!("HaaS listening on http://{address}");
+    tracing::info!("HaaS listening on http://{address}");
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             if let Err(error) = tokio::signal::ctrl_c().await {
-                eprintln!("Failed to listen for shutdown: {error}");
+                tracing::error!("Failed to listen for shutdown: {error}");
             }
         })
         .await;

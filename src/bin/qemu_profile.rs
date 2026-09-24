@@ -1,6 +1,8 @@
 //! Repeatable, untraced hibernate/restore measurements using a prepared image.
 #[path = "qemu_profile/qmp.rs"]
 mod qmp;
+#[path = "qemu_profile/spans.rs"]
+mod spans;
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +16,9 @@ use clap::Parser;
 use haas::workspace::{Accelerator, Qemu, SshConfig, Vm};
 use serde::Serialize;
 use serde_json::{Value, json};
+use spans::SpanTimings;
 use tokio::{io::AsyncWriteExt, process::Command};
+use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 const WORKLOAD: &str = include_str!("qemu_profile/guest.py");
 
@@ -120,7 +124,7 @@ async fn manifest(options: &Options) -> Result<Value> {
         "durability": "library durable checkpoints; no fsync optimizations",
         "settle_seconds": 1,
         "retention": "all artifacts retained",
-        "instrumentation": "host monotonic API timings; no syscall tracing",
+        "instrumentation": "host monotonic API and tracing span timings; no syscall tracing",
         "readiness": "SSH true with library retry cadence; service probe runs after SSH readiness",
     }))
 }
@@ -151,7 +155,25 @@ struct TrialRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     hibernate_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    guest_sync_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fsfreeze_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    freeze_to_stop_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migrate_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy_disks_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publish_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     restore_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unpack_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    load_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thaw_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     restore_to_first_command_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,7 +197,12 @@ struct FileSize {
 
 impl TrialRecord {
     /// Records each measurement as it completes so a failed trial keeps its partial timings.
-    async fn run(&mut self, options: &Options, directory: &Path) -> Result<()> {
+    async fn run(
+        &mut self,
+        options: &Options,
+        directory: &Path,
+        spans: &SpanTimings,
+    ) -> Result<()> {
         tokio::fs::create_dir(directory).await?;
 
         let timer = Instant::now();
@@ -226,12 +253,25 @@ impl TrialRecord {
 
         let checkpoint = directory.join("checkpoint");
         let timer = Instant::now();
-        vm.hibernate(&checkpoint).await?;
+        spans.clear();
+        let hibernated = vm.hibernate(&checkpoint).await;
+        self.guest_sync_seconds = spans.seconds("guest_sync");
+        self.fsfreeze_seconds = spans.seconds("fsfreeze");
+        self.freeze_to_stop_seconds = spans.seconds("stop");
+        self.migrate_seconds = spans.seconds("migrate");
+        self.copy_disks_seconds = spans.seconds("copy_disks");
+        self.publish_seconds = spans.seconds("publish");
+        hibernated?;
         vm.kill().await?;
         self.hibernate_seconds = Some(timer.elapsed().as_secs_f64());
 
         let timer = Instant::now();
-        let restored = Qemu::restore(&checkpoint, &directory.join("restored")).await?;
+        spans.clear();
+        let restored = Qemu::restore(&checkpoint, &directory.join("restored")).await;
+        self.unpack_seconds = spans.seconds("unpack");
+        self.load_seconds = spans.seconds("load");
+        self.thaw_seconds = spans.seconds("thaw");
+        let restored = restored?;
         self.restore_seconds = Some(timer.elapsed().as_secs_f64());
 
         restored.wait_until_ready().await?;
@@ -268,9 +308,18 @@ fn summary(records: &[TrialRecord]) -> Value {
     let measured: Vec<_> = records.iter().filter(|r| !r.warmup).collect();
     let mut metrics = serde_json::Map::new();
 
-    let fields: [(&str, Metric); 4] = [
+    let fields: [(&str, Metric); 13] = [
         ("hibernate_seconds", |r| r.hibernate_seconds),
+        ("guest_sync_seconds", |r| r.guest_sync_seconds),
+        ("fsfreeze_seconds", |r| r.fsfreeze_seconds),
+        ("freeze_to_stop_seconds", |r| r.freeze_to_stop_seconds),
+        ("migrate_seconds", |r| r.migrate_seconds),
+        ("copy_disks_seconds", |r| r.copy_disks_seconds),
+        ("publish_seconds", |r| r.publish_seconds),
         ("restore_seconds", |r| r.restore_seconds),
+        ("unpack_seconds", |r| r.unpack_seconds),
+        ("load_seconds", |r| r.load_seconds),
+        ("thaw_seconds", |r| r.thaw_seconds),
         ("restore_to_first_command_seconds", |r| {
             r.restore_to_first_command_seconds
         }),
@@ -311,6 +360,18 @@ fn summary(records: &[TrialRecord]) -> Value {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let spans = SpanTimings::default();
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(
+                    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                ),
+        )
+        .with(spans.clone())
+        .init();
+
     let mut options = Options::parse();
     options.image = tokio::fs::canonicalize(&options.image).await?;
     tokio::fs::create_dir(&options.output)
@@ -329,7 +390,7 @@ async fn main() -> Result<()> {
     let mut records = Vec::new();
 
     for index in 0..options.warmups + options.trials {
-        println!("Trial {index}: starting fresh VM ({})", options.accelerator);
+        tracing::info!("Trial {index}: starting fresh VM ({})", options.accelerator);
         let mut record = TrialRecord {
             index,
             warmup: index < options.warmups,
@@ -340,7 +401,11 @@ async fn main() -> Result<()> {
         };
 
         let result = record
-            .run(&options, &options.output.join(format!("trial-{index}")))
+            .run(
+                &options,
+                &options.output.join(format!("trial-{index}")),
+                &spans,
+            )
             .await;
         record.success = result.is_ok();
         record.error = result.err().map(|error| format!("{error:#}"));

@@ -9,6 +9,7 @@ use std::{
 };
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
+use tracing::instrument;
 
 use super::{
     OP_TIMEOUT,
@@ -87,10 +88,17 @@ async fn write(
     // Completed outgoing migration flushes/inactivates block devices.
     // Keep CPUs stopped until the disk and device state are both captured.
     let manifest = copy_disks(runtime, config, qemu_version, staging).await?;
+    commit(&manifest, destination).await
+}
+
+/// Makes the staged checkpoint durable, then atomically moves it into place.
+#[instrument(name = "publish", skip_all)]
+async fn commit(manifest: &Manifest, destination: &Destination) -> Result<()> {
+    let staging = destination.staging.path();
     sync_file(staging.join("memory.bin")).await?;
     tokio::fs::write(
         staging.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
+        serde_json::to_vec_pretty(manifest)?,
     )
     .await?;
 
@@ -101,6 +109,7 @@ async fn write(
     sync_file(&destination.parent).await
 }
 
+#[instrument(skip_all)]
 async fn migrate(qmp: &Qmp, staging: &Path) -> Result<()> {
     let uri = format!(
         "exec:cat > {} && touch {}",
@@ -129,6 +138,7 @@ async fn migrate(qmp: &Qmp, staging: &Path) -> Result<()> {
     .context("migration writer did not finish")
 }
 
+#[instrument(skip_all)]
 async fn copy_disks(
     runtime: &Path,
     config: &Config,
@@ -181,6 +191,7 @@ async fn cancel_migration(qmp: &Qmp) -> Result<()> {
 
 /// Copies checkpoint disks into a new runtime directory at `work_dir` and returns
 /// the canonical checkpoint path with the manifest to launch from.
+#[instrument(skip_all)]
 pub(super) async fn unpack(
     checkpoint: &Path,
     work_dir: &Path,
@@ -211,6 +222,7 @@ pub(super) async fn unpack(
 }
 
 /// Streams saved memory into QEMU started with `-incoming defer`, then resumes it.
+#[instrument(skip_all)]
 pub(super) async fn load(qmp: &Qmp, checkpoint: &Path) -> Result<()> {
     let uri = format!("exec:cat {}", shell_path(&checkpoint.join("memory.bin"))?);
     qmp.execute("migrate-incoming", json!({ "uri": uri }))

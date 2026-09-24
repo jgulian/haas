@@ -1,4 +1,5 @@
 mod accelerator;
+mod agent;
 mod builder;
 mod checkpoint;
 mod config;
@@ -21,10 +22,12 @@ use tokio::{
     sync::{Mutex, MutexGuard},
     time::sleep,
 };
+use tracing::{Instrument, info_span, instrument};
 
 use crate::{network::NetworkAttachment, workspace::Vm};
 
 pub use accelerator::Accelerator;
+use agent::Agent;
 pub use builder::QemuBuilder;
 use checkpoint::Destination;
 use config::Config;
@@ -44,6 +47,7 @@ struct Inner {
     /// never races another operation.
     process: Mutex<Process>,
     qmp: Qmp,
+    agent: Agent,
     ssh: Ssh,
     config: Config,
     version: Value,
@@ -87,12 +91,14 @@ impl Qemu {
         }
 
         let qmp = Qmp::new(process.qmp_socket());
+        let agent = Agent::new(process.agent_socket());
         let ssh_port = network::ssh_port(&qmp).await?;
 
         Ok(Self {
             inner: Arc::new(Inner {
                 process: Mutex::new(process),
                 qmp,
+                agent,
                 ssh: Ssh::new(config.ssh.clone(), ssh_port, work.path()),
                 config,
                 version,
@@ -102,6 +108,7 @@ impl Qemu {
     }
 
     /// Restore into a new manager-owned runtime directory; the parent must exist.
+    #[instrument(name = "restore", skip_all)]
     pub async fn restore_with_attachment(
         checkpoint: &Path,
         work_dir: &Path,
@@ -118,51 +125,90 @@ impl Qemu {
         .await?;
         checkpoint::load(&vm.inner.qmp, &path).await?;
 
+        // Checkpoints hold frozen filesystems; the guest agent never answers while CPUs are stopped.
+        async {
+            if vm.inner.agent.frozen().await? {
+                vm.inner.agent.thaw().await?;
+            }
+
+            Ok::<_, anyhow::Error>(())
+        }
+        .instrument(info_span!("thaw"))
+        .await?;
+
         Ok(vm)
     }
 
-    /// With `hibernate`, a successful capture leaves the CPUs stopped; otherwise they resume.
+    /// Captures synced, frozen filesystems. With `hibernate`, a successful capture leaves
+    /// the guest stopped and frozen; otherwise it is resumed and thawed.
+    #[instrument(skip(self, path))]
     async fn capture(&self, path: &Path, hibernate: bool) -> Result<()> {
         ensure!(
             !self.inner.config.socket_network || hibernate,
             "Socket network sessions cannot be cloned; use hibernate"
         );
-        let mut process = self.inner.process.lock().await;
+        let mut process = self.running().await?;
 
         let destination = Destination::create(path).await?;
-        self.inner.qmp.execute("stop", json!({})).await?;
+        let synced = self
+            .inner
+            .ssh
+            .exec_with_input("sync", &[], None)
+            .instrument(info_span!("guest_sync"))
+            .await?;
+        ensure!(synced.success(), "guest sync failed: {}", synced.stderr);
 
-        let saved = checkpoint::save(
-            &self.inner.qmp,
-            self.runtime_path(),
-            &self.inner.config,
-            &self.inner.version,
-            destination,
-        )
-        .await;
-        if hibernate && saved.is_ok() {
-            process.stopped = true;
-        } else {
+        // A frozen filesystem never thaws on its own, so from the freeze attempt on,
+        // every outcome except a successful hibernation must resume and thaw.
+        process.stopped = true;
+        let saved = async {
+            self.inner
+                .agent
+                .freeze()
+                .instrument(info_span!("fsfreeze"))
+                .await?;
             self.inner
                 .qmp
-                .execute("cont", json!({}))
+                .execute("stop", json!({}))
+                .instrument(info_span!("stop"))
+                .await?;
+
+            checkpoint::save(
+                &self.inner.qmp,
+                self.runtime_path(),
+                &self.inner.config,
+                &self.inner.version,
+                destination,
+            )
+            .await
+        }
+        .await;
+        if !(hibernate && saved.is_ok()) {
+            self.resume(&mut process)
                 .await
                 .context("failed to resume source after checkpoint attempt")?;
-            process.stopped = false;
         }
 
         saved
     }
 
-    /// Locks the guest, resuming CPUs left stopped by a hibernation whose caller went away.
+    /// Locks the guest, resuming one a hibernation left stopped for a caller that went away.
     async fn running(&self) -> Result<MutexGuard<'_, Process>> {
         let mut process = self.inner.process.lock().await;
         if process.stopped {
-            self.inner.qmp.execute("cont", json!({})).await?;
-            process.stopped = false;
+            self.resume(&mut process).await?;
         }
 
         Ok(process)
+    }
+
+    /// Stays marked stopped until both steps succeed, so the next operation retries.
+    async fn resume(&self, process: &mut Process) -> Result<()> {
+        self.inner.qmp.execute("cont", json!({})).await?;
+        self.inner.agent.thaw().await?;
+        process.stopped = false;
+
+        Ok(())
     }
 }
 
@@ -171,7 +217,7 @@ impl Vm for Qemu {
     type Config = QemuBuilder;
     type OfflineDisk = QemuOfflineDisk;
 
-    /// Pauses during capture; the source resumes even if checkpoint creation fails.
+    /// Pauses during capture; the source resumes and thaws even if checkpoint creation fails.
     /// Cancellation detaches the operation so capture/resume can finish safely.
     async fn persist(&self, checkpoint: &Path) -> Result<()> {
         let vm = Self {
@@ -181,7 +227,7 @@ impl Vm for Qemu {
         tokio::spawn(async move { vm.capture(&checkpoint, false).await }).await?
     }
 
-    /// Commits a checkpoint and leaves the CPUs stopped; failure resumes them.
+    /// Commits a checkpoint and leaves the guest stopped and frozen; failure resumes and thaws it.
     /// Cancellation detaches the operation like `persist`.
     async fn hibernate(&self, checkpoint: &Path) -> Result<()> {
         let vm = Self {

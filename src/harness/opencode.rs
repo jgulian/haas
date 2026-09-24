@@ -138,7 +138,7 @@ impl OpenCode {
                     .next_line()
                     .await?
                     .context("OpenCode exited before announcing its listener")?;
-                println!("{line}");
+                tracing::info!(target: "opencode", "{line}");
 
                 if let Some(port) =
                     line.strip_prefix("opencode server listening on http://127.0.0.1:")
@@ -163,7 +163,7 @@ impl OpenCode {
         // Drain subsequent output so the child cannot block on a full pipe.
         let output = tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
-                println!("{line}");
+                tracing::info!(target: "opencode", "{line}");
             }
         });
 

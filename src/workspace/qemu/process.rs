@@ -49,7 +49,9 @@ impl Process {
             .tempdir()
             .context("create QMP socket directory")?;
         let qmp_socket = qmp_dir.path().join("qmp.sock");
+        let agent_socket = qmp_dir.path().join("qga.sock");
         ensure_socket_path_fits(&qmp_socket)?;
+        ensure_socket_path_fits(&agent_socket)?;
 
         let mut cmd = Command::new("qemu-system-x86_64");
 
@@ -82,6 +84,14 @@ impl Process {
                 "file:serial.log",
                 "-qmp",
                 &qmp_option(&qmp_socket)?,
+            ])
+            .args([
+                "-device",
+                "virtio-serial-pci,id=serial0",
+                "-chardev",
+                &format!("socket,id=qga0,path={}", chardev_option(&agent_socket)?),
+                "-device",
+                "virtserialport,bus=serial0.0,chardev=qga0,name=org.qemu.guest_agent.0",
             ]);
         network::configure(&mut cmd);
         let adapter = if let Some(attachment) = attachment {
@@ -110,6 +120,10 @@ impl Process {
 
     pub(super) fn qmp_socket(&self) -> PathBuf {
         self.qmp_dir.path().join("qmp.sock")
+    }
+
+    pub(super) fn agent_socket(&self) -> PathBuf {
+        self.qmp_dir.path().join("qga.sock")
     }
 
     /// Waits for the QMP socket to answer and returns the QEMU version.
@@ -177,21 +191,22 @@ fn ensure_socket_path_fits(path: &Path) -> Result<()> {
     let len = path.as_os_str().len() + 1;
     ensure!(
         len <= SUN_PATH_LIMIT,
-        "QMP socket path too long for a unix socket ({len} bytes, limit {SUN_PATH_LIMIT}): {}",
+        "socket path too long for a unix socket ({len} bytes, limit {SUN_PATH_LIMIT}): {}",
         path.display()
     );
 
     Ok(())
 }
 
-/// `,` separates chardev options, so a literal one in the path must be doubled.
 fn qmp_option(socket: &Path) -> Result<String> {
-    let text = socket.to_str().context("QMP socket path must be UTF-8")?;
+    Ok(format!("unix:{}", chardev_option(socket)?))
+}
 
-    Ok(format!(
-        "unix:{},server=on,wait=off",
-        text.replace(',', ",,")
-    ))
+/// `,` separates chardev options, so a literal one in the path must be doubled.
+fn chardev_option(socket: &Path) -> Result<String> {
+    let text = socket.to_str().context("socket path must be UTF-8")?;
+
+    Ok(format!("{},server=on,wait=off", text.replace(',', ",,")))
 }
 
 pub(super) fn shell_path(path: &Path) -> Result<String> {

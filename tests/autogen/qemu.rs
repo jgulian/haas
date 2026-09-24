@@ -3,10 +3,11 @@ use haas::{
     network::{LocalNetworkManager, NetworkManager, NetworkSession},
     workspace::{Accelerator, Qemu, SshConfig, Vm},
 };
-use std::{path::PathBuf, time::Duration};
+use serde_json::{Value, json};
+use std::{path::PathBuf, process::Command, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, UdpSocket},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, UdpSocket, UnixStream},
 };
 
 #[tokio::test]
@@ -408,6 +409,104 @@ async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
     )).await??;
     anyhow::ensure!(output.success(), "{} {}", output.stdout, output.stderr);
     vm.kill().await?;
+
+    Ok(())
+}
+
+async fn qmp(vm: &Qemu, command: &str, arguments: Value) -> anyhow::Result<Value> {
+    let (reader, mut writer) = UnixStream::connect(vm.qmp_socket_path())
+        .await?
+        .into_split();
+    let mut lines = BufReader::new(reader).lines();
+    let request = json!({ "execute": command, "arguments": arguments, "id": 1 });
+    writer
+        .write_all(format!("{{\"execute\":\"qmp_capabilities\"}}\n{request}\n").as_bytes())
+        .await?;
+
+    // The greeting and capabilities reply precede the command's reply.
+    loop {
+        let line = lines.next_line().await?.unwrap_or_default();
+        let reply: Value = serde_json::from_str(&line)?;
+        anyhow::ensure!(reply.get("error").is_none(), "QMP {command}: {reply}");
+        if reply["id"] == 1 {
+            return Ok(reply["return"].clone());
+        }
+    }
+}
+
+fn host(command: &mut Command) -> anyhow::Result<String> {
+    let output = command.output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{command:?}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Requires qemu-img, e2fsck and debugfs on the host; set HAAS_QEMU_ACCELERATOR=kvm to use KVM.
+#[tokio::test]
+#[ignore = "requires QEMU, HAAS_QEMU_IMAGE with qemu-guest-agent, and e2fsprogs"]
+async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::Result<()> {
+    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let accelerator = match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
+        Ok("kvm") => Accelerator::Kvm,
+        _ => Accelerator::Tcg,
+    };
+    let root = tempfile::tempdir()?;
+    let vm = Qemu::builder(image.join("base.qcow2"))
+        .seed(image.join("seed.img"))
+        .ssh(SshConfig {
+            identity_file: Some(image.join("id_ed25519")),
+            ..Default::default()
+        })
+        .accelerator(accelerator)
+        .spawn(root.path().join("runtime"), None)
+        .await?;
+    vm.wait_until_ready().await?;
+
+    // Multifd needs a multi-channel transport, so the exec: migration fails after the freeze.
+    let multifd = |state| json!({ "capabilities": [{ "capability": "multifd", "state": state }] });
+    qmp(&vm, "migrate-set-capabilities", multifd(true)).await?;
+    let failed = root.path().join("failed.vmckpt");
+    assert!(vm.hibernate(&failed).await.is_err());
+    assert!(!failed.exists());
+    qmp(&vm, "migrate-set-capabilities", multifd(false)).await?;
+    let thawed = vm
+        .exec_with_input(
+            "echo thawed > /home/haas/thawed && sync",
+            &[],
+            Some(Duration::from_secs(60)),
+        )
+        .await?;
+    assert!(thawed.success(), "{}", thawed.stderr);
+
+    // Deliberately unsynced: the checkpoint itself must flush it.
+    let written = vm
+        .exec("echo offline-value > /home/haas/offline-value")
+        .await?;
+    assert!(written.success(), "{}", written.stderr);
+    let checkpoint = root.path().join("checkpoint");
+    vm.hibernate(&checkpoint).await?;
+    vm.kill().await?;
+
+    // The Alpine cloud image puts its ext4 root on the whole disk, without a partition table.
+    let raw = root.path().join("disk.raw");
+    host(
+        Command::new("qemu-img")
+            .args(["convert", "-O", "raw"])
+            .arg(checkpoint.join("disk.qcow2"))
+            .arg(&raw),
+    )?;
+    host(Command::new("e2fsck").arg("-fn").arg(&raw))?;
+    let contents = host(
+        Command::new("debugfs")
+            .args(["-R", "cat /home/haas/offline-value"])
+            .arg(&raw),
+    )?;
+    assert_eq!(contents, "offline-value\n");
 
     Ok(())
 }

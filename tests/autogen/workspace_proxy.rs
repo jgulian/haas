@@ -68,8 +68,8 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     let line = tokio::time::timeout(Duration::from_secs(10), output.next_line())
         .await??
         .context("Server exited")?;
-    let url = line
-        .strip_prefix("Haas workspace server listening on ")
+    let (_, url) = line
+        .split_once("Haas workspace server listening on ")
         .context("Missing server address")?;
     let proxy = ProxyWorkspaceManager::new(url.parse()?)?;
     let create = || {

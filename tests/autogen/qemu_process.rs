@@ -12,7 +12,7 @@ fn rejects_paths_at_or_over_the_sun_path_limit() {
     let path = PathBuf::from("/tmp").join(long_dir).join("qmp.sock");
 
     let error = ensure_socket_path_fits(&path).unwrap_err();
-    assert!(error.to_string().contains("QMP socket path too long"));
+    assert!(error.to_string().contains("socket path too long"));
 }
 
 #[test]

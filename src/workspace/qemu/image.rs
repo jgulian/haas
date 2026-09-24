@@ -45,6 +45,8 @@ pub struct Image {
 }
 
 /// Creates a new directory; never overwrites an existing image or identity.
+/// The QEMU backend requires the qemu-guest-agent this image starts on
+/// `org.qemu.guest_agent.0` to freeze filesystems for checkpoints.
 /// Requires curl, sha512sum, qemu-img, ssh-keygen and cloud-localds on PATH.
 pub async fn alpine(directory: impl AsRef<Path>) -> Result<Image> {
     let destination = directory.as_ref();
@@ -116,6 +118,11 @@ users:
     ssh_authorized_keys:
       - {public_key}
 ssh_pwauth: false
+# bootcmd runs before cloud-init creates the SSH user, so SSH readiness implies a running agent.
+bootcmd:
+  - [apk, add, qemu-guest-agent]
+  - [rc-update, add, qemu-guest-agent, default]
+  - [rc-service, qemu-guest-agent, start]
 packages:
   - git
   - iproute2

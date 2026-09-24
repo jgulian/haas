@@ -45,6 +45,8 @@ tree-sitter = "0.27.0"
 tree-sitter-bash = "0.25.1"
 shlex = "2.0.1"
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }
 
 
 [[test]]
