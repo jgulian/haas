@@ -8,6 +8,7 @@ use super::{
     Accelerator, Qemu, SshConfig,
     config::Config,
     process::{RuntimeDirectory, checked},
+    workspace_disk,
 };
 
 #[derive(Clone, Debug)]
@@ -69,9 +70,11 @@ impl QemuBuilder {
         self
     }
 
-    /// The caller owns storage: parent must exist, target must be new, and files are retained.
+    /// Builds the /workspace disk from a tar.gz archive. The caller owns storage: the parent
+    /// must exist, the target must be new, and files are retained.
     pub async fn spawn(
         mut self,
+        archive: impl AsRef<Path>,
         work_dir: impl AsRef<Path>,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Qemu> {
@@ -86,6 +89,8 @@ impl QemuBuilder {
                 .arg(work.path().join("disk.qcow2")),
         )
         .await?;
+
+        workspace_disk::create(archive.as_ref(), &work.path().join(workspace_disk::FILE)).await?;
 
         if let Some(seed) = self.seed {
             tokio::fs::copy(seed, work.path().join("seed.img")).await?;

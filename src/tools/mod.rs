@@ -7,7 +7,7 @@ mod shell;
 mod write_file;
 
 pub use offset::FileOffset;
-pub use parser::{AnalyzerVersion, WorkspaceOperationAnalysis, analyze};
+pub use parser::{WorkspaceOperationAnalysis, analyze};
 pub use read_file::{ReadFile, ReadFileOptions};
 pub use shell::{Shell, ShellOptions};
 pub use write_file::{WriteFile, WriteFileOptions};

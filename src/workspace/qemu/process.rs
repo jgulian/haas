@@ -19,6 +19,7 @@ use super::{
     config::Config,
     network,
     qmp::{poll, qmp_request},
+    workspace_disk,
 };
 
 #[cfg(test)]
@@ -101,6 +102,11 @@ impl Process {
         } else {
             None
         };
+
+        cmd.args([
+            "-drive",
+            &format!("file={},format=raw,if=virtio", workspace_disk::FILE),
+        ]);
 
         if work.path().join("seed.img").exists() {
             cmd.args(["-drive", "file=seed.img,format=raw,if=virtio,readonly=on"]);

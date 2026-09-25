@@ -4,7 +4,11 @@ mod invocations;
 #[path = "support/inspect.rs"]
 mod inspect;
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use haas::{
@@ -14,7 +18,7 @@ use haas::{
     },
     workspace::{
         Accelerator, ImageMetadata, LocalWorkspaceManager, Qemu, SshConfig, WorkspaceData,
-        WorkspaceManager,
+        WorkspaceHint, WorkspaceManager,
     },
 };
 
@@ -315,6 +319,284 @@ async fn real_local_workspaces() -> Result<()> {
         "alive"
     );
     manager.close_workspace(&second.id).await?;
+
+    Ok(())
+}
+
+fn read_file(path: &str, offset: FileOffset, limit: Option<usize>) -> WorkspaceOperation {
+    WorkspaceOperation::ReadFile(ReadFile {
+        path: path.into(),
+        options: ReadFileOptions { offset, limit },
+    })
+}
+
+fn write_file(path: &str, content: &str, append: bool, create_parents: bool) -> WorkspaceOperation {
+    WorkspaceOperation::WriteFile(WriteFile {
+        path: path.into(),
+        content: content.into(),
+        options: WriteFileOptions {
+            append,
+            create_parents,
+        },
+    })
+}
+
+/// Requires qemu-img and debugfs (e2fsprogs) on the host; set HAAS_QEMU_ACCELERATOR=kvm to use KVM.
+#[tokio::test]
+#[ignore = "requires QEMU, HAAS_QEMU_IMAGE with qemu-guest-agent, and e2fsprogs"]
+async fn real_hibernated_file_tools_run_offline_and_replay_on_wake() -> Result<()> {
+    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let accelerator = match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
+        Ok("kvm") => Accelerator::Kvm,
+        _ => Accelerator::Tcg,
+    };
+    let root = tempfile::tempdir()?;
+    let database =
+        haas::database::Database::new(haas::database::SqliteStore::open(":memory:").await?);
+    let manager = LocalWorkspaceManager::<Qemu>::new(
+        database.clone(),
+        root.path().join("work"),
+        Qemu::builder(image.join("base.qcow2"))
+            .seed(image.join("seed.img"))
+            .ssh(SshConfig {
+                identity_file: Some(image.join("id_ed25519")),
+                ..Default::default()
+            })
+            .accelerator(accelerator),
+    )?;
+    let source = tempfile::tempdir()?;
+    std::fs::write(source.path().join("hello.txt"), "first\nsecond\n")?;
+    std::fs::create_dir(source.path().join("bin"))?;
+    std::fs::write(source.path().join("bin/run.sh"), "#!/bin/sh\necho ran\n")?;
+    std::fs::set_permissions(
+        source.path().join("bin/run.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )?;
+    let archive = root.path().join("workspace.tar.gz");
+    assert!(
+        std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(source.path())
+            .arg(".")
+            .status()?
+            .success()
+    );
+    let id = manager
+        .create_workspace(WorkspaceData { archive })
+        .await?
+        .id;
+    let thread = invocations::thread(&database, &id).await?;
+    let execute = async |operation| {
+        manager
+            .execute(&id, invocations::request(&thread, operation).await?)
+            .await
+    };
+
+    // The archive arrives on the workspace disk, owned by the SSH user.
+    let owners = execute(shell(
+        "grep ' /workspace ' /proc/mounts | cut -d' ' -f3 && id -u && id -g && \
+         stat -c '%n %u:%g %a' . hello.txt bin bin/run.sh && bin/run.sh && touch created",
+    ))
+    .await?;
+    assert_eq!(owners.exit_code, Some(0), "{}", owners.output);
+    assert_eq!(
+        owners.output,
+        "ext4\n1001\n1001\n. 1001:1001 755\nhello.txt 1001:1001 644\n\
+         bin 1001:1001 755\nbin/run.sh 1001:1001 755\nran\n"
+    );
+
+    let notes = "dir with space/it's \"quoted\".txt";
+    execute(write_file(notes, "a\nb\r\nc\n\nd", false, true)).await?;
+    let reads: Vec<WorkspaceOperation> = [
+        (FileOffset::Start(0), None),
+        (FileOffset::Start(1), Some(2)),
+        (FileOffset::Start(3), None),
+        (FileOffset::Start(9), None),
+        (FileOffset::End(-2), None),
+        (FileOffset::End(-4), Some(2)),
+        (FileOffset::End(0), None),
+    ]
+    .into_iter()
+    .map(|(offset, limit)| read_file(notes, offset, limit))
+    .chain([read_file(
+        "../workspace/hello.txt",
+        FileOffset::Start(1),
+        None,
+    )])
+    .collect();
+    let mut online = Vec::new();
+    for read in &reads {
+        online.push(execute(read.clone()).await?.output);
+    }
+
+    manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+    manager.hint(&id, WorkspaceHint::TurnFinished).await?;
+    let directory = root.path().join("work").join(&id);
+    assert!(directory.join("checkpoint").is_dir());
+    assert!(!directory.join("runtime").exists());
+
+    let started = Instant::now();
+    let first = execute(reads[0].clone()).await?.output;
+    let first_read = started.elapsed();
+    let started = Instant::now();
+    let cached = execute(reads[0].clone()).await?.output;
+    let cached_read = started.elapsed();
+    assert_eq!(first, online[0]);
+    assert_eq!(cached, online[0]);
+    for (read, online) in reads.iter().zip(&online) {
+        assert_eq!(&execute(read.clone()).await?.output, online, "{read:?}");
+    }
+    let missing = execute(read_file("absent.txt", FileOffset::Start(0), None)).await;
+    assert!(format!("{:#}", missing.unwrap_err()).contains("No such file or directory"));
+    let directory_read = execute(read_file("dir with space", FileOffset::Start(0), None)).await;
+    assert!(format!("{:#}", directory_read.unwrap_err()).contains("Is a directory"));
+
+    execute(write_file("offline/new.txt", "offline\n", false, true)).await?;
+    execute(write_file(notes, "\ne", true, false)).await?;
+    assert_eq!(
+        execute(read_file("offline/new.txt", FileOffset::Start(0), None))
+            .await?
+            .output,
+        "offline\n"
+    );
+    assert_eq!(
+        execute(read_file(notes, FileOffset::End(-2), None))
+            .await?
+            .output,
+        "d\ne"
+    );
+    assert!(!directory.join("runtime").exists());
+
+    // Only the workspace disk is readable offline; any other path wakes the VM.
+    let started = Instant::now();
+    let hostname = execute(read_file("/etc/hostname", FileOffset::Start(0), None)).await?;
+    let wake = started.elapsed();
+    assert_eq!(hostname.output, "haas-vm\n");
+    assert!(!directory.join("checkpoint").exists());
+    assert!(directory.join("runtime").is_dir());
+    let woken = execute(shell(
+        "cat offline/new.txt && cat \"dir with space/it's \\\"quoted\\\".txt\"",
+    ))
+    .await?;
+    assert_eq!(woken.output, "offline\na\nb\r\nc\n\nd\ne");
+    eprintln!(
+        "offline first read {first_read:?}, cached read {cached_read:?}, wake with replay {wake:?}"
+    );
+    manager.close_workspace(&id).await?;
+
+    Ok(())
+}
+
+/// Prints median lifecycle timings over HAAS_BENCH_RUNS (default 5) workspaces created from
+/// HAAS_BENCH_ARCHIVE. Set HAAS_BENCH_OFFLINE=0 where hibernated reads restore the VM.
+#[tokio::test]
+#[ignore = "benchmark; requires QEMU, HAAS_QEMU_IMAGE and HAAS_BENCH_ARCHIVE"]
+async fn benchmark_workspace_lifecycle() -> Result<()> {
+    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let archive = PathBuf::from(std::env::var("HAAS_BENCH_ARCHIVE")?);
+    let runs: usize = std::env::var("HAAS_BENCH_RUNS").map_or(Ok(5), |runs| runs.parse())?;
+    let offline = std::env::var("HAAS_BENCH_OFFLINE").as_deref() != Ok("0");
+    let accelerator = match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
+        Ok("kvm") => Accelerator::Kvm,
+        _ => Accelerator::Tcg,
+    };
+    let root = tempfile::tempdir()?;
+    let database =
+        haas::database::Database::new(haas::database::SqliteStore::open(":memory:").await?);
+    let manager = LocalWorkspaceManager::<Qemu>::new(
+        database.clone(),
+        root.path().join("work"),
+        Qemu::builder(image.join("base.qcow2"))
+            .seed(image.join("seed.img"))
+            .ssh(SshConfig {
+                identity_file: Some(image.join("id_ed25519")),
+                ..Default::default()
+            })
+            .accelerator(accelerator),
+    )?;
+    let read = |path: &str| {
+        WorkspaceOperation::ReadFile(ReadFile {
+            path: path.into(),
+            options: Default::default(),
+        })
+    };
+    let mut metrics: Vec<(&str, Vec<f64>)> = Vec::new();
+    let mut record = |name, value: f64| match metrics.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, values)) => values.push(value),
+        None => metrics.push((name, vec![value])),
+    };
+    let size = |path: PathBuf| -> Result<(f64, f64)> {
+        let metadata = std::fs::metadata(path)?;
+        Ok((
+            metadata.len() as f64 / 1048576.0,
+            (metadata.blocks() * 512) as f64 / 1048576.0,
+        ))
+    };
+
+    for _ in 0..runs {
+        let started = Instant::now();
+        let id = manager
+            .create_workspace(WorkspaceData {
+                archive: archive.clone(),
+            })
+            .await?
+            .id;
+        record("create (s)", started.elapsed().as_secs_f64());
+        let thread = invocations::thread(&database, &id).await?;
+        let execute = async |operation| -> Result<(f64, String)> {
+            let started = Instant::now();
+            let output = manager
+                .execute(&id, invocations::request(&thread, operation).await?)
+                .await?;
+            Ok((started.elapsed().as_secs_f64() * 1000.0, output.output))
+        };
+
+        let (shell_ms, listing) = execute(shell("ls | wc -l")).await?;
+        assert!(listing.trim().parse::<u32>()? > 0);
+        record("shell exec (ms)", shell_ms);
+        let (read_ms, readme) = execute(read("README.md")).await?;
+        record("online ReadFile (ms)", read_ms);
+
+        manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+        let started = Instant::now();
+        manager.hint(&id, WorkspaceHint::TurnFinished).await?;
+        record("hibernate (s)", started.elapsed().as_secs_f64());
+        let checkpoint = root.path().join("work").join(&id).join("checkpoint");
+        let (logical, allocated) = size(checkpoint.join("disk.qcow2"))?;
+        record("OS disk.qcow2 logical (MiB)", logical);
+        record("OS disk.qcow2 allocated (MiB)", allocated);
+        if checkpoint.join("workspace.raw").exists() {
+            let (logical, allocated) = size(checkpoint.join("workspace.raw"))?;
+            record("workspace.raw logical (MiB)", logical);
+            record("workspace.raw allocated (MiB)", allocated);
+        }
+
+        if offline {
+            let (first_ms, first) = execute(read("README.md")).await?;
+            assert_eq!(first, readme);
+            record("offline first ReadFile (ms)", first_ms);
+            let (cached_ms, _) = execute(read("README.md")).await?;
+            record("offline cached ReadFile (ms)", cached_ms);
+            let (uncached_ms, _) = execute(read("Cargo.toml")).await?;
+            record("offline uncached ReadFile (ms)", uncached_ms);
+        }
+        let (wake_ms, _) = execute(shell("true")).await?;
+        record("wake: Shell after hibernate (s)", wake_ms / 1000.0);
+        manager.close_workspace(&id).await?;
+    }
+
+    println!("| metric | median | min | max |\n|---|---|---|---|");
+    for (name, mut values) in metrics {
+        values.sort_by(f64::total_cmp);
+        println!(
+            "| {name} | {:.3} | {:.3} | {:.3} |",
+            values[values.len() / 2],
+            values[0],
+            values[values.len() - 1]
+        );
+    }
 
     Ok(())
 }

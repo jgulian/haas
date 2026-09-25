@@ -14,11 +14,14 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use haas::{
     database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState, WorkspaceToolCall},
-    tools::{ReadFile, Shell, WorkspaceOperation, analyze},
+    tools::{
+        FileOffset, ReadFile, ReadFileOptions, Shell, WorkspaceOperation, WriteFile,
+        WriteFileOptions, analyze,
+    },
     workspace::{
-        CommandOutput, ImageMetadata, LocalWorkspaceManager, OfflineDisk, RefCountedTurnPolicy,
-        ResidencyAction, Vm, WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceResidency,
-        WorkspaceResidencyPolicy, WorkspaceResidencySource,
+        CommandOutput, ImageMetadata, LocalWorkspaceManager, OfflineDisk, OfflineFile,
+        RefCountedTurnPolicy, ResidencyAction, Vm, WorkspaceData, WorkspaceHint, WorkspaceManager,
+        WorkspaceResidency, WorkspaceResidencyPolicy, WorkspaceResidencySource,
     },
 };
 use tempfile::TempDir;
@@ -136,6 +139,12 @@ struct TrackingControls {
     blocked: Notify,
     /// Answers the next commands of any VM in order; unqueued commands print the VM's label.
     responses: Mutex<VecDeque<Result<CommandOutput, String>>>,
+    /// Every guest command with its input, in execution order.
+    commands: Mutex<Vec<(String, String)>>,
+    restored: AtomicUsize,
+    /// Workspace filesystem paths served offline; unlisted paths are missing.
+    disk: Mutex<HashMap<PathBuf, OfflineFile>>,
+    disk_reads: AtomicUsize,
 }
 
 impl TrackingControls {
@@ -152,12 +161,17 @@ impl TrackingControls {
     }
 }
 
-struct TrackingDisk;
+struct TrackingDisk {
+    controls: Arc<TrackingControls>,
+}
 
 #[async_trait]
 impl OfflineDisk for TrackingDisk {
-    async fn read_file(&self, _path: &Path) -> Result<Vec<u8>> {
-        bail!("unused")
+    async fn read_file(&self, path: &Path) -> Result<OfflineFile> {
+        self.controls.disk_reads.fetch_add(1, Ordering::SeqCst);
+        let disk = self.controls.disk.lock().unwrap();
+
+        Ok(disk.get(path).cloned().unwrap_or(OfflineFile::Missing))
     }
 }
 
@@ -191,15 +205,21 @@ impl Vm for TrackingVm {
         let controls = CONTROLS.get();
         tokio::fs::create_dir(work_dir).await?;
         controls.pause(&controls.block_restore).await;
+        controls.restored.fetch_add(1, Ordering::SeqCst);
 
         Ok(Self { label, controls })
     }
 
-    async fn open_offline_disk(_checkpoint: &Path) -> Result<Self::OfflineDisk> {
-        bail!("unused")
+    async fn open_offline_disk(checkpoint: &Path) -> Result<Self::OfflineDisk> {
+        tokio::fs::read_to_string(checkpoint.join("label")).await?;
+
+        Ok(TrackingDisk {
+            controls: CONTROLS.get(),
+        })
     }
 
-    async fn spawn(_config: (), work_dir: &Path) -> Result<(Self, ImageMetadata)> {
+    async fn spawn(_config: (), archive: &Path, work_dir: &Path) -> Result<(Self, ImageMetadata)> {
+        tokio::fs::read(archive).await?;
         let controls = CONTROLS.get();
         let number = controls.spawned.fetch_add(1, Ordering::SeqCst) + 1;
         tokio::fs::create_dir(work_dir).await?;
@@ -221,10 +241,15 @@ impl Vm for TrackingVm {
 
     async fn exec_with_input(
         &self,
-        _command: &str,
-        _input: &[u8],
+        command: &str,
+        input: &[u8],
         _timeout: Option<Duration>,
     ) -> Result<CommandOutput> {
+        self.controls
+            .commands
+            .lock()
+            .unwrap()
+            .push((command.into(), String::from_utf8_lossy(input).into_owned()));
         let response = self.controls.responses.lock().unwrap().pop_front();
         match response {
             Some(Ok(output)) => Ok(output),
@@ -235,12 +260,6 @@ impl Vm for TrackingVm {
                 exit_code: 0,
             }),
         }
-    }
-
-    async fn scp_to(&self, source: &Path, _destination: &str) -> Result<()> {
-        tokio::fs::read(source).await?;
-
-        Ok(())
     }
 
     async fn kill(self) -> Result<()> {
@@ -788,6 +807,245 @@ async fn failed_file_operations_report_output_and_errors() -> Result<()> {
                 .contains("read failed")
         );
         manager.close_workspace(&record.id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+fn read_file(path: &str, offset: FileOffset, limit: Option<usize>) -> WorkspaceOperation {
+    WorkspaceOperation::ReadFile(ReadFile {
+        path: path.into(),
+        options: ReadFileOptions { offset, limit },
+    })
+}
+
+fn write_file(path: &str, content: &str, append: bool) -> WorkspaceOperation {
+    WorkspaceOperation::WriteFile(WriteFile {
+        path: path.into(),
+        content: content.into(),
+        options: WriteFileOptions {
+            append,
+            create_parents: false,
+        },
+    })
+}
+
+/// A created workspace, hibernated with `notes.txt` in its checkpoint's workspace disk.
+async fn hibernated(
+    controls: &TrackingControls,
+    manager: &LocalWorkspaceManager<TrackingVm>,
+    archive: PathBuf,
+) -> Result<String> {
+    controls.disk.lock().unwrap().extend([
+        ("/".into(), OfflineFile::Directory),
+        (
+            "/notes.txt".into(),
+            OfflineFile::Regular(b"one\ntwo\nthree\n".to_vec()),
+        ),
+    ]);
+    let record = manager.create_workspace(WorkspaceData { archive }).await?;
+    manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
+    manager
+        .hint(&record.id, WorkspaceHint::TurnFinished)
+        .await?;
+    controls.commands.lock().unwrap().clear();
+
+    Ok(record.id)
+}
+
+#[tokio::test]
+async fn hibernated_file_tools_are_served_offline() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let id = hibernated(&controls, &manager, archive).await?;
+        let thread = invocations::thread(&database, &id).await?;
+        let execute = async |operation| {
+            manager
+                .execute(&id, invocations::request(&thread, operation).await?)
+                .await
+        };
+
+        let read = read_file("notes.txt", FileOffset::Start(1), Some(1));
+        assert_eq!(execute(read.clone()).await?.output, "two\n");
+        let reads = controls.disk_reads.load(Ordering::SeqCst);
+        assert_eq!(execute(read).await?.output, "two\n");
+        assert_eq!(controls.disk_reads.load(Ordering::SeqCst), reads);
+
+        let written = execute(write_file("notes.txt", "four\n", true)).await?;
+        assert_eq!((written.output.as_str(), written.exit_code), ("", Some(0)));
+        execute(write_file("new.txt", "fresh", false)).await?;
+        assert_eq!(
+            execute(read_file("notes.txt", FileOffset::End(-2), None))
+                .await?
+                .output,
+            "three\nfour\n"
+        );
+        assert_eq!(
+            execute(read_file("new.txt", FileOffset::Start(0), None))
+                .await?
+                .output,
+            "fresh"
+        );
+        let missing = execute(read_file("absent", FileOffset::Start(0), None)).await;
+        assert!(format!("{:#}", missing.unwrap_err()).contains("No such file or directory"));
+        let directory = execute(write_file("", "x", false)).await;
+        assert!(format!("{:#}", directory.unwrap_err()).contains("Is a directory"));
+
+        assert_eq!(controls.restored.load(Ordering::SeqCst), 0);
+        assert!(controls.commands.lock().unwrap().is_empty());
+        assert!(matches!(
+            state(&database, &id).await?,
+            WorkspaceState::Swapped { .. }
+        ));
+        let committed: Vec<bool> = tool_calls(&root.path().join("db.sqlite"), &id)?
+            .iter()
+            .map(|call| call.committed)
+            .collect();
+        assert_eq!(
+            committed,
+            [true, true, false, false, true, true, false, false]
+        );
+        manager.close_workspace(&id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn wake_replays_offline_writes_before_the_next_operation() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let id = hibernated(&controls, &manager, archive).await?;
+        let thread = invocations::thread(&database, &id).await?;
+        let execute = async |operation| {
+            manager
+                .execute(&id, invocations::request(&thread, operation).await?)
+                .await
+        };
+        execute(write_file("new.txt", "first\n", false)).await?;
+        execute(write_file("new.txt", "second\n", true)).await?;
+
+        assert_eq!(execute(shell("cat new.txt")).await?.output, "vm-1");
+        assert_eq!(controls.restored.load(Ordering::SeqCst), 1);
+        let commands = controls.commands.lock().unwrap().clone();
+        assert_eq!(commands.len(), 3);
+        assert_eq!(
+            commands[0],
+            ("cat > '/workspace/new.txt'".into(), "first\n".into())
+        );
+        assert_eq!(
+            commands[1],
+            ("cat >> '/workspace/new.txt'".into(), "second\n".into())
+        );
+        assert!(commands[2].0.ends_with("sh -c 'cat new.txt'"));
+        let calls = tool_calls(&root.path().join("db.sqlite"), &id)?;
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|call| call.committed));
+
+        // Both buffers are cleared: the next checkpoint is read afresh, without replayed writes.
+        manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+        manager.hint(&id, WorkspaceHint::TurnFinished).await?;
+        let reads = controls.disk_reads.load(Ordering::SeqCst);
+        let replayed = execute(read_file("new.txt", FileOffset::Start(0), None)).await;
+        assert!(format!("{:#}", replayed.unwrap_err()).contains("No such file or directory"));
+        assert!(controls.disk_reads.load(Ordering::SeqCst) > reads);
+        assert_eq!(controls.commands.lock().unwrap().len(), 3);
+        manager.close_workspace(&id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn failed_replay_keeps_remaining_writes_buffered() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let id = hibernated(&controls, &manager, archive).await?;
+        let thread = invocations::thread(&database, &id).await?;
+        let execute = async |operation| {
+            manager
+                .execute(&id, invocations::request(&thread, operation).await?)
+                .await
+        };
+        execute(write_file("a.txt", "a", false)).await?;
+        execute(write_file("b.txt", "b", false)).await?;
+        execute(write_file("c.txt", "c", false)).await?;
+
+        controls.respond(output("", "", 0));
+        controls.respond(Err("disk full".into()));
+        let error = format!("{:#}", execute(shell("true")).await.unwrap_err());
+        assert!(error.contains("Replay offline write to b.txt; 2 writes remain buffered"));
+        assert!(error.contains("disk full"));
+        assert_eq!(state(&database, &id).await?, WorkspaceState::Live);
+        let database_path = root.path().join("db.sqlite");
+        let committed: Vec<bool> = tool_calls(&database_path, &id)?
+            .iter()
+            .map(|call| call.committed)
+            .collect();
+        assert_eq!(committed, [true, false, false, false]);
+
+        // Any later operation, including metadata, retries the remaining writes first.
+        controls.commands.lock().unwrap().clear();
+        manager.metadata(&id).await?;
+        let commands = controls.commands.lock().unwrap().clone();
+        assert_eq!(commands[0].0, "cat > '/workspace/b.txt'");
+        assert_eq!(commands[1].0, "cat > '/workspace/c.txt'");
+        let committed: Vec<bool> = tool_calls(&database_path, &id)?
+            .iter()
+            .map(|call| call.committed)
+            .collect();
+        assert_eq!(committed, [true, true, true, false]);
+        assert_eq!(controls.restored.load(Ordering::SeqCst), 1);
+        manager.close_workspace(&id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn file_tools_outside_the_workspace_wake_the_vm() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root: _root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let id = hibernated(&controls, &manager, archive).await?;
+        let thread = invocations::thread(&database, &id).await?;
+        let read = read_file("/etc/hostname", FileOffset::Start(0), None);
+
+        let output = manager
+            .execute(&id, invocations::request(&thread, read).await?)
+            .await?;
+        assert_eq!(output.output, "vm-1");
+        assert_eq!(controls.restored.load(Ordering::SeqCst), 1);
+        assert_eq!(controls.disk_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            controls.commands.lock().unwrap()[0].0,
+            "cat < '/etc/hostname'"
+        );
+        assert_eq!(state(&database, &id).await?, WorkspaceState::Live);
+        manager.close_workspace(&id).await?;
 
         Ok(())
     })

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -6,7 +6,7 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
-use super::{OP_TIMEOUT, config::SshConfig, process::checked};
+use super::{OP_TIMEOUT, config::SshConfig};
 
 #[derive(Debug)]
 pub struct CommandOutput {
@@ -79,21 +79,6 @@ impl Ssh {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             exit_code: output.status.code().unwrap_or(-1),
         })
-    }
-
-    /// Copy a host file to an absolute guest path using OpenSSH scp. The source
-    /// must already be canonical; the caller resolves it.
-    pub(super) async fn scp_to(&self, source: &Path, destination: &str) -> Result<()> {
-        ensure!(
-            Path::new(destination).is_absolute(),
-            "SCP destination must be absolute"
-        );
-        let mut cmd = self.command("scp");
-        cmd.arg("--")
-            .arg(source)
-            .arg(format!("{}@127.0.0.1:{destination}", self.config.user));
-
-        checked(&mut cmd).await.context("Copy file to guest")
     }
 
     fn command(&self, program: &str) -> Command {

@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use tokio::process::Command;
 
-use crate::workspace::{manager::WorkspaceMetadata, qemu::ImageMetadata, vm::Vm};
+use crate::workspace::{GUEST_WORKSPACE, manager::WorkspaceMetadata, qemu::ImageMetadata, vm::Vm};
 
 /// Cloud-init can still be installing Git when SSH first accepts connections.
 pub(super) async fn wait_for_git(vm: &impl Vm) -> Result<()> {
@@ -16,7 +16,9 @@ pub(super) async fn wait_for_git(vm: &impl Vm) -> Result<()> {
 
 pub(super) async fn read(vm: &impl Vm, image: &ImageMetadata) -> Result<WorkspaceMetadata> {
     let git = vm
-        .exec("LC_ALL=C git -C /workspace rev-parse --show-toplevel")
+        .exec(&format!(
+            "LC_ALL=C git -C {GUEST_WORKSPACE} rev-parse --show-toplevel"
+        ))
         .await?;
     let is_git_repo = git.success();
     ensure!(
@@ -30,7 +32,7 @@ pub(super) async fn read(vm: &impl Vm, image: &ImageMetadata) -> Result<Workspac
             .unwrap_or(&git.stdout)
             .to_owned()
     } else {
-        "/workspace".into()
+        GUEST_WORKSPACE.into()
     };
 
     // Prompt date follows the host's current UTC clock, not the guest's virtual clock.
@@ -46,7 +48,7 @@ pub(super) async fn read(vm: &impl Vm, image: &ImageMetadata) -> Result<Workspac
     );
 
     Ok(WorkspaceMetadata {
-        directory: "/workspace".into(),
+        directory: GUEST_WORKSPACE.into(),
         worktree,
         is_git_repo,
         platform: image.platform.clone(),

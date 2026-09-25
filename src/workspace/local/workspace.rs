@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use crate::tools::{ToolOutput, WorkspaceOperation};
 
 use crate::workspace::{
+    GUEST_WORKSPACE,
     manager::{WorkspaceData, WorkspaceMetadata},
     qemu::{ImageMetadata, Qemu},
     vm::Vm,
@@ -19,31 +20,17 @@ pub struct Workspace<V: Vm = Qemu> {
 impl<V: Vm> Workspace<V> {
     /// Start a VM in manager-owned storage and initialize the guest workspace.
     pub async fn setup(config: V::Config, data: WorkspaceData, work_dir: &Path) -> Result<Self> {
-        let archive = tokio::fs::canonicalize(&data.archive)
-            .await
-            .context("Find workspace archive")?;
-        let (vm, image) = V::spawn(config, work_dir).await?;
+        let (vm, image) = V::spawn(config, &data.archive, work_dir).await?;
         let initialized = async {
             vm.wait_until_ready().await?;
+            // Git arrives in cloud-init's final stage, after the workspace disk is mounted.
             super::metadata::wait_for_git(&vm).await?;
-
-            let output = vm
-                .exec(
-                    "doas -n mkdir -p /workspace /workspace-input && doas -n chown \"$(id -u):$(id -g)\" /workspace /workspace-input",
-                )
+            let mounted = vm
+                .exec(&format!("grep -qs ' {GUEST_WORKSPACE} ' /proc/mounts"))
                 .await?;
             ensure!(
-                output.success(),
-                "Create workspace directory: {}",
-                output.stderr
-            );
-
-            vm.scp_to(&archive, "/workspace-input/workspace.tar.gz").await?;
-            let output = vm.exec("tar -xzf /workspace-input/workspace.tar.gz -C /workspace").await?;
-            ensure!(
-                output.success(),
-                "Extract workspace archive: {}",
-                output.stderr
+                mounted.success(),
+                "Workspace disk is not mounted at {GUEST_WORKSPACE}"
             );
 
             Ok::<_, anyhow::Error>(())

@@ -360,7 +360,6 @@ async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].call, first.call);
     assert_eq!(records[0].analysis, first.analysis);
-    assert_eq!(serde_json::to_value(&records[0].analysis)?["version"], 1);
     assert!(records[0].committed);
     assert!(!records[1].committed);
     assert_eq!(records[1].call, second.call);

@@ -9,6 +9,7 @@ mod offline;
 mod process;
 mod qmp;
 mod ssh;
+mod workspace_disk;
 
 #[cfg(test)]
 #[path = "../../../tests/autogen/qemu_protocol.rs"]
@@ -107,7 +108,9 @@ impl Qemu {
         })
     }
 
-    /// Restore into a new manager-owned runtime directory; the parent must exist.
+    /// Restore into a new manager-owned runtime directory; the parent must exist. A
+    /// successful restore takes the checkpoint's workspace disk, so a checkpoint with one
+    /// restores once.
     #[instrument(name = "restore", skip_all)]
     pub async fn restore_with_attachment(
         checkpoint: &Path,
@@ -135,6 +138,7 @@ impl Qemu {
         }
         .instrument(info_span!("thaw"))
         .await?;
+        checkpoint::release(&path).await?;
 
         Ok(vm)
     }
@@ -179,6 +183,7 @@ impl Qemu {
                 &self.inner.config,
                 &self.inner.version,
                 destination,
+                hibernate,
             )
             .await
         }
@@ -245,9 +250,13 @@ impl Vm for Qemu {
         QemuOfflineDisk::open(checkpoint).await
     }
 
-    async fn spawn(config: Self::Config, work_dir: &Path) -> Result<(Self, ImageMetadata)> {
+    async fn spawn(
+        config: Self::Config,
+        archive: &Path,
+        work_dir: &Path,
+    ) -> Result<(Self, ImageMetadata)> {
         let image = ImageMetadata::read(config.disk_path()).await?;
-        let vm = config.spawn(work_dir, None).await?;
+        let vm = config.spawn(archive, work_dir, None).await?;
 
         Ok((vm, image))
     }
@@ -281,12 +290,6 @@ impl Vm for Qemu {
             .ssh
             .exec_with_input(command, input, duration)
             .await
-    }
-
-    async fn scp_to(&self, source: &Path, destination: &str) -> Result<()> {
-        let _process = self.running().await?;
-
-        self.inner.ssh.scp_to(source, destination).await
     }
 
     async fn kill(self) -> Result<()> {

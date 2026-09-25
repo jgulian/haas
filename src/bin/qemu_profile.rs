@@ -205,6 +205,15 @@ impl TrialRecord {
     ) -> Result<()> {
         tokio::fs::create_dir(directory).await?;
 
+        let archive = directory.join("workspace.tar.gz");
+        let status = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .args(["-T", "/dev/null"])
+            .status()
+            .await?;
+        ensure!(status.success(), "Create empty workspace archive");
+
         let timer = Instant::now();
         let vm = Qemu::builder(options.image.join("base.qcow2"))
             .memory_mib(2048)
@@ -215,7 +224,7 @@ impl TrialRecord {
                 ..Default::default()
             })
             .accelerator(options.accelerator)
-            .spawn(directory.join("initial"), None)
+            .spawn(&archive, directory.join("initial"), None)
             .await?;
         self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
 

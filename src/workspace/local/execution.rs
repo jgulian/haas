@@ -3,7 +3,7 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result, ensure};
 
 use crate::tools::{FileOffset, ToolOutput, WorkspaceOperation};
-use crate::workspace::Vm;
+use crate::workspace::{GUEST_WORKSPACE, Vm};
 
 pub(super) struct Command {
     command: String,
@@ -41,7 +41,7 @@ pub(super) fn prepare(operation: WorkspaceOperation) -> Result<Command> {
                     .options
                     .cwd
                     .as_deref()
-                    .unwrap_or(Path::new("/workspace")),
+                    .unwrap_or(Path::new(GUEST_WORKSPACE)),
             )?;
             let mut environment = String::new();
             for (name, value) in shell.options.env {
@@ -106,7 +106,7 @@ pub(super) fn prepare(operation: WorkspaceOperation) -> Result<Command> {
             let path = guest_path(&write.path)?;
             let redirect = if write.options.append { ">>" } else { ">" };
             let parents = if write.options.create_parents {
-                let absolute = Path::new("/workspace").join(&write.path);
+                let absolute = Path::new(GUEST_WORKSPACE).join(&write.path);
                 let parent = absolute.parent().context("File path has no parent")?;
                 format!("mkdir -p {} && ", guest_path(parent)?)
             } else {
@@ -125,7 +125,7 @@ pub(super) fn prepare(operation: WorkspaceOperation) -> Result<Command> {
 }
 
 fn guest_path(path: &Path) -> Result<String> {
-    let absolute = Path::new("/workspace").join(path);
+    let absolute = Path::new(GUEST_WORKSPACE).join(path);
     quote(absolute.to_str().context("Guest path must be UTF-8")?)
 }
 

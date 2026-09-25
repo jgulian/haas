@@ -11,19 +11,9 @@ use tree_sitter::{Parser, Tree};
 
 use crate::tools::WorkspaceOperation;
 
-/// Bump whenever analyzer output can change for a valid input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AnalyzerVersion(u32);
-
-impl AnalyzerVersion {
-    pub const CURRENT: Self = Self(1);
-}
-
-/// Versioned analysis that never replaces the original operation.
+/// Analysis that never replaces the original operation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceOperationAnalysis {
-    version: AnalyzerVersion,
     recognized: Option<RecognizedTool>,
 }
 
@@ -49,10 +39,7 @@ pub fn analyze(operation: &WorkspaceOperation) -> WorkspaceOperationAnalysis {
         WorkspaceOperation::ReadFile(_) | WorkspaceOperation::WriteFile(_) => None,
     };
 
-    WorkspaceOperationAnalysis {
-        version: AnalyzerVersion::CURRENT,
-        recognized,
-    }
+    WorkspaceOperationAnalysis { recognized }
 }
 
 impl ParsedShell {

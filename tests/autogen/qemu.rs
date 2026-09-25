@@ -4,7 +4,12 @@ use haas::{
     workspace::{Accelerator, Qemu, SshConfig, Vm},
 };
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Command, time::Duration};
+use std::{
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UdpSocket, UnixStream},
@@ -15,7 +20,7 @@ async fn rejects_invalid_configuration_before_launch() {
     assert!(
         Qemu::builder("/unused-disk.qcow2")
             .memory_mib(0)
-            .spawn("/unused-invalid-vm", None)
+            .spawn("/unused-archive.tar.gz", "/unused-invalid-vm", None)
             .await
             .is_err()
     );
@@ -30,11 +35,21 @@ async fn startup_requires_a_new_directory_under_an_existing_parent() -> anyhow::
     let builder = Qemu::builder(root.path().join("base.qcow2"));
 
     // Directory validation happens before invoking qemu-img or starting QEMU.
-    assert!(builder.clone().spawn(&existing, None).await.is_err());
+    assert!(
+        builder
+            .clone()
+            .spawn("/unused-archive.tar.gz", &existing, None)
+            .await
+            .is_err()
+    );
     assert_eq!(std::fs::read(existing.join("keep"))?, b"retained");
     assert!(
         builder
-            .spawn(root.path().join("missing/runtime"), None)
+            .spawn(
+                "/unused-archive.tar.gz",
+                root.path().join("missing/runtime"),
+                None
+            )
             .await
             .is_err()
     );
@@ -49,6 +64,7 @@ async fn startup_requires_a_new_directory_under_an_existing_parent() -> anyhow::
 async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let checkpoints = tempfile::tempdir()?;
+    let archive = empty_archive(checkpoints.path())?;
 
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
@@ -57,7 +73,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
             ..Default::default()
         })
         .accelerator(Accelerator::Tcg)
-        .spawn(checkpoints.path().join("initial-runtime"), None)
+        .spawn(&archive, checkpoints.path().join("initial-runtime"), None)
         .await?;
     vm.wait_until_ready().await?;
 
@@ -183,6 +199,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     }
 
     let root = tempfile::tempdir()?;
+    let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let (manager, mut sessions) = LocalNetworkManager::new();
     let id = manager.create().await?;
@@ -197,6 +214,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .memory_mib(512)
         .cpus(1)
         .spawn(
+            &archive,
             root.path().join("original"),
             Some(manager.attach(id).await?),
         )
@@ -267,6 +285,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         Ok::<_, anyhow::Error>(())
     });
     let root = tempfile::tempdir()?;
+    let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let (manager, mut sessions) = LocalNetworkManager::new();
     let id = manager.create().await?;
@@ -280,7 +299,11 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         .accelerator(Accelerator::Tcg)
         .memory_mib(512)
         .cpus(1)
-        .spawn(root.path().join("vm"), Some(manager.attach(id).await?))
+        .spawn(
+            &archive,
+            root.path().join("vm"),
+            Some(manager.attach(id).await?),
+        )
         .await?;
     // Wait for cloud-init: SSH readiness alone does not imply boot setup is finished.
     tokio::time::timeout(Duration::from_secs(240), async {
@@ -363,6 +386,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
 async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() -> anyhow::Result<()>
 {
     let root = tempfile::tempdir()?;
+    let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let long_name = "runtime-directory-padding-".to_string() + &"x".repeat(100);
     let work_dir = root.path().join(long_name);
@@ -377,7 +401,7 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .accelerator(Accelerator::Tcg)
         .memory_mib(512)
         .cpus(1)
-        .spawn(work_dir, None)
+        .spawn(&archive, work_dir, None)
         .await?;
     vm.wait_until_ready().await?;
     assert!(vm.exec("true").await?.success());
@@ -391,6 +415,7 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
 #[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
 async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
+    let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
@@ -401,7 +426,7 @@ async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
         .accelerator(Accelerator::Tcg)
         .memory_mib(512)
         .cpus(1)
-        .spawn(root.path().join("vm"), None)
+        .spawn(&archive, root.path().join("vm"), None)
         .await?;
     vm.wait_until_ready().await?;
     let output = tokio::time::timeout(Duration::from_secs(120), vm.exec(
@@ -434,6 +459,18 @@ async fn qmp(vm: &Qemu, command: &str, arguments: Value) -> anyhow::Result<Value
     }
 }
 
+fn empty_archive(directory: &Path) -> anyhow::Result<PathBuf> {
+    let archive = directory.join("workspace.tar.gz");
+    host(
+        Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .args(["-T", "/dev/null"]),
+    )?;
+
+    Ok(archive)
+}
+
 fn host(command: &mut Command) -> anyhow::Result<String> {
     let output = command.output()?;
     anyhow::ensure!(
@@ -446,7 +483,7 @@ fn host(command: &mut Command) -> anyhow::Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// Requires qemu-img, e2fsck and debugfs on the host; set HAAS_QEMU_ACCELERATOR=kvm to use KVM.
+/// Requires qemu-img, mkfs.ext4, e2fsck and debugfs on the host; set HAAS_QEMU_ACCELERATOR=kvm to use KVM.
 #[tokio::test]
 #[ignore = "requires QEMU, HAAS_QEMU_IMAGE with qemu-guest-agent, and e2fsprogs"]
 async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::Result<()> {
@@ -456,6 +493,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         _ => Accelerator::Tcg,
     };
     let root = tempfile::tempdir()?;
+    let archive = empty_archive(root.path())?;
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
         .ssh(SshConfig {
@@ -463,7 +501,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
             ..Default::default()
         })
         .accelerator(accelerator)
-        .spawn(root.path().join("runtime"), None)
+        .spawn(&archive, root.path().join("runtime"), None)
         .await?;
     vm.wait_until_ready().await?;
 
@@ -485,7 +523,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
 
     // Deliberately unsynced: the checkpoint itself must flush it.
     let written = vm
-        .exec("echo offline-value > /home/haas/offline-value")
+        .exec("echo offline-value > /home/haas/offline-value && echo workspace-value > /workspace/value")
         .await?;
     assert!(written.success(), "{}", written.stderr);
     let checkpoint = root.path().join("checkpoint");
@@ -507,6 +545,26 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
             .arg(&raw),
     )?;
     assert_eq!(contents, "offline-value\n");
+
+    // The workspace disk is its own whole-disk ext4 filesystem, kept sparse.
+    let workspace = checkpoint.join("workspace.raw");
+    let metadata = std::fs::metadata(&workspace)?;
+    let allocated = metadata.blocks() * 512;
+    eprintln!(
+        "checkpoint workspace.raw: {} logical bytes, {allocated} allocated bytes",
+        metadata.len()
+    );
+    assert!(
+        allocated * 16 < metadata.len(),
+        "workspace disk is not sparse"
+    );
+    host(Command::new("e2fsck").arg("-fn").arg(&workspace))?;
+    let contents = host(
+        Command::new("debugfs")
+            .args(["-R", "cat /value"])
+            .arg(&workspace),
+    )?;
+    assert_eq!(contents, "workspace-value\n");
 
     Ok(())
 }
