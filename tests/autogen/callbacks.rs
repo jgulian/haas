@@ -17,7 +17,9 @@ use haas::{
     harness::{HarnessType, opencode_router},
     session::SessionManager,
     tools::{ToolOutput, WorkspaceOperation},
-    workspace::{WorkspaceData, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
+    workspace::{
+        CheckpointSlot, WorkspaceData, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest,
+    },
 };
 use serde_json::{Value, json};
 use server::Server;
@@ -282,9 +284,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         .workspace("a")
         .await?
         .unwrap()
-        .set_state(WorkspaceState::Swapped {
-            path: "snapshot".into(),
-        })
+        .hibernate(CheckpointSlot::One, 1, None)
         .await?;
     assert_eq!(
         client

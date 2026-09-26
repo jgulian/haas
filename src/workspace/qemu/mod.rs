@@ -25,17 +25,22 @@ use tokio::{
 };
 use tracing::{Instrument, info_span, instrument};
 
-use crate::{network::NetworkAttachment, workspace::Vm};
+use crate::{
+    network::NetworkAttachment,
+    workspace::{
+        Vm,
+        layout::{CheckpointSlot, SlotFiles, VmDirectory},
+    },
+};
 
 pub use accelerator::Accelerator;
 use agent::Agent;
 pub use builder::QemuBuilder;
-use checkpoint::Destination;
 use config::Config;
 pub use config::SshConfig;
 pub use image::{Image, ImageMetadata, alpine};
 use offline::QemuOfflineDisk;
-use process::{Process, RuntimeDirectory};
+use process::Process;
 use qmp::Qmp;
 pub use ssh::CommandOutput;
 use ssh::Ssh;
@@ -52,7 +57,7 @@ struct Inner {
     ssh: Ssh,
     config: Config,
     version: Value,
-    work: RuntimeDirectory,
+    directory: VmDirectory,
 }
 
 /// Owns one VM independently of the caller's stack. Drop kills a still-running
@@ -66,24 +71,23 @@ impl Qemu {
         QemuBuilder::new(disk)
     }
 
-    pub fn runtime_path(&self) -> &Path {
-        self.inner.work.path()
-    }
-
     pub fn qmp_socket_path(&self) -> &Path {
         self.inner.qmp.socket()
     }
 
     async fn launch(
         config: Config,
-        work: RuntimeDirectory,
+        directory: VmDirectory,
         restore_version: Option<&Value>,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
         let config = config.resolve().await?;
-        let mut process = Process::spawn(&config, &work, restore_version.is_some(), attachment)?;
+        let mut process =
+            Process::spawn(&config, &directory, restore_version.is_some(), attachment)?;
 
-        let version = process.wait_for_qmp(&work).await?;
+        let version = process
+            .wait_for_qmp(&directory.runtime().qemu_log())
+            .await?;
         if let Some(expected) = restore_version {
             ensure!(
                 &version == expected,
@@ -100,33 +104,36 @@ impl Qemu {
                 process: Mutex::new(process),
                 qmp,
                 agent,
-                ssh: Ssh::new(config.ssh.clone(), ssh_port, work.path()),
+                ssh: Ssh::new(
+                    config.ssh.clone(),
+                    ssh_port,
+                    directory.runtime().known_hosts(),
+                ),
                 config,
                 version,
-                work,
+                directory,
             }),
         })
     }
 
-    /// Restore into a new manager-owned runtime directory; the parent must exist. A
-    /// successful restore takes the checkpoint's workspace disk, so a checkpoint with one
-    /// restores once.
+    /// Restore a slot into the directory's new runtime; the slot and image files stay in place.
     #[instrument(name = "restore", skip_all)]
     pub async fn restore_with_attachment(
-        checkpoint: &Path,
-        work_dir: &Path,
+        directory: &VmDirectory,
+        slot: CheckpointSlot,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
-        let (path, manifest, work) =
-            checkpoint::unpack(checkpoint, work_dir, attachment.is_some()).await?;
+        let directory = VmDirectory::new(tokio::fs::canonicalize(directory.path()).await?);
+        let slot = directory.slot(slot);
+        let manifest = checkpoint::unpack(&directory, &slot, attachment.is_some()).await?;
         let vm = Self::launch(
             manifest.config,
-            work,
+            directory,
             Some(&manifest.qemu_version),
             attachment,
         )
         .await?;
-        checkpoint::load(&vm.inner.qmp, &path).await?;
+        checkpoint::load(&vm.inner.qmp, &slot).await?;
 
         // Checkpoints hold frozen filesystems; the guest agent never answers while CPUs are stopped.
         async {
@@ -138,22 +145,24 @@ impl Qemu {
         }
         .instrument(info_span!("thaw"))
         .await?;
-        checkpoint::release(&path).await?;
 
         Ok(vm)
     }
 
     /// Captures synced, frozen filesystems. With `hibernate`, a successful capture leaves
     /// the guest stopped and frozen; otherwise it is resumed and thawed.
-    #[instrument(skip(self, path))]
-    async fn capture(&self, path: &Path, hibernate: bool) -> Result<()> {
+    #[instrument(skip(self))]
+    async fn capture(&self, slot: CheckpointSlot, generation: u64, hibernate: bool) -> Result<()> {
         ensure!(
             !self.inner.config.socket_network || hibernate,
             "Socket network sessions cannot be cloned; use hibernate"
         );
         let mut process = self.running().await?;
 
-        let destination = Destination::create(path).await?;
+        let slot = self.inner.directory.slot(slot);
+        tokio::fs::create_dir(slot.path())
+            .await
+            .with_context(|| format!("Create empty checkpoint slot {}", slot.path().display()))?;
         let synced = self
             .inner
             .ssh
@@ -179,11 +188,11 @@ impl Qemu {
 
             checkpoint::save(
                 &self.inner.qmp,
-                self.runtime_path(),
+                &self.inner.directory,
+                &slot,
                 &self.inner.config,
                 &self.inner.version,
-                destination,
-                hibernate,
+                generation,
             )
             .await
         }
@@ -223,40 +232,36 @@ impl Vm for Qemu {
     type OfflineDisk = QemuOfflineDisk;
 
     /// Pauses during capture; the source resumes and thaws even if checkpoint creation fails.
-    /// Cancellation detaches the operation so capture/resume can finish safely.
-    async fn persist(&self, checkpoint: &Path) -> Result<()> {
+    async fn persist(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
         let vm = Self {
             inner: self.inner.clone(),
         };
-        let checkpoint = checkpoint.to_path_buf();
-        tokio::spawn(async move { vm.capture(&checkpoint, false).await }).await?
+        tokio::spawn(async move { vm.capture(slot, generation, false).await }).await?
     }
 
-    /// Commits a checkpoint and leaves the guest stopped and frozen; failure resumes and thaws it.
-    /// Cancellation detaches the operation like `persist`.
-    async fn hibernate(&self, checkpoint: &Path) -> Result<()> {
+    /// Leaves the guest stopped and frozen; failure resumes and thaws it, and cancellation detaches.
+    async fn hibernate(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
         let vm = Self {
             inner: self.inner.clone(),
         };
-        let checkpoint = checkpoint.to_path_buf();
-        tokio::spawn(async move { vm.capture(&checkpoint, true).await }).await?
+        tokio::spawn(async move { vm.capture(slot, generation, true).await }).await?
     }
 
-    async fn restore(checkpoint: &Path, work_dir: &Path) -> Result<Self> {
-        Self::restore_with_attachment(checkpoint, work_dir, None).await
+    async fn restore(directory: &VmDirectory, slot: CheckpointSlot) -> Result<Self> {
+        Self::restore_with_attachment(directory, slot, None).await
     }
 
-    async fn open_offline_disk(checkpoint: &Path) -> Result<Self::OfflineDisk> {
-        QemuOfflineDisk::open(checkpoint).await
+    async fn open_offline_disk(slot: &SlotFiles) -> Result<Self::OfflineDisk> {
+        Ok(QemuOfflineDisk::open(slot))
     }
 
     async fn spawn(
         config: Self::Config,
         archive: &Path,
-        work_dir: &Path,
+        directory: &VmDirectory,
     ) -> Result<(Self, ImageMetadata)> {
         let image = ImageMetadata::read(config.disk_path()).await?;
-        let vm = config.spawn(archive, work_dir, None).await?;
+        let vm = config.spawn(archive, directory, None).await?;
 
         Ok((vm, image))
     }

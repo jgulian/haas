@@ -1,11 +1,10 @@
-use std::path::Path;
-
 use anyhow::{Context, Result, ensure};
 
 use crate::tools::{ToolOutput, WorkspaceOperation};
 
 use crate::workspace::{
     GUEST_WORKSPACE,
+    layout::{CheckpointSlot, VmDirectory},
     manager::{WorkspaceData, WorkspaceMetadata},
     qemu::{ImageMetadata, Qemu},
     vm::Vm,
@@ -19,8 +18,12 @@ pub struct Workspace<V: Vm = Qemu> {
 
 impl<V: Vm> Workspace<V> {
     /// Start a VM in manager-owned storage and initialize the guest workspace.
-    pub async fn setup(config: V::Config, data: WorkspaceData, work_dir: &Path) -> Result<Self> {
-        let (vm, image) = V::spawn(config, &data.archive, work_dir).await?;
+    pub async fn setup(
+        config: V::Config,
+        data: WorkspaceData,
+        directory: &VmDirectory,
+    ) -> Result<Self> {
+        let (vm, image) = V::spawn(config, &data.archive, directory).await?;
         let initialized = async {
             vm.wait_until_ready().await?;
             // Git arrives in cloud-init's final stage, after the workspace disk is mounted.
@@ -47,16 +50,19 @@ impl<V: Vm> Workspace<V> {
         Ok(Self { vm, image })
     }
 
-    /// Save this VM for `teardown`, returning metadata needed to restore the workspace.
-    /// After failure or cancellation the workspace remains usable.
-    pub async fn hibernate(&self, path: &Path) -> Result<ImageMetadata> {
-        self.vm.hibernate(path).await?;
+    /// Save this VM into `slot` for `teardown`, returning metadata needed to restore it.
+    pub async fn hibernate(&self, slot: CheckpointSlot, generation: u64) -> Result<ImageMetadata> {
+        self.vm.hibernate(slot, generation).await?;
         Ok(self.image.clone())
     }
 
     /// Restore saved execution state without repeating workspace initialization.
-    pub async fn restore(checkpoint: &Path, work_dir: &Path, image: ImageMetadata) -> Result<Self> {
-        let vm = V::restore(checkpoint, work_dir).await?;
+    pub async fn restore(
+        directory: &VmDirectory,
+        slot: CheckpointSlot,
+        image: ImageMetadata,
+    ) -> Result<Self> {
+        let vm = V::restore(directory, slot).await?;
 
         if let Err(error) = vm.wait_until_ready().await {
             vm.kill()

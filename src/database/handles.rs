@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::tools::{WorkspaceOperation, WorkspaceOperationAnalysis};
+use crate::{
+    tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
+    workspace::CheckpointSlot,
+};
 
 use super::{records::*, sqlite::SqliteStore};
 
@@ -182,11 +185,27 @@ impl Workspace {
             .await
     }
 
-    pub async fn commit_tool_call(&self, number: u64) -> Result<()> {
+    pub async fn checkpoint(&self) -> Result<Option<WorkspaceCheckpoint>> {
         self.database
             .store
-            .commit_tool_call(&self.record.id, number)
+            .get_workspace_checkpoint(&self.record.id)
             .await
+    }
+
+    /// Commit `slot` as the hibernated checkpoint, durable through the call before `buffered_from`.
+    pub async fn hibernate(
+        &mut self,
+        slot: CheckpointSlot,
+        generation: u64,
+        buffered_from: Option<u64>,
+    ) -> Result<WorkspaceCheckpoint> {
+        let checkpoint = self
+            .database
+            .store
+            .hibernate_workspace(&self.record.id, slot, generation, buffered_from)
+            .await?;
+        self.record.state = WorkspaceState::Swapped;
+        Ok(checkpoint)
     }
 
     pub fn id(&self) -> &str {

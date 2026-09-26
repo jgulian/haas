@@ -1,9 +1,5 @@
 use anyhow::{Context, Result};
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 use super::{OP_TIMEOUT, config::SshConfig};
@@ -29,11 +25,11 @@ pub(super) struct Ssh {
 }
 
 impl Ssh {
-    pub(super) fn new(config: SshConfig, port: u16, runtime: &Path) -> Self {
+    pub(super) fn new(config: SshConfig, port: u16, known_hosts: PathBuf) -> Self {
         Self {
             config,
             port,
-            known_hosts: runtime.join("known_hosts"),
+            known_hosts,
         }
     }
 

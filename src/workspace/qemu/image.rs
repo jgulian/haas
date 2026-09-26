@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-use super::{process::checked, workspace_disk};
+use super::process::checked;
 use crate::workspace::{
-    GUEST_WORKSPACE,
     helpers::{publish, sync_file},
+    layout::{
+        GUEST_WORKSPACE, IMAGE_DISK, IMAGE_IDENTITY, IMAGE_METADATA, IMAGE_SEED, WORKSPACE_LABEL,
+    },
 };
 
 const URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2";
@@ -19,7 +21,7 @@ const GUEST_SETUP: &str = include_str!("network-setup.sh");
 pub(super) const GUEST_UID: u32 = 1001;
 pub(super) const GUEST_GID: u32 = 1001;
 
-/// Static guest information stored beside the source qcow2 as metadata.json.
+/// Static guest information stored beside the source qcow2.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImageMetadata {
     pub platform: String,
@@ -30,7 +32,7 @@ impl ImageMetadata {
         let path = disk
             .parent()
             .context("Image disk needs a parent directory")?
-            .join("metadata.json");
+            .join(IMAGE_METADATA);
         let bytes = tokio::fs::read(&path)
             .await
             .with_context(|| format!("Read image metadata: {}", path.display()))?;
@@ -49,6 +51,17 @@ pub struct Image {
     pub disk: PathBuf,
     pub seed: PathBuf,
     pub identity_file: PathBuf,
+}
+
+impl Image {
+    /// The files of a prepared image directory.
+    pub fn in_directory(directory: &Path) -> Self {
+        Self {
+            disk: directory.join(IMAGE_DISK),
+            seed: directory.join(IMAGE_SEED),
+            identity_file: directory.join(IMAGE_IDENTITY),
+        }
+    }
 }
 
 /// Creates a new directory; never overwrites an existing image or identity.
@@ -98,7 +111,8 @@ pub async fn alpine(directory: impl AsRef<Path>) -> Result<Image> {
         "Alpine image checksum mismatch"
     );
 
-    let disk = directory.join("base.qcow2");
+    let files = Image::in_directory(&directory);
+    let disk = files.disk;
     tokio::fs::rename(download, &disk).await?;
     checked(
         Command::new("qemu-img")
@@ -108,7 +122,7 @@ pub async fn alpine(directory: impl AsRef<Path>) -> Result<Image> {
     )
     .await?;
 
-    let identity_file = directory.join("id_ed25519");
+    let identity_file = files.identity_file;
     checked(
         Command::new("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
@@ -156,7 +170,7 @@ runcmd:
 "#,
         public_key = public.trim(),
         uid = GUEST_UID,
-        label = workspace_disk::LABEL,
+        label = WORKSPACE_LABEL,
         mount = GUEST_WORKSPACE,
         network_setup = GUEST_SETUP
             .lines()
@@ -166,7 +180,7 @@ runcmd:
 
     tokio::fs::write(directory.join("user-data"), data).await?;
     tokio::fs::write(
-        directory.join("metadata.json"),
+        directory.join(IMAGE_METADATA),
         serde_json::to_vec_pretty(&ImageMetadata {
             platform: "linux".into(),
         })?,
@@ -178,7 +192,7 @@ runcmd:
     )
     .await?;
 
-    let seed = directory.join("seed.img");
+    let seed = files.seed;
     checked(
         Command::new("cloud-localds")
             .arg(&seed)
@@ -197,9 +211,5 @@ runcmd:
     publish(&directory, &destination)?;
     sync_file(&parent).await?;
 
-    Ok(Image {
-        disk: destination.join("base.qcow2"),
-        seed: destination.join("seed.img"),
-        identity_file: destination.join("id_ed25519"),
-    })
+    Ok(Image::in_directory(&destination))
 }

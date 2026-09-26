@@ -12,14 +12,16 @@ use tokio::{
     time::timeout,
 };
 
-use crate::network::{NetworkAttachment, socket::SocketAdapter};
+use crate::{
+    network::{NetworkAttachment, socket::SocketAdapter},
+    workspace::layout::VmDirectory,
+};
 
 use super::{
     OP_TIMEOUT,
     config::Config,
     network,
     qmp::{poll, qmp_request},
-    workspace_disk,
 };
 
 #[cfg(test)]
@@ -38,10 +40,10 @@ pub(super) struct Process {
 }
 
 impl Process {
-    /// Starts QEMU in `work`; with `incoming`, it waits paused for a migration stream.
+    /// Starts QEMU on the directory's runtime; with `incoming`, it waits paused for migration.
     pub(super) fn spawn(
         config: &Config,
-        work: &RuntimeDirectory,
+        directory: &VmDirectory,
         incoming: bool,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
@@ -54,13 +56,15 @@ impl Process {
         ensure_socket_path_fits(&qmp_socket)?;
         ensure_socket_path_fits(&agent_socket)?;
 
+        let runtime = directory.runtime();
+        let seed = directory.image().seed();
         let mut cmd = Command::new("qemu-system-x86_64");
 
-        cmd.current_dir(work.path())
+        cmd.current_dir(runtime.path())
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(File::create(work.path().join("qemu.log"))?)
+            .stderr(File::create(runtime.qemu_log())?)
             .args([
                 "-machine",
                 &config.machine,
@@ -75,14 +79,14 @@ impl Process {
                 "-smp",
                 &config.cpus.to_string(),
             ])
-            .args(["-drive", "file=disk.qcow2,format=qcow2,if=virtio"])
+            .args(["-drive", &drive(&runtime.disk(), "format=qcow2,if=virtio")?])
             .args([
                 "-display",
                 "none",
                 "-monitor",
                 "none",
                 "-serial",
-                "file:serial.log",
+                &format!("file:{}", runtime.serial_log().display()),
                 "-qmp",
                 &qmp_option(&qmp_socket)?,
             ])
@@ -105,11 +109,11 @@ impl Process {
 
         cmd.args([
             "-drive",
-            &format!("file={},format=raw,if=virtio", workspace_disk::FILE),
+            &drive(&runtime.workspace_disk(), "format=raw,if=virtio")?,
         ]);
 
-        if work.path().join("seed.img").exists() {
-            cmd.args(["-drive", "file=seed.img,format=raw,if=virtio,readonly=on"]);
+        if seed.exists() {
+            cmd.args(["-drive", &drive(&seed, "format=raw,if=virtio,readonly=on")?]);
         }
 
         if incoming {
@@ -133,13 +137,12 @@ impl Process {
     }
 
     /// Waits for the QMP socket to answer and returns the QEMU version.
-    pub(super) async fn wait_for_qmp(&mut self, work: &RuntimeDirectory) -> Result<Value> {
+    pub(super) async fn wait_for_qmp(&mut self, log: &Path) -> Result<Value> {
         let socket = self.qmp_socket();
-        let log = work.path().join("qemu.log");
 
         poll(Duration::from_secs(15), "QMP startup timed out", || {
             let exited = self.child.try_wait();
-            let (socket, log) = (&socket, &log);
+            let socket = &socket;
 
             async move {
                 if let Some(status) = exited? {
@@ -175,24 +178,6 @@ impl Process {
     }
 }
 
-pub(super) struct RuntimeDirectory {
-    path: PathBuf,
-}
-
-impl RuntimeDirectory {
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub(super) fn create(path: &Path) -> Result<Self> {
-        std::fs::create_dir(path)?;
-
-        Ok(Self {
-            path: std::fs::canonicalize(path)?,
-        })
-    }
-}
-
 fn ensure_socket_path_fits(path: &Path) -> Result<()> {
     let len = path.as_os_str().len() + 1;
     ensure!(
@@ -208,11 +193,19 @@ fn qmp_option(socket: &Path) -> Result<String> {
     Ok(format!("unix:{}", chardev_option(socket)?))
 }
 
-/// `,` separates chardev options, so a literal one in the path must be doubled.
 fn chardev_option(socket: &Path) -> Result<String> {
-    let text = socket.to_str().context("socket path must be UTF-8")?;
+    Ok(format!("{},server=on,wait=off", option_path(socket)?))
+}
 
-    Ok(format!("{},server=on,wait=off", text.replace(',', ",,")))
+fn drive(path: &Path, options: &str) -> Result<String> {
+    Ok(format!("file={},{options}", option_path(path)?))
+}
+
+/// `,` separates QEMU options, so a literal one in a path must be doubled.
+fn option_path(path: &Path) -> Result<String> {
+    let text = path.to_str().context("QEMU paths must be UTF-8")?;
+
+    Ok(text.replace(',', ",,"))
 }
 
 pub(super) fn shell_path(path: &Path) -> Result<String> {

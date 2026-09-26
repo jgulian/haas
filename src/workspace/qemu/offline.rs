@@ -9,19 +9,19 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use tokio::{process::Command, time::timeout};
 
-use super::{OP_TIMEOUT, workspace_disk};
-use crate::workspace::{OfflineDisk, OfflineFile};
+use super::OP_TIMEOUT;
+use crate::workspace::{OfflineDisk, OfflineFile, layout::SlotFiles};
 
-/// Reads a checkpoint's workspace disk in place with debugfs.
+/// Reads a checkpoint slot's workspace disk in place with debugfs.
 pub struct QemuOfflineDisk {
     raw: PathBuf,
 }
 
 impl QemuOfflineDisk {
-    pub(in crate::workspace) async fn open(checkpoint: &Path) -> Result<Self> {
-        Ok(Self {
-            raw: checkpoint.join(workspace_disk::FILE),
-        })
+    pub(super) fn open(slot: &SlotFiles) -> Self {
+        Self {
+            raw: slot.workspace_disk(),
+        }
     }
 
     /// Catastrophic mode opens read-only without loading allocation bitmaps, which reads

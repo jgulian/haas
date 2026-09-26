@@ -1,11 +1,10 @@
-use std::path::PathBuf;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     harness::HarnessType,
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
+    workspace::CheckpointSlot,
 };
 
 pub type SessionId = String;
@@ -67,7 +66,15 @@ pub struct WorkspaceRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkspaceState {
     Live,
-    Swapped { path: PathBuf },
+    Swapped,
+}
+
+/// The committed checkpoint; tool calls numbered up to `through` are durable in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkspaceCheckpoint {
+    pub slot: CheckpointSlot,
+    pub generation: u64,
+    pub through: u64,
 }
 
 /// A tool's identity is (workspace_id, number); numbering starts at one.
@@ -78,8 +85,6 @@ pub struct WorkspaceToolCall {
     pub number: u64,
     pub call: WorkspaceOperation,
     pub analysis: WorkspaceOperationAnalysis,
-    /// True only after execution returned a successful `ToolOutput`.
-    pub committed: bool,
 }
 
 /// Original harness request, preserved alongside preparation before execution.

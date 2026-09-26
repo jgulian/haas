@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use haas::{
     network::{LocalNetworkManager, NetworkManager, NetworkSession},
-    workspace::{Accelerator, Qemu, SshConfig, Vm},
+    workspace::{Accelerator, CheckpointSlot, Qemu, SshConfig, Vm, VmDirectory},
 };
 use serde_json::{Value, json};
 use std::{
@@ -20,34 +20,39 @@ async fn rejects_invalid_configuration_before_launch() {
     assert!(
         Qemu::builder("/unused-disk.qcow2")
             .memory_mib(0)
-            .spawn("/unused-archive.tar.gz", "/unused-invalid-vm", None)
+            .spawn(
+                "/unused-archive.tar.gz",
+                &VmDirectory::new("/unused-invalid-vm"),
+                None
+            )
             .await
             .is_err()
     );
 }
 
 #[tokio::test]
-async fn startup_requires_a_new_directory_under_an_existing_parent() -> anyhow::Result<()> {
+async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let existing = root.path().join("existing");
-    std::fs::create_dir(&existing)?;
-    std::fs::write(existing.join("keep"), b"retained")?;
+    let directory = VmDirectory::new(root.path());
+    let runtime = directory.runtime();
+    std::fs::create_dir(runtime.path())?;
+    std::fs::write(runtime.path().join("keep"), b"retained")?;
     let builder = Qemu::builder(root.path().join("base.qcow2"));
 
     // Directory validation happens before invoking qemu-img or starting QEMU.
     assert!(
         builder
             .clone()
-            .spawn("/unused-archive.tar.gz", &existing, None)
+            .spawn("/unused-archive.tar.gz", &directory, None)
             .await
             .is_err()
     );
-    assert_eq!(std::fs::read(existing.join("keep"))?, b"retained");
+    assert_eq!(std::fs::read(runtime.path().join("keep"))?, b"retained");
     assert!(
         builder
             .spawn(
                 "/unused-archive.tar.gz",
-                root.path().join("missing/runtime"),
+                &VmDirectory::new(root.path().join("missing")),
                 None
             )
             .await
@@ -63,8 +68,9 @@ async fn startup_requires_a_new_directory_under_an_existing_parent() -> anyhow::
 #[ignore = "requires QEMU, prepared Alpine image, and several minutes"]
 async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let checkpoints = tempfile::tempdir()?;
-    let archive = empty_archive(checkpoints.path())?;
+    let root = tempfile::tempdir()?;
+    let archive = empty_archive(root.path())?;
+    let original = vm_directory(root.path(), "original")?;
 
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
@@ -73,7 +79,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
             ..Default::default()
         })
         .accelerator(Accelerator::Tcg)
-        .spawn(&archive, checkpoints.path().join("initial-runtime"), None)
+        .spawn(&archive, &original, None)
         .await?;
     vm.wait_until_ready().await?;
 
@@ -87,19 +93,24 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
     }
 
     eprintln!("persisting");
-    let checkpoint = checkpoints.path().join("first.vmckpt");
-    vm.persist(&checkpoint).await?;
+    vm.persist(CheckpointSlot::One, 1).await?;
     assert!(
         vm.exec("echo after > /home/haas/checkpoint-value")
             .await?
             .success()
     );
-    // Existing destinations must be rejected without disturbing the source.
-    assert!(vm.persist(&checkpoint).await.is_err());
-    eprintln!("restoring while original continues running");
-    let restore_dir = checkpoints.path().join("restored-runtime");
-    let restored = Qemu::restore(&checkpoint, &restore_dir).await?;
-    assert_eq!(restored.runtime_path(), restore_dir.canonicalize()?);
+    // Occupied slots must be rejected without disturbing the source.
+    assert!(vm.persist(CheckpointSlot::One, 2).await.is_err());
+    eprintln!("restoring a copy while original continues running");
+    let clone = vm_directory(root.path(), "clone")?;
+    host(
+        Command::new("cp")
+            .args(["-a", "--sparse=always"])
+            .arg(original.path().join("image"))
+            .arg(original.slot(CheckpointSlot::One).path())
+            .arg(clone.path()),
+    )?;
+    let restored = Qemu::restore(&clone, CheckpointSlot::One).await?;
     restored.wait_until_ready().await?;
 
     let check = restored
@@ -114,8 +125,8 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
             .trim(),
         "after"
     );
-    // A hibernation that cannot publish leaves the source running.
-    assert!(restored.hibernate(&checkpoint).await.is_err());
+    // A hibernation into an occupied slot leaves the source running.
+    assert!(restored.hibernate(CheckpointSlot::One, 2).await.is_err());
     assert!(
         restored
             .exec("echo hibernated > /home/haas/checkpoint-value")
@@ -123,29 +134,32 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
             .success()
     );
     eprintln!("hibernating restored instance");
-    let next = checkpoints.path().join("second.vmckpt");
-    restored.hibernate(&next).await?;
+    restored.hibernate(CheckpointSlot::Two, 2).await?;
     // Guest operations resume CPUs a hibernation left stopped for a caller that went away.
     assert!(restored.exec("true").await?.success());
     restored.kill().await?;
 
-    let resumed = Qemu::restore(&next, &checkpoints.path().join("resumed-runtime")).await?;
-    resumed.wait_until_ready().await?;
-    assert_eq!(
-        resumed
-            .exec("cat /home/haas/checkpoint-value")
-            .await?
-            .stdout
-            .trim(),
-        "hibernated"
-    );
-    assert!(
-        resumed
-            .exec("kill -0 $(cat /home/haas/sleeper-pid)")
-            .await?
-            .success()
-    );
-    resumed.kill().await?;
+    // Restoring copies the slot, so the same checkpoint restores repeatedly.
+    for _ in 0..2 {
+        std::fs::remove_dir_all(clone.runtime().path())?;
+        let resumed = Qemu::restore(&clone, CheckpointSlot::Two).await?;
+        resumed.wait_until_ready().await?;
+        assert_eq!(
+            resumed
+                .exec("cat /home/haas/checkpoint-value")
+                .await?
+                .stdout
+                .trim(),
+            "hibernated"
+        );
+        assert!(
+            resumed
+                .exec("kill -0 $(cat /home/haas/sleeper-pid) && echo changed > /home/haas/checkpoint-value")
+                .await?
+                .success()
+        );
+        resumed.kill().await?;
+    }
     assert!(vm.exec("true").await?.success());
     vm.kill().await?;
 
@@ -201,6 +215,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let directory = vm_directory(root.path(), "vm")?;
     let (manager, mut sessions) = LocalNetworkManager::new();
     let id = manager.create().await?;
     let mut session = sessions.recv().await.unwrap();
@@ -213,11 +228,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .accelerator(Accelerator::Tcg)
         .memory_mib(512)
         .cpus(1)
-        .spawn(
-            &archive,
-            root.path().join("original"),
-            Some(manager.attach(id).await?),
-        )
+        .spawn(&archive, &directory, Some(manager.attach(id).await?))
         .await?;
     vm.wait_until_ready().await?;
     let boot = tokio::time::timeout(Duration::from_secs(120), vm.exec(
@@ -229,20 +240,21 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         boot.stderr
     );
     exchange_arp(&vm, &mut session).await?;
-    assert!(vm.persist(&root.path().join("clone")).await.is_err());
+    assert!(vm.persist(CheckpointSlot::One, 1).await.is_err());
+    assert!(!directory.slot(CheckpointSlot::One).path().exists());
 
-    let checkpoint = root.path().join("checkpoint");
-    vm.hibernate(&checkpoint).await?;
+    vm.hibernate(CheckpointSlot::One, 1).await?;
     vm.kill().await?;
+    std::fs::remove_dir_all(directory.runtime().path())?;
     assert!(
-        Qemu::restore_with_attachment(&checkpoint, &root.path().join("missing-attachment"), None)
+        Qemu::restore_with_attachment(&directory, CheckpointSlot::One, None)
             .await
             .is_err()
     );
-    assert!(!root.path().join("missing-attachment").exists());
+    assert!(!directory.runtime().path().exists());
     let restored = Qemu::restore_with_attachment(
-        &checkpoint,
-        &root.path().join("restored"),
+        &directory,
+        CheckpointSlot::One,
         Some(manager.attach(id).await?),
     )
     .await?;
@@ -301,7 +313,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         .cpus(1)
         .spawn(
             &archive,
-            root.path().join("vm"),
+            &vm_directory(root.path(), "vm")?,
             Some(manager.attach(id).await?),
         )
         .await?;
@@ -379,7 +391,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A work directory long enough that `<work_dir>/qmp.sock` alone exceeds the 108-byte
+/// A VM directory long enough that `<runtime>/qmp.sock` alone exceeds the 108-byte
 /// `sockaddr_un.sun_path` limit, which used to make QMP startup time out misleadingly.
 #[tokio::test]
 #[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
@@ -389,8 +401,16 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
     let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let long_name = "runtime-directory-padding-".to_string() + &"x".repeat(100);
-    let work_dir = root.path().join(long_name);
-    assert!(work_dir.join("qmp.sock").as_os_str().len() > 108);
+    let directory = vm_directory(root.path(), &long_name)?;
+    assert!(
+        directory
+            .runtime()
+            .path()
+            .join("qmp.sock")
+            .as_os_str()
+            .len()
+            > 108
+    );
 
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
@@ -401,11 +421,11 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .accelerator(Accelerator::Tcg)
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, work_dir, None)
+        .spawn(&archive, &directory, None)
         .await?;
     vm.wait_until_ready().await?;
     assert!(vm.exec("true").await?.success());
-    vm.persist(&root.path().join("checkpoint")).await?;
+    vm.persist(CheckpointSlot::One, 1).await?;
     vm.kill().await?;
 
     Ok(())
@@ -426,7 +446,7 @@ async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
         .accelerator(Accelerator::Tcg)
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, root.path().join("vm"), None)
+        .spawn(&archive, &vm_directory(root.path(), "vm")?, None)
         .await?;
     vm.wait_until_ready().await?;
     let output = tokio::time::timeout(Duration::from_secs(120), vm.exec(
@@ -457,6 +477,13 @@ async fn qmp(vm: &Qemu, command: &str, arguments: Value) -> anyhow::Result<Value
             return Ok(reply["return"].clone());
         }
     }
+}
+
+fn vm_directory(root: &Path, name: &str) -> anyhow::Result<VmDirectory> {
+    let directory = VmDirectory::new(root.join(name));
+    std::fs::create_dir(directory.path())?;
+
+    Ok(directory)
 }
 
 fn empty_archive(directory: &Path) -> anyhow::Result<PathBuf> {
@@ -494,6 +521,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     };
     let root = tempfile::tempdir()?;
     let archive = empty_archive(root.path())?;
+    let directory = vm_directory(root.path(), "vm")?;
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
         .ssh(SshConfig {
@@ -501,16 +529,16 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
             ..Default::default()
         })
         .accelerator(accelerator)
-        .spawn(&archive, root.path().join("runtime"), None)
+        .spawn(&archive, &directory, None)
         .await?;
     vm.wait_until_ready().await?;
 
     // Multifd needs a multi-channel transport, so the exec: migration fails after the freeze.
     let multifd = |state| json!({ "capabilities": [{ "capability": "multifd", "state": state }] });
     qmp(&vm, "migrate-set-capabilities", multifd(true)).await?;
-    let failed = root.path().join("failed.vmckpt");
-    assert!(vm.hibernate(&failed).await.is_err());
-    assert!(!failed.exists());
+    let failed = directory.slot(CheckpointSlot::One);
+    assert!(vm.hibernate(CheckpointSlot::One, 1).await.is_err());
+    assert!(!failed.manifest().exists());
     qmp(&vm, "migrate-set-capabilities", multifd(false)).await?;
     let thawed = vm
         .exec_with_input(
@@ -526,8 +554,8 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .exec("echo offline-value > /home/haas/offline-value && echo workspace-value > /workspace/value")
         .await?;
     assert!(written.success(), "{}", written.stderr);
-    let checkpoint = root.path().join("checkpoint");
-    vm.hibernate(&checkpoint).await?;
+    let checkpoint = directory.slot(CheckpointSlot::Two);
+    vm.hibernate(CheckpointSlot::Two, 1).await?;
     vm.kill().await?;
 
     // The Alpine cloud image puts its ext4 root on the whole disk, without a partition table.
@@ -535,7 +563,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     host(
         Command::new("qemu-img")
             .args(["convert", "-O", "raw"])
-            .arg(checkpoint.join("disk.qcow2"))
+            .arg(checkpoint.disk())
             .arg(&raw),
     )?;
     host(Command::new("e2fsck").arg("-fn").arg(&raw))?;
@@ -547,7 +575,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     assert_eq!(contents, "offline-value\n");
 
     // The workspace disk is its own whole-disk ext4 filesystem, kept sparse.
-    let workspace = checkpoint.join("workspace.raw");
+    let workspace = checkpoint.workspace_disk();
     let metadata = std::fs::metadata(&workspace)?;
     let allocated = metadata.blocks() * 512;
     eprintln!(

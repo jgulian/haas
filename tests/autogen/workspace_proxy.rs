@@ -121,7 +121,7 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     proxy.hint(&first.id, WorkspaceHint::TurnFinished).await?;
     assert!(matches!(
         database.workspace(&first.id).await?.unwrap().record().state,
-        WorkspaceState::Swapped { .. }
+        WorkspaceState::Swapped
     ));
     proxy.hint(&first.id, WorkspaceHint::TurnStarted).await?;
     assert_eq!(
@@ -212,8 +212,15 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     }));
     let linked = inspect::tool_calls(&database_path, &first.id)?;
     assert_eq!(linked[0].invocation_id, invocation.id);
-    assert!(calls[0].committed);
-    assert!(!calls[1].committed);
+    for (id, through) in [(&first.id, Some(linked.len() as u64)), (&second.id, None)] {
+        let checkpoint = database
+            .workspace(id)
+            .await?
+            .context("Workspace missing")?
+            .checkpoint()
+            .await?;
+        assert_eq!(checkpoint.map(|checkpoint| checkpoint.through), through);
+    }
     assert!(
         !root
             .path()

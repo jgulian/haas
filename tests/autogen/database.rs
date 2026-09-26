@@ -10,6 +10,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use haas::database::*;
 use haas::tools::analyze;
+use haas::workspace::CheckpointSlot;
 use serde_json::json;
 use tokio::sync::Barrier;
 
@@ -61,11 +62,7 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
             .workspace(&session.record().workspace_id)
             .await?
             .unwrap();
-        workspace
-            .set_state(WorkspaceState::Swapped {
-                path: "snapshots/workspace".into(),
-            })
-            .await?;
+        workspace.hibernate(CheckpointSlot::Two, 1, None).await?;
     }
 
     let database = Database::new(SqliteStore::open(&path).await?);
@@ -87,11 +84,14 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
         .workspace(&session.record().workspace_id)
         .await?
         .unwrap();
+    assert_eq!(workspace.record().state, WorkspaceState::Swapped);
     assert_eq!(
-        workspace.record().state,
-        WorkspaceState::Swapped {
-            path: "snapshots/workspace".into()
-        }
+        workspace.checkpoint().await?,
+        Some(WorkspaceCheckpoint {
+            slot: CheckpointSlot::Two,
+            generation: 1,
+            through: 0,
+        })
     );
     database
         .create_workspace(workspace_record("another"))
@@ -276,7 +276,12 @@ async fn missing_records_do_not_silently_succeed() -> Result<()> {
             .await
             .is_err()
     );
-    assert!(store.commit_tool_call("missing", 1).await.is_err());
+    assert!(
+        store
+            .hibernate_workspace("missing", CheckpointSlot::One, 1, None)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -326,7 +331,7 @@ async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
     let database = Database::new(SqliteStore::open(&path).await?);
     database.create_workspace(workspace_record("tools")).await?;
     let session = database.create_session(new_session("tools")).await?;
-    let workspace = database
+    let mut workspace = database
         .workspace(&session.record().workspace_id)
         .await?
         .unwrap();
@@ -352,16 +357,27 @@ async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
         )
         .await?;
     assert_eq!((first.number, second.number), (1, 2));
-    assert!(!first.committed && !second.committed);
-    workspace.commit_tool_call(first.number).await?;
-    workspace.commit_tool_call(first.number).await?;
+    assert_eq!(workspace.checkpoint().await?, None);
+    let checkpoint = workspace
+        .hibernate(CheckpointSlot::One, 1, Some(second.number))
+        .await?;
+    assert_eq!(
+        checkpoint,
+        WorkspaceCheckpoint {
+            slot: CheckpointSlot::One,
+            generation: 1,
+            through: first.number,
+        }
+    );
+    workspace.set_state(WorkspaceState::Live).await?;
+    let checkpoint = workspace.hibernate(CheckpointSlot::Two, 2, None).await?;
+    assert_eq!(checkpoint.through, second.number);
+    assert_eq!(workspace.checkpoint().await?, Some(checkpoint));
 
     let records = inspect::tool_calls(&path, "tools")?;
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].call, first.call);
     assert_eq!(records[0].analysis, first.analysis);
-    assert!(records[0].committed);
-    assert!(!records[1].committed);
     assert_eq!(records[1].call, second.call);
 
     let reopened_store = SqliteStore::open(&path).await?;
@@ -394,15 +410,6 @@ async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
                     .await?
                     .invocation_id
             )
-            .await
-            .is_err()
-    );
-    assert!(
-        reopened
-            .workspace("tools")
-            .await?
-            .unwrap()
-            .commit_tool_call(100)
             .await
             .is_err()
     );
@@ -558,13 +565,11 @@ async fn invocations_are_inserted_prepared_or_rejected() -> Result<()> {
             invocation.id.clone(),
         )
         .await?;
-    assert!(!admitted.committed);
     assert!(!serde_json::to_value(&admitted.analysis)?["recognized"].is_null());
     assert_eq!(
         admitted.call, operation,
         "A recognized optimization must not replace the original operation"
     );
-    workspace.commit_tool_call(admitted.number).await?;
     reopened
         .finish_tool_invocation(&invocation.id, completed.clone())
         .await?;
@@ -584,7 +589,7 @@ async fn invocations_are_inserted_prepared_or_rejected() -> Result<()> {
         inspect::tool_invocations(&path, persisted.id())?[0].outcome,
         Some(completed)
     );
-    assert!(inspect::tool_calls(&path, workspace.id())?[0].committed);
+    assert_eq!(inspect::tool_calls(&path, workspace.id())?[0].number, 1);
 
     let other = session.add_thread(new_thread("native-other")).await?;
     let other_invocation = other

@@ -3,17 +3,13 @@ use anyhow::{Context, Result, ensure};
 use std::{os::unix::ffi::OsStrExt, path::Path};
 use tokio::process::Command;
 
+use crate::workspace::layout::WORKSPACE_LABEL;
+
 use super::{
     image::{GUEST_GID, GUEST_UID},
     offline::{debugfs_errors, debugfs_path},
     process::checked,
 };
-
-/// The disk's file name in runtime and checkpoint directories.
-pub(super) const FILE: &str = "workspace.raw";
-
-/// The filesystem label the guest image mounts at the workspace path.
-pub(super) const LABEL: &str = "workspace";
 
 /// Logical size of each sparse workspace disk.
 const SIZE_BYTES: u64 = 16 << 30;
@@ -43,7 +39,7 @@ pub(super) async fn create(archive: &Path, image: &Path) -> Result<()> {
     // The image is freshly sparse, so its unwritten journal already reads as zeros.
     checked(
         Command::new("mkfs.ext4")
-            .args(["-F", "-q", "-L", LABEL, "-E"])
+            .args(["-F", "-q", "-L", WORKSPACE_LABEL, "-E"])
             .arg(format!(
                 "root_owner={GUEST_UID}:{GUEST_GID},lazy_journal_init=1"
             ))

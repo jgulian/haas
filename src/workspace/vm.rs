@@ -4,32 +4,34 @@ use std::{path::Path, time::Duration};
 use anyhow::Result;
 use async_trait::async_trait;
 
-use super::qemu::{CommandOutput, ImageMetadata};
+use super::{
+    layout::{CheckpointSlot, SlotFiles, VmDirectory},
+    qemu::{CommandOutput, ImageMetadata},
+};
 
 #[async_trait]
 pub trait Vm: Send + Sync {
     type Config: Clone + Send + Sync;
     type OfflineDisk: OfflineDisk;
 
-    /// Publish a new checkpoint directory while continuing to run.
-    async fn persist(&self, checkpoint: &Path) -> Result<()>;
+    /// Write a durable checkpoint of `generation` into an empty slot while continuing to run.
+    async fn persist(&self, slot: CheckpointSlot, generation: u64) -> Result<()>;
 
-    /// Publish a checkpoint and leave the guest stopped for `kill`; after failure or
-    /// cancellation the instance remains usable.
-    async fn hibernate(&self, checkpoint: &Path) -> Result<()>;
+    /// Like `persist`, but leaves the guest stopped for `kill`; failure leaves it usable.
+    async fn hibernate(&self, slot: CheckpointSlot, generation: u64) -> Result<()>;
 
-    async fn restore(checkpoint: &Path, work_dir: &Path) -> Result<Self>
+    /// Start from a slot's checkpoint in a new runtime directory, leaving the slot unchanged.
+    async fn restore(directory: &VmDirectory, slot: CheckpointSlot) -> Result<Self>
     where
         Self: Sized;
 
-    async fn open_offline_disk(checkpoint: &Path) -> Result<Self::OfflineDisk>;
+    async fn open_offline_disk(slot: &SlotFiles) -> Result<Self::OfflineDisk>;
 
-    /// Start independent VM state under the manager-supplied directory, with the tar.gz
-    /// `archive` extracted at /workspace.
+    /// Start in a new runtime inside an existing VM directory, with `archive` at /workspace.
     async fn spawn(
         config: Self::Config,
         archive: &Path,
-        work_dir: &Path,
+        directory: &VmDirectory,
     ) -> Result<(Self, ImageMetadata)>
     where
         Self: Sized;

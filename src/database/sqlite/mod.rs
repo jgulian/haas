@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::{
     harness::HarnessType,
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
+    workspace::CheckpointSlot,
 };
 
 use super::records::*;
@@ -76,18 +77,29 @@ fn configure_connection(connection: &mut Connection) -> rusqlite::Result<()> {
     connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
 }
 
-fn workspace_columns(state: WorkspaceState) -> Result<(&'static str, Option<String>)> {
+fn workspace_state(state: &WorkspaceState) -> &'static str {
     match state {
-        WorkspaceState::Live => Ok(("live", None)),
-        WorkspaceState::Swapped { path } => Ok((
-            "swapped",
-            Some(
-                path.into_os_string()
-                    .into_string()
-                    .map_err(|_| anyhow!("Snapshot path must be valid UTF-8"))?,
-            ),
-        )),
+        WorkspaceState::Live => "live",
+        WorkspaceState::Swapped => "swapped",
     }
+}
+
+fn slot_number(slot: CheckpointSlot) -> i64 {
+    match slot {
+        CheckpointSlot::One => 1,
+        CheckpointSlot::Two => 2,
+    }
+}
+
+fn checkpoint_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceCheckpoint> {
+    Ok(WorkspaceCheckpoint {
+        slot: match row.get::<_, i64>(0)? {
+            1 => CheckpointSlot::One,
+            _ => CheckpointSlot::Two,
+        },
+        generation: row.get::<_, i64>(1)? as u64,
+        through: row.get::<_, i64>(2)? as u64,
+    })
 }
 
 fn thread_row(row: &Row<'_>) -> rusqlite::Result<StoredThreadRecord> {
@@ -327,10 +339,9 @@ impl SqliteStore {
 impl SqliteStore {
     pub async fn create_workspace(&self, workspace: WorkspaceRecord) -> Result<()> {
         self.run(move |connection| {
-            let (state, path) = workspace_columns(workspace.state)?;
             connection.execute(
-                "INSERT INTO workspaces (id, state, snapshot_path) VALUES (?1, ?2, ?3)",
-                params![workspace.id, state, path],
+                "INSERT INTO workspaces (id, state) VALUES (?1, ?2)",
+                params![workspace.id, workspace_state(&workspace.state)],
             )?;
             Ok(())
         })
@@ -376,23 +387,49 @@ impl SqliteStore {
                 number: number as u64,
                 call,
                 analysis,
-                committed: false,
             })
         })
         .await
     }
 
-    pub async fn commit_tool_call(&self, id: &str, number: u64) -> Result<()> {
+    pub async fn get_workspace_checkpoint(&self, id: &str) -> Result<Option<WorkspaceCheckpoint>> {
         let id = id.to_owned();
         self.run(move |connection| {
-            ensure!(
-                connection.execute(
-                    "UPDATE workspace_tool_calls SET committed = 1 WHERE workspace_id = ?1 AND number = ?2",
-                    params![id, sql_cursor(number)]
-                )? == 1,
-                "Workspace tool call not found: {id}/{number}"
-            );
-            Ok(())
+            let checkpoint = connection
+                .query_row(
+                    "SELECT current_slot, generation, through FROM workspaces WHERE id = ?1 AND current_slot IS NOT NULL",
+                    [&id],
+                    checkpoint_row,
+                )
+                .optional()?;
+            Ok(checkpoint)
+        })
+        .await
+    }
+
+    /// One transaction flips the committed slot, its generation and the durability watermark.
+    pub async fn hibernate_workspace(
+        &self,
+        id: &str,
+        slot: CheckpointSlot,
+        generation: u64,
+        buffered_from: Option<u64>,
+    ) -> Result<WorkspaceCheckpoint> {
+        let id = id.to_owned();
+        self.run(move |connection| {
+            let checkpoint = connection
+                .query_row(
+                    "UPDATE workspaces SET state = 'swapped', current_slot = ?2, generation = ?3, through = COALESCE(?4 - 1, last_tool_number) WHERE id = ?1 RETURNING current_slot, generation, through",
+                    params![
+                        id,
+                        slot_number(slot),
+                        sql_cursor(generation),
+                        buffered_from.map(sql_cursor)
+                    ],
+                    checkpoint_row,
+                )
+                .optional()?;
+            checkpoint.with_context(|| format!("Workspace not found: {id}"))
         })
         .await
     }
@@ -400,24 +437,21 @@ impl SqliteStore {
     pub async fn get_workspace(&self, id: &str) -> Result<Option<WorkspaceRecord>> {
         let id = id.to_owned();
         self.run(move |connection| {
-            let row = connection
-                .query_row(
-                    "SELECT state, snapshot_path FROM workspaces WHERE id = ?1",
-                    [&id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                )
+            let state = connection
+                .query_row("SELECT state FROM workspaces WHERE id = ?1", [&id], |row| {
+                    row.get::<_, String>(0)
+                })
                 .optional()?;
-            row.map(|(state, path)| {
-                let state = match state.as_str() {
-                    "live" => WorkspaceState::Live,
-                    "swapped" => WorkspaceState::Swapped {
-                        path: path.context("Missing snapshot path")?.into(),
-                    },
-                    _ => return Err(anyhow!("Invalid workspace state: {state}")),
-                };
-                Ok(WorkspaceRecord { id, state })
-            })
-            .transpose()
+            state
+                .map(|state| {
+                    let state = match state.as_str() {
+                        "live" => WorkspaceState::Live,
+                        "swapped" => WorkspaceState::Swapped,
+                        _ => return Err(anyhow!("Invalid workspace state: {state}")),
+                    };
+                    Ok(WorkspaceRecord { id, state })
+                })
+                .transpose()
         })
         .await
     }
@@ -425,11 +459,10 @@ impl SqliteStore {
     pub async fn set_workspace_state(&self, id: &str, state: WorkspaceState) -> Result<()> {
         let id = id.to_owned();
         self.run(move |connection| {
-            let (state, path) = workspace_columns(state)?;
             ensure!(
                 connection.execute(
-                    "UPDATE workspaces SET state = ?1, snapshot_path = ?2 WHERE id = ?3",
-                    params![state, path, id]
+                    "UPDATE workspaces SET state = ?1 WHERE id = ?2",
+                    params![workspace_state(&state), id]
                 )? == 1,
                 "Workspace not found: {id}"
             );

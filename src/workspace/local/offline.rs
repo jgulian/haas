@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     tools::{ReadFile, ToolOutput, WriteFile},
-    workspace::{GUEST_WORKSPACE, OfflineDisk, OfflineFile, Vm},
+    workspace::{GUEST_WORKSPACE, OfflineDisk, OfflineFile, Vm, layout::SlotFiles},
 };
 
 /// Whether `path` resolves inside the workspace filesystem, the only one readable offline.
@@ -15,23 +15,26 @@ pub(super) fn in_workspace(path: &Path) -> bool {
     guest_path(path).starts_with(GUEST_WORKSPACE)
 }
 
-/// A write accepted while hibernated, with its staged tool-call record number.
+/// A write accepted while hibernated, with its tool-call number.
 pub(super) struct PendingWrite {
     path: PathBuf,
     pub(super) write: WriteFile,
     pub(super) record: u64,
 }
 
-/// File access to one checkpoint. `files` caches unmodified checkpoint contents; the
-/// cache is valid only for this checkpoint, so it lives exactly as long as the hibernation.
+/// File access to the committed checkpoint, caching its unmodified contents for one hibernation.
 pub(super) struct OfflineCheckpoint<V: Vm> {
+    slot: SlotFiles,
+    generation: u64,
     disk: Option<V::OfflineDisk>,
     files: HashMap<PathBuf, OfflineFile>,
 }
 
 impl<V: Vm> OfflineCheckpoint<V> {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(slot: SlotFiles, generation: u64) -> Self {
         Self {
+            slot,
+            generation,
             disk: None,
             files: HashMap::new(),
         }
@@ -39,12 +42,11 @@ impl<V: Vm> OfflineCheckpoint<V> {
 
     pub(super) async fn read(
         &mut self,
-        checkpoint: &Path,
         read: &ReadFile,
         pending: &VecDeque<PendingWrite>,
     ) -> Result<ToolOutput> {
         let path = guest_path(&read.path);
-        let content = match self.file(checkpoint, &path, pending).await? {
+        let content = match self.file(&path, pending).await? {
             OfflineFile::Regular(content) => content,
             OfflineFile::Directory => bail!("{}: Is a directory", path.display()),
             OfflineFile::Missing => bail!("{}: No such file or directory", path.display()),
@@ -59,19 +61,18 @@ impl<V: Vm> OfflineCheckpoint<V> {
     /// Checks what the write would find in the guest, then buffers it for replay.
     pub(super) async fn write(
         &mut self,
-        checkpoint: &Path,
         write: WriteFile,
         record: u64,
         pending: &mut VecDeque<PendingWrite>,
     ) -> Result<ToolOutput> {
         let path = guest_path(&write.path);
-        if self.file(checkpoint, &path, pending).await? == OfflineFile::Directory {
+        if self.file(&path, pending).await? == OfflineFile::Directory {
             bail!("{}: Is a directory", path.display());
         }
 
         let parent = path.parent().context("File path has no parent")?;
         for ancestor in parent.ancestors() {
-            match self.file(checkpoint, ancestor, pending).await? {
+            match self.file(ancestor, pending).await? {
                 OfflineFile::Directory => break,
                 OfflineFile::Regular(_) => bail!("{}: Not a directory", ancestor.display()),
                 OfflineFile::Missing if write.options.create_parents => {}
@@ -93,20 +94,18 @@ impl<V: Vm> OfflineCheckpoint<V> {
     }
 
     /// The checkpoint's file with buffered writes applied.
-    async fn file(
-        &mut self,
-        checkpoint: &Path,
-        path: &Path,
-        pending: &VecDeque<PendingWrite>,
-    ) -> Result<OfflineFile> {
+    async fn file(&mut self, path: &Path, pending: &VecDeque<PendingWrite>) -> Result<OfflineFile> {
         let base = match self.files.get(path) {
             Some(file) => file.clone(),
             None => {
                 let disk = match self.disk.take() {
                     Some(disk) => disk,
-                    None => V::open_offline_disk(checkpoint)
-                        .await
-                        .context("Open offline checkpoint disk")?,
+                    None => {
+                        self.slot.verify_generation(self.generation).await?;
+                        V::open_offline_disk(&self.slot)
+                            .await
+                            .context("Open offline checkpoint disk")?
+                    }
                 };
                 let relative = path
                     .strip_prefix(GUEST_WORKSPACE)

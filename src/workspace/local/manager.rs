@@ -16,6 +16,7 @@ use crate::{
 use crate::workspace::{
     RefCountedTurnPolicy, ResidencyAction, Workspace, WorkspaceData, WorkspaceHint,
     WorkspaceResidencyPolicy,
+    layout::VmDirectory,
     manager::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
     qemu::Qemu,
     vm::Vm,
@@ -55,22 +56,21 @@ where
         })
     }
 
-    fn allocate_directory(&self) -> Result<(String, PathBuf)> {
+    fn allocate_directory(&self) -> Result<(String, VmDirectory)> {
         loop {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed).to_string();
-            let path = self.work_dir.join(&id);
+            let directory = self.directory(&id);
 
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Ok((id, path)),
+            match std::fs::create_dir(directory.path()) {
+                Ok(()) => return Ok((id, directory)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.into()),
             }
         }
     }
 
-    fn workspace_paths(&self, id: &str) -> (PathBuf, PathBuf) {
-        let directory = self.work_dir.join(id);
-        (directory.join("checkpoint"), directory.join("runtime"))
+    fn directory(&self, id: &str) -> VmDirectory {
+        VmDirectory::new(self.work_dir.join(id))
     }
 }
 
@@ -82,16 +82,12 @@ where
 {
     async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         let (id, directory) = self.allocate_directory()?;
-        let archive = directory.join("workspace.tar.gz");
+        let archive = directory.archive();
         tokio::fs::copy(&data.archive, &archive)
             .await
             .context("Copy workspace archive")?;
-        let workspace = Workspace::setup(
-            self.config.clone(),
-            WorkspaceData { archive },
-            &directory.join("runtime"),
-        )
-        .await?;
+        let workspace =
+            Workspace::setup(self.config.clone(), WorkspaceData { archive }, &directory).await?;
         let record = WorkspaceRecord {
             id: id.clone(),
             state: WorkspaceState::Live,
@@ -110,7 +106,7 @@ where
         };
         self.workspaces.lock().await.insert(
             id.clone(),
-            WorkspaceEntry::new(database_workspace, workspace),
+            WorkspaceEntry::new(directory, database_workspace, workspace),
         );
 
         Ok(record)
@@ -128,33 +124,30 @@ where
                 ResidencyAction::Resume { workspace_id }
                 | ResidencyAction::Hibernate { workspace_id } => workspace_id,
             };
-            let (checkpoint, runtime) = self.workspace_paths(target_id);
             let entry = workspaces.get_mut(target_id).context("Unknown workspace")?;
             match action {
-                ResidencyAction::Resume { .. } => entry.resume(&checkpoint, &runtime).await?,
-                ResidencyAction::Hibernate { .. } => entry.hibernate(&checkpoint, &runtime).await?,
+                ResidencyAction::Resume { .. } => entry.resume().await?,
+                ResidencyAction::Hibernate { .. } => entry.hibernate().await?,
             }
         }
         Ok(())
     }
 
     async fn execute(&self, id: &str, request: WorkspaceRequest) -> Result<ToolOutput> {
-        let (checkpoint, runtime) = self.workspace_paths(id);
         let mut workspaces = self.workspaces.lock().await;
         workspaces
             .get_mut(id)
             .context("Unknown workspace")?
-            .execute(request, &checkpoint, &runtime)
+            .execute(request)
             .await
     }
 
     async fn metadata(&self, id: &str) -> Result<WorkspaceMetadata> {
-        let (checkpoint, runtime) = self.workspace_paths(id);
         let mut workspaces = self.workspaces.lock().await;
         workspaces
             .get_mut(id)
             .context("Unknown workspace")?
-            .metadata(&checkpoint, &runtime)
+            .metadata()
             .await
     }
 

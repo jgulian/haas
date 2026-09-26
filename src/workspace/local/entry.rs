@@ -3,10 +3,11 @@ use std::{collections::VecDeque, io::ErrorKind, path::Path};
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    database::WorkspaceState,
+    database::{WorkspaceCheckpoint, WorkspaceState},
     tools::{ToolOutput, WorkspaceOperation, analyze},
     workspace::{
         Workspace, WorkspaceResidency, WorkspaceResidencySource,
+        layout::{CheckpointSlot, VmDirectory},
         manager::{WorkspaceMetadata, WorkspaceRequest},
         qemu::ImageMetadata,
         vm::Vm,
@@ -18,6 +19,7 @@ use super::offline::{self, OfflineCheckpoint, PendingWrite};
 pub(super) struct WorkspaceEntry<V: Vm> {
     residency: Residency<V>,
     pending: VecDeque<PendingWrite>,
+    directory: VmDirectory,
     database_workspace: crate::database::Workspace,
 }
 
@@ -25,64 +27,69 @@ enum Residency<V: Vm> {
     Resident(Workspace<V>),
     Hibernated {
         image: ImageMetadata,
+        checkpoint: WorkspaceCheckpoint,
         offline: OfflineCheckpoint<V>,
     },
 }
 
 impl<V: Vm> WorkspaceEntry<V> {
     pub(super) fn new(
+        directory: VmDirectory,
         database_workspace: crate::database::Workspace,
         workspace: Workspace<V>,
     ) -> Self {
         Self {
             residency: Residency::Resident(workspace),
             pending: VecDeque::new(),
+            directory,
             database_workspace,
         }
     }
 
-    pub(super) async fn resume(&mut self, checkpoint: &Path, runtime: &Path) -> Result<()> {
-        self.ensure_resident(checkpoint, runtime).await?;
+    pub(super) async fn resume(&mut self) -> Result<()> {
+        self.ensure_resident().await?;
 
         Ok(())
     }
 
-    /// The residency changes only after the checkpoint is published, so failure or
-    /// cancellation leaves the workspace resident. A resident workspace owns no checkpoint.
-    pub(super) async fn hibernate(&mut self, checkpoint: &Path, runtime: &Path) -> Result<()> {
+    /// Writes the inactive slot and commits it in the database before leaving residency.
+    pub(super) async fn hibernate(&mut self) -> Result<()> {
         let Residency::Resident(workspace) = &self.residency else {
             return Ok(());
         };
-        remove_stale(checkpoint)
+        let current = self.database_workspace.checkpoint().await?;
+        let slot = current.map_or(CheckpointSlot::One, |current| current.slot.other());
+        let generation = current.map_or(1, |current| current.generation + 1);
+        remove_stale(self.directory.slot(slot).path())
             .await
-            .context("Remove stale VM checkpoint")?;
+            .context("Clear inactive checkpoint slot")?;
         let image = workspace
-            .hibernate(checkpoint)
+            .hibernate(slot, generation)
             .await
             .context("Hibernate workspace")?;
+        let checkpoint = self
+            .database_workspace
+            .hibernate(
+                slot,
+                generation,
+                self.pending.front().map(|pending| pending.record),
+            )
+            .await
+            .context("Commit hibernation checkpoint")?;
         let hibernated = Residency::Hibernated {
             image,
-            offline: OfflineCheckpoint::new(),
+            checkpoint,
+            offline: OfflineCheckpoint::new(self.directory.slot(slot), generation),
         };
         if let Residency::Resident(workspace) = std::mem::replace(&mut self.residency, hibernated) {
             workspace.teardown().await.context("Stop hibernated VM")?;
         }
-        tokio::fs::remove_dir_all(runtime)
+        tokio::fs::remove_dir_all(self.directory.runtime().path())
             .await
-            .context("Remove stopped VM runtime")?;
-        self.database_workspace
-            .set_state(WorkspaceState::Swapped {
-                path: checkpoint.to_path_buf(),
-            })
-            .await
+            .context("Remove stopped VM runtime")
     }
 
-    pub(super) async fn execute(
-        &mut self,
-        request: WorkspaceRequest,
-        checkpoint: &Path,
-        runtime: &Path,
-    ) -> Result<ToolOutput> {
+    pub(super) async fn execute(&mut self, request: WorkspaceRequest) -> Result<ToolOutput> {
         let operation = request.operation;
         let analysis = analyze(&operation);
         let record = self
@@ -93,18 +100,14 @@ impl<V: Vm> WorkspaceEntry<V> {
         if let Residency::Hibernated { offline, .. } = &mut self.residency {
             match &operation {
                 WorkspaceOperation::ReadFile(read) if offline::in_workspace(&read.path) => {
-                    let output = offline
-                        .read(checkpoint, read, &self.pending)
+                    return offline
+                        .read(read, &self.pending)
                         .await
-                        .context("File operation failed offline")?;
-                    self.database_workspace
-                        .commit_tool_call(record.number)
-                        .await?;
-                    return Ok(output);
+                        .context("File operation failed offline");
                 }
                 WorkspaceOperation::WriteFile(write) if offline::in_workspace(&write.path) => {
                     return offline
-                        .write(checkpoint, write.clone(), record.number, &mut self.pending)
+                        .write(write.clone(), record.number, &mut self.pending)
                         .await
                         .context("File operation failed offline");
                 }
@@ -112,26 +115,11 @@ impl<V: Vm> WorkspaceEntry<V> {
             }
         }
 
-        let output = self
-            .ensure_resident(checkpoint, runtime)
-            .await?
-            .execute(operation)
-            .await?;
-        self.database_workspace
-            .commit_tool_call(record.number)
-            .await?;
-        Ok(output)
+        self.ensure_resident().await?.execute(operation).await
     }
 
-    pub(super) async fn metadata(
-        &mut self,
-        checkpoint: &Path,
-        runtime: &Path,
-    ) -> Result<WorkspaceMetadata> {
-        self.ensure_resident(checkpoint, runtime)
-            .await?
-            .metadata()
-            .await
+    pub(super) async fn metadata(&mut self) -> Result<WorkspaceMetadata> {
+        self.ensure_resident().await?.metadata().await
     }
 
     pub(super) async fn close(self) -> Result<()> {
@@ -141,16 +129,13 @@ impl<V: Vm> WorkspaceEntry<V> {
         }
     }
 
-    /// The checkpoint stays in place until the restored VM is resident, so failure or
-    /// cancellation leaves the workspace hibernated. A hibernated workspace owns no runtime.
-    /// Buffered offline writes replay before this returns.
-    async fn ensure_resident(
-        &mut self,
-        checkpoint: &Path,
-        runtime: &Path,
-    ) -> Result<&Workspace<V>> {
-        if let Residency::Hibernated { image, .. } = &self.residency {
-            self.restore(checkpoint, runtime, image.clone()).await?;
+    /// Restores by copying the committed slot, so failure leaves it hibernated, then replays writes.
+    async fn ensure_resident(&mut self) -> Result<&Workspace<V>> {
+        if let Residency::Hibernated {
+            image, checkpoint, ..
+        } = &self.residency
+        {
+            self.restore(image.clone(), *checkpoint).await?;
         }
         let Residency::Resident(workspace) = &self.residency else {
             bail!("Workspace is not resident");
@@ -166,9 +151,7 @@ impl<V: Vm> WorkspaceEntry<V> {
                         self.pending.len()
                     )
                 })?;
-            let record = pending.record;
             self.pending.pop_front();
-            self.database_workspace.commit_tool_call(record).await?;
         }
 
         Ok(workspace)
@@ -176,20 +159,20 @@ impl<V: Vm> WorkspaceEntry<V> {
 
     async fn restore(
         &mut self,
-        checkpoint: &Path,
-        runtime: &Path,
         image: ImageMetadata,
+        checkpoint: WorkspaceCheckpoint,
     ) -> Result<()> {
-        remove_stale(runtime)
+        self.directory
+            .slot(checkpoint.slot)
+            .verify_generation(checkpoint.generation)
+            .await?;
+        remove_stale(self.directory.runtime().path())
             .await
             .context("Remove stale VM runtime")?;
-        let workspace = Workspace::restore(checkpoint, runtime, image)
+        let workspace = Workspace::restore(&self.directory, checkpoint.slot, image)
             .await
             .context("Restore workspace")?;
         self.residency = Residency::Resident(workspace);
-        tokio::fs::remove_dir_all(checkpoint)
-            .await
-            .context("Remove restored VM checkpoint")?;
         self.database_workspace
             .set_state(WorkspaceState::Live)
             .await

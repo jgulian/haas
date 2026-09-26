@@ -7,13 +7,14 @@ use tokio::io::AsyncWriteExt;
 use super::*;
 use crate::tools::{FileOffset, ReadFileOptions, WorkspaceOperation, WriteFileOptions};
 use crate::workspace::{
+    layout::{CheckpointSlot, VmDirectory},
     local::execution,
     qemu::{CommandOutput, ImageMetadata},
 };
 
 /// Runs online operations in the host shell, where tests address files by absolute host
 /// paths. `tools` shadows the host's file tools with BusyBox applets, matching the Alpine
-/// guest. Its offline disk serves the checkpoint directory as the workspace filesystem.
+/// guest. Its offline disk serves the checkpoint slot directory as the workspace filesystem.
 struct HostVm {
     tools: PathBuf,
 }
@@ -40,28 +41,28 @@ impl Vm for HostVm {
     type Config = ();
     type OfflineDisk = HostDisk;
 
-    async fn persist(&self, _checkpoint: &Path) -> Result<()> {
+    async fn persist(&self, _slot: CheckpointSlot, _generation: u64) -> Result<()> {
         bail!("unused")
     }
 
-    async fn hibernate(&self, _checkpoint: &Path) -> Result<()> {
+    async fn hibernate(&self, _slot: CheckpointSlot, _generation: u64) -> Result<()> {
         bail!("unused")
     }
 
-    async fn restore(_checkpoint: &Path, _work_dir: &Path) -> Result<Self> {
+    async fn restore(_directory: &VmDirectory, _slot: CheckpointSlot) -> Result<Self> {
         bail!("unused")
     }
 
-    async fn open_offline_disk(checkpoint: &Path) -> Result<Self::OfflineDisk> {
+    async fn open_offline_disk(slot: &SlotFiles) -> Result<Self::OfflineDisk> {
         Ok(HostDisk {
-            root: checkpoint.to_path_buf(),
+            root: slot.path().to_path_buf(),
         })
     }
 
     async fn spawn(
         _config: (),
         _archive: &Path,
-        _work_dir: &Path,
+        _directory: &VmDirectory,
     ) -> Result<(Self, ImageMetadata)> {
         bail!("unused")
     }
@@ -287,15 +288,19 @@ fn selection_rejects_ranges_the_online_read_rejects() {
 #[tokio::test]
 async fn offline_writes_validate_against_checkpoint_and_buffer() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let base = root.path();
+    let directory = VmDirectory::new(root.path());
+    let slot = directory.slot(CheckpointSlot::One);
+    let base = slot.path();
+    std::fs::create_dir(base)?;
+    std::fs::write(slot.manifest(), r#"{"generation":1}"#)?;
     std::fs::create_dir(base.join("dir"))?;
     std::fs::write(base.join("file"), "base\n")?;
-    let mut checkpoint = OfflineCheckpoint::<HostVm>::new();
+    let mut checkpoint = OfflineCheckpoint::<HostVm>::new(directory.slot(CheckpointSlot::One), 1);
     let mut writes = VecDeque::new();
 
     let mut rejected = async |write: WriteFile| {
         checkpoint
-            .write(base, write, 0, &mut VecDeque::new())
+            .write(write, 0, &mut VecDeque::new())
             .await
             .unwrap_err()
             .to_string()
@@ -317,21 +322,15 @@ async fn offline_writes_validate_against_checkpoint_and_buffer() -> Result<()> {
     );
 
     let output = checkpoint
-        .write(base, write("file", "more\n", true, false), 1, &mut writes)
+        .write(write("file", "more\n", true, false), 1, &mut writes)
         .await?;
     assert_eq!(output.output, "");
     assert_eq!(output.exit_code, Some(0));
     checkpoint
-        .write(
-            base,
-            write("new/deep/file", "deep", false, true),
-            2,
-            &mut writes,
-        )
+        .write(write("new/deep/file", "deep", false, true), 2, &mut writes)
         .await?;
     checkpoint
         .write(
-            base,
             write("new/sibling", "sibling", false, false),
             3,
             &mut writes,
@@ -343,12 +342,7 @@ async fn offline_writes_validate_against_checkpoint_and_buffer() -> Result<()> {
     );
     assert!(!base.join("new").exists(), "offline writes only buffer");
     let error = checkpoint
-        .write(
-            base,
-            write("new/sibling/child", "", false, true),
-            4,
-            &mut writes,
-        )
+        .write(write("new/sibling/child", "", false, true), 4, &mut writes)
         .await
         .unwrap_err();
     assert!(error.to_string().ends_with("sibling: Not a directory"));
@@ -356,11 +350,7 @@ async fn offline_writes_validate_against_checkpoint_and_buffer() -> Result<()> {
 
     let contents = async |checkpoint: &mut OfflineCheckpoint<HostVm>, name: &str| {
         checkpoint
-            .read(
-                base,
-                &read(Path::new(name), FileOffset::Start(0), None),
-                &writes,
-            )
+            .read(&read(Path::new(name), FileOffset::Start(0), None), &writes)
             .await
             .map(|output| output.output)
     };

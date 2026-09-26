@@ -1,15 +1,20 @@
-use anyhow::Result;
-use std::path::{Path, PathBuf};
+use anyhow::{Context, Result};
+use std::{
+    fs::Permissions,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 use tokio::process::Command;
 
-use crate::network::NetworkAttachment;
-
-use super::{
-    Accelerator, Qemu, SshConfig,
-    config::Config,
-    process::{RuntimeDirectory, checked},
-    workspace_disk,
+use crate::{
+    network::NetworkAttachment,
+    workspace::{
+        helpers::{copy_sync, sync_file},
+        layout::VmDirectory,
+    },
 };
+
+use super::{Accelerator, Qemu, SshConfig, config::Config, process::checked, workspace_disk};
 
 #[derive(Clone, Debug)]
 pub struct QemuBuilder {
@@ -70,32 +75,45 @@ impl QemuBuilder {
         self
     }
 
-    /// Builds the /workspace disk from a tar.gz archive. The caller owns storage: the parent
-    /// must exist, the target must be new, and files are retained.
+    /// Creates the VM's runtime and image files inside an existing directory, which must lack them.
     pub async fn spawn(
         mut self,
         archive: impl AsRef<Path>,
-        work_dir: impl AsRef<Path>,
+        directory: &VmDirectory,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Qemu> {
         self.config.socket_network = attachment.is_some();
-
-        let work = RuntimeDirectory::create(work_dir.as_ref())?;
+        let directory = VmDirectory::new(
+            tokio::fs::canonicalize(directory.path())
+                .await
+                .context("VM directory must exist")?,
+        );
+        let runtime = directory.runtime();
+        tokio::fs::create_dir(runtime.path()).await?;
 
         checked(
             Command::new("qemu-img")
                 .args(["convert", "-f", "qcow2", "-O", "qcow2"])
                 .arg(&self.disk)
-                .arg(work.path().join("disk.qcow2")),
+                .arg(runtime.disk()),
         )
         .await?;
 
-        workspace_disk::create(archive.as_ref(), &work.path().join(workspace_disk::FILE)).await?;
+        workspace_disk::create(archive.as_ref(), &runtime.workspace_disk()).await?;
 
+        let image = directory.image();
+        tokio::fs::create_dir(image.path()).await?;
         if let Some(seed) = self.seed {
-            tokio::fs::copy(seed, work.path().join("seed.img")).await?;
+            copy_sync(seed, image.seed()).await?;
         }
+        if let Some(key) = self.config.ssh.identity_file.take() {
+            copy_sync(key, image.identity()).await?;
+            tokio::fs::set_permissions(image.identity(), Permissions::from_mode(0o600)).await?;
+            self.config.ssh.identity_file = Some(image.identity());
+        }
+        sync_file(image.path()).await?;
+        sync_file(directory.path()).await?;
 
-        Qemu::launch(self.config, work, None, attachment).await
+        Qemu::launch(self.config, directory, None, attachment).await
     }
 }

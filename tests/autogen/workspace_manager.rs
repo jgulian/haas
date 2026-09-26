@@ -13,17 +13,22 @@ use std::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use haas::{
-    database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState, WorkspaceToolCall},
+    database::{
+        Database, SqliteStore, WorkspaceCheckpoint, WorkspaceRecord, WorkspaceState,
+        WorkspaceToolCall,
+    },
     tools::{
         FileOffset, ReadFile, ReadFileOptions, Shell, WorkspaceOperation, WriteFile,
         WriteFileOptions, analyze,
     },
     workspace::{
-        CommandOutput, ImageMetadata, LocalWorkspaceManager, OfflineDisk, OfflineFile,
-        RefCountedTurnPolicy, ResidencyAction, Vm, WorkspaceData, WorkspaceHint, WorkspaceManager,
-        WorkspaceResidency, WorkspaceResidencyPolicy, WorkspaceResidencySource,
+        CheckpointSlot, CommandOutput, ImageMetadata, LocalWorkspaceManager, OfflineDisk,
+        OfflineFile, RefCountedTurnPolicy, ResidencyAction, SlotFiles, Vm, VmDirectory,
+        WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceResidency,
+        WorkspaceResidencyPolicy, WorkspaceResidencySource,
     },
 };
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
@@ -70,6 +75,28 @@ async fn state(database: &Database, id: &str) -> Result<WorkspaceState> {
         .record()
         .state
         .clone())
+}
+
+async fn checkpoint(database: &Database, id: &str) -> Result<Option<WorkspaceCheckpoint>> {
+    database
+        .workspace(id)
+        .await?
+        .context("Workspace missing")?
+        .checkpoint()
+        .await
+}
+
+async fn through(database: &Database, id: &str) -> Result<Option<u64>> {
+    Ok(checkpoint(database, id)
+        .await?
+        .map(|checkpoint| checkpoint.through))
+}
+
+fn slot(root: &TempDir, id: &str, slot: CheckpointSlot) -> PathBuf {
+    VmDirectory::new(root.path().join("work").join(id))
+        .slot(slot)
+        .path()
+        .to_path_buf()
 }
 
 fn tool_calls(database_path: &Path, id: &str) -> Result<Vec<WorkspaceToolCall>> {
@@ -145,6 +172,8 @@ struct TrackingControls {
     /// Workspace filesystem paths served offline; unlisted paths are missing.
     disk: Mutex<HashMap<PathBuf, OfflineFile>>,
     disk_reads: AtomicUsize,
+    /// Slot directories opened for offline reads, in order.
+    opened: Mutex<Vec<PathBuf>>,
 }
 
 impl TrackingControls {
@@ -177,6 +206,7 @@ impl OfflineDisk for TrackingDisk {
 
 struct TrackingVm {
     label: String,
+    directory: VmDirectory,
     controls: Arc<TrackingControls>,
 }
 
@@ -185,48 +215,68 @@ impl Vm for TrackingVm {
     type Config = ();
     type OfflineDisk = TrackingDisk;
 
-    async fn persist(&self, _checkpoint: &Path) -> Result<()> {
+    async fn persist(&self, _slot: CheckpointSlot, _generation: u64) -> Result<()> {
         bail!("unused")
     }
 
-    async fn hibernate(&self, checkpoint: &Path) -> Result<()> {
+    /// Writes a complete slot, then fails or parks as instructed, like a crash before the flip.
+    async fn hibernate(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
+        let files = self.directory.slot(slot);
+        tokio::fs::create_dir(files.path()).await?;
+        tokio::fs::write(files.path().join("label"), &self.label).await?;
+        tokio::fs::write(
+            files.manifest(),
+            serde_json::to_vec(&json!({ "generation": generation }))?,
+        )
+        .await?;
         if self.controls.fail_hibernate.load(Ordering::SeqCst) {
             bail!("injected hibernation failure");
         }
-        tokio::fs::create_dir(checkpoint).await?;
-        tokio::fs::write(checkpoint.join("label"), &self.label).await?;
         self.controls.pause(&self.controls.block_hibernate).await;
 
         Ok(())
     }
 
-    async fn restore(checkpoint: &Path, work_dir: &Path) -> Result<Self> {
-        let label = tokio::fs::read_to_string(checkpoint.join("label")).await?;
+    async fn restore(directory: &VmDirectory, slot: CheckpointSlot) -> Result<Self> {
+        let label = tokio::fs::read_to_string(directory.slot(slot).path().join("label")).await?;
         let controls = CONTROLS.get();
-        tokio::fs::create_dir(work_dir).await?;
+        tokio::fs::create_dir(directory.runtime().path()).await?;
         controls.pause(&controls.block_restore).await;
         controls.restored.fetch_add(1, Ordering::SeqCst);
 
-        Ok(Self { label, controls })
-    }
-
-    async fn open_offline_disk(checkpoint: &Path) -> Result<Self::OfflineDisk> {
-        tokio::fs::read_to_string(checkpoint.join("label")).await?;
-
-        Ok(TrackingDisk {
-            controls: CONTROLS.get(),
+        Ok(Self {
+            label,
+            directory: directory.clone(),
+            controls,
         })
     }
 
-    async fn spawn(_config: (), archive: &Path, work_dir: &Path) -> Result<(Self, ImageMetadata)> {
+    async fn open_offline_disk(slot: &SlotFiles) -> Result<Self::OfflineDisk> {
+        tokio::fs::read_to_string(slot.path().join("label")).await?;
+        let controls = CONTROLS.get();
+        controls
+            .opened
+            .lock()
+            .unwrap()
+            .push(slot.path().to_path_buf());
+
+        Ok(TrackingDisk { controls })
+    }
+
+    async fn spawn(
+        _config: (),
+        archive: &Path,
+        directory: &VmDirectory,
+    ) -> Result<(Self, ImageMetadata)> {
         tokio::fs::read(archive).await?;
         let controls = CONTROLS.get();
         let number = controls.spawned.fetch_add(1, Ordering::SeqCst) + 1;
-        tokio::fs::create_dir(work_dir).await?;
+        tokio::fs::create_dir(directory.runtime().path()).await?;
 
         Ok((
             Self {
                 label: format!("vm-{number}"),
+                directory: directory.clone(),
                 controls,
             },
             ImageMetadata {
@@ -360,20 +410,15 @@ async fn turn_reference_count_hibernates_on_zero_and_restores_on_start() -> Resu
         manager
             .hint(&record.id, WorkspaceHint::TurnFinished)
             .await?;
-        let checkpoint = directory.join("checkpoint");
+        let checkpoint = slot(&root, &record.id, CheckpointSlot::One);
         assert!(checkpoint.is_dir());
         assert!(controls.killed.load(Ordering::SeqCst));
         assert!(!directory.join("runtime").exists());
-        assert_eq!(
-            state(&database, &record.id).await?,
-            WorkspaceState::Swapped {
-                path: checkpoint.clone()
-            }
-        );
+        assert_eq!(state(&database, &record.id).await?, WorkspaceState::Swapped);
 
         manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
         assert!(directory.join("runtime").is_dir());
-        assert!(!checkpoint.exists());
+        assert!(checkpoint.is_dir());
         assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
         assert_eq!(
             manager
@@ -392,7 +437,7 @@ async fn turn_reference_count_hibernates_on_zero_and_restores_on_start() -> Resu
         manager
             .hint(&record.id, WorkspaceHint::TurnFinished)
             .await?;
-        assert!(checkpoint.is_dir());
+        assert!(slot(&root, &record.id, CheckpointSlot::Two).is_dir());
         assert!(!directory.join("runtime").exists());
         assert!(
             manager
@@ -461,7 +506,7 @@ async fn policy_can_hibernate_another_workspace_from_scope() -> Result<()> {
         assert_eq!(state(&database, &first.id).await?, WorkspaceState::Live);
         assert!(matches!(
             state(&database, &second.id).await?,
-            WorkspaceState::Swapped { .. }
+            WorkspaceState::Swapped
         ));
 
         manager.hint(&second.id, WorkspaceHint::TurnStarted).await?;
@@ -495,6 +540,7 @@ async fn failed_hibernation_keeps_workspace_resident() -> Result<()> {
             .unwrap_err();
         assert!(format!("{error:#}").contains("injected hibernation failure"));
         assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
+        assert_eq!(checkpoint(&database, &record.id).await?, None);
         assert!(!controls.killed.load(Ordering::SeqCst));
         assert!(directory.join("runtime").is_dir());
         assert!(
@@ -521,11 +567,14 @@ async fn failed_hibernation_keeps_workspace_resident() -> Result<()> {
         manager
             .hint(&record.id, WorkspaceHint::TurnFinished)
             .await?;
+        assert_eq!(state(&database, &record.id).await?, WorkspaceState::Swapped);
         assert_eq!(
-            state(&database, &record.id).await?,
-            WorkspaceState::Swapped {
-                path: directory.join("checkpoint")
-            }
+            checkpoint(&database, &record.id).await?,
+            Some(WorkspaceCheckpoint {
+                slot: CheckpointSlot::One,
+                generation: 1,
+                through: 1,
+            })
         );
         assert!(controls.killed.load(Ordering::SeqCst));
         assert!(!directory.join("runtime").exists());
@@ -562,7 +611,8 @@ async fn cancelled_hibernation_keeps_workspace_resident() -> Result<()> {
         assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
         assert!(!controls.killed.load(Ordering::SeqCst));
         assert!(directory.join("runtime").is_dir());
-        assert!(directory.join("checkpoint").is_dir());
+        assert!(slot(&root, &record.id, CheckpointSlot::One).is_dir());
+        assert_eq!(checkpoint(&database, &record.id).await?, None);
         assert_eq!(
             manager.metadata(&record.id).await?.platform,
             "tracking-linux"
@@ -575,7 +625,7 @@ async fn cancelled_hibernation_keeps_workspace_resident() -> Result<()> {
             .await?;
         assert!(matches!(
             state(&database, &record.id).await?,
-            WorkspaceState::Swapped { .. }
+            WorkspaceState::Swapped
         ));
         assert!(controls.killed.load(Ordering::SeqCst));
         assert!(!directory.join("runtime").exists());
@@ -598,7 +648,7 @@ async fn cancelled_restore_keeps_workspace_hibernated() -> Result<()> {
         let manager = Arc::new(manager);
         let record = manager.create_workspace(WorkspaceData { archive }).await?;
         let directory = root.path().join("work").join(&record.id);
-        let checkpoint = directory.join("checkpoint");
+        let checkpoint = slot(&root, &record.id, CheckpointSlot::One);
         manager.hint(&record.id, WorkspaceHint::TurnStarted).await?;
         manager
             .hint(&record.id, WorkspaceHint::TurnFinished)
@@ -613,12 +663,7 @@ async fn cancelled_restore_keeps_workspace_hibernated() -> Result<()> {
         controls.blocked.notified().await;
         hint.abort();
         assert!(hint.await.unwrap_err().is_cancelled());
-        assert_eq!(
-            state(&database, &record.id).await?,
-            WorkspaceState::Swapped {
-                path: checkpoint.clone()
-            }
-        );
+        assert_eq!(state(&database, &record.id).await?, WorkspaceState::Swapped);
         assert!(checkpoint.is_dir());
 
         controls.block_restore.store(false, Ordering::SeqCst);
@@ -627,7 +672,7 @@ async fn cancelled_restore_keeps_workspace_hibernated() -> Result<()> {
             "tracking-linux"
         );
         assert_eq!(state(&database, &record.id).await?, WorkspaceState::Live);
-        assert!(!checkpoint.exists());
+        assert!(checkpoint.is_dir());
         assert!(directory.join("runtime").is_dir());
         manager.close_workspace(&record.id).await?;
 
@@ -733,9 +778,7 @@ async fn manager_routes_independent_workspaces() -> Result<()> {
             (calls[0].number, calls[1].number, calls[2].number),
             (1, 2, 3)
         );
-        assert!(calls[0].committed);
-        assert!(calls[1].committed);
-        assert!(!calls[2].committed);
+        assert_eq!(through(&database, &first.id).await?, None);
         assert_eq!(calls[0].call, tool());
         assert_eq!(calls[0].analysis, analyze(&tool()));
         assert_eq!(tool_calls(&database_path, &second.id)?[0].number, 1);
@@ -901,15 +944,13 @@ async fn hibernated_file_tools_are_served_offline() -> Result<()> {
         assert!(controls.commands.lock().unwrap().is_empty());
         assert!(matches!(
             state(&database, &id).await?,
-            WorkspaceState::Swapped { .. }
+            WorkspaceState::Swapped
         ));
-        let committed: Vec<bool> = tool_calls(&root.path().join("db.sqlite"), &id)?
-            .iter()
-            .map(|call| call.committed)
-            .collect();
+        assert_eq!(tool_calls(&root.path().join("db.sqlite"), &id)?.len(), 8);
+        assert_eq!(through(&database, &id).await?, Some(0));
         assert_eq!(
-            committed,
-            [true, true, false, false, true, true, false, false]
+            *controls.opened.lock().unwrap(),
+            [slot(&root, &id, CheckpointSlot::One)]
         );
         manager.close_workspace(&id).await?;
 
@@ -952,16 +993,21 @@ async fn wake_replays_offline_writes_before_the_next_operation() -> Result<()> {
         assert!(commands[2].0.ends_with("sh -c 'cat new.txt'"));
         let calls = tool_calls(&root.path().join("db.sqlite"), &id)?;
         assert_eq!(calls.len(), 3);
-        assert!(calls.iter().all(|call| call.committed));
+        assert_eq!(through(&database, &id).await?, Some(0));
 
         // Both buffers are cleared: the next checkpoint is read afresh, without replayed writes.
         manager.hint(&id, WorkspaceHint::TurnStarted).await?;
         manager.hint(&id, WorkspaceHint::TurnFinished).await?;
+        assert_eq!(through(&database, &id).await?, Some(3));
         let reads = controls.disk_reads.load(Ordering::SeqCst);
         let replayed = execute(read_file("new.txt", FileOffset::Start(0), None)).await;
         assert!(format!("{:#}", replayed.unwrap_err()).contains("No such file or directory"));
         assert!(controls.disk_reads.load(Ordering::SeqCst) > reads);
         assert_eq!(controls.commands.lock().unwrap().len(), 3);
+        assert_eq!(
+            controls.opened.lock().unwrap().last(),
+            Some(&slot(&root, &id, CheckpointSlot::Two))
+        );
         manager.close_workspace(&id).await?;
 
         Ok(())
@@ -973,7 +1019,7 @@ async fn wake_replays_offline_writes_before_the_next_operation() -> Result<()> {
 async fn failed_replay_keeps_remaining_writes_buffered() -> Result<()> {
     tracked(|controls| async move {
         let Setup {
-            root,
+            root: _root,
             archive,
             database,
             manager,
@@ -995,12 +1041,7 @@ async fn failed_replay_keeps_remaining_writes_buffered() -> Result<()> {
         assert!(error.contains("Replay offline write to b.txt; 2 writes remain buffered"));
         assert!(error.contains("disk full"));
         assert_eq!(state(&database, &id).await?, WorkspaceState::Live);
-        let database_path = root.path().join("db.sqlite");
-        let committed: Vec<bool> = tool_calls(&database_path, &id)?
-            .iter()
-            .map(|call| call.committed)
-            .collect();
-        assert_eq!(committed, [true, false, false, false]);
+        assert_eq!(through(&database, &id).await?, Some(0));
 
         // Any later operation, including metadata, retries the remaining writes first.
         controls.commands.lock().unwrap().clear();
@@ -1008,12 +1049,11 @@ async fn failed_replay_keeps_remaining_writes_buffered() -> Result<()> {
         let commands = controls.commands.lock().unwrap().clone();
         assert_eq!(commands[0].0, "cat > '/workspace/b.txt'");
         assert_eq!(commands[1].0, "cat > '/workspace/c.txt'");
-        let committed: Vec<bool> = tool_calls(&database_path, &id)?
-            .iter()
-            .map(|call| call.committed)
-            .collect();
-        assert_eq!(committed, [true, true, true, false]);
+        assert_eq!(through(&database, &id).await?, Some(0));
         assert_eq!(controls.restored.load(Ordering::SeqCst), 1);
+        manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+        manager.hint(&id, WorkspaceHint::TurnFinished).await?;
+        assert_eq!(through(&database, &id).await?, Some(4));
         manager.close_workspace(&id).await?;
 
         Ok(())
@@ -1046,6 +1086,247 @@ async fn file_tools_outside_the_workspace_wake_the_vm() -> Result<()> {
         );
         assert_eq!(state(&database, &id).await?, WorkspaceState::Live);
         manager.close_workspace(&id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+fn manifest_generation(slot: &Path) -> Result<u64> {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(slot.join("manifest.json"))?)?;
+
+    manifest["generation"]
+        .as_u64()
+        .context("Missing generation")
+}
+
+#[tokio::test]
+async fn checkpoints_alternate_slots_and_restore_keeps_the_committed_slot() -> Result<()> {
+    tracked(|_| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let id = manager
+            .create_workspace(WorkspaceData { archive })
+            .await?
+            .id;
+        let thread = invocations::thread(&database, &id).await?;
+        let (one, two) = (
+            slot(&root, &id, CheckpointSlot::One),
+            slot(&root, &id, CheckpointSlot::Two),
+        );
+        let turn = async || -> Result<()> {
+            manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+            manager
+                .execute(&id, invocations::request(&thread, shell("true")).await?)
+                .await?;
+            manager.hint(&id, WorkspaceHint::TurnFinished).await
+        };
+
+        turn().await?;
+        assert_eq!(
+            checkpoint(&database, &id).await?,
+            Some(WorkspaceCheckpoint {
+                slot: CheckpointSlot::One,
+                generation: 1,
+                through: 1,
+            })
+        );
+        assert_eq!(manifest_generation(&one)?, 1);
+        assert!(!two.exists());
+
+        turn().await?;
+        assert_eq!(
+            checkpoint(&database, &id).await?,
+            Some(WorkspaceCheckpoint {
+                slot: CheckpointSlot::Two,
+                generation: 2,
+                through: 2,
+            })
+        );
+        assert_eq!(manifest_generation(&one)?, 1);
+        assert_eq!(manifest_generation(&two)?, 2);
+
+        turn().await?;
+        assert_eq!(
+            checkpoint(&database, &id).await?,
+            Some(WorkspaceCheckpoint {
+                slot: CheckpointSlot::One,
+                generation: 3,
+                through: 3,
+            })
+        );
+        assert_eq!(manifest_generation(&one)?, 3);
+        manager.close_workspace(&id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn crash_before_the_flip_keeps_the_previous_slot_and_the_garbage_is_cleared() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let manager = Arc::new(manager);
+        let id = manager
+            .create_workspace(WorkspaceData { archive })
+            .await?
+            .id;
+        let thread = invocations::thread(&database, &id).await?;
+        manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+        manager.hint(&id, WorkspaceHint::TurnFinished).await?;
+        manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+        manager
+            .execute(&id, invocations::request(&thread, shell("true")).await?)
+            .await?;
+        controls.block_hibernate.store(true, Ordering::SeqCst);
+
+        let hint = tokio::spawn(CONTROLS.scope(controls.clone(), {
+            let manager = manager.clone();
+            let id = id.clone();
+            async move { manager.hint(&id, WorkspaceHint::TurnFinished).await }
+        }));
+        controls.blocked.notified().await;
+        hint.abort();
+        assert!(hint.await.unwrap_err().is_cancelled());
+
+        let garbage = slot(&root, &id, CheckpointSlot::Two);
+        assert_eq!(manifest_generation(&garbage)?, 2);
+        std::fs::write(garbage.join("garbage"), b"partial")?;
+        let reopened = Database::new(SqliteStore::open(root.path().join("db.sqlite")).await?);
+        let committed = Some(WorkspaceCheckpoint {
+            slot: CheckpointSlot::One,
+            generation: 1,
+            through: 0,
+        });
+        assert_eq!(checkpoint(&reopened, &id).await?, committed);
+
+        controls.block_hibernate.store(false, Ordering::SeqCst);
+        manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+        manager.hint(&id, WorkspaceHint::TurnFinished).await?;
+        assert!(!garbage.join("garbage").exists());
+        let committed = Some(WorkspaceCheckpoint {
+            slot: CheckpointSlot::Two,
+            generation: 2,
+            through: 1,
+        });
+        assert_eq!(checkpoint(&reopened, &id).await?, committed);
+        manager
+            .execute(
+                &id,
+                invocations::request(&thread, read_file("notes.txt", FileOffset::Start(0), None))
+                    .await?,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(*controls.opened.lock().unwrap(), [garbage]);
+        manager.close_workspace(&id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_slot_whose_generation_disagrees_with_the_database_is_rejected() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root,
+            archive,
+            database,
+            manager,
+        } = setup::<RefCountedTurnPolicy>().await?;
+        let id = hibernated(&controls, &manager, archive).await?;
+        let thread = invocations::thread(&database, &id).await?;
+        std::fs::write(
+            slot(&root, &id, CheckpointSlot::One).join("manifest.json"),
+            br#"{"generation":7}"#,
+        )?;
+        let expected = "holds generation 7, but the database expects generation 1";
+
+        let read = read_file("notes.txt", FileOffset::Start(0), None);
+        let offline = manager
+            .execute(&id, invocations::request(&thread, read).await?)
+            .await
+            .unwrap_err();
+        assert!(format!("{offline:#}").contains(expected), "{offline:#}");
+        let restore = manager.metadata(&id).await.unwrap_err();
+        assert!(format!("{restore:#}").contains(expected), "{restore:#}");
+        assert_eq!(state(&database, &id).await?, WorkspaceState::Swapped);
+        assert_eq!(controls.restored.load(Ordering::SeqCst), 0);
+        assert!(controls.opened.lock().unwrap().is_empty());
+        manager.close_workspace(&id).await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn buffered_writes_become_durable_only_after_replay_and_the_next_checkpoint() -> Result<()> {
+    tracked(|controls| async move {
+        let Setup {
+            root: _root,
+            archive,
+            database,
+            manager,
+        } = setup::<EvictAnotherWorkspace>().await?;
+        controls
+            .disk
+            .lock()
+            .unwrap()
+            .insert("/".into(), OfflineFile::Directory);
+        let id = manager
+            .create_workspace(WorkspaceData {
+                archive: archive.clone(),
+            })
+            .await?
+            .id;
+        let other = manager
+            .create_workspace(WorkspaceData { archive })
+            .await?
+            .id;
+        let thread = invocations::thread(&database, &id).await?;
+        let execute = async |operation| {
+            manager
+                .execute(&id, invocations::request(&thread, operation).await?)
+                .await
+        };
+        manager.hint(&other, WorkspaceHint::TurnFinished).await?;
+        assert_eq!(through(&database, &id).await?, Some(0));
+
+        execute(write_file("a.txt", "a", false)).await?;
+        execute(write_file("b.txt", "b", false)).await?;
+        controls.respond(Err("disk full".into()));
+        assert!(execute(shell("true")).await.is_err());
+        assert_eq!(through(&database, &id).await?, Some(0));
+
+        manager.hint(&other, WorkspaceHint::TurnFinished).await?;
+        assert_eq!(
+            checkpoint(&database, &id).await?,
+            Some(WorkspaceCheckpoint {
+                slot: CheckpointSlot::Two,
+                generation: 2,
+                through: 0,
+            })
+        );
+
+        execute(shell("true")).await?;
+        assert_eq!(through(&database, &id).await?, Some(0));
+        manager.hint(&other, WorkspaceHint::TurnFinished).await?;
+        assert_eq!(through(&database, &id).await?, Some(4));
+        manager.close_workspace(&id).await?;
+        manager.close_workspace(&other).await?;
 
         Ok(())
     })

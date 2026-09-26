@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use haas::{
     database::{Database, SqliteStore},
-    workspace::{Accelerator, Qemu, QemuBuilder, SshConfig},
+    workspace::{Accelerator, Image, Qemu, QemuBuilder, SshConfig},
 };
 
 #[derive(Args)]
@@ -20,11 +20,11 @@ pub(super) struct LocalWorkspaceOptions {
 
 impl LocalWorkspaceOptions {
     pub(super) fn qemu(&self) -> QemuBuilder {
-        let image = &self.qemu_image;
-        Qemu::builder(image.join("base.qcow2"))
-            .seed(image.join("seed.img"))
+        let image = Image::in_directory(&self.qemu_image);
+        Qemu::builder(image.disk)
+            .seed(image.seed)
             .ssh(SshConfig {
-                identity_file: Some(image.join("id_ed25519")),
+                identity_file: Some(image.identity_file),
                 ..Default::default()
             })
             .accelerator(self.qemu_accelerator)

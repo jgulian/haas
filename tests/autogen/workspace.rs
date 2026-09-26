@@ -10,15 +10,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use haas::{
     tools::{
         FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, WorkspaceOperation, WriteFile,
         WriteFileOptions,
     },
     workspace::{
-        Accelerator, ImageMetadata, LocalWorkspaceManager, Qemu, SshConfig, WorkspaceData,
-        WorkspaceHint, WorkspaceManager,
+        Accelerator, CheckpointSlot, ImageMetadata, LocalWorkspaceManager, Qemu, SshConfig,
+        VmDirectory, WorkspaceData, WorkspaceHint, WorkspaceManager,
     },
 };
 
@@ -351,8 +351,9 @@ async fn real_hibernated_file_tools_run_offline_and_replay_on_wake() -> Result<(
         _ => Accelerator::Tcg,
     };
     let root = tempfile::tempdir()?;
-    let database =
-        haas::database::Database::new(haas::database::SqliteStore::open(":memory:").await?);
+    let database = haas::database::Database::new(
+        haas::database::SqliteStore::open(root.path().join("haas.sqlite")).await?,
+    );
     let manager = LocalWorkspaceManager::<Qemu>::new(
         database.clone(),
         root.path().join("work"),
@@ -433,9 +434,21 @@ async fn real_hibernated_file_tools_run_offline_and_replay_on_wake() -> Result<(
 
     manager.hint(&id, WorkspaceHint::TurnStarted).await?;
     manager.hint(&id, WorkspaceHint::TurnFinished).await?;
-    let directory = root.path().join("work").join(&id);
-    assert!(directory.join("checkpoint").is_dir());
-    assert!(!directory.join("runtime").exists());
+    let directory = VmDirectory::new(root.path().join("work").join(&id));
+    let slot = directory.slot(CheckpointSlot::One);
+    assert!(slot.manifest().is_file());
+    assert!(!directory.runtime().path().exists());
+    let checkpoint = database
+        .workspace(&id)
+        .await?
+        .context("Workspace missing")?
+        .checkpoint()
+        .await?
+        .context("Checkpoint missing")?;
+    assert_eq!(
+        checkpoint.through,
+        inspect::tool_calls(root.path().join("haas.sqlite"), &id)?.len() as u64
+    );
 
     let started = Instant::now();
     let first = execute(reads[0].clone()).await?.output;
@@ -467,15 +480,15 @@ async fn real_hibernated_file_tools_run_offline_and_replay_on_wake() -> Result<(
             .output,
         "d\ne"
     );
-    assert!(!directory.join("runtime").exists());
+    assert!(!directory.runtime().path().exists());
 
     // Only the workspace disk is readable offline; any other path wakes the VM.
     let started = Instant::now();
     let hostname = execute(read_file("/etc/hostname", FileOffset::Start(0), None)).await?;
     let wake = started.elapsed();
     assert_eq!(hostname.output, "haas-vm\n");
-    assert!(!directory.join("checkpoint").exists());
-    assert!(directory.join("runtime").is_dir());
+    assert!(slot.manifest().is_file());
+    assert!(directory.runtime().path().is_dir());
     let woken = execute(shell(
         "cat offline/new.txt && cat \"dir with space/it's \\\"quoted\\\".txt\"",
     ))
@@ -503,8 +516,9 @@ async fn benchmark_workspace_lifecycle() -> Result<()> {
         _ => Accelerator::Tcg,
     };
     let root = tempfile::tempdir()?;
-    let database =
-        haas::database::Database::new(haas::database::SqliteStore::open(":memory:").await?);
+    let database = haas::database::Database::new(
+        haas::database::SqliteStore::open(root.path().join("haas.sqlite")).await?,
+    );
     let manager = LocalWorkspaceManager::<Qemu>::new(
         database.clone(),
         root.path().join("work"),
@@ -563,15 +577,14 @@ async fn benchmark_workspace_lifecycle() -> Result<()> {
         let started = Instant::now();
         manager.hint(&id, WorkspaceHint::TurnFinished).await?;
         record("hibernate (s)", started.elapsed().as_secs_f64());
-        let checkpoint = root.path().join("work").join(&id).join("checkpoint");
-        let (logical, allocated) = size(checkpoint.join("disk.qcow2"))?;
+        let checkpoint =
+            VmDirectory::new(root.path().join("work").join(&id)).slot(CheckpointSlot::One);
+        let (logical, allocated) = size(checkpoint.disk())?;
         record("OS disk.qcow2 logical (MiB)", logical);
         record("OS disk.qcow2 allocated (MiB)", allocated);
-        if checkpoint.join("workspace.raw").exists() {
-            let (logical, allocated) = size(checkpoint.join("workspace.raw"))?;
-            record("workspace.raw logical (MiB)", logical);
-            record("workspace.raw allocated (MiB)", allocated);
-        }
+        let (logical, allocated) = size(checkpoint.workspace_disk())?;
+        record("workspace.raw logical (MiB)", logical);
+        record("workspace.raw allocated (MiB)", allocated);
 
         if offline {
             let (first_ms, first) = execute(read("README.md")).await?;

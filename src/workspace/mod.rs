@@ -1,4 +1,5 @@
 mod helpers;
+mod layout;
 mod local;
 mod manager;
 mod policy;
@@ -6,8 +7,8 @@ mod qemu;
 mod remote;
 mod vm;
 
-pub(crate) const GUEST_WORKSPACE: &str = "/workspace";
-
+pub(crate) use layout::GUEST_WORKSPACE;
+pub use layout::{CheckpointSlot, RuntimeFiles, SlotFiles, VmDirectory};
 pub use local::{LocalWorkspaceManager, Workspace};
 pub use manager::{
     WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest,

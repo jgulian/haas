@@ -1,10 +1,13 @@
 CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('live', 'swapped')),
-    snapshot_path TEXT,
+    current_slot INTEGER CHECK (current_slot IN (1, 2)),
+    generation INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0),
+    through INTEGER NOT NULL DEFAULT 0 CHECK (through >= 0),
     last_tool_number INTEGER NOT NULL DEFAULT 0 CHECK (last_tool_number >= 0),
-    CHECK ((state = 'live' AND snapshot_path IS NULL)
-        OR (state = 'swapped' AND snapshot_path IS NOT NULL))
+    CHECK ((current_slot IS NULL) = (generation = 0)),
+    CHECK (state = 'live' OR current_slot IS NOT NULL),
+    CHECK (through <= last_tool_number)
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -35,7 +38,6 @@ CREATE TABLE IF NOT EXISTS workspace_tool_calls (
     invocation_id TEXT NOT NULL REFERENCES tool_invocations(id),
     call TEXT NOT NULL CHECK (json_valid(call)),
     analysis TEXT NOT NULL CHECK (json_valid(analysis)),
-    committed INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
     PRIMARY KEY (workspace_id, number)
 );
 

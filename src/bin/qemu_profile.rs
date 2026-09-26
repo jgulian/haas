@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use haas::workspace::{Accelerator, Qemu, SshConfig, Vm};
+use haas::workspace::{Accelerator, CheckpointSlot, Image, Qemu, SshConfig, Vm, VmDirectory};
 use serde::Serialize;
 use serde_json::{Value, json};
 use spans::SpanTimings;
@@ -88,10 +88,11 @@ async fn manifest(options: &Options) -> Result<Value> {
     tokio::fs::write(options.output.join("source.diff"), diff.stdout).await?;
     tokio::fs::write(options.output.join("workload.py"), WORKLOAD).await?;
 
+    let image = Image::in_directory(&options.image);
     let hashes = Command::new("sha256sum")
         .args([
-            options.image.join("base.qcow2"),
-            options.image.join("seed.img"),
+            image.disk,
+            image.seed,
             options.image.join("metadata.json"),
             options.output.join("workload.py"),
             options.output.join("source.diff"),
@@ -123,7 +124,7 @@ async fn manifest(options: &Options) -> Result<Value> {
         "cache_policy": "uncontrolled host cache; warm-up trials precede measured trials; no cache eviction",
         "durability": "library durable checkpoints; no fsync optimizations",
         "settle_seconds": 1,
-        "retention": "all artifacts retained",
+        "retention": "all artifacts retained; the first runtime is renamed to initial-runtime",
         "instrumentation": "host monotonic API and tracing span timings; no syscall tracing",
         "readiness": "SSH true with library retry cadence; service probe runs after SSH readiness",
     }))
@@ -214,17 +215,19 @@ impl TrialRecord {
             .await?;
         ensure!(status.success(), "Create empty workspace archive");
 
+        let image = Image::in_directory(&options.image);
+        let vm_directory = VmDirectory::new(directory);
         let timer = Instant::now();
-        let vm = Qemu::builder(options.image.join("base.qcow2"))
+        let vm = Qemu::builder(image.disk)
             .memory_mib(2048)
             .cpus(2)
-            .seed(options.image.join("seed.img"))
+            .seed(image.seed)
             .ssh(SshConfig {
-                identity_file: Some(options.image.join("id_ed25519")),
+                identity_file: Some(image.identity_file),
                 ..Default::default()
             })
             .accelerator(options.accelerator)
-            .spawn(&archive, directory.join("initial"), None)
+            .spawn(&archive, &vm_directory, None)
             .await?;
         self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
 
@@ -260,10 +263,10 @@ impl TrialRecord {
         ensure!(flushed.success(), "guest sync failed");
         self.guest_flush_seconds = Some(timer.elapsed().as_secs_f64());
 
-        let checkpoint = directory.join("checkpoint");
+        let checkpoint = vm_directory.slot(CheckpointSlot::One);
         let timer = Instant::now();
         spans.clear();
-        let hibernated = vm.hibernate(&checkpoint).await;
+        let hibernated = vm.hibernate(CheckpointSlot::One, 1).await;
         self.guest_sync_seconds = spans.seconds("guest_sync");
         self.fsfreeze_seconds = spans.seconds("fsfreeze");
         self.freeze_to_stop_seconds = spans.seconds("stop");
@@ -274,9 +277,12 @@ impl TrialRecord {
         vm.kill().await?;
         self.hibernate_seconds = Some(timer.elapsed().as_secs_f64());
 
+        let runtime = vm_directory.runtime();
+        tokio::fs::rename(runtime.path(), directory.join("initial-runtime")).await?;
+
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(&checkpoint, &directory.join("restored")).await;
+        let restored = Qemu::restore(&vm_directory, CheckpointSlot::One).await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
@@ -295,8 +301,8 @@ impl TrialRecord {
         );
         restored.kill().await?;
 
-        self.memory = Some(file_size(&checkpoint.join("memory.bin")).await?);
-        self.disk = Some(file_size(&checkpoint.join("disk.qcow2")).await?);
+        self.memory = Some(file_size(&checkpoint.memory()).await?);
+        self.disk = Some(file_size(&checkpoint.disk()).await?);
 
         Ok(())
     }
