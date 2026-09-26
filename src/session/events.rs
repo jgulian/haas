@@ -2,31 +2,25 @@ use std::time::Duration;
 
 use crate::{
     database::{EventCursor, Session, Thread},
-    harness::{EventBatch, EventDecoder, EventStream},
+    harness::{EventBatch, EventStream},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::{sync::mpsc, time::sleep};
 
-pub(super) fn listen(
-    thread: Thread,
-    mut session: Session,
-    after: EventCursor,
-    mut decoder: Box<dyn EventDecoder>,
-) -> EventStream {
+pub(super) fn listen(thread: Thread, mut session: Session, after: EventCursor) -> EventStream {
     let (sender, receiver) = mpsc::channel(64);
 
     tokio::spawn(async move {
         let result: Result<()> = async {
-            // Replay the prefix to restore state (part kinds, open steps, and turn status).
-            let mut cursor = 0;
+            let mut cursor = after;
 
             loop {
                 if sender.is_closed() {
                     return Ok(());
                 }
 
-                let events = thread.events(cursor, 100).await?;
-                if events.is_empty() {
+                let records = thread.events(cursor, 100).await?;
+                if records.is_empty() {
                     session.refresh().await?;
                     if session.record().closed {
                         return Ok(());
@@ -35,23 +29,17 @@ pub(super) fn listen(
                     continue;
                 }
 
-                for event in events {
-                    let converted = decoder
-                        .decode(&event.data)
-                        .with_context(|| format!("Convert raw event at cursor {}", event.cursor))?;
-                    cursor = event.cursor;
-                    if cursor <= after {
+                for record in records {
+                    cursor = record.cursor;
+                    let Some(event) = record.event else {
                         continue;
-                    }
+                    };
 
-                    if sender
-                        .send(Ok(EventBatch {
-                            cursor: event.cursor,
-                            events: converted,
-                        }))
-                        .await
-                        .is_err()
-                    {
+                    let batch = EventBatch {
+                        cursor,
+                        events: vec![event],
+                    };
+                    if sender.send(Ok(batch)).await.is_err() {
                         return Ok(());
                     }
                 }

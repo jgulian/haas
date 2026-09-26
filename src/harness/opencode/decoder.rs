@@ -4,7 +4,10 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::harness::{event::*, manager::EventDecoder};
+use crate::{
+    database::{EventCursor, EventRecord, NewEvent},
+    harness::event::*,
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
@@ -143,18 +146,108 @@ struct ErrorData {
     message: Option<String>,
 }
 
+/// Decoding state folded from a thread's committed log rows, so it survives restarts.
 #[derive(Default)]
-struct Decoder {
-    thread_id: String,
+pub(super) struct Decoder {
+    cursor: EventCursor,
+    active: bool,
+    busy: bool,
     messages: HashSet<String>,
     finished: HashSet<String>,
     parts: HashMap<String, ContentKind>,
-    busy: bool,
     steps: HashMap<String, String>,
 }
 
 impl Decoder {
-    fn convert(&mut self, event: &Value) -> Result<Vec<Event>> {
+    /// Folds every row after the last one applied.
+    pub(super) fn catch_up(&mut self, records: &[EventRecord]) {
+        for record in records {
+            if record.cursor > self.cursor {
+                self.apply(record);
+            }
+        }
+    }
+
+    pub(super) fn cursor(&self) -> EventCursor {
+        self.cursor
+    }
+
+    fn apply(&mut self, record: &EventRecord) {
+        self.cursor = record.cursor;
+        match &record.event {
+            Some(Event::TurnStarted) => self.active = true,
+            Some(Event::TurnFinished { .. }) => self.active = false,
+            Some(Event::MessageStarted { message_id, .. }) => {
+                self.messages.insert(message_id.clone());
+            }
+            Some(Event::MessageFinished { message_id, .. }) => {
+                self.finished.insert(message_id.clone());
+            }
+            Some(Event::ContentUpdated { part_id, kind, .. }) => {
+                self.parts.insert(part_id.clone(), *kind);
+            }
+            Some(Event::StepStarted {
+                message_id,
+                step_id,
+            }) => {
+                self.steps.insert(message_id.clone(), step_id.clone());
+            }
+            Some(Event::StepFinished { message_id, .. }) => {
+                self.steps.remove(message_id);
+            }
+            _ => {}
+        }
+
+        let native = record
+            .native
+            .as_ref()
+            .and_then(|native| OpenCodeEvent::deserialize(native).ok());
+        match native {
+            Some(OpenCodeEvent::SessionStatus {
+                properties:
+                    SessionStatus {
+                        status: Some(Status::Busy),
+                    },
+            }) => self.busy = true,
+            Some(
+                OpenCodeEvent::SessionStatus {
+                    properties:
+                        SessionStatus {
+                            status: Some(Status::Idle),
+                        },
+                }
+                | OpenCodeEvent::SessionIdle
+                | OpenCodeEvent::SessionError { .. },
+            ) => self.busy = false,
+            _ => {}
+        }
+    }
+
+    /// Log rows for one native event; the payload rides on the first row, or alone when unmapped.
+    pub(super) fn log_rows(&self, native: Value) -> Vec<NewEvent> {
+        let events = self.decode(&native).unwrap_or_else(|error| {
+            tracing::warn!("Store undecodable OpenCode event: {error:#}");
+            Vec::new()
+        });
+        let mut native = Some(native);
+        let mut rows: Vec<NewEvent> = events
+            .into_iter()
+            .map(|event| NewEvent {
+                event: Some(event),
+                native: native.take(),
+            })
+            .collect();
+        if let Some(native) = native {
+            rows.push(NewEvent {
+                event: None,
+                native: Some(native),
+            });
+        }
+        rows
+    }
+
+    /// A new user message starts a turn on an inactive thread; on an active one it steers.
+    pub(super) fn decode(&self, event: &Value) -> Result<Vec<Event>> {
         let mut events = Vec::new();
 
         match OpenCodeEvent::deserialize(event).context("Invalid OpenCode event")? {
@@ -166,7 +259,10 @@ impl Decoder {
                     MessageRole::Assistant => Role::Assistant,
                 };
 
-                if self.messages.insert(info.id.clone()) {
+                if !self.messages.contains(&info.id) {
+                    if role == Role::User && !self.active {
+                        events.push(Event::TurnStarted);
+                    }
                     events.push(Event::MessageStarted {
                         message_id: info.id.clone(),
                         role,
@@ -174,34 +270,28 @@ impl Decoder {
                 }
 
                 let completed = info.time.and_then(|time| time.completed).is_some();
-                if completed && self.finished.insert(info.id.clone()) {
+                if completed && !self.finished.contains(&info.id) {
                     events.push(Event::MessageFinished {
                         message_id: info.id,
                         reason: info.finish,
                     });
                 }
             }
-            // Native tool data is persisted, but display conversion is deferred.
             OpenCodeEvent::MessagePartUpdated { properties } => match properties.part {
-                Part::Text(content) => self.content(content, ContentKind::Text, &mut events),
-                Part::Reasoning(content) => {
-                    self.content(content, ContentKind::Reasoning, &mut events)
-                }
-                Part::StepStart { id, message_id } => {
-                    self.steps.insert(message_id.clone(), id.clone());
-                    events.push(Event::StepStarted {
-                        message_id,
-                        step_id: id,
-                    });
-                }
+                Part::Text(content) => events.push(content.snapshot(ContentKind::Text)),
+                Part::Reasoning(content) => events.push(content.snapshot(ContentKind::Reasoning)),
+                Part::StepStart { id, message_id } => events.push(Event::StepStarted {
+                    message_id,
+                    step_id: id,
+                }),
                 Part::StepFinish {
                     id,
                     message_id,
                     reason,
                     tokens,
                 } => {
-                    let step_id = match self.steps.remove(&message_id) {
-                        Some(step_id) => step_id,
+                    let step_id = match self.steps.get(&message_id) {
+                        Some(step_id) => step_id.clone(),
                         None => id.context("Missing OpenCode step id")?,
                     };
                     events.push(Event::StepFinished {
@@ -234,32 +324,28 @@ impl Decoder {
             OpenCodeEvent::SessionStatus {
                 properties:
                     SessionStatus {
-                        status: Some(Status::Busy),
-                    },
-            } if !self.busy => {
-                self.busy = true;
-                events.push(Event::TurnStarted);
-            }
-            OpenCodeEvent::SessionStatus {
-                properties:
-                    SessionStatus {
                         status: Some(Status::Idle),
                     },
             }
-            | OpenCodeEvent::SessionIdle => self.idle(&mut events),
+            | OpenCodeEvent::SessionIdle
+                if self.active && self.busy =>
+            {
+                events.push(Event::TurnFinished {
+                    outcome: TurnOutcome::Completed,
+                })
+            }
             OpenCodeEvent::SessionError {
                 properties: SessionError { error },
-            } => {
-                self.busy = false;
-                let aborted = error
+            } if self.active => {
+                let interrupted = error
                     .as_ref()
                     .is_some_and(|error| error.name.as_deref() == Some("MessageAbortedError"));
                 let message = error
                     .and_then(|error| error.data.and_then(|data| data.message).or(error.message))
                     .unwrap_or_else(|| "OpenCode turn failed".to_owned());
                 events.push(Event::TurnFinished {
-                    outcome: if aborted {
-                        TurnOutcome::Aborted {
+                    outcome: if interrupted {
+                        TurnOutcome::Interrupted {
                             reason: Some(message),
                         }
                     } else {
@@ -269,27 +355,19 @@ impl Decoder {
             }
             OpenCodeEvent::SessionCompacted => events.push(Event::Compacted),
             OpenCodeEvent::SessionDeleted => events.push(Event::ThreadStopped),
-            OpenCodeEvent::SessionStatus { .. } | OpenCodeEvent::Other => {}
+            _ => {}
         }
         Ok(events)
     }
+}
 
-    fn content(&mut self, content: ContentPart, kind: ContentKind, events: &mut Vec<Event>) {
-        self.parts.insert(content.id.clone(), kind);
-        events.push(Event::ContentUpdated {
-            message_id: content.message_id,
-            part_id: content.id,
+impl ContentPart {
+    fn snapshot(self, kind: ContentKind) -> Event {
+        Event::ContentUpdated {
+            message_id: self.message_id,
+            part_id: self.id,
             kind,
-            update: TextUpdate::Snapshot(content.text),
-        });
-    }
-
-    fn idle(&mut self, events: &mut Vec<Event>) {
-        if self.busy {
-            self.busy = false;
-            events.push(Event::TurnFinished {
-                outcome: TurnOutcome::Completed,
-            });
+            update: TextUpdate::Snapshot(self.text),
         }
     }
 }
@@ -301,23 +379,6 @@ pub(super) fn session_id(event: &Value) -> Option<&str> {
         .or_else(|| p["part"]["sessionID"].as_str())
         .or_else(|| p["info"]["sessionID"].as_str())
         .or_else(|| p["info"]["id"].as_str())
-}
-
-pub(super) fn decoder(thread_id: &str) -> Box<dyn EventDecoder> {
-    Box::new(Decoder {
-        thread_id: thread_id.to_owned(),
-        ..Default::default()
-    })
-}
-
-impl EventDecoder for Decoder {
-    fn decode(&mut self, raw: &Value) -> Result<Vec<Event>> {
-        if session_id(raw) != Some(self.thread_id.as_str()) {
-            return Ok(vec![]);
-        }
-
-        self.convert(raw)
-    }
 }
 
 #[cfg(test)]

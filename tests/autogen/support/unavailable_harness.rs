@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use haas::harness::{EventDecoder, HarnessManager, ThreadId, ThreadOptions};
+use haas::harness::{HarnessManager, ThreadId, ThreadOptions};
 
 pub(crate) struct UnavailableHarness;
 
@@ -20,9 +20,5 @@ impl HarnessManager for UnavailableHarness {
 
     async fn send(&self, _: &str, _: &str) -> Result<()> {
         bail!("Harness unavailable")
-    }
-
-    fn decoder(&self, _: &str) -> Box<dyn EventDecoder> {
-        unreachable!("No thread can start on an unavailable harness")
     }
 }

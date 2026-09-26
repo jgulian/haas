@@ -170,10 +170,7 @@ async fn send<W: WorkspaceManager + 'static>(
         ));
     }
 
-    // Workspace transitions must finish even if the client disconnects.
-    tokio::spawn(async move { state.sessions.send(&thread_id, &request.message).await })
-        .await
-        .map_err(anyhow::Error::from)??;
+    state.sessions.send(&thread_id, &request.message).await?;
     Ok(StatusCode::ACCEPTED)
 }
 

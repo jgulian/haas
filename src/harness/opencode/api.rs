@@ -1,9 +1,9 @@
 use crate::{
-    database::{
-        Database, EventRecord, Thread, ToolInvocationInput, ToolInvocationOutcome,
-        ToolInvocationPreparation, ToolInvocationRecord, ToolInvocationStart,
+    database::{Database, EventRecord, NewEvent, Thread, ThreadId},
+    harness::{
+        ContentKind, Event, Model, TextUpdate, ThreadOptions, ToolInvocationOutcome,
+        ToolInvocationPreparation, TurnOutcome, WorkspaceCall,
     },
-    harness::{ContentKind, Event, Model, TextUpdate, ThreadOptions, TurnOutcome},
     session::SessionManager,
     tools::{
         FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, ToolOutput, WorkspaceOperation,
@@ -21,14 +21,23 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use super::decoder;
+use super::decoder::{self, Decoder};
+
+/// Decoders are rebuilt from the log on first use, so this map is a restart-safe cache.
+type Decoders = Arc<Mutex<HashMap<ThreadId, Decoder>>>;
 
 struct AppState<W: WorkspaceManager + ?Sized> {
     database: Database,
     workspaces: Arc<W>,
     sessions: Arc<SessionManager<Arc<W>>>,
+    decoders: Decoders,
 }
 
 enum CallbackAction {
@@ -85,6 +94,7 @@ pub fn router<W: WorkspaceManager + ?Sized + 'static>(
             database,
             workspaces,
             sessions,
+            decoders: Decoders::default(),
         }))
 }
 
@@ -118,39 +128,54 @@ async fn receive_event<W: WorkspaceManager + ?Sized + 'static>(
         Ok(thread) => thread,
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
     };
-    let history = match thread.events(0, usize::MAX).await {
-        Ok(history) => history,
-        Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
-    };
-    if let Err(error) = thread.append_events(vec![event.clone()]).await {
-        return failure(
-            StatusCode::BAD_GATEWAY,
-            format!("Persist OpenCode event: {error:#}"),
-        );
-    }
-    let turn_finished = ends_turn(&history, &request.native_thread_id, &event);
-    if turn_finished {
-        let workspace_id = match workspace_id(&state.database, &request.session_id).await {
-            Ok(id) => id,
-            Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
-        };
-        let workspaces = state.workspaces.clone();
-        let finished = tokio::spawn(async move {
-            workspaces
-                .hint(&workspace_id, WorkspaceHint::TurnFinished)
-                .await
-        })
+    // Once admitted, the event and the residency hints it implies survive a dropped request.
+    let recorded = tokio::spawn(record_event(state, thread, request.session_id, event))
         .await
         .map_err(anyhow::Error::from)
         .and_then(|result| result);
-        if let Err(error) = finished {
-            return failure(
-                StatusCode::BAD_GATEWAY,
-                format!("Finish workspace turn: {error:#}"),
-            );
-        }
+    match recorded {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
     }
-    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Persists one native event, then hints each turn transition it recorded, in log order.
+async fn record_event<W: WorkspaceManager + ?Sized>(
+    state: Arc<AppState<W>>,
+    thread: Thread,
+    session_id: String,
+    event: Value,
+) -> Result<()> {
+    let appended = ingest(&state.decoders, &thread, event)
+        .await
+        .context("Persist OpenCode event")?;
+    if appended
+        .iter()
+        .any(|record| matches!(record.event, Some(Event::ThreadStopped)))
+    {
+        state.decoders.lock().unwrap().remove(thread.id());
+    }
+    let hints: Vec<_> = appended
+        .iter()
+        .filter_map(|record| match record.event {
+            Some(Event::TurnStarted) => Some(WorkspaceHint::TurnStarted),
+            Some(Event::TurnFinished { .. }) => Some(WorkspaceHint::TurnFinished),
+            _ => None,
+        })
+        .collect();
+    if hints.is_empty() {
+        return Ok(());
+    }
+
+    let workspace_id = workspace_id(&state.database, &session_id).await?;
+    for hint in hints {
+        state
+            .workspaces
+            .hint(&workspace_id, hint)
+            .await
+            .context("Update workspace residency")?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -161,18 +186,21 @@ struct EventRequest {
     event: Value,
 }
 
-fn ends_turn(history: &[EventRecord], native_thread_id: &str, event: &Value) -> bool {
-    let mut decoder = decoder::decoder(native_thread_id);
+/// Decodes and appends one native event; the plugin delivers events one at a time, so ingests never overlap.
+async fn ingest(decoders: &Decoders, thread: &Thread, native: Value) -> Result<Vec<EventRecord>> {
+    let mut decoder = decoders
+        .lock()
+        .unwrap()
+        .remove(thread.id())
+        .unwrap_or_default();
+    decoder.catch_up(&thread.events(decoder.cursor(), usize::MAX).await?);
+    let appended = thread.append_events(decoder.log_rows(native)).await?;
+    decoders
+        .lock()
+        .unwrap()
+        .insert(thread.id().to_owned(), decoder);
 
-    for record in history {
-        let _ = decoder.decode(&record.data);
-    }
-
-    decoder
-        .decode(event)
-        .unwrap_or_default()
-        .iter()
-        .any(|event| matches!(event, Event::TurnFinished { .. }))
+    Ok(appended)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -232,35 +260,107 @@ async fn execute_recorded<W: WorkspaceManager + ?Sized + 'static>(
     let (action, workspace_id) = match prepare(&state, &request).await {
         Ok(prepared) => prepared,
         Err((status, error)) => {
-            let rejected = ToolInvocationStart::Rejected {
+            let outcome = ToolInvocationOutcome::Failed {
                 http_status: status.as_u16(),
                 error: error.clone(),
             };
-            return match record_start(&thread, &request, rejected).await {
+            let rejected = vec![requested(&request, None), finished(&request, outcome, None)];
+            return match thread.append_events(rejected).await {
                 Ok(_) => failure(status, error),
-                Err(response) => response,
+                Err(record) => failure(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Record tool invocation: {record:#}"),
+                ),
             };
         }
     };
-    let prepared = ToolInvocationStart::Prepared(preparation(&action, &request));
-    let invocation = match record_start(&thread, &request, prepared).await {
-        Ok(invocation) => invocation,
-        Err(response) => return response,
+    let preparation = preparation(&action, &request);
+    let invocation_id = match thread
+        .append_events(vec![requested(&request, Some(preparation))])
+        .await
+    {
+        Ok(records) => format!("{}/{}", thread.id(), records[0].cursor),
+        Err(error) => {
+            return failure(
+                StatusCode::BAD_GATEWAY,
+                format!("Record tool invocation: {error:#}"),
+            );
+        }
     };
+    let on_workspace = matches!(action, CallbackAction::Workspace(_));
 
-    let result = dispatch(&state, request, action, &workspace_id, &invocation.id)
+    let result = dispatch(&state, &request, action, &workspace_id, &invocation_id)
         .await
         .and_then(|response| {
             serde_json::to_value(response)
                 .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
         });
-    if let Err(response) = record_finish(&state.database, &invocation.id, &result).await {
-        return response;
+    let outcome = match &result {
+        Ok(response) => ToolInvocationOutcome::Completed {
+            response: response.clone(),
+        },
+        Err((status, error)) => ToolInvocationOutcome::Failed {
+            http_status: status.as_u16(),
+            error: error.clone(),
+        },
+    };
+    let recorded = async {
+        let workspace_call = if on_workspace {
+            state
+                .database
+                .workspace_call(&workspace_id, &invocation_id)
+                .await?
+        } else {
+            None
+        };
+        thread
+            .append_events(vec![finished(&request, outcome, workspace_call)])
+            .await
+    }
+    .await;
+    if let Err(error) = recorded {
+        let message = match &result {
+            Err((_, primary)) => format!("{primary}; recording failure also failed: {error:#}"),
+            Ok(_) => format!("Record tool completion: {error:#}"),
+        };
+        return failure(StatusCode::BAD_GATEWAY, message);
     }
 
     match result {
         Ok(response) => Json(response).into_response(),
         Err((status, error)) => failure(status, error),
+    }
+}
+
+fn requested(request: &ToolRequest, preparation: Option<ToolInvocationPreparation>) -> NewEvent {
+    NewEvent {
+        event: Some(Event::ToolRequested {
+            call_id: request.call_id.clone(),
+            message_id: request.message_id.clone(),
+            tool: request.tool.clone(),
+            origin: request.origin.clone(),
+            args: request
+                .original_args
+                .clone()
+                .unwrap_or_else(|| request.args.clone()),
+            preparation,
+        }),
+        native: None,
+    }
+}
+
+fn finished(
+    request: &ToolRequest,
+    outcome: ToolInvocationOutcome,
+    workspace_call: Option<WorkspaceCall>,
+) -> NewEvent {
+    NewEvent {
+        event: Some(Event::ToolFinished {
+            call_id: request.call_id.clone(),
+            outcome,
+            workspace_call,
+        }),
+        native: None,
     }
 }
 
@@ -274,60 +374,6 @@ fn preparation(action: &CallbackAction, request: &ToolRequest) -> ToolInvocation
             metadata: json!(request),
         },
     }
-}
-
-async fn record_start(
-    thread: &Thread,
-    request: &ToolRequest,
-    start: ToolInvocationStart,
-) -> Result<ToolInvocationRecord, Response> {
-    thread
-        .insert_tool_invocation(
-            ToolInvocationInput {
-                call_id: request.call_id.clone(),
-                message_id: request.message_id.clone(),
-                tool: request.tool.clone(),
-                origin: request.origin.clone(),
-                args: request
-                    .original_args
-                    .clone()
-                    .unwrap_or_else(|| request.args.clone()),
-            },
-            start,
-        )
-        .await
-        .map_err(|error| {
-            failure(
-                StatusCode::BAD_GATEWAY,
-                format!("Record tool invocation: {error:#}"),
-            )
-        })
-}
-
-async fn record_finish(
-    database: &Database,
-    invocation_id: &str,
-    result: &Result<Value, (StatusCode, String)>,
-) -> Result<(), Response> {
-    let outcome = match result {
-        Ok(response) => ToolInvocationOutcome::Completed {
-            response: response.clone(),
-        },
-        Err((status, error)) => ToolInvocationOutcome::Failed {
-            http_status: status.as_u16(),
-            error: error.clone(),
-        },
-    };
-    database
-        .finish_tool_invocation(invocation_id, outcome)
-        .await
-        .map_err(|error| {
-            let message = match result {
-                Err((_, primary)) => format!("{primary}; recording failure also failed: {error:#}"),
-                Ok(_) => format!("Record tool completion: {error:#}"),
-            };
-            failure(StatusCode::BAD_GATEWAY, message)
-        })
 }
 
 async fn prepare<W: WorkspaceManager + ?Sized>(
@@ -359,7 +405,7 @@ async fn prepare<W: WorkspaceManager + ?Sized>(
 
 async fn dispatch<W: WorkspaceManager + ?Sized + 'static>(
     state: &AppState<W>,
-    request: ToolRequest,
+    request: &ToolRequest,
     action: CallbackAction,
     workspace_id: &str,
     invocation_id: &str,

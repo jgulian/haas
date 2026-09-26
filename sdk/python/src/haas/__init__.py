@@ -1,11 +1,11 @@
 from .client import Haas, Session
 from .models import (
-    Aborted,
     Completed,
     Event,
     EventBatch,
     Failed,
     HaasUsage,
+    Interrupted,
     RunResult,
     RunUsage,
     TokenUsage,
@@ -15,7 +15,6 @@ from .stream import EventStream, RunStream, StreamError
 from .tools import Tool, tool
 
 __all__ = [
-    "Aborted",
     "Completed",
     "Event",
     "EventBatch",
@@ -23,6 +22,7 @@ __all__ = [
     "Failed",
     "Haas",
     "HaasUsage",
+    "Interrupted",
     "RunResult",
     "RunStream",
     "RunUsage",

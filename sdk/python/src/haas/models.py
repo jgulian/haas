@@ -8,8 +8,8 @@ class Completed(TypedDict):
     type: Literal["completed"]
 
 
-class Aborted(TypedDict):
-    type: Literal["aborted"]
+class Interrupted(TypedDict):
+    type: Literal["interrupted"]
     reason: str | None
 
 
@@ -18,7 +18,7 @@ class Failed(TypedDict):
     message: str
 
 
-TurnOutcome = Completed | Aborted | Failed
+TurnOutcome = Completed | Interrupted | Failed
 
 
 class TokenUsage(TypedDict):
@@ -57,7 +57,7 @@ class RunResult:
     Events retain their server fields and delivery order, without cursor batches.
     Final output excludes reasoning and commentary; None means no final answer.
     Usage holds run-scoped token and HaaS totals when available.
-    Failed and aborted runs also have results; inspect outcome before using output.
+    Failed and interrupted runs also have results; inspect outcome before using output.
     """
 
     events: list[Event]
@@ -73,7 +73,7 @@ class EventBatch:
 
     @property
     def turn_done(self) -> bool:
-        """True for any finished turn, including failed or aborted turns."""
+        """True for any finished turn, including failed or interrupted turns."""
         return any(event["type"] == "turn_finished" for event in self.events)
 
     @classmethod

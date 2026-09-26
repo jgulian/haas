@@ -4,15 +4,22 @@ mod invocations;
 #[path = "support/inspect.rs"]
 mod inspect;
 
-use haas::harness::HarnessType;
+use haas::harness::{Event, HarnessType, ToolInvocationOutcome};
 use std::sync::Arc;
 
 use anyhow::Result;
 use haas::database::*;
 use haas::tools::analyze;
 use haas::workspace::CheckpointSlot;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::Barrier;
+
+fn native(value: Value) -> NewEvent {
+    NewEvent {
+        event: None,
+        native: Some(value),
+    }
+}
 
 fn new_thread(native_id: &str) -> ThreadRecord {
     ThreadRecord {
@@ -55,7 +62,10 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
             .await?;
         thread_id = thread.id().to_owned();
         thread
-            .append_events(vec![json!({"type": "text", "text": "hello"})])
+            .append_events(vec![NewEvent {
+                event: Some(Event::Compacted),
+                native: Some(json!({"type": "text", "text": "hello"})),
+            }])
             .await?;
         session.close().await?;
         let mut workspace = database
@@ -76,9 +86,11 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
     assert_eq!(record.parent_thread_id.as_deref(), Some(threads[0].id()));
     assert_eq!(record.harness_type, HarnessType::OpenCode);
     assert_eq!(record.harness_thread_id, "native-second");
+    let stored = thread.events(0, 10).await?.remove(0);
+    assert_eq!(stored.event, Some(Event::Compacted));
     assert_eq!(
-        thread.events(0, 10).await?[0].data,
-        json!({"type": "text", "text": "hello"})
+        stored.native,
+        Some(json!({"type": "text", "text": "hello"}))
     );
     let workspace = database
         .workspace(&session.record().workspace_id)
@@ -198,7 +210,7 @@ async fn concurrent_batches_are_atomic_and_sessions_are_isolated() -> Result<()>
                 .append_events(
                     &thread,
                     (0..5)
-                        .map(|item| json!({"batch": batch, "item": item}))
+                        .map(|item| native(json!({"batch": batch, "item": item})))
                         .collect(),
                 )
                 .await
@@ -219,9 +231,13 @@ async fn concurrent_batches_are_atomic_and_sessions_are_isolated() -> Result<()>
         assert_eq!(event.thread_id, thread);
     }
     for batch in events.chunks_exact(5) {
-        for (index, event) in batch.iter().enumerate() {
-            assert_eq!(event.data["batch"], batch[0].data["batch"]);
-            assert_eq!(event.data["item"], index);
+        let natives: Vec<_> = batch
+            .iter()
+            .map(|event| event.native.clone().unwrap())
+            .collect();
+        for (index, event) in natives.iter().enumerate() {
+            assert_eq!(event["batch"], natives[0]["batch"]);
+            assert_eq!(event["item"], index);
         }
     }
     let page = second.read_events(&thread, 7, 3).await?;
@@ -235,7 +251,7 @@ async fn concurrent_batches_are_atomic_and_sessions_are_isolated() -> Result<()>
     assert!(second.read_events(&other_thread, 0, 100).await?.is_empty());
     assert_eq!(
         second
-            .append_events(&other_thread, vec![json!("independent")])
+            .append_events(&other_thread, vec![native(json!("independent"))])
             .await?[0]
             .cursor,
         1
@@ -296,23 +312,28 @@ async fn failed_event_batch_leaves_no_partial_events() -> Result<()> {
     let session = store.create_session(new_session("workspace")).await?;
     let thread = store.list_threads(&session.id).await?.remove(0).id;
     store
-        .append_events(&thread, vec![json!("original")])
+        .append_events(&thread, vec![native(json!("original"))])
         .await?;
 
     let inspection = rusqlite::Connection::open(&path)?;
     inspection.execute_batch("CREATE TRIGGER reject_event BEFORE INSERT ON events WHEN NEW.cursor = 3 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;")?;
     assert!(
         store
-            .append_events(&thread, vec![json!("partial"), json!("failure")])
+            .append_events(
+                &thread,
+                vec![native(json!("partial")), native(json!("failure"))]
+            )
             .await
             .is_err()
     );
     let events = store.read_events(&thread, 0, 10).await?;
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].data, json!("original"));
+    assert_eq!(events[0].native, Some(json!("original")));
 
     inspection.execute_batch("DROP TRIGGER reject_event;")?;
-    let committed = store.append_events(&thread, vec![json!("retry")]).await?;
+    let committed = store
+        .append_events(&thread, vec![native(json!("retry"))])
+        .await?;
     assert_eq!(committed[0].cursor, 2);
     Ok(())
 }
@@ -488,8 +509,22 @@ fn workspace_record(id: &str) -> WorkspaceRecord {
     }
 }
 
+fn requested(call_id: &str, args: Value) -> NewEvent {
+    NewEvent {
+        event: Some(Event::ToolRequested {
+            call_id: call_id.into(),
+            message_id: "message".into(),
+            tool: "bash".into(),
+            origin: json!({"type":"local"}),
+            args,
+            preparation: None,
+        }),
+        native: None,
+    }
+}
+
 #[tokio::test]
-async fn invocations_are_inserted_prepared_or_rejected() -> Result<()> {
+async fn tool_requests_are_unique_per_thread_and_call() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("invocations.sqlite");
     let database = Database::new(SqliteStore::open(&path).await?);
@@ -498,125 +533,46 @@ async fn invocations_are_inserted_prepared_or_rejected() -> Result<()> {
         .await?;
     let session = database.create_session(new_session("invocations")).await?;
     let thread = session.threads().await?.remove(0);
-    let input = ToolInvocationInput {
-        call_id: "call".into(),
-        message_id: "message".into(),
-        tool: "bash".into(),
-        origin: json!({"type":"local"}),
-        args: json!({"command":"head -n 2 file.txt"}),
-    };
-    let operation = haas::tools::WorkspaceOperation::Shell(haas::tools::Shell {
-        command: "head -n 2 file.txt".into(),
-        options: Default::default(),
-    });
-    let preparation = ToolInvocationPreparation::Workspace {
-        operation: operation.clone(),
-    };
-    let start = ToolInvocationStart::Prepared(preparation.clone());
-    let invocation = thread
-        .insert_tool_invocation(input.clone(), start.clone())
+    let args = json!({"command":"head -n 2 file.txt"});
+    let first = thread
+        .append_events(vec![requested("call", args.clone())])
         .await?;
-    assert_eq!(invocation.preparation, Some(preparation.clone()));
-    assert!(invocation.outcome.is_none());
     assert!(
         thread
-            .insert_tool_invocation(input.clone(), start.clone())
+            .append_events(vec![requested("call", args.clone())])
             .await
             .is_err()
     );
-    let mut conflicting = input.clone();
-    conflicting.args = json!({"command":"different"});
     assert!(
         thread
-            .insert_tool_invocation(conflicting, start)
+            .append_events(vec![requested("call", json!({"command":"different"}))])
             .await
             .is_err()
     );
-
-    let reopened = Database::new(SqliteStore::open(&path).await?);
-    let persisted = reopened.thread(thread.id()).await?.unwrap();
-    assert_eq!(
-        inspect::tool_invocations(&path, persisted.id())?,
-        vec![invocation.clone()]
-    );
-    let completed = ToolInvocationOutcome::Completed {
-        response: json!({"disposition":"handled","result":{"output":"lines"}}),
+    let finished = NewEvent {
+        event: Some(Event::ToolFinished {
+            call_id: "call".into(),
+            outcome: ToolInvocationOutcome::Completed {
+                response: json!({"disposition":"passthrough"}),
+            },
+            workspace_call: None,
+        }),
+        native: None,
     };
-    let record = inspect::tool_invocations(&path, persisted.id())?.remove(0);
-    assert_eq!(record.input, input);
-    assert_eq!(record.preparation, Some(preparation));
-    assert_eq!(record.outcome, None);
-
-    let workspace = reopened.workspace("invocations").await?.unwrap();
-    assert!(
-        workspace
-            .append_tool_call(
-                operation.clone(),
-                analyze(&operation),
-                "missing-invocation".into()
-            )
-            .await
-            .is_err()
-    );
-    let admitted = workspace
-        .append_tool_call(
-            operation.clone(),
-            analyze(&operation),
-            invocation.id.clone(),
-        )
-        .await?;
-    assert!(!serde_json::to_value(&admitted.analysis)?["recognized"].is_null());
-    assert_eq!(
-        admitted.call, operation,
-        "A recognized optimization must not replace the original operation"
-    );
-    reopened
-        .finish_tool_invocation(&invocation.id, completed.clone())
-        .await?;
-    assert!(
-        reopened
-            .finish_tool_invocation(
-                &invocation.id,
-                ToolInvocationOutcome::Failed {
-                    http_status: 502,
-                    error: "late error".into()
-                }
-            )
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        inspect::tool_invocations(&path, persisted.id())?[0].outcome,
-        Some(completed)
-    );
-    assert_eq!(inspect::tool_calls(&path, workspace.id())?[0].number, 1);
+    thread.append_events(vec![finished]).await?;
 
     let other = session.add_thread(new_thread("native-other")).await?;
-    let other_invocation = other
-        .insert_tool_invocation(
-            input,
-            ToolInvocationStart::Rejected {
-                http_status: 501,
-                error: "Unsupported tool".into(),
-            },
-        )
+    other.append_events(vec![requested("call", args)]).await?;
+
+    let reopened = Database::new(SqliteStore::open(&path).await?);
+    let stored = reopened
+        .thread(thread.id())
+        .await?
+        .unwrap()
+        .events(0, 10)
         .await?;
-    assert_ne!(other_invocation.id, invocation.id);
-    assert_eq!(other_invocation.preparation, None);
-    let failed = ToolInvocationOutcome::Failed {
-        http_status: 501,
-        error: "Unsupported tool".into(),
-    };
-    assert_eq!(other_invocation.outcome, Some(failed.clone()));
-    assert_eq!(
-        inspect::tool_invocations(&path, other.id())?,
-        vec![other_invocation.clone()]
-    );
-    assert!(
-        database
-            .finish_tool_invocation(&other_invocation.id, failed)
-            .await
-            .is_err()
-    );
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0], first[0]);
+    assert!(matches!(stored[1].event, Some(Event::ToolFinished { .. })));
     Ok(())
 }

@@ -17,35 +17,22 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use haas::{
-    database::{Database, SqliteStore, WorkspaceRecord, WorkspaceState},
-    harness::{Event, EventBatch, EventDecoder, HarnessManager, TurnOutcome},
+    database::{Database, NewEvent, SqliteStore, WorkspaceRecord, WorkspaceState},
+    harness::{Event, EventBatch, HarnessManager, Role, TurnOutcome},
     session::{SessionCreated, SessionManager, router as session_router},
     tools::ToolOutput,
     workspace::{WorkspaceData, WorkspaceManager},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use server::Server;
 use tempfile::TempDir;
 use tokio::sync::Barrier;
 
 struct Harness {
     next: AtomicUsize,
+    next_message: AtomicUsize,
     sessions: Mutex<HashMap<String, String>>,
     database: Database,
-}
-
-struct Decoder;
-
-impl EventDecoder for Decoder {
-    fn decode(&mut self, value: &Value) -> Result<Vec<Event>> {
-        anyhow::ensure!(value["message"] != "bad", "Injected conversion failure");
-        Ok(vec![
-            Event::Compacted,
-            Event::TurnFinished {
-                outcome: TurnOutcome::Completed,
-            },
-        ])
-    }
 }
 
 #[async_trait]
@@ -59,13 +46,34 @@ impl HarnessManager for Harness {
         Ok(())
     }
 
+    /// Echoes the message as the harness would and completes the turn at once.
     async fn send(&self, id: &str, message: &str) -> Result<()> {
+        anyhow::ensure!(message != "bad", "Injected delivery failure");
+        let message_id = format!("msg_{}", self.next_message.fetch_add(1, Ordering::SeqCst));
         let session_id = self.sessions.lock().unwrap()[id].clone();
         let session = self.database.session(&session_id).await?.unwrap();
         for thread in session.threads().await? {
             if thread.record().harness_thread_id == id {
                 thread
-                    .append_events(vec![json!({"message": message})])
+                    .append_events(vec![
+                        NewEvent {
+                            event: Some(Event::TurnStarted),
+                            native: None,
+                        },
+                        NewEvent {
+                            event: Some(Event::MessageStarted {
+                                message_id: message_id.clone(),
+                                role: Role::User,
+                            }),
+                            native: Some(json!({"message": message})),
+                        },
+                        NewEvent {
+                            event: Some(Event::TurnFinished {
+                                outcome: TurnOutcome::Completed,
+                            }),
+                            native: None,
+                        },
+                    ])
                     .await?;
                 return Ok(());
             }
@@ -79,10 +87,6 @@ impl HarnessManager for Harness {
             .unwrap()
             .insert(id.into(), session_id.into());
         Ok(())
-    }
-
-    fn decoder(&self, _: &str) -> Box<dyn EventDecoder> {
-        Box::new(Decoder)
     }
 }
 
@@ -137,6 +141,7 @@ async fn start(create_barrier: Option<Barrier>) -> Result<(Server, TempDir)> {
         database.clone(),
         Box::new(Harness {
             next: AtomicUsize::new(0),
+            next_message: AtomicUsize::new(1),
             sessions: Mutex::new(HashMap::new()),
             database: database.clone(),
         }),
@@ -172,7 +177,7 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
             .starts_with("text/event-stream")
     );
     let mut events = Box::pin(sse::events(response));
-    for (index, text) in ["first", "second"].into_iter().enumerate() {
+    for (turn, text) in ["first", "second"].into_iter().enumerate() {
         assert_eq!(
             client
                 .post(&messages_url)
@@ -182,22 +187,27 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
                 .status(),
             202
         );
-        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
-            .await?
-            .unwrap()?;
-        assert_eq!(event.event, "events");
-        assert_eq!(event.id, (index + 1).to_string());
-        let batch: EventBatch = serde_json::from_str(&event.data)?;
-        assert_eq!(batch.cursor, index as u64 + 1);
-        assert_eq!(
-            batch.events,
-            vec![
-                Event::Compacted,
-                Event::TurnFinished {
-                    outcome: TurnOutcome::Completed,
-                },
-            ]
-        );
+        let expected = [
+            Event::TurnStarted,
+            Event::MessageStarted {
+                message_id: format!("msg_{}", turn + 1),
+                role: Role::User,
+            },
+            Event::TurnFinished {
+                outcome: TurnOutcome::Completed,
+            },
+        ];
+        for (index, expected) in expected.into_iter().enumerate() {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await?
+                .unwrap()?;
+            let cursor = (turn * 3 + index + 1) as u64;
+            assert_eq!(event.event, "events");
+            assert_eq!(event.id, cursor.to_string());
+            let batch: EventBatch = serde_json::from_str(&event.data)?;
+            assert_eq!(batch.cursor, cursor);
+            assert_eq!(batch.events, [expected]);
+        }
     }
     drop(events);
 
@@ -220,11 +230,16 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
         .await?
         .error_for_status()?;
     let mut resumed = Box::pin(sse::events(response));
-    let second = tokio::time::timeout(Duration::from_secs(5), resumed.next())
-        .await?
-        .unwrap()?;
-    assert_eq!(second.id, "2");
-    assert_eq!(serde_json::from_str::<EventBatch>(&second.data)?.cursor, 2);
+    for cursor in 2..=6 {
+        let event = tokio::time::timeout(Duration::from_secs(5), resumed.next())
+            .await?
+            .unwrap()?;
+        assert_eq!(event.id, cursor.to_string());
+        assert_eq!(
+            serde_json::from_str::<EventBatch>(&event.data)?.cursor,
+            cursor
+        );
+    }
     assert!(
         tokio::time::timeout(Duration::from_secs(5), resumed.next())
             .await?
@@ -336,20 +351,22 @@ async fn invalid_requests_and_missing_records_have_http_errors() -> Result<()> {
 }
 
 #[tokio::test]
-async fn event_conversion_failure_is_reported_and_closes_the_stream() -> Result<()> {
+async fn failed_delivery_is_returned_and_leaves_the_thread_usable() -> Result<()> {
     let (server, _directory) = start(None).await?;
     let client = reqwest::Client::new();
     let created = create_session(&server, &client).await?;
     let thread = format!("{}/threads/{}", server.url, created.thread_id);
-    assert_eq!(
-        client
+    for (message, status) in [("bad", 500), ("good", 202)] {
+        let response = client
             .post(format!("{thread}/messages"))
-            .json(&json!({"message":"bad"}))
+            .json(&json!({"message":message}))
             .send()
-            .await?
-            .status(),
-        202
-    );
+            .await?;
+        assert_eq!(response.status(), status);
+        if status == 500 {
+            assert!(response.text().await?.contains("Injected delivery failure"));
+        }
+    }
 
     let response = client
         .get(format!("{thread}/events"))
@@ -357,16 +374,26 @@ async fn event_conversion_failure_is_reported_and_closes_the_stream() -> Result<
         .await?
         .error_for_status()?;
     let mut events = Box::pin(sse::events(response));
-    let error = tokio::time::timeout(Duration::from_secs(5), events.next())
-        .await?
-        .unwrap()?;
-    assert_eq!(error.event, "error");
-    assert!(error.id.is_empty());
-    assert!(error.data.contains("Injected conversion failure"));
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), events.next())
+    let mut received = Vec::new();
+    while received.len() < 3 {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next())
             .await?
-            .is_none()
-    );
+            .unwrap()?;
+        assert_eq!(event.event, "events");
+        received.extend(serde_json::from_str::<EventBatch>(&event.data)?.events);
+    }
+    assert!(matches!(
+        received.as_slice(),
+        [
+            Event::TurnStarted,
+            Event::MessageStarted {
+                role: Role::User,
+                ..
+            },
+            Event::TurnFinished {
+                outcome: TurnOutcome::Completed
+            },
+        ]
+    ));
     Ok(())
 }

@@ -14,7 +14,7 @@ pub type ThreadId = String;
 pub struct EventBatch {
     /// Acknowledge this cursor only after processing the entire batch.
     pub cursor: EventCursor,
-    /// All display events produced by one committed native event. May be empty.
+    /// The normalized event stored at this cursor, as a one-element list.
     pub events: Vec<Event>,
 }
 
@@ -82,12 +82,4 @@ pub trait HarnessManager: Send + Sync {
     async fn stop_thread(&self, thread_id: &str) -> Result<()>;
 
     async fn send(&self, thread_id: &str, message: &str) -> Result<()>;
-
-    /// A fresh stateful converter for replaying a thread from its first raw event.
-    fn decoder(&self, thread_id: &str) -> Box<dyn EventDecoder>;
-}
-
-/// Conversion happens after persistence. A native event can yield zero or more display events.
-pub trait EventDecoder: Send {
-    fn decode(&mut self, raw: &serde_json::Value) -> Result<Vec<Event>>;
 }

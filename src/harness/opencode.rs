@@ -84,6 +84,19 @@ impl OpenCode {
             service_url.as_str().trim_end_matches('/'),
         );
 
+        // HaaS does not rely on OpenCode's store, so every run starts from an empty one.
+        let data = tokio::fs::canonicalize(&directory)
+            .await
+            .context("Find the OpenCode directory")?
+            .join("data");
+        match tokio::fs::remove_dir_all(&data).await {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).context("Clear OpenCode data");
+            }
+            _ => {}
+        }
+        command.env("XDG_DATA_HOME", &data);
+
         // Merge with any caller-supplied inline configuration, including provider settings.
         let mut config: serde_json::Value = match std::env::var("OPENCODE_CONFIG_CONTENT") {
             Ok(config) => serde_json::from_str(&config).context("Parse OpenCode inline config")?,
@@ -261,10 +274,6 @@ impl HarnessManager for OpenCode {
             .await?
             .error_for_status()?;
         Ok(())
-    }
-
-    fn decoder(&self, thread_id: &str) -> Box<dyn super::manager::EventDecoder> {
-        decoder::decoder(thread_id)
     }
 }
 

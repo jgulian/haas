@@ -21,35 +21,31 @@ CREATE TABLE IF NOT EXISTS threads (
     session_id TEXT NOT NULL REFERENCES sessions(id),
     parent_thread_id TEXT REFERENCES threads(id),
     harness_type TEXT NOT NULL,
-    harness_thread_id TEXT NOT NULL
+    harness_thread_id TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 0 CHECK (active IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS threads_session ON threads(session_id);
 
 CREATE TABLE IF NOT EXISTS events (
     thread_id TEXT NOT NULL REFERENCES threads(id),
     cursor INTEGER NOT NULL CHECK (cursor > 0),
-    data TEXT NOT NULL CHECK (json_valid(data)),
+    event TEXT CHECK (event IS NULL OR json_valid(event)),
+    native TEXT CHECK (native IS NULL OR json_valid(native)),
+    kind TEXT NOT NULL GENERATED ALWAYS AS (COALESCE(json_extract(event, '$.type'), 'native')) VIRTUAL,
+    CHECK (event IS NOT NULL OR native IS NOT NULL),
     PRIMARY KEY (thread_id, cursor)
 );
+CREATE INDEX IF NOT EXISTS events_kind ON events(thread_id, kind, cursor);
+CREATE UNIQUE INDEX IF NOT EXISTS events_tool_call
+    ON events(thread_id, json_extract(event, '$.call_id')) WHERE kind = 'tool_requested';
 
 CREATE TABLE IF NOT EXISTS workspace_tool_calls (
     workspace_id TEXT NOT NULL REFERENCES workspaces(id),
     number INTEGER NOT NULL CHECK (number > 0),
-    invocation_id TEXT NOT NULL REFERENCES tool_invocations(id),
+    invocation_id TEXT NOT NULL,
     call TEXT NOT NULL CHECK (json_valid(call)),
     analysis TEXT NOT NULL CHECK (json_valid(analysis)),
     PRIMARY KEY (workspace_id, number)
 );
 
-CREATE TABLE IF NOT EXISTS tool_invocations (
-    id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
-    thread_id TEXT NOT NULL REFERENCES threads(id),
-    call_id TEXT NOT NULL CHECK (length(call_id) > 0),
-    input TEXT NOT NULL CHECK (json_valid(input)),
-    preparation TEXT CHECK (preparation IS NULL OR json_valid(preparation)),
-    outcome TEXT CHECK (outcome IS NULL OR json_valid(outcome)),
-    CHECK (preparation IS NOT NULL OR
-        (outcome IS NOT NULL AND json_extract(outcome, '$.status') IS 'failed')),
-    UNIQUE (thread_id, call_id)
-);
 CREATE INDEX IF NOT EXISTS workspace_tool_calls_invocation ON workspace_tool_calls(invocation_id);

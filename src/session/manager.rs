@@ -1,11 +1,11 @@
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use crate::{
     database::{
         Database, EventCursor, Session, SessionId, SessionRecord, Thread, ThreadId, ThreadRecord,
     },
     harness::{EventStream, HarnessManager, HarnessType, ThreadOptions},
-    workspace::{WorkspaceData, WorkspaceHint, WorkspaceManager},
+    workspace::{WorkspaceData, WorkspaceManager},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -216,36 +216,29 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
         Ok(())
     }
 
-    /// Uses the database thread ID, not OpenCode's native session ID.
-    pub async fn send(&self, thread_id: &str, message: &str) -> Result<(), SessionError> {
+    /// Returns once the harness accepts the message; uses the database thread ID, not the native one.
+    /// A message sent to a thread with a running turn joins that turn.
+    pub async fn send(self: &Arc<Self>, thread_id: &str, message: &str) -> Result<(), SessionError>
+    where
+        W: 'static,
+    {
         let thread = self.thread(thread_id).await?;
-        let record = thread.record();
-        let session = self.session(&record.session_id).await?;
-        let session_record = session.record();
-        if session_record.closed {
+        let session = self.session(&thread.record().session_id).await?;
+        if session.record().closed {
             return Err(SessionError::Closed);
         }
-        if let Err(error) = self
-            .workspace_manager
-            .hint(&session_record.workspace_id, WorkspaceHint::TurnStarted)
-            .await
-        {
-            return Err(error.context("Prepare workspace for turn").into());
-        }
 
-        let result = self.harness.send(&record.harness_thread_id, message).await;
-        if let Err(error) = result {
-            return match self
-                .workspace_manager
-                .hint(&session_record.workspace_id, WorkspaceHint::TurnFinished)
+        // Delivery runs detached so a dropped request still delivers the message.
+        let manager = self.clone();
+        let message = message.to_owned();
+        tokio::spawn(async move {
+            manager
+                .harness
+                .send(&thread.record().harness_thread_id, &message)
                 .await
-            {
-                Ok(()) => Err(error.into()),
-                Err(cleanup) => Err(error
-                    .context(format!("Release workspace after failed send: {cleanup:#}"))
-                    .into()),
-            };
-        }
+        })
+        .await
+        .context("Deliver message")??;
 
         Ok(())
     }
@@ -256,10 +249,8 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
         after: EventCursor,
     ) -> Result<EventStream, SessionError> {
         let thread = self.thread(thread_id).await?;
-        let record = thread.record();
-        let session = self.session(&record.session_id).await?;
-        let decoder = self.harness.decoder(&record.harness_thread_id);
-        Ok(events::listen(thread, session, after, decoder))
+        let session = self.session(&thread.record().session_id).await?;
+        Ok(events::listen(thread, session, after))
     }
 
     async fn thread(&self, id: &str) -> Result<Thread, SessionError> {

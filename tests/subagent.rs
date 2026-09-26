@@ -9,6 +9,7 @@ mod sse;
 mod support;
 
 use anyhow::{Context, Result};
+use haas::harness::{Event, ToolInvocationOutcome};
 use serde_json::json;
 use support::{Environment, Step};
 
@@ -57,23 +58,33 @@ async fn child_uses_shared_workspace_and_returns_to_parent() -> Result<()> {
         .find(|thread| thread.id() != created.thread_id)
         .unwrap();
     let parent = env.database.thread(&created.thread_id).await?.unwrap();
-    let invocations = inspect::tool_invocations(&env.database_path, parent.id())?;
-    assert_eq!(invocations.len(), 1);
-    assert_eq!(invocations[0].input.tool, "task");
-    assert_eq!(invocations[0].input.args["subagent_type"], "explore");
+    let parent_events = parent.events(0, 1000).await?;
+    let requested: Vec<_> = parent_events
+        .iter()
+        .filter_map(|record| match &record.event {
+            Some(Event::ToolRequested { tool, args, .. }) => Some((tool, args)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0].0, "task");
+    assert_eq!(requested[0].1["subagent_type"], "explore");
     assert!(
-        invocations[0].input.args.get("model").is_none(),
+        requested[0].1.get("model").is_none(),
         "Keep native arguments before plugin model resolution"
     );
-    assert!(matches!(
-        invocations[0].outcome,
-        Some(haas::database::ToolInvocationOutcome::Completed { .. })
-    ));
+    assert!(parent_events.iter().any(|record| matches!(
+        record.event,
+        Some(Event::ToolFinished {
+            outcome: ToolInvocationOutcome::Completed { .. },
+            ..
+        })
+    )));
     let child_events = child.events(0, 1000).await?;
     let child_log = serde_json::to_string(
         &child_events
             .iter()
-            .map(|event| &event.data)
+            .map(|record| (&record.event, &record.native))
             .collect::<Vec<_>>(),
     )?;
     assert!(child_log.contains("The child found Hello from workspace on one line."));
@@ -85,14 +96,13 @@ async fn child_uses_shared_workspace_and_returns_to_parent() -> Result<()> {
         .await?
         .context("Missing workspace")?;
     let calls = inspect::tool_calls(&env.database_path, workspace.id())?;
-    let child_invocations = inspect::tool_invocations(&env.database_path, child.id())?;
-    assert_eq!(child_invocations.len(), 2);
+    let child_requests = child_events
+        .iter()
+        .filter(|record| matches!(record.event, Some(Event::ToolRequested { .. })))
+        .count();
+    assert_eq!(child_requests, 2);
     for call in &calls {
-        assert!(
-            child_invocations
-                .iter()
-                .any(|invocation| invocation.id == call.invocation_id)
-        );
+        assert!(call.invocation_id.starts_with(&format!("{}/", child.id())));
     }
     assert_eq!(
         calls.len(),

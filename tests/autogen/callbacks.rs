@@ -7,16 +7,18 @@ mod unavailable_harness;
 #[path = "support/inspect.rs"]
 mod inspect;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use haas::{
     database::{
-        Database, SessionRecord, SqliteStore, Thread, ThreadRecord, ToolInvocationOutcome,
-        ToolInvocationPreparation, WorkspaceRecord, WorkspaceState,
+        Database, SessionRecord, SqliteStore, Thread, ThreadRecord, WorkspaceRecord, WorkspaceState,
     },
-    harness::{HarnessType, opencode_router},
+    harness::{
+        Event, HarnessType, ToolInvocationOutcome, ToolInvocationPreparation, WorkspaceCall,
+        opencode_router,
+    },
     session::SessionManager,
-    tools::{ToolOutput, WorkspaceOperation},
+    tools::{ToolOutput, WorkspaceOperation, analyze},
     workspace::{
         CheckpointSlot, WorkspaceData, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest,
     },
@@ -24,7 +26,7 @@ use haas::{
 use serde_json::{Value, json};
 use server::Server;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -33,12 +35,11 @@ use std::{
 };
 use unavailable_harness::UnavailableHarness;
 
-#[derive(Default)]
 struct RecordingWorkspace {
     calls: Mutex<Vec<(String, WorkspaceOperation)>>,
     metadata: Mutex<Vec<String>>,
     threads: Vec<Thread>,
-    database_path: PathBuf,
+    database: Database,
 }
 
 #[async_trait]
@@ -58,15 +59,24 @@ impl WorkspaceManager for RecordingWorkspace {
         let invocation_id = &request.invocation_id;
         let mut found = false;
         for thread in &self.threads {
-            for invocation in inspect::tool_invocations(&self.database_path, thread.id())? {
-                if &invocation.id == invocation_id {
-                    assert!(invocation.preparation.is_some());
-                    assert!(
-                        invocation.outcome.is_none(),
-                        "Invocation must not complete before execution"
-                    );
-                    found = true;
+            let records = thread.events(0, 10_000).await?;
+            for record in &records {
+                if &format!("{}/{}", thread.id(), record.cursor) != invocation_id {
+                    continue;
                 }
+                let Some(Event::ToolRequested {
+                    call_id,
+                    preparation: Some(_),
+                    ..
+                }) = &record.event
+                else {
+                    panic!("Invocation must link to a prepared tool request");
+                };
+                assert!(
+                    !records.iter().any(|later| matches!(&later.event, Some(Event::ToolFinished { call_id: finished, .. }) if finished == call_id)),
+                    "Invocation must not complete before execution"
+                );
+                found = true;
             }
         }
         assert!(
@@ -74,6 +84,16 @@ impl WorkspaceManager for RecordingWorkspace {
             "Invocation must be durable before workspace dispatch"
         );
         let operation = request.operation;
+        self.database
+            .workspace(id)
+            .await?
+            .context("Workspace missing")?
+            .append_tool_call(
+                operation.clone(),
+                analyze(&operation),
+                invocation_id.clone(),
+            )
+            .await?;
         self.calls
             .lock()
             .unwrap()
@@ -140,9 +160,10 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
     let a = session(&database, "a").await?;
     let mut b = session(&database, "b").await?;
     let workspaces = Arc::new(RecordingWorkspace {
+        calls: Default::default(),
+        metadata: Default::default(),
         threads: vec![a.threads().await?.remove(0), b.threads().await?.remove(0)],
-        database_path: database_path.clone(),
-        ..Default::default()
+        database: database.clone(),
     });
     let server = Server::start(opencode_router(
         database.clone(),
@@ -231,16 +252,13 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         .send()
         .await?
         .error_for_status()?;
-    let a_thread_id = a.threads().await?.remove(0).id().to_owned();
-    let before = inspect::tool_invocations(&database_path, &a_thread_id)?.len();
+    let a_thread = a.threads().await?.remove(0);
+    let before = tool_calls(&a_thread).await?.len();
     assert_eq!(
         client.post(&tools).json(&duplicate).send().await?.status(),
         502
     );
-    assert_eq!(
-        inspect::tool_invocations(&database_path, &a_thread_id)?.len(),
-        before
-    );
+    assert_eq!(tool_calls(&a_thread).await?.len(), before);
 
     let metadata = client
         .post(format!("{}/internal/metadata", server.url))
@@ -318,65 +336,124 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         502
     );
     assert_eq!(workspaces.calls.lock().unwrap().len(), count + 1);
-    let invocations = inspect::tool_invocations(&database_path, &a_thread_id)?;
-    assert!(invocations.iter().all(|call| call.outcome.is_some()));
-    let read = invocations
-        .iter()
-        .find(|call| call.input.tool == "read")
-        .unwrap();
+    let calls = tool_calls(&a_thread).await?;
+    let find =
+        |predicate: &dyn Fn(&ToolCall) -> bool| calls.iter().find(|call| predicate(call)).unwrap();
+    let read = find(&|call| call.tool == "read" && call.args["filePath"] == "/workspace/file");
     assert_eq!(
-        read.input.args,
+        read.args,
         json!({"filePath":"/workspace/file","offset":3,"limit":5})
     );
     assert!(matches!(
         read.preparation,
         Some(ToolInvocationPreparation::Workspace { .. })
     ));
-    let todo = invocations
+    let linked = inspect::tool_calls(&database_path, "a")?;
+    let number = linked
         .iter()
-        .find(|call| call.input.tool == "todowrite")
-        .unwrap();
+        .find(|call| call.invocation_id == format!("{}/{}", a_thread.id(), read.requested))
+        .context("Read must be recorded on the workspace")?
+        .number;
+    assert_eq!(
+        read.workspace_call,
+        Some(WorkspaceCall {
+            workspace_id: "a".into(),
+            number
+        })
+    );
+    let failed = find(&|call| call.args["filePath"] == "/fail");
+    assert!(matches!(
+        failed.outcome,
+        ToolInvocationOutcome::Failed {
+            http_status: 502,
+            ..
+        }
+    ));
+    assert!(failed.workspace_call.is_some());
+    let todo = find(&|call| call.tool == "todowrite");
     let Some(ToolInvocationPreparation::Harness { metadata }) = &todo.preparation else {
         panic!("Native todo must retain harness execution metadata");
     };
     assert_eq!(metadata["session_id"], a.id());
     assert_eq!(metadata["thread_id"], "native");
-    assert_eq!(metadata["call_id"], todo.input.call_id);
-    assert_eq!(metadata["message_id"], todo.input.message_id);
-    assert_eq!(metadata["tool"], todo.input.tool);
-    assert_eq!(metadata["origin"], todo.input.origin);
-    assert_eq!(metadata["args"], todo.input.args);
+    assert_eq!(metadata["call_id"], todo.call_id);
+    assert_eq!(metadata["tool"], todo.tool);
+    assert_eq!(metadata["origin"], todo.origin);
+    assert_eq!(metadata["args"], todo.args);
     assert_eq!(
         todo.outcome,
-        Some(ToolInvocationOutcome::Completed {
+        ToolInvocationOutcome::Completed {
             response: contract["passthrough"].clone()
-        })
+        }
     );
-    let unsupported = invocations
-        .iter()
-        .find(|call| call.input.tool == "edit")
-        .unwrap();
+    assert_eq!(todo.workspace_call, None);
+    let unsupported = find(&|call| call.tool == "edit");
     assert_eq!(unsupported.preparation, None);
     assert!(matches!(
         unsupported.outcome,
-        Some(ToolInvocationOutcome::Failed {
+        ToolInvocationOutcome::Failed {
             http_status: 501,
             ..
-        })
+        }
     ));
-    let task = invocations
-        .iter()
-        .find(|call| call.input.tool == "task")
-        .unwrap();
+    let task = find(&|call| call.tool == "task");
     assert_eq!(task.preparation, Some(ToolInvocationPreparation::Subagent));
-    assert!(matches!(
-        task.outcome,
-        Some(ToolInvocationOutcome::Failed { .. })
-    ));
-    let mcp = invocations
-        .iter()
-        .find(|call| call.input.origin["type"] == "mcp")
-        .unwrap();
-    assert_eq!(mcp.input.origin["server"], "mcp");
+    assert!(matches!(task.outcome, ToolInvocationOutcome::Failed { .. }));
+    let mcp = find(&|call| call.origin["type"] == "mcp");
+    assert_eq!(mcp.origin["server"], "mcp");
     Ok(())
+}
+
+/// A tool call as its `tool_requested` and `tool_finished` events describe it.
+struct ToolCall {
+    requested: u64,
+    call_id: String,
+    tool: String,
+    origin: Value,
+    args: Value,
+    preparation: Option<ToolInvocationPreparation>,
+    outcome: ToolInvocationOutcome,
+    workspace_call: Option<WorkspaceCall>,
+}
+
+/// Pairs each request with its finish, which must follow it in the thread's log.
+async fn tool_calls(thread: &Thread) -> Result<Vec<ToolCall>> {
+    let records = thread.events(0, 10_000).await?;
+    let mut calls = Vec::new();
+    for record in &records {
+        let Some(Event::ToolRequested {
+            call_id,
+            tool,
+            origin,
+            args,
+            preparation,
+            ..
+        }) = &record.event
+        else {
+            continue;
+        };
+        let (outcome, workspace_call) = records
+            .iter()
+            .filter(|later| later.cursor > record.cursor)
+            .find_map(|later| match &later.event {
+                Some(Event::ToolFinished {
+                    call_id: finished,
+                    outcome,
+                    workspace_call,
+                }) if finished == call_id => Some((outcome.clone(), workspace_call.clone())),
+                _ => None,
+            })
+            .context("Every requested tool call must finish")?;
+        calls.push(ToolCall {
+            requested: record.cursor,
+            call_id: call_id.clone(),
+            tool: tool.clone(),
+            origin: origin.clone(),
+            args: args.clone(),
+            preparation: preparation.clone(),
+            outcome,
+            workspace_call,
+        });
+    }
+    Ok(calls)
 }

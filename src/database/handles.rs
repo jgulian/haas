@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use serde_json::Value;
 
 use crate::{
+    harness::WorkspaceCall,
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
     workspace::CheckpointSlot,
 };
@@ -21,14 +21,6 @@ impl Database {
             database: self.clone(),
             record,
         })
-    }
-
-    pub async fn finish_tool_invocation(
-        &self,
-        id: &str,
-        outcome: ToolInvocationOutcome,
-    ) -> Result<()> {
-        self.store.finish_tool_invocation(id, outcome).await
     }
 
     pub fn new(store: SqliteStore) -> Self {
@@ -63,6 +55,14 @@ impl Database {
             database: self.clone(),
             record,
         }))
+    }
+
+    pub(crate) async fn workspace_call(
+        &self,
+        workspace_id: &str,
+        invocation_id: &str,
+    ) -> Result<Option<WorkspaceCall>> {
+        self.store.workspace_call(workspace_id, invocation_id).await
     }
 }
 
@@ -140,18 +140,7 @@ impl Thread {
         &self.record
     }
 
-    pub async fn insert_tool_invocation(
-        &self,
-        input: ToolInvocationInput,
-        start: ToolInvocationStart,
-    ) -> Result<ToolInvocationRecord> {
-        self.database
-            .store
-            .insert_tool_invocation(&self.record.id, input, start)
-            .await
-    }
-
-    pub async fn append_events(&self, events: Vec<Value>) -> Result<Vec<EventRecord>> {
+    pub async fn append_events(&self, events: Vec<NewEvent>) -> Result<Vec<EventRecord>> {
         self.database
             .store
             .append_events(&self.record.id, events)

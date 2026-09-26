@@ -3,10 +3,9 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result, anyhow, ensure};
 use deadpool_sqlite::{Config, Hook, HookError, Pool, Runtime};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
-use serde_json::Value;
 
 use crate::{
-    harness::HarnessType,
+    harness::{Event, HarnessType, WorkspaceCall},
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
     workspace::CheckpointSlot,
 };
@@ -198,10 +197,13 @@ impl SqliteStore {
     pub async fn close_session(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
         self.run(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             ensure!(
-                connection.execute("UPDATE sessions SET closed = 1 WHERE id = ?1", [&id])? == 1,
+                transaction.execute("UPDATE sessions SET closed = 1 WHERE id = ?1", [&id])? == 1,
                 "Session not found: {id}"
             );
+            transaction.commit()?;
             Ok(())
         })
         .await
@@ -232,52 +234,92 @@ impl SqliteStore {
             Ok(statement.query_map([session_id], thread_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await
     }
+}
 
-    pub(crate) async fn insert_tool_invocation(
-        &self,
-        thread_id: &str,
-        input: ToolInvocationInput,
-        start: ToolInvocationStart,
-    ) -> Result<ToolInvocationRecord> {
-        let thread_id = thread_id.to_owned();
-        self.run(move |connection| {
-            ensure!(!input.call_id.is_empty() && !input.message_id.is_empty() && !input.tool.is_empty(), "Invocation identifiers are required");
-            let (preparation, outcome) = match start {
-                ToolInvocationStart::Prepared(preparation) => (Some(preparation), None),
-                ToolInvocationStart::Rejected { http_status, error } => (
-                    None, Some(ToolInvocationOutcome::Failed { http_status, error }),
-                ),
-            };
-            let id = connection.query_row(
-                "INSERT INTO tool_invocations (thread_id, call_id, input, preparation, outcome) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
-                params![thread_id, input.call_id, serde_json::to_string(&input)?, preparation.as_ref().map(serde_json::to_string).transpose()?, outcome.as_ref().map(serde_json::to_string).transpose()?],
-                |row| row.get::<_, String>(0),
-            )?;
-            Ok(ToolInvocationRecord { id, thread_id, input, preparation, outcome })
-        }).await
-    }
+/// Read access to one thread's log inside an append transaction.
+fn select_events(
+    connection: &Connection,
+    thread_id: &str,
+    after: EventCursor,
+    limit: usize,
+) -> Result<Vec<EventRecord>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT cursor, event, native FROM events WHERE thread_id = ?1 AND cursor > ?2 ORDER BY cursor LIMIT ?3",
+    )?;
+    let rows = statement.query_map(
+        params![thread_id, sql_cursor(after), sql_limit(limit)],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        },
+    )?;
+    rows.map(|row| {
+        let (cursor, event, native) = row?;
+        Ok(EventRecord {
+            thread_id: thread_id.to_owned(),
+            cursor: cursor as u64,
+            event: event.as_deref().map(serde_json::from_str).transpose()?,
+            native: native.as_deref().map(serde_json::from_str).transpose()?,
+        })
+    })
+    .collect()
+}
 
-    pub(crate) async fn finish_tool_invocation(
-        &self,
-        id: &str,
-        outcome: ToolInvocationOutcome,
-    ) -> Result<()> {
-        let id = id.to_owned();
-        self.run(move |connection| {
-            ensure!(connection.execute(
-                "UPDATE tool_invocations SET outcome = ?2 WHERE id = ?1 AND outcome IS NULL AND preparation IS NOT NULL",
-                params![id, serde_json::to_string(&outcome)?],
-            )? == 1, "Invocation is missing, unprepared or already finished: {id}");
-            Ok(())
-        }).await
+/// Appends at the thread's next cursors and applies each event to thread state; callers hold an
+/// immediate transaction.
+fn insert_events(
+    connection: &Connection,
+    thread_id: &str,
+    events: Vec<NewEvent>,
+) -> Result<Vec<EventRecord>> {
+    let mut cursor: i64 = connection.query_row(
+        "SELECT COALESCE(MAX(cursor), 0) FROM events WHERE thread_id = ?1",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    let mut statement = connection.prepare_cached(
+        "INSERT INTO events (thread_id, cursor, event, native) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut committed = Vec::with_capacity(events.len());
+    for NewEvent { event, native } in events {
+        cursor += 1;
+        statement.execute(params![
+            thread_id,
+            cursor,
+            event.as_ref().map(serde_json::to_string).transpose()?,
+            native.as_ref().map(serde_json::to_string).transpose()?,
+        ])?;
+        match &event {
+            Some(Event::TurnStarted) => set_active(connection, thread_id, true)?,
+            Some(Event::TurnFinished { .. }) => set_active(connection, thread_id, false)?,
+            _ => {}
+        }
+        committed.push(EventRecord {
+            thread_id: thread_id.to_owned(),
+            cursor: cursor as u64,
+            event,
+            native,
+        });
     }
+    Ok(committed)
+}
+
+fn set_active(connection: &Connection, thread_id: &str, active: bool) -> Result<()> {
+    connection.execute(
+        "UPDATE threads SET active = ?2 WHERE id = ?1",
+        params![thread_id, active],
+    )?;
+    Ok(())
 }
 
 impl SqliteStore {
     pub async fn append_events(
         &self,
         thread_id: &str,
-        events: Vec<Value>,
+        events: Vec<NewEvent>,
     ) -> Result<Vec<EventRecord>> {
         let thread_id = thread_id.to_owned();
         self.run(move |connection| {
@@ -288,25 +330,7 @@ impl SqliteStore {
                 "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)",
                 &thread_id,
             )?;
-            let mut cursor: i64 = transaction.query_row(
-                "SELECT COALESCE(MAX(cursor), 0) FROM events WHERE thread_id = ?1",
-                [&thread_id],
-                |row| row.get(0),
-            )?;
-            let mut committed = Vec::with_capacity(events.len());
-            {
-                let mut statement = transaction
-                    .prepare("INSERT INTO events (thread_id, cursor, data) VALUES (?1, ?2, ?3)")?;
-                for data in events {
-                    cursor += 1;
-                    statement.execute(params![thread_id, cursor, serde_json::to_string(&data)?])?;
-                    committed.push(EventRecord {
-                        thread_id: thread_id.clone(),
-                        cursor: cursor as u64,
-                        data,
-                    });
-                }
-            }
+            let committed = insert_events(&transaction, &thread_id, events)?;
             transaction.commit()?;
             Ok(committed)
         })
@@ -321,18 +345,38 @@ impl SqliteStore {
     ) -> Result<Vec<EventRecord>> {
         let thread_id = thread_id.to_owned();
         self.run(move |connection| {
-            require_parent(connection, "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)", &thread_id)?;
-            let mut statement = connection.prepare("SELECT cursor, data FROM events WHERE thread_id = ?1 AND cursor > ?2 ORDER BY cursor LIMIT ?3")?;
-            let rows = statement.query_map(params![thread_id, sql_cursor(after), sql_limit(limit)], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
-            rows.map(|row| {
-                let (cursor, data) = row?;
-                Ok(EventRecord {
-                    thread_id: thread_id.clone(),
-                    cursor: cursor as u64,
-                    data: serde_json::from_str(&data)?,
-                })
-            }).collect()
-        }).await
+            require_parent(
+                connection,
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE id = ?1)",
+                &thread_id,
+            )?;
+            select_events(connection, &thread_id, after, limit)
+        })
+        .await
+    }
+
+    /// The workspace operation recorded for a tool invocation, when this database holds it.
+    pub(crate) async fn workspace_call(
+        &self,
+        workspace_id: &str,
+        invocation_id: &str,
+    ) -> Result<Option<WorkspaceCall>> {
+        let workspace_id = workspace_id.to_owned();
+        let invocation_id = invocation_id.to_owned();
+        self.run(move |connection| {
+            let number = connection
+                .query_row(
+                    "SELECT number FROM workspace_tool_calls WHERE workspace_id = ?1 AND invocation_id = ?2",
+                    params![workspace_id, invocation_id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            Ok(number.map(|number| WorkspaceCall {
+                workspace_id,
+                number: number as u64,
+            }))
+        })
+        .await
     }
 }
 

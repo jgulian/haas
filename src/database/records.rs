@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    harness::HarnessType,
+    harness::{Event, HarnessType},
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
     workspace::CheckpointSlot,
 };
@@ -48,12 +48,20 @@ pub struct StoredThreadRecord {
     pub harness_thread_id: String,
 }
 
-#[derive(Debug, Clone)]
+/// One row of a thread's log: a normalized event, the native payload it was decoded from, or both.
+#[derive(Debug, Clone, PartialEq)]
 pub struct EventRecord {
     pub thread_id: ThreadId,
     pub cursor: EventCursor,
-    /// Native harness JSON. Resolve its format through the thread's harness_type.
-    pub data: Value,
+    pub event: Option<Event>,
+    pub native: Option<Value>,
+}
+
+/// A log row to append; at least one of `event` and `native` is set.
+#[derive(Debug, Clone)]
+pub struct NewEvent {
+    pub event: Option<Event>,
+    pub native: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,47 +93,4 @@ pub struct WorkspaceToolCall {
     pub number: u64,
     pub call: WorkspaceOperation,
     pub analysis: WorkspaceOperationAnalysis,
-}
-
-/// Original harness request, preserved alongside preparation before execution.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolInvocationInput {
-    pub call_id: String,
-    pub message_id: String,
-    pub tool: String,
-    pub origin: Value,
-    pub args: Value,
-}
-
-/// Preparation never overwrites the native request. Workspace analysis lives in
-/// the linked worker operation record and remains informational.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "owner", rename_all = "snake_case")]
-pub enum ToolInvocationPreparation {
-    Workspace { operation: WorkspaceOperation },
-    Subagent,
-    Harness { metadata: Value },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ToolInvocationOutcome {
-    Completed { response: Value },
-    Failed { http_status: u16, error: String },
-}
-
-/// An invocation is inserted ready to dispatch or already rejected.
-#[derive(Clone, Debug)]
-pub enum ToolInvocationStart {
-    Prepared(ToolInvocationPreparation),
-    Rejected { http_status: u16, error: String },
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolInvocationRecord {
-    pub id: String,
-    pub thread_id: ThreadId,
-    pub input: ToolInvocationInput,
-    pub preparation: Option<ToolInvocationPreparation>,
-    pub outcome: Option<ToolInvocationOutcome>,
 }

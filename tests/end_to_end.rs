@@ -193,7 +193,7 @@ async fn one_session_executes_tools_and_persists_events() -> Result<()> {
     for tool in ["bash", "write", "read"] {
         assert!(
             events.iter().any(|event| {
-                let part = &event.data["properties"]["part"];
+                let part = &event.native.as_ref().unwrap_or(&json!(null))["properties"]["part"];
                 part["type"] == "tool"
                     && part["tool"] == tool
                     && part["state"]["status"] == "completed"

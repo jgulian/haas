@@ -18,11 +18,8 @@ use std::{process::Stdio, time::Duration};
 
 use anyhow::{Context, Result};
 use haas::{
-    database::{
-        Database, SessionRecord, SqliteStore, ThreadRecord, ToolInvocationInput,
-        ToolInvocationPreparation, ToolInvocationStart, WorkspaceState,
-    },
-    harness::HarnessType,
+    database::{Database, SessionRecord, SqliteStore, ThreadRecord, WorkspaceState},
+    harness::{Event, HarnessType, ToolInvocationOutcome},
     tools::{ReadFile, WorkspaceOperation, WriteFile},
     workspace::{
         ProxyWorkspaceManager, WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceRequest,
@@ -102,20 +99,7 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
             options: Default::default(),
         })
     };
-    let invocation = first_thread
-        .insert_tool_invocation(
-            ToolInvocationInput {
-                call_id: "read-call".into(),
-                message_id: "message".into(),
-                tool: "read".into(),
-                origin: json!({"type": "local"}),
-                args: json!({"filePath": "/workspace/input.txt"}),
-            },
-            ToolInvocationStart::Prepared(ToolInvocationPreparation::Workspace {
-                operation: read(),
-            }),
-        )
-        .await?;
+    let invocation = invocations::request(&first_thread, read()).await?;
 
     proxy.hint(&first.id, WorkspaceHint::TurnStarted).await?;
     proxy.hint(&first.id, WorkspaceHint::TurnFinished).await?;
@@ -150,7 +134,7 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
             &first.id,
             WorkspaceRequest {
                 operation: read(),
-                invocation_id: invocation.id.clone()
+                invocation_id: invocation.invocation_id.clone()
             }
         ),
         proxy.execute(
@@ -204,14 +188,12 @@ async fn workspace_binary_routes_independent_workspaces() -> Result<()> {
     let calls = inspect::tool_calls(&database_path, &second.id)?;
     assert_eq!(calls.len(), 2);
     assert_eq!((calls[0].number, calls[1].number), (1, 2));
-    let invocations = inspect::tool_invocations(&database_path, second_thread.id())?;
     assert!(calls.iter().all(|call| {
-        invocations
-            .iter()
-            .any(|invocation| invocation.id == call.invocation_id)
+        call.invocation_id
+            .starts_with(&format!("{}/", second_thread.id()))
     }));
     let linked = inspect::tool_calls(&database_path, &first.id)?;
-    assert_eq!(linked[0].invocation_id, invocation.id);
+    assert_eq!(linked[0].invocation_id, invocation.invocation_id);
     for (id, through) in [(&first.id, Some(linked.len() as u64)), (&second.id, None)] {
         let checkpoint = database
             .workspace(id)
@@ -357,19 +339,23 @@ async fn native_todos_are_persisted_after_passthrough() -> Result<()> {
     }
 
     let thread = env.database.thread(&session.thread_id).await?.unwrap();
-    let invocations = inspect::tool_invocations(&env.database_path, thread.id())?;
-    assert_eq!(invocations.len(), 1);
-    assert_eq!(invocations[0].input.tool, "todowrite");
-    assert!(
-        matches!(invocations[0].outcome, Some(haas::database::ToolInvocationOutcome::Completed { ref response }) if response == &json!({"disposition":"passthrough"}))
-    );
     let history = thread.events(0, 10_000).await?;
+    let tools: Vec<_> = history
+        .iter()
+        .filter_map(|record| match &record.event {
+            Some(Event::ToolRequested { tool, .. }) => Some(tool.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tools, ["todowrite"]);
+    assert!(history.iter().any(|record| matches!(&record.event, Some(Event::ToolFinished { outcome: ToolInvocationOutcome::Completed { response }, .. }) if response == &json!({"disposition":"passthrough"}))));
     let update = history
         .iter()
-        .find(|event| event.data["type"] == "todo.updated")
+        .filter_map(|record| record.native.as_ref())
+        .find(|native| native["type"] == "todo.updated")
         .context("Native todo update missing from persistent log")?;
     assert_eq!(
-        update.data["properties"]["todos"],
+        update["properties"]["todos"],
         json!([{"content": "Track native todo", "status": "in_progress", "priority": "high"}])
     );
 
