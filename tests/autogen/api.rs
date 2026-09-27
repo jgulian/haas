@@ -18,17 +18,22 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use haas::{
     database::{Database, NewEvent, SqliteStore, WorkspaceRecord, WorkspaceState},
-    harness::{Event, EventBatch, HarnessManager, Role, TurnOutcome},
-    session::{SessionCreated, SessionManager, router as session_router},
+    harness::{Event, EventBatch, HarnessManager, HarnessType, Role, ThreadOptions, TurnOutcome},
+    session::{ClientTool, Consistency, SessionCreated, SessionManager, router as session_router},
     tools::ToolOutput,
     workspace::{WorkspaceData, WorkspaceManager},
 };
-use serde_json::json;
+use reqwest::multipart::{Form, Part};
+use serde_json::{Value, json};
 use server::Server;
 use tempfile::TempDir;
 use tokio::sync::Barrier;
 
+/// The system prompt and model each started thread received.
+type StartedThreads = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+
 struct Harness {
+    started: StartedThreads,
     next: AtomicUsize,
     next_message: AtomicUsize,
     sessions: Mutex<HashMap<String, String>>,
@@ -37,7 +42,11 @@ struct Harness {
 
 #[async_trait]
 impl HarnessManager for Harness {
-    async fn start_thread(&self, _: haas::harness::ThreadOptions) -> Result<String> {
+    async fn start_thread(&self, options: ThreadOptions) -> Result<String> {
+        self.started.lock().unwrap().push((
+            options.system_prompt,
+            options.model.map(|model| model.to_string()),
+        ));
         Ok(self.next.fetch_add(1, Ordering::SeqCst).to_string())
     }
 
@@ -129,7 +138,14 @@ impl WorkspaceManager for Workspaces {
     }
 }
 
-async fn start(create_barrier: Option<Barrier>) -> Result<(Server, TempDir)> {
+struct Fixture {
+    server: Server,
+    database: Database,
+    started: StartedThreads,
+    _directory: TempDir,
+}
+
+async fn start(create_barrier: Option<Barrier>) -> Result<Fixture> {
     let directory = tempfile::tempdir()?;
     let database = Database::new(SqliteStore::open(directory.path().join("haas.sqlite")).await?);
     let workspaces = Workspaces {
@@ -137,9 +153,11 @@ async fn start(create_barrier: Option<Barrier>) -> Result<(Server, TempDir)> {
         next: AtomicUsize::new(0),
         create_barrier,
     };
+    let started = StartedThreads::default();
     let manager = Arc::new(SessionManager::new(
         database.clone(),
         Box::new(Harness {
+            started: started.clone(),
             next: AtomicUsize::new(0),
             next_message: AtomicUsize::new(1),
             sessions: Mutex::new(HashMap::new()),
@@ -147,15 +165,36 @@ async fn start(create_barrier: Option<Barrier>) -> Result<(Server, TempDir)> {
         }),
         workspaces,
     ));
-    let server = Server::start(session_router(manager, 32)).await?;
-    Ok((server, directory))
+    let server = Server::start(session_router(manager, 1024)).await?;
+    Ok(Fixture {
+        server,
+        database,
+        started,
+        _directory: directory,
+    })
+}
+
+fn session_form(config: &str, archive: &'static [u8]) -> Result<Form> {
+    Ok(Form::new().text("config", config.to_owned()).part(
+        "archive",
+        Part::bytes(archive).mime_str("application/gzip")?,
+    ))
+}
+
+async fn create_status(server: &Server, form: Form) -> Result<u16> {
+    Ok(reqwest::Client::new()
+        .post(format!("{}/sessions", server.url))
+        .multipart(form)
+        .send()
+        .await?
+        .status()
+        .as_u16())
 }
 
 async fn create_session(server: &Server, client: &reqwest::Client) -> Result<SessionCreated> {
     let response = client
-        .post(format!("{}/sessions?harness=opencode", server.url))
-        .header("content-type", "application/gzip")
-        .body("archive")
+        .post(format!("{}/sessions", server.url))
+        .multipart(session_form("{}", b"archive")?)
         .send()
         .await?;
     assert_eq!(response.status(), 201);
@@ -163,10 +202,165 @@ async fn create_session(server: &Server, client: &reqwest::Client) -> Result<Ses
 }
 
 #[tokio::test]
+async fn session_config_is_stored_and_applied_to_the_first_thread() -> Result<()> {
+    let fixture = start(None).await?;
+    let config = json!({
+        "harness": "opencode",
+        "consistency": "interactive",
+        "model": "provider/model",
+        "system_prompt": "Be brief.",
+        "tools": [
+            {"name": "lookup", "description": "Find a record.", "parameters": "{\"type\":\"object\"}"},
+            {"name": "notify", "description": "", "parameters": "{}"},
+        ],
+    });
+    let response = reqwest::Client::new()
+        .post(format!("{}/sessions", fixture.server.url))
+        .multipart(session_form(&config.to_string(), b"archive")?)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201);
+    let created: SessionCreated = response.json().await?;
+
+    let session = fixture
+        .database
+        .session(&created.session_id)
+        .await?
+        .unwrap();
+    assert_eq!(session.record().consistency, Consistency::Interactive);
+    assert_eq!(
+        session.record().tools,
+        vec![
+            ClientTool {
+                name: "lookup".into(),
+                description: "Find a record.".into(),
+                parameters: r#"{"type":"object"}"#.into(),
+            },
+            ClientTool {
+                name: "notify".into(),
+                description: String::new(),
+                parameters: "{}".into(),
+            },
+        ]
+    );
+    let thread = fixture.database.thread(&created.thread_id).await?.unwrap();
+    assert_eq!(thread.record().harness_type, HarnessType::OpenCode);
+    assert_eq!(
+        fixture.started.lock().unwrap().as_slice(),
+        [(Some("Be brief.".into()), Some("provider/model".into()))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_session_config_uses_defaults() -> Result<()> {
+    let fixture = start(None).await?;
+    let created = create_session(&fixture.server, &reqwest::Client::new()).await?;
+
+    let session = fixture
+        .database
+        .session(&created.session_id)
+        .await?
+        .unwrap();
+    assert_eq!(session.record().consistency, Consistency::Interactive);
+    assert!(session.record().tools.is_empty());
+    assert_eq!(fixture.started.lock().unwrap().as_slice(), [(None, None)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_session_configs_are_rejected_before_creation() -> Result<()> {
+    let fixture = start(None).await?;
+    let tool = |name: &str| json!({"name": name, "description": "", "parameters": "{}"});
+    let cases: [(Value, u16); 8] = [
+        (json!({"unknown": true}), 400),
+        (json!({"harness": "unknown"}), 400),
+        (json!({"consistency": "tool"}), 400),
+        (json!({"consistency": "full"}), 501),
+        (json!({"model": "no-provider"}), 400),
+        (
+            json!({"tools": [{"name": "lookup", "description": ""}]}),
+            400,
+        ),
+        (json!({"tools": [tool("lookup"), tool("lookup")]}), 400),
+        (json!({"tools": [tool(" ")]}), 400),
+    ];
+    for (config, status) in cases {
+        assert_eq!(
+            create_status(
+                &fixture.server,
+                session_form(&config.to_string(), b"archive")?
+            )
+            .await?,
+            status,
+            "{config}"
+        );
+    }
+    assert_eq!(
+        create_status(&fixture.server, session_form("not json", b"archive")?).await?,
+        400
+    );
+    assert!(fixture.started.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_session_uploads_have_http_errors() -> Result<()> {
+    let fixture = start(None).await?;
+    let server = &fixture.server;
+    let archive = || Part::bytes(&b"archive"[..]).mime_str("application/gzip");
+    assert_eq!(
+        reqwest::Client::new()
+            .post(format!("{}/sessions", server.url))
+            .header("content-type", "application/gzip")
+            .body("archive")
+            .send()
+            .await?
+            .status(),
+        415
+    );
+    assert_eq!(
+        create_status(server, Form::new().text("config", "{}")).await?,
+        400
+    );
+    assert_eq!(
+        create_status(server, Form::new().part("archive", archive()?)).await?,
+        400
+    );
+    assert_eq!(
+        create_status(server, session_form("{}", b"archive")?.text("extra", "")).await?,
+        400
+    );
+    assert_eq!(
+        create_status(server, session_form("{}", b"archive")?.text("config", "{}")).await?,
+        400
+    );
+    assert_eq!(
+        create_status(
+            server,
+            Form::new().text("config", "{}").part(
+                "archive",
+                Part::bytes(&b"archive"[..]).mime_str("text/plain")?
+            )
+        )
+        .await?,
+        415
+    );
+    assert_eq!(create_status(server, session_form("{}", b"")?).await?, 400);
+    assert_eq!(
+        create_status(server, session_form("{}", &[0; 2048])?).await?,
+        413
+    );
+    assert!(fixture.started.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
-    let (server, _directory) = start(None).await?;
+    let fixture = start(None).await?;
+    let server = &fixture.server;
     let client = reqwest::Client::new();
-    let created = create_session(&server, &client).await?;
+    let created = create_session(server, &client).await?;
     let events_url = format!("{}/threads/{}/events", server.url, created.thread_id);
     let messages_url = format!("{}/threads/{}/messages", server.url, created.thread_id);
 
@@ -250,12 +444,13 @@ async fn messages_and_resumable_events_use_separate_requests() -> Result<()> {
 
 #[tokio::test]
 async fn creation_can_run_concurrently() -> Result<()> {
-    let (server, _directory) = start(Some(Barrier::new(2))).await?;
+    let fixture = start(Some(Barrier::new(2))).await?;
+    let server = &fixture.server;
     let client = reqwest::Client::new();
     let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::try_join!(
-            create_session(&server, &client),
-            create_session(&server, &client)
+            create_session(server, &client),
+            create_session(server, &client)
         )
     })
     .await??;
@@ -265,43 +460,10 @@ async fn creation_can_run_concurrently() -> Result<()> {
 }
 
 #[tokio::test]
-async fn invalid_requests_and_missing_records_have_http_errors() -> Result<()> {
-    let (server, _directory) = start(None).await?;
+async fn invalid_thread_requests_and_missing_records_have_http_errors() -> Result<()> {
+    let fixture = start(None).await?;
+    let server = &fixture.server;
     let client = reqwest::Client::new();
-    let create = format!("{}/sessions?harness=opencode", server.url);
-    assert_eq!(
-        client.post(&create).body("archive").send().await?.status(),
-        415
-    );
-    assert_eq!(
-        client
-            .post(&create)
-            .header("content-type", "application/gzip")
-            .body("")
-            .send()
-            .await?
-            .status(),
-        400
-    );
-    assert_eq!(
-        client
-            .post(&create)
-            .header("content-type", "application/gzip")
-            .body(vec![0; 33])
-            .send()
-            .await?
-            .status(),
-        413
-    );
-    assert_eq!(
-        client
-            .post(format!("{}/sessions?harness=unknown", server.url))
-            .body("archive")
-            .send()
-            .await?
-            .status(),
-        400
-    );
     assert_eq!(
         client
             .delete(format!("{}/sessions/missing", server.url))
@@ -328,7 +490,7 @@ async fn invalid_requests_and_missing_records_have_http_errors() -> Result<()> {
         404
     );
 
-    let created = create_session(&server, &client).await?;
+    let created = create_session(server, &client).await?;
     let url = format!("{}/threads/{}", server.url, created.thread_id);
     assert_eq!(
         client
@@ -352,9 +514,10 @@ async fn invalid_requests_and_missing_records_have_http_errors() -> Result<()> {
 
 #[tokio::test]
 async fn failed_delivery_is_returned_and_leaves_the_thread_usable() -> Result<()> {
-    let (server, _directory) = start(None).await?;
+    let fixture = start(None).await?;
+    let server = &fixture.server;
     let client = reqwest::Client::new();
-    let created = create_session(&server, &client).await?;
+    let created = create_session(server, &client).await?;
     let thread = format!("{}/threads/{}", server.url, created.thread_id);
     for (message, status) in [("bad", 500), ("good", 202)] {
         let response = client

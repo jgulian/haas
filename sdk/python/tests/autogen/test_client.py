@@ -1,14 +1,29 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from email.parser import BytesParser
+from email.policy import HTTP
 from threading import Barrier
 
 import httpx
 import pytest
-from haas import Haas, StreamError
+from haas import Haas, StreamError, tool
 
 
 def frame(cursor, events=()):
     return f"event: events\nid: {cursor}\ndata: {json.dumps({'cursor': cursor, 'events': list(events)})}\n\n"
+
+
+def form_parts(request):
+    """Decode a multipart request into {name: (content type, body)}."""
+    header = f"content-type: {request.headers['content-type']}\r\n\r\n".encode()
+    message = BytesParser(policy=HTTP).parsebytes(header + request.read())
+    return {
+        part.get_param("name", header="content-disposition"): (
+            part.get_content_type(),
+            part.get_payload(decode=True),
+        )
+        for part in message.iter_parts()
+    }
 
 
 class Body(httpx.SyncByteStream):
@@ -35,9 +50,9 @@ def setup(tmp_path):
     def handle(request):
         requests.append(request)
         if request.url.path == "/sessions":
-            assert request.read() == b"archive"
-            assert request.headers["content-type"] == "application/gzip"
-            assert request.url.params["harness"] == "opencode"
+            parts = form_parts(request)
+            assert list(parts) == ["config", "archive"]
+            assert parts["archive"] == ("application/gzip", b"archive")
             return httpx.Response(
                 201, json={"session_id": "session", "thread_id": "thread"}
             )
@@ -75,6 +90,53 @@ def session_with(tmp_path):
     yield create
     for client in clients:
         client.close()
+
+
+def test_create_sends_defaults_and_session_options(setup):
+    client, archive, requests, _, _ = setup
+    client.sessions.create(archive=archive)
+    content_type, config = form_parts(requests[-1])["config"]
+    assert content_type == "application/json"
+    assert json.loads(config) == {
+        "harness": "opencode",
+        "consistency": "interactive",
+        "tools": [],
+    }
+
+    @tool(parameters='{"type": "object", "required": ["key"]}')
+    def lookup(key: str) -> str:
+        """Find a record."""
+        return key
+
+    @tool
+    def notify() -> None:
+        pass
+
+    client.sessions.create(
+        archive=archive,
+        consistency="full",
+        model="provider/model",
+        system_prompt="Be brief.",
+        tools=[lookup, notify],
+    )
+    assert json.loads(form_parts(requests[-1])["config"][1]) == {
+        "harness": "opencode",
+        "consistency": "full",
+        "model": "provider/model",
+        "system_prompt": "Be brief.",
+        "tools": [
+            {
+                "name": "lookup",
+                "description": "Find a record.",
+                "parameters": '{"type": "object", "required": ["key"]}',
+            },
+            {
+                "name": "notify",
+                "description": "",
+                "parameters": '{"type": "object", "properties": {}}',
+            },
+        ],
+    }
 
 
 def test_send_resume_replay_and_explicit_lifetimes(setup):

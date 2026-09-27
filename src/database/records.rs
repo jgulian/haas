@@ -3,6 +3,7 @@ use serde_json::Value;
 
 use crate::{
     harness::{Event, HarnessType},
+    session::{ClientTool, Consistency},
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
     workspace::{CheckpointKind, CheckpointSlot},
 };
@@ -19,6 +20,8 @@ pub type EventCursor = u64;
 pub struct StoredSessionRecord {
     pub id: SessionId,
     pub workspace_id: WorkspaceId,
+    pub consistency: Consistency,
+    pub tools: Vec<ClientTool>,
     pub closed: bool,
 }
 
@@ -26,6 +29,8 @@ pub struct StoredSessionRecord {
 #[derive(Debug, Clone)]
 pub struct SessionRecord {
     pub workspace_id: WorkspaceId,
+    pub consistency: Consistency,
+    pub tools: Vec<ClientTool>,
     pub first_thread: ThreadRecord,
 }
 

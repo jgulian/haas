@@ -17,6 +17,7 @@ use haas::{
         Event, HarnessType, ToolInvocationOutcome, ToolInvocationPreparation, WorkspaceCall,
         opencode_router,
     },
+    session::Consistency,
     session::SessionManager,
     tools::{ToolOutput, WorkspaceOperation, analyze},
     workspace::{
@@ -139,6 +140,8 @@ async fn session(database: &Database, id: &str) -> Result<haas::database::Sessio
     database
         .create_session(SessionRecord {
             workspace_id: id.into(),
+            consistency: Consistency::Interactive,
+            tools: Vec::new(),
             first_thread: ThreadRecord {
                 parent_thread_id: None,
                 harness_type: HarnessType::OpenCode,

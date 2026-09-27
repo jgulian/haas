@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{
+        DefaultBodyLimit, Multipart, Path, Query, State,
+        multipart::{MultipartError, MultipartRejection},
+    },
+    http::StatusCode,
     response::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
@@ -17,17 +19,20 @@ use serde_json::json;
 
 use crate::{
     database::EventCursor,
-    harness::HarnessType,
     workspace::{WorkspaceData, WorkspaceManager},
 };
 
-use super::{SessionError, SessionManager};
+use super::{
+    SessionError, SessionManager,
+    config::{SessionConfig, SessionConfigError},
+};
 
 struct AppState<W: WorkspaceManager> {
     sessions: Arc<SessionManager<W>>,
 }
 
-/// Archive uploads are buffered, capped by the caller, and copied into a temporary file.
+/// Session creation is multipart: a JSON `config` part and an `application/gzip` `archive`
+/// part. Uploads are buffered, capped by the caller, and copied into a temporary file.
 pub fn router<W: WorkspaceManager + 'static>(
     sessions: Arc<SessionManager<W>>,
     max_archive_bytes: usize,
@@ -41,11 +46,6 @@ pub fn router<W: WorkspaceManager + 'static>(
         .route("/threads/{thread_id}/messages", post(send::<W>))
         .route("/threads/{thread_id}/events", get(listen::<W>))
         .with_state(Arc::new(AppState { sessions }))
-}
-
-#[derive(Deserialize)]
-struct SessionCreate {
-    harness: HarnessType,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -79,6 +79,29 @@ impl ApiError {
     }
 }
 
+impl From<MultipartError> for ApiError {
+    fn from(error: MultipartError) -> Self {
+        Self {
+            status: error.status(),
+            message: error.body_text(),
+        }
+    }
+}
+
+impl From<SessionConfigError> for ApiError {
+    fn from(error: SessionConfigError) -> Self {
+        match error {
+            SessionConfigError::Invalid(message) => Self {
+                status: StatusCode::BAD_REQUEST,
+                message,
+            },
+            SessionConfigError::Unsupported(message) => {
+                Self::new(StatusCode::NOT_IMPLEMENTED, message)
+            }
+        }
+    }
+}
+
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
         Self {
@@ -106,20 +129,44 @@ impl IntoResponse for ApiError {
 
 async fn create<W: WorkspaceManager + 'static>(
     State(state): State<Arc<AppState<W>>>,
-    Query(request): Query<SessionCreate>,
-    headers: HeaderMap,
-    archive: Bytes,
+    multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<(StatusCode, Json<SessionCreated>), ApiError> {
-    if headers
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        != Some("application/gzip")
-    {
-        return Err(ApiError::new(
+    let mut multipart = multipart.map_err(|_| {
+        ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Send a tar.gz archive as application/gzip",
-        ));
+            "Send multipart/form-data with config and archive parts",
+        )
+    })?;
+    let mut config = None;
+    let mut archive = None;
+    while let Some(field) = multipart.next_field().await? {
+        match field.name() {
+            Some("config") if config.is_none() => {
+                config = Some(SessionConfig::parse(&field.text().await?)?);
+            }
+            Some("archive") if archive.is_none() => {
+                if field.content_type() != Some("application/gzip") {
+                    return Err(ApiError::new(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "Send a tar.gz archive as application/gzip",
+                    ));
+                }
+                archive = Some(field.bytes().await?);
+            }
+            _ => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "Expected exactly one config part and one archive part",
+                ));
+            }
+        }
     }
+    let (Some(config), Some(archive)) = (config, archive) else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Expected exactly one config part and one archive part",
+        ));
+    };
     if archive.is_empty() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -134,7 +181,7 @@ async fn create<W: WorkspaceManager + 'static>(
     let created = state
         .sessions
         .start_session(
-            request.harness,
+            config,
             WorkspaceData {
                 archive: upload.path().to_owned(),
             },

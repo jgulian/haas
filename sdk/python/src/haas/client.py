@@ -1,9 +1,13 @@
+import json
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import quote
 
 import httpx
 
+from .models import Consistency
 from .stream import EventStream
+from .tools import Tool
 
 
 class Haas:
@@ -37,18 +41,52 @@ class Sessions:
     def __init__(self, client: Haas) -> None:
         self._client = client
 
-    def create(self, *, archive: str | Path, harness: str = "opencode") -> "Session":
+    def create(
+        self,
+        *,
+        archive: str | Path,
+        harness: str = "opencode",
+        consistency: Consistency = "interactive",
+        model: str | None = None,
+        system_prompt: str | None = None,
+        tools: Sequence[Tool] = (),
+    ) -> "Session":
+        """Upload a workspace archive and start a session with a fixed configuration.
+
+        model uses the "provider/model" form. The server recognizes consistency
+        "full" but currently rejects it as unsupported.
+
+        tools is Status: preview. The session API stores each tool's name,
+        description, and parameters schema, but does not yet offer them to the
+        model or call their handlers. It is promoted once the server routes
+        client tool calls back through the SDK.
+        """
         client = self._client
+        config: dict[str, object] = {
+            "harness": harness,
+            "consistency": consistency,
+            "tools": [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                }
+                for tool in tools
+            ],
+        }
+        if model is not None:
+            config["model"] = model
+        if system_prompt is not None:
+            config["system_prompt"] = system_prompt
+
         path = Path(archive)
         with path.open("rb") as source:
             response = client._http.post(
                 client._url("/sessions"),
-                params={"harness": harness},
-                headers={
-                    "content-type": "application/gzip",
-                    "content-length": str(path.stat().st_size),
+                files={
+                    "config": (None, json.dumps(config), "application/json"),
+                    "archive": (path.name, source, "application/gzip"),
                 },
-                content=iter(lambda: source.read(64 * 1024), b""),
                 timeout=client._timeout,
             )
         response.raise_for_status()

@@ -3,6 +3,8 @@ from typing import Any, Literal, TypedDict
 
 Event = dict[str, Any]
 
+Consistency = Literal["interactive", "full"]
+
 
 class Completed(TypedDict):
     type: Literal["completed"]

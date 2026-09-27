@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS workspaces (
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL DEFAULT (lower(hex(randomblob(16)))),
     workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(id),
+    consistency TEXT NOT NULL CHECK (consistency IN ('interactive', 'full')),
+    tools TEXT NOT NULL,
     closed INTEGER NOT NULL DEFAULT 0 CHECK (closed IN (0, 1))
 );
 

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use haas::database::*;
+use haas::session::{ClientTool, Consistency};
 use haas::tools::analyze;
 use haas::workspace::{CheckpointKind, CheckpointSlot};
 use serde_json::{Value, json};
@@ -32,6 +33,8 @@ fn new_thread(native_id: &str) -> ThreadRecord {
 fn new_session(workspace_id: &str) -> SessionRecord {
     SessionRecord {
         workspace_id: workspace_id.into(),
+        consistency: Consistency::Interactive,
+        tools: Vec::new(),
         first_thread: new_thread("native-first"),
     }
 }
@@ -40,6 +43,11 @@ fn new_session(workspace_id: &str) -> SessionRecord {
 async fn handles_and_records_survive_reopening() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("sessions.sqlite");
+    let tool = ClientTool {
+        name: "lookup".into(),
+        description: "Find a record.".into(),
+        parameters: r#"{"type":"object"}"#.into(),
+    };
     let session_id;
     let thread_id;
     {
@@ -47,7 +55,13 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
         database
             .create_workspace(workspace_record("workspace"))
             .await?;
-        let mut session = database.create_session(new_session("workspace")).await?;
+        let mut session = database
+            .create_session(SessionRecord {
+                consistency: Consistency::Full,
+                tools: vec![tool.clone()],
+                ..new_session("workspace")
+            })
+            .await?;
         session_id = session.id().to_owned();
         let initial = session.threads().await?;
         assert_eq!(initial.len(), 1);
@@ -82,6 +96,8 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
     let threads = session.threads().await?;
     assert_eq!(threads.len(), 2);
     assert!(session.record().closed);
+    assert_eq!(session.record().consistency, Consistency::Full);
+    assert_eq!(session.record().tools, vec![tool]);
     let thread = database.thread(&thread_id).await?.unwrap();
     let record = thread.record();
     assert_eq!(record.session_id, session_id);

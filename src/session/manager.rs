@@ -4,12 +4,12 @@ use crate::{
     database::{
         Database, EventCursor, Session, SessionId, SessionRecord, Thread, ThreadId, ThreadRecord,
     },
-    harness::{EventStream, HarnessManager, HarnessType, ThreadOptions},
+    harness::{EventStream, HarnessManager, ThreadOptions},
     workspace::{WorkspaceData, WorkspaceManager},
 };
 use anyhow::{Context, Result, ensure};
 
-use super::events;
+use super::{SessionConfig, events};
 
 pub struct SessionManager<W: WorkspaceManager> {
     database: Database,
@@ -67,7 +67,7 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
 
     pub async fn start_session(
         &self,
-        harness_type: HarnessType,
+        config: SessionConfig,
         data: WorkspaceData,
     ) -> Result<CreatedSession> {
         let workspaces = &self.workspace_manager;
@@ -76,7 +76,10 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
 
         let native_id = match self
             .harness
-            .start_thread(Default::default())
+            .start_thread(ThreadOptions {
+                system_prompt: config.system_prompt,
+                model: config.model,
+            })
             .await
             .context("Create harness thread")
         {
@@ -97,9 +100,11 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
                 .database
                 .create_session(SessionRecord {
                     workspace_id: workspace.id,
+                    consistency: config.consistency,
+                    tools: config.tools,
                     first_thread: ThreadRecord {
                         parent_thread_id: None,
-                        harness_type,
+                        harness_type: config.harness,
                         harness_thread_id: native_id.clone(),
                     },
                 })

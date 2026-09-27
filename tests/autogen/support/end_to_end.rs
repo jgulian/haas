@@ -8,6 +8,7 @@ use haas::{
     session::{SessionCreated, SessionManager, router as session_router},
     workspace::{Accelerator, LocalWorkspaceManager, Qemu, SshConfig},
 };
+use reqwest::multipart::{Form, Part};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -120,9 +121,11 @@ impl Environment {
 
     pub(crate) async fn create_session(&self) -> Result<SessionCreated> {
         Ok(reqwest::Client::new()
-            .post(format!("{}/sessions?harness=opencode", self.service_url))
-            .header("content-type", "application/gzip")
-            .body(tokio::fs::read(&self.archive).await?)
+            .post(format!("{}/sessions", self.service_url))
+            .multipart(Form::new().text("config", "{}").part(
+                "archive",
+                Part::bytes(tokio::fs::read(&self.archive).await?).mime_str("application/gzip")?,
+            ))
             .send()
             .await?
             .error_for_status()?

@@ -4,6 +4,7 @@ use anyhow::Result;
 use haas::{
     database::{Database, NewEvent, SessionRecord, Thread, ThreadRecord},
     harness::{Event, HarnessType, ToolInvocationPreparation},
+    session::Consistency,
     tools::WorkspaceOperation,
     workspace::WorkspaceRequest,
 };
@@ -14,6 +15,8 @@ pub(super) async fn thread(database: &Database, workspace_id: &str) -> Result<Th
     let session = database
         .create_session(SessionRecord {
             workspace_id: workspace_id.into(),
+            consistency: Consistency::Interactive,
+            tools: Vec::new(),
             first_thread: ThreadRecord {
                 parent_thread_id: None,
                 harness_type: HarnessType::OpenCode,

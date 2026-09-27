@@ -14,12 +14,12 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use axum::{Json, Router, routing::post};
 use haas::harness::{
-    Event, HarnessManager, HarnessType, Model, OpenCode, OpenCodeConfig, ThreadOptions,
-    TurnOutcome, opencode_router,
+    Event, HarnessManager, Model, OpenCode, OpenCodeConfig, ThreadOptions, TurnOutcome,
+    opencode_router,
 };
 use haas::{
     database::{Database, SqliteStore, Thread, WorkspaceRecord, WorkspaceState},
-    session::SessionManager,
+    session::{SessionConfig, SessionManager},
     tools::ToolOutput,
     workspace::{
         LocalWorkspaceManager, Qemu, WorkspaceData, WorkspaceHint, WorkspaceManager,
@@ -304,7 +304,7 @@ async fn restored_thread_continues_with_its_history() -> Result<()> {
     let (sessions, server) = launch(directory.path(), &database, &workspaces, &[]).await?;
     let created = sessions
         .start_session(
-            HarnessType::OpenCode,
+            SessionConfig::default(),
             WorkspaceData {
                 archive: "unused.tar.gz".into(),
             },

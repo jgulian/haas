@@ -15,11 +15,11 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
-use haas::harness::{HarnessManager, HarnessType, Model, ThreadId, opencode_router};
+use haas::harness::{HarnessManager, Model, ThreadId, opencode_router};
 use haas::{
     database::{Database, SqliteStore, Thread, WorkspaceRecord, WorkspaceState},
     harness::{Event, Role, TurnOutcome},
-    session::{SessionError, SessionManager},
+    session::{SessionConfig, SessionError, SessionManager},
     workspace::{WorkspaceData, WorkspaceHint, WorkspaceManager},
 };
 use serde_json::{Value, json};
@@ -394,7 +394,7 @@ impl Setup {
         let created = self
             .manager
             .start_session(
-                HarnessType::OpenCode,
+                SessionConfig::default(),
                 WorkspaceData {
                     archive: "workspace".into(),
                 },
@@ -433,7 +433,7 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
     } = &setup;
     let created_a = manager
         .start_session(
-            HarnessType::OpenCode,
+            SessionConfig::default(),
             WorkspaceData {
                 archive: "a".into(),
             },
@@ -441,7 +441,7 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         .await?;
     let b = manager
         .start_session(
-            HarnessType::OpenCode,
+            SessionConfig::default(),
             WorkspaceData {
                 archive: "b".into(),
             },
@@ -673,7 +673,7 @@ async fn persistence_failure_cleans_up_allocations() -> Result<()> {
         setup
             .manager
             .start_session(
-                HarnessType::OpenCode,
+                SessionConfig::default(),
                 WorkspaceData {
                     archive: "a".into()
                 }
@@ -760,7 +760,7 @@ async fn setup_errors_preserve_the_cause_and_report_all_cleanup_failures() -> Re
 
             let error = manager
                 .start_session(
-                    HarnessType::OpenCode,
+                    SessionConfig::default(),
                     WorkspaceData {
                         archive: "workspace".into(),
                     },
@@ -1164,7 +1164,7 @@ impl TurnSetup {
         let created = self
             .manager
             .start_session(
-                HarnessType::OpenCode,
+                SessionConfig::default(),
                 WorkspaceData {
                     archive: "workspace".into(),
                 },

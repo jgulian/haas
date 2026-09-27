@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 
 use crate::{
     harness::{Event, HarnessType, WorkspaceCall},
+    session::Consistency,
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
     workspace::{CheckpointKind, CheckpointSlot},
 };
@@ -13,6 +14,10 @@ use crate::{
 use super::records::*;
 
 const MAX_CONNECTIONS: usize = 4;
+
+// There's a lot of bad code here, the Enum => name should be a member of the
+// specific enum we should fix this.
+// TODO
 
 /// Pooled SQLite connections. Each operation runs on Tokio's blocking pool.
 #[derive(Clone)]
@@ -81,6 +86,27 @@ fn workspace_state(state: &WorkspaceState) -> &'static str {
         WorkspaceState::Live => "live",
         WorkspaceState::Swapped => "swapped",
     }
+}
+
+fn consistency_name(consistency: Consistency) -> &'static str {
+    match consistency {
+        Consistency::Interactive => "interactive",
+        Consistency::Full => "full",
+    }
+}
+
+fn session_row(row: &Row<'_>) -> Result<StoredSessionRecord> {
+    Ok(StoredSessionRecord {
+        id: row.get(0)?,
+        workspace_id: row.get(1)?,
+        consistency: match row.get::<_, String>(2)?.as_str() {
+            "interactive" => Consistency::Interactive,
+            "full" => Consistency::Full,
+            other => return Err(anyhow!("Invalid session consistency: {other}")),
+        },
+        tools: serde_json::from_str(&row.get::<_, String>(3)?)?,
+        closed: row.get(4)?,
+    })
 }
 
 fn slot_number(slot: CheckpointSlot) -> i64 {
@@ -195,8 +221,12 @@ impl SqliteStore {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let id = transaction.query_row(
-                "INSERT INTO sessions (workspace_id) VALUES (?1) RETURNING id",
-                [&session.workspace_id],
+                "INSERT INTO sessions (workspace_id, consistency, tools) VALUES (?1, ?2, ?3) RETURNING id",
+                params![
+                    &session.workspace_id,
+                    consistency_name(session.consistency),
+                    serde_json::to_string(&session.tools)?,
+                ],
                 |row| row.get::<_, String>(0),
             )?;
             insert_thread(&transaction, &id, session.first_thread)?;
@@ -204,6 +234,8 @@ impl SqliteStore {
             Ok(StoredSessionRecord {
                 id,
                 workspace_id: session.workspace_id,
+                consistency: session.consistency,
+                tools: session.tools,
                 closed: false,
             })
         })
@@ -213,19 +245,14 @@ impl SqliteStore {
     pub async fn get_session(&self, id: &str) -> Result<Option<StoredSessionRecord>> {
         let id = id.to_owned();
         self.run(move |connection| {
-            Ok(connection
-                .query_row(
-                    "SELECT id, workspace_id, closed FROM sessions WHERE id = ?1",
-                    [id],
-                    |row| {
-                        Ok(StoredSessionRecord {
-                            id: row.get(0)?,
-                            workspace_id: row.get(1)?,
-                            closed: row.get(2)?,
-                        })
-                    },
-                )
-                .optional()?)
+            connection
+                .prepare(
+                    "SELECT id, workspace_id, consistency, tools, closed FROM sessions WHERE id = ?1",
+                )?
+                .query([id])?
+                .next()?
+                .map(session_row)
+                .transpose()
         })
         .await
     }
