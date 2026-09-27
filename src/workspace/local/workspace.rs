@@ -50,6 +50,11 @@ impl<V: Vm> Workspace<V> {
         Ok(Self { vm, image })
     }
 
+    /// Save a crash-consistent checkpoint into `slot` while this VM keeps running.
+    pub async fn persist(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
+        self.vm.persist(slot, generation).await
+    }
+
     /// Save this VM into `slot` for `teardown`, returning metadata needed to restore it.
     pub async fn hibernate(&self, slot: CheckpointSlot, generation: u64) -> Result<ImageMetadata> {
         self.vm.hibernate(slot, generation).await?;

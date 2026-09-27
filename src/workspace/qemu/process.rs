@@ -14,7 +14,7 @@ use tokio::{
 
 use crate::{
     network::{NetworkAttachment, socket::SocketAdapter},
-    workspace::layout::VmDirectory,
+    workspace::layout::{DiskChains, OS_DISK, VmDirectory, WORKSPACE_DISK, disk_format},
 };
 
 use super::{
@@ -31,19 +31,21 @@ mod tests;
 /// Longest byte length (including the NUL terminator) `sockaddr_un.sun_path` holds on Linux.
 const SUN_PATH_LIMIT: usize = 108;
 
-/// A running QEMU child and the socket adapter relaying its data NIC.
+/// A running QEMU child, the disk chains whose tops it writes, and its data NIC's adapter.
 pub(super) struct Process {
     pub(super) child: Child,
+    pub(super) disks: DiskChains,
     network: Option<SocketAdapter>,
     pub(super) stopped: bool,
     qmp_dir: TempDir,
 }
 
 impl Process {
-    /// Starts QEMU on the directory's runtime; with `incoming`, it waits paused for migration.
+    /// Starts QEMU on the tops of `disks`; with `incoming`, it waits paused for migration.
     pub(super) fn spawn(
         config: &Config,
         directory: &VmDirectory,
+        disks: DiskChains,
         incoming: bool,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
@@ -58,6 +60,14 @@ impl Process {
 
         let runtime = directory.runtime();
         let seed = directory.image().seed();
+        let files = directory.disks();
+        let drive_of = |id: &str, chain: &[String]| -> Result<String> {
+            let top = chain.last().context("Disk chain is empty")?;
+            drive(
+                &files.file(top),
+                &format!("format={},if=virtio,id={id}", disk_format(top)),
+            )
+        };
         let mut cmd = Command::new("qemu-system-x86_64");
 
         cmd.current_dir(runtime.path())
@@ -79,7 +89,7 @@ impl Process {
                 "-smp",
                 &config.cpus.to_string(),
             ])
-            .args(["-drive", &drive(&runtime.disk(), "format=qcow2,if=virtio")?])
+            .args(["-drive", &drive_of(OS_DISK, &disks.os)?])
             .args([
                 "-display",
                 "none",
@@ -107,10 +117,7 @@ impl Process {
             None
         };
 
-        cmd.args([
-            "-drive",
-            &drive(&runtime.workspace_disk(), "format=raw,if=virtio")?,
-        ]);
+        cmd.args(["-drive", &drive_of(WORKSPACE_DISK, &disks.workspace)?]);
 
         if seed.exists() {
             cmd.args(["-drive", &drive(&seed, "format=raw,if=virtio,readonly=on")?]);
@@ -122,6 +129,7 @@ impl Process {
 
         Ok(Self {
             child: cmd.spawn().context("launch qemu-system-x86_64")?,
+            disks,
             network: adapter,
             stopped: false,
             qmp_dir,

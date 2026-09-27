@@ -29,13 +29,16 @@ use crate::{
     network::NetworkAttachment,
     workspace::{
         Vm,
-        layout::{CheckpointSlot, SlotFiles, VmDirectory},
+        layout::{
+            CheckpointHeader, CheckpointKind, CheckpointSlot, DiskChains, SlotFiles, VmDirectory,
+        },
     },
 };
 
 pub use accelerator::Accelerator;
 use agent::Agent;
 pub use builder::QemuBuilder;
+use checkpoint::Manifest;
 use config::Config;
 pub use config::SshConfig;
 pub use image::{Image, ImageMetadata, alpine};
@@ -78,12 +81,18 @@ impl Qemu {
     async fn launch(
         config: Config,
         directory: VmDirectory,
+        disks: DiskChains,
         restore_version: Option<&Value>,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
         let config = config.resolve().await?;
-        let mut process =
-            Process::spawn(&config, &directory, restore_version.is_some(), attachment)?;
+        let mut process = Process::spawn(
+            &config,
+            &directory,
+            disks,
+            restore_version.is_some(),
+            attachment,
+        )?;
 
         let version = process
             .wait_for_qmp(&directory.runtime().qemu_log())
@@ -116,7 +125,7 @@ impl Qemu {
         })
     }
 
-    /// Restore a slot into the directory's new runtime; the slot and image files stay in place.
+    /// Starts a new runtime from a slot of either kind, writing to new overlays on its disks.
     #[instrument(name = "restore", skip_all)]
     pub async fn restore_with_attachment(
         directory: &VmDirectory,
@@ -125,44 +134,79 @@ impl Qemu {
     ) -> Result<Self> {
         let directory = VmDirectory::new(tokio::fs::canonicalize(directory.path()).await?);
         let slot = directory.slot(slot);
-        let manifest = checkpoint::unpack(&directory, &slot, attachment.is_some()).await?;
+        let (manifest, disks) = checkpoint::unpack(&directory, &slot, attachment.is_some()).await?;
+        let kind = manifest.header.kind;
         let vm = Self::launch(
             manifest.config,
             directory,
+            disks,
             Some(&manifest.qemu_version),
             attachment,
         )
         .await?;
         checkpoint::load(&vm.inner.qmp, &slot).await?;
 
-        // Checkpoints hold frozen filesystems; the guest agent never answers while CPUs are stopped.
-        async {
-            if vm.inner.agent.frozen().await? {
-                vm.inner.agent.thaw().await?;
-            }
-
-            Ok::<_, anyhow::Error>(())
+        if kind == CheckpointKind::Hibernate {
+            vm.inner.agent.thaw().instrument(info_span!("thaw")).await?;
         }
-        .instrument(info_span!("thaw"))
-        .await?;
 
         Ok(vm)
     }
 
-    /// Captures synced, frozen filesystems. With `hibernate`, a successful capture leaves
-    /// the guest stopped and frozen; otherwise it is resumed and thawed.
-    #[instrument(skip(self))]
-    async fn capture(&self, slot: CheckpointSlot, generation: u64, hibernate: bool) -> Result<()> {
-        ensure!(
-            !self.inner.config.socket_network || hibernate,
-            "Socket network sessions cannot be cloned; use hibernate"
-        );
+    /// Pauses only to snapshot the disks and save RAM, then makes the slot durable while running.
+    #[instrument(name = "persist", skip(self))]
+    async fn persist_into(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
         let mut process = self.running().await?;
-
-        let slot = self.inner.directory.slot(slot);
-        tokio::fs::create_dir(slot.path())
+        let directory = &self.inner.directory;
+        directory
+            .remove_unreferenced_disks(Some(&process.disks))
             .await
-            .with_context(|| format!("Create empty checkpoint slot {}", slot.path().display()))?;
+            .context("Remove unreferenced disk files")?;
+        let slot = self.empty_slot(slot).await?;
+        let disks = directory.disks();
+        let frozen = process.disks.clone();
+        let overlays = checkpoint::overlays(&disks, &frozen, disks.next_number().await?).await?;
+
+        let (saved, resumed) = async {
+            process.stopped = true;
+            let saved = async {
+                self.inner
+                    .qmp
+                    .execute("stop", json!({}))
+                    .instrument(info_span!("stop"))
+                    .await?;
+                checkpoint::snapshot(&self.inner.qmp, &disks, &overlays).await?;
+                process.disks = overlays;
+
+                checkpoint::save_memory(&self.inner.qmp, &slot).await
+            }
+            .await;
+            let resumed = self.cont(&mut process).await;
+
+            (saved, resumed)
+        }
+        .instrument(info_span!("pause"))
+        .await;
+        finish(saved, resumed)?;
+
+        checkpoint::commit(
+            &self.manifest(CheckpointKind::Persist, generation, frozen),
+            directory,
+            &slot,
+        )
+        .await
+    }
+
+    /// Captures frozen filesystems and flat disks, leaving the guest stopped only on success.
+    #[instrument(name = "hibernate", skip(self))]
+    async fn hibernate_into(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
+        let mut process = self.running().await?;
+        let directory = &self.inner.directory;
+        directory
+            .remove_unreferenced_disks(Some(&process.disks))
+            .await
+            .context("Remove unreferenced disk files")?;
+        let slot = self.empty_slot(slot).await?;
         let synced = self
             .inner
             .ssh
@@ -171,8 +215,6 @@ impl Qemu {
             .await?;
         ensure!(synced.success(), "guest sync failed: {}", synced.stderr);
 
-        // A frozen filesystem never thaws on its own, so from the freeze attempt on,
-        // every outcome except a successful hibernation must resume and thaw.
         process.stopped = true;
         let saved = async {
             self.inner
@@ -185,25 +227,49 @@ impl Qemu {
                 .execute("stop", json!({}))
                 .instrument(info_span!("stop"))
                 .await?;
+            checkpoint::save_memory(&self.inner.qmp, &slot).await?;
+            let disks = directory.disks();
+            let flat =
+                checkpoint::flatten(&disks, &process.disks, disks.next_number().await?).await?;
 
-            checkpoint::save(
-                &self.inner.qmp,
-                &self.inner.directory,
+            checkpoint::commit(
+                &self.manifest(CheckpointKind::Hibernate, generation, flat),
+                directory,
                 &slot,
-                &self.inner.config,
-                &self.inner.version,
-                generation,
             )
             .await
         }
         .await;
-        if !(hibernate && saved.is_ok()) {
-            self.resume(&mut process)
-                .await
-                .context("failed to resume source after checkpoint attempt")?;
+        if saved.is_err() {
+            let resumed = self.resume(&mut process).await;
+            finish(saved, resumed)?;
         }
 
-        saved
+        Ok(())
+    }
+
+    async fn empty_slot(&self, slot: CheckpointSlot) -> Result<SlotFiles> {
+        let slot = self.inner.directory.slot(slot);
+        tokio::fs::create_dir(slot.path())
+            .await
+            .with_context(|| format!("Create empty checkpoint slot {}", slot.path().display()))?;
+
+        Ok(slot)
+    }
+
+    fn manifest(&self, kind: CheckpointKind, generation: u64, disks: DiskChains) -> Manifest {
+        let mut config = self.inner.config.clone();
+        config.ssh.identity_file = None;
+
+        Manifest {
+            header: CheckpointHeader {
+                kind,
+                generation,
+                disks,
+            },
+            config,
+            qemu_version: self.inner.version.clone(),
+        }
     }
 
     /// Locks the guest, resuming one a hibernation left stopped for a caller that went away.
@@ -224,6 +290,29 @@ impl Qemu {
 
         Ok(())
     }
+
+    /// Restarts CPUs of a guest whose filesystems were never frozen, without the guest agent.
+    async fn cont(&self, process: &mut Process) -> Result<()> {
+        self.inner
+            .qmp
+            .execute("cont", json!({}))
+            .instrument(info_span!("cont"))
+            .await?;
+        process.stopped = false;
+
+        Ok(())
+    }
+}
+
+/// Returns the capture's error, or else the resume's, attaching a resume failure to a capture one.
+fn finish(saved: Result<()>, resumed: Result<()>) -> Result<()> {
+    match (saved, resumed) {
+        (Err(error), Err(resume)) => Err(error.context(format!(
+            "failed to resume source after checkpoint attempt: {resume:#}"
+        ))),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), resumed) => resumed.context("failed to resume source after checkpoint"),
+    }
 }
 
 #[async_trait]
@@ -231,12 +320,12 @@ impl Vm for Qemu {
     type Config = QemuBuilder;
     type OfflineDisk = QemuOfflineDisk;
 
-    /// Pauses during capture; the source resumes and thaws even if checkpoint creation fails.
+    /// The guest resumes even if checkpoint creation fails, and cancellation detaches.
     async fn persist(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
         let vm = Self {
             inner: self.inner.clone(),
         };
-        tokio::spawn(async move { vm.capture(slot, generation, false).await }).await?
+        tokio::spawn(async move { vm.persist_into(slot, generation).await }).await?
     }
 
     /// Leaves the guest stopped and frozen; failure resumes and thaws it, and cancellation detaches.
@@ -244,7 +333,7 @@ impl Vm for Qemu {
         let vm = Self {
             inner: self.inner.clone(),
         };
-        tokio::spawn(async move { vm.capture(slot, generation, true).await }).await?
+        tokio::spawn(async move { vm.hibernate_into(slot, generation).await }).await?
     }
 
     async fn restore(directory: &VmDirectory, slot: CheckpointSlot) -> Result<Self> {
@@ -252,7 +341,7 @@ impl Vm for Qemu {
     }
 
     async fn open_offline_disk(slot: &SlotFiles) -> Result<Self::OfflineDisk> {
-        Ok(QemuOfflineDisk::open(slot))
+        QemuOfflineDisk::open(slot).await
     }
 
     async fn spawn(

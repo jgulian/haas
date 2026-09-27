@@ -1,13 +1,17 @@
 use std::{
     collections::{HashMap, VecDeque},
+    fmt::{self, Display, Formatter},
     path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    tools::{ReadFile, ToolOutput, WriteFile},
-    workspace::{GUEST_WORKSPACE, OfflineDisk, OfflineFile, Vm, layout::SlotFiles},
+    tools::{ReadFile, ToolOutput, WorkspaceOperation, WriteFile},
+    workspace::{
+        GUEST_WORKSPACE, OfflineDisk, OfflineFile, Vm,
+        layout::{CheckpointKind, SlotFiles},
+    },
 };
 
 /// Whether `path` resolves inside the workspace filesystem, the only one readable offline.
@@ -15,11 +19,38 @@ pub(super) fn in_workspace(path: &Path) -> bool {
     guest_path(path).starts_with(GUEST_WORKSPACE)
 }
 
-/// A write accepted while hibernated, with its tool-call number.
-pub(super) struct PendingWrite {
-    path: PathBuf,
-    pub(super) write: WriteFile,
+/// An accepted tool call not yet in the committed checkpoint, with its tool-call number.
+pub(super) struct OfflineCall {
     pub(super) record: u64,
+    pub(super) operation: OfflineOperation,
+}
+
+/// An operation accepted while hibernated, which the guest runs once the workspace is resident.
+pub(super) enum OfflineOperation {
+    Write { path: PathBuf, write: WriteFile },
+}
+
+impl OfflineOperation {
+    pub(super) fn write(write: WriteFile) -> Self {
+        Self::Write {
+            path: guest_path(&write.path),
+            write,
+        }
+    }
+
+    pub(super) fn workspace_operation(&self) -> WorkspaceOperation {
+        match self {
+            Self::Write { write, .. } => WorkspaceOperation::WriteFile(write.clone()),
+        }
+    }
+}
+
+impl Display for OfflineOperation {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write { write, .. } => write!(formatter, "write to {}", write.path.display()),
+        }
+    }
 }
 
 /// File access to the committed checkpoint, caching its unmodified contents for one hibernation.
@@ -43,7 +74,7 @@ impl<V: Vm> OfflineCheckpoint<V> {
     pub(super) async fn read(
         &mut self,
         read: &ReadFile,
-        pending: &VecDeque<PendingWrite>,
+        pending: &VecDeque<OfflineCall>,
     ) -> Result<ToolOutput> {
         let path = guest_path(&read.path);
         let content = match self.file(&path, pending).await? {
@@ -58,13 +89,13 @@ impl<V: Vm> OfflineCheckpoint<V> {
         })
     }
 
-    /// Checks what the write would find in the guest, then buffers it for replay.
+    /// Checks what the write would find in the guest and returns it for buffering.
     pub(super) async fn write(
         &mut self,
         write: WriteFile,
         record: u64,
-        pending: &mut VecDeque<PendingWrite>,
-    ) -> Result<ToolOutput> {
+        pending: &VecDeque<OfflineCall>,
+    ) -> Result<OfflineCall> {
         let path = guest_path(&write.path);
         if self.file(&path, pending).await? == OfflineFile::Directory {
             bail!("{}: Is a directory", path.display());
@@ -81,27 +112,24 @@ impl<V: Vm> OfflineCheckpoint<V> {
                 }
             }
         }
-        pending.push_back(PendingWrite {
-            path,
-            write,
-            record,
-        });
 
-        Ok(ToolOutput {
-            output: String::new(),
-            exit_code: Some(0),
+        Ok(OfflineCall {
+            record,
+            operation: OfflineOperation::Write { path, write },
         })
     }
 
-    /// The checkpoint's file with buffered writes applied.
-    async fn file(&mut self, path: &Path, pending: &VecDeque<PendingWrite>) -> Result<OfflineFile> {
+    /// The checkpoint's file with buffered operations applied.
+    async fn file(&mut self, path: &Path, pending: &VecDeque<OfflineCall>) -> Result<OfflineFile> {
         let base = match self.files.get(path) {
             Some(file) => file.clone(),
             None => {
                 let disk = match self.disk.take() {
                     Some(disk) => disk,
                     None => {
-                        self.slot.verify_generation(self.generation).await?;
+                        self.slot
+                            .verify(CheckpointKind::Hibernate, self.generation)
+                            .await?;
                         V::open_offline_disk(&self.slot)
                             .await
                             .context("Open offline checkpoint disk")?
@@ -141,25 +169,31 @@ pub(super) fn guest_path(path: &Path) -> PathBuf {
     resolved
 }
 
-/// Replays buffered writes, in order, onto the checkpoint's version of `path`.
+/// Replays buffered operations, in order, onto the checkpoint's version of `path`.
 fn apply<'a>(
     mut file: OfflineFile,
     path: &Path,
-    pending: impl IntoIterator<Item = &'a PendingWrite>,
+    pending: impl IntoIterator<Item = &'a OfflineCall>,
 ) -> OfflineFile {
     for pending in pending {
-        let options = &pending.write.options;
-        if pending.path == path {
-            let existing = match file {
-                OfflineFile::Regular(existing) => Some(existing),
-                OfflineFile::Directory | OfflineFile::Missing => None,
-            };
-            file = OfflineFile::Regular(pending.write.apply(existing));
-        } else if options.create_parents
-            && file == OfflineFile::Missing
-            && pending.path.starts_with(path)
-        {
-            file = OfflineFile::Directory;
+        match &pending.operation {
+            OfflineOperation::Write {
+                path: written,
+                write,
+            } => {
+                if written == path {
+                    let existing = match file {
+                        OfflineFile::Regular(existing) => Some(existing),
+                        OfflineFile::Directory | OfflineFile::Missing => None,
+                    };
+                    file = OfflineFile::Regular(write.apply(existing));
+                } else if write.options.create_parents
+                    && file == OfflineFile::Missing
+                    && written.starts_with(path)
+                {
+                    file = OfflineFile::Directory;
+                }
+            }
         }
     }
 

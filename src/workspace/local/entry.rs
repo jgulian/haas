@@ -7,18 +7,18 @@ use crate::{
     tools::{ToolOutput, WorkspaceOperation, analyze},
     workspace::{
         Workspace, WorkspaceResidency, WorkspaceResidencySource,
-        layout::{CheckpointSlot, VmDirectory},
+        layout::{CheckpointKind, CheckpointSlot, VmDirectory},
         manager::{WorkspaceMetadata, WorkspaceRequest},
         qemu::ImageMetadata,
         vm::Vm,
     },
 };
 
-use super::offline::{self, OfflineCheckpoint, PendingWrite};
+use super::offline::{self, OfflineCall, OfflineCheckpoint, OfflineOperation};
 
 pub(super) struct WorkspaceEntry<V: Vm> {
     residency: Residency<V>,
-    pending: VecDeque<PendingWrite>,
+    pending: VecDeque<OfflineCall>,
     directory: VmDirectory,
     database_workspace: crate::database::Workspace,
 }
@@ -52,25 +52,44 @@ impl<V: Vm> WorkspaceEntry<V> {
         Ok(())
     }
 
+    /// Writes a crash-consistent checkpoint into the inactive slot and commits it while running.
+    pub(super) async fn persist(&mut self) -> Result<()> {
+        let Residency::Resident(workspace) = &self.residency else {
+            return Ok(());
+        };
+        let (slot, generation) = self.inactive_slot().await?;
+        workspace
+            .persist(slot, generation)
+            .await
+            .context("Persist workspace")?;
+        self.database_workspace
+            .commit_checkpoint(
+                slot,
+                CheckpointKind::Persist,
+                generation,
+                self.pending.front().map(|pending| pending.record),
+            )
+            .await
+            .context("Commit persist checkpoint")?;
+
+        Ok(())
+    }
+
     /// Writes the inactive slot and commits it in the database before leaving residency.
     pub(super) async fn hibernate(&mut self) -> Result<()> {
         let Residency::Resident(workspace) = &self.residency else {
             return Ok(());
         };
-        let current = self.database_workspace.checkpoint().await?;
-        let slot = current.map_or(CheckpointSlot::One, |current| current.slot.other());
-        let generation = current.map_or(1, |current| current.generation + 1);
-        remove_stale(self.directory.slot(slot).path())
-            .await
-            .context("Clear inactive checkpoint slot")?;
+        let (slot, generation) = self.inactive_slot().await?;
         let image = workspace
             .hibernate(slot, generation)
             .await
             .context("Hibernate workspace")?;
         let checkpoint = self
             .database_workspace
-            .hibernate(
+            .commit_checkpoint(
                 slot,
+                CheckpointKind::Hibernate,
                 generation,
                 self.pending.front().map(|pending| pending.record),
             )
@@ -86,7 +105,12 @@ impl<V: Vm> WorkspaceEntry<V> {
         }
         tokio::fs::remove_dir_all(self.directory.runtime().path())
             .await
-            .context("Remove stopped VM runtime")
+            .context("Remove stopped VM runtime")?;
+
+        self.directory
+            .remove_unreferenced_disks(None)
+            .await
+            .context("Remove unreferenced disk files")
     }
 
     pub(super) async fn execute(&mut self, request: WorkspaceRequest) -> Result<ToolOutput> {
@@ -97,7 +121,13 @@ impl<V: Vm> WorkspaceEntry<V> {
             .append_tool_call(operation.clone(), analysis, request.invocation_id)
             .await?;
 
-        if let Residency::Hibernated { offline, .. } = &mut self.residency {
+        if let Residency::Hibernated {
+            offline,
+            checkpoint,
+            ..
+        } = &mut self.residency
+            && checkpoint.kind == CheckpointKind::Hibernate
+        {
             match &operation {
                 WorkspaceOperation::ReadFile(read) if offline::in_workspace(&read.path) => {
                     return offline
@@ -106,16 +136,33 @@ impl<V: Vm> WorkspaceEntry<V> {
                         .context("File operation failed offline");
                 }
                 WorkspaceOperation::WriteFile(write) if offline::in_workspace(&write.path) => {
-                    return offline
-                        .write(write.clone(), record.number, &mut self.pending)
+                    let pending = offline
+                        .write(write.clone(), record.number, &self.pending)
                         .await
-                        .context("File operation failed offline");
+                        .context("File operation failed offline")?;
+                    self.database_workspace
+                        .accept_tool_call(record.number)
+                        .await?;
+                    self.pending.push_back(pending);
+
+                    return Ok(ToolOutput {
+                        output: String::new(),
+                        exit_code: Some(0),
+                    });
                 }
                 _ => {}
             }
         }
 
-        self.ensure_resident().await?.execute(operation).await
+        let write = matches!(operation, WorkspaceOperation::WriteFile(_));
+        let output = self.ensure_resident().await?.execute(operation).await?;
+        if write {
+            self.database_workspace
+                .accept_tool_call(record.number)
+                .await?;
+        }
+
+        Ok(output)
     }
 
     pub(super) async fn metadata(&mut self) -> Result<WorkspaceMetadata> {
@@ -129,7 +176,20 @@ impl<V: Vm> WorkspaceEntry<V> {
         }
     }
 
-    /// Restores by copying the committed slot, so failure leaves it hibernated, then replays writes.
+    /// The cleared inactive slot and the generation of the checkpoint about to be written there.
+    async fn inactive_slot(&self) -> Result<(CheckpointSlot, u64)> {
+        let current = self.database_workspace.checkpoint().await?;
+        let slot = current.map_or(CheckpointSlot::One, |current| current.slot.other());
+        let generation = current.map_or(1, |current| current.generation + 1);
+        remove_stale(self.directory.slot(slot).path())
+            .await
+            .context("Clear inactive checkpoint slot")?;
+
+        Ok((slot, generation))
+    }
+
+    /// Restores the unchanged committed slot, so failure leaves it hibernated, then replays
+    /// buffered operations.
     async fn ensure_resident(&mut self) -> Result<&Workspace<V>> {
         if let Residency::Hibernated {
             image, checkpoint, ..
@@ -141,13 +201,13 @@ impl<V: Vm> WorkspaceEntry<V> {
             bail!("Workspace is not resident");
         };
         while let Some(pending) = self.pending.front() {
-            let path = pending.write.path.display().to_string();
             workspace
-                .execute(WorkspaceOperation::WriteFile(pending.write.clone()))
+                .execute(pending.operation.workspace_operation())
                 .await
                 .with_context(|| {
                     format!(
-                        "Replay offline write to {path}; {} writes remain buffered",
+                        "Replay offline {}; {} operations remain buffered",
+                        pending.operation,
                         self.pending.len()
                     )
                 })?;
@@ -157,6 +217,7 @@ impl<V: Vm> WorkspaceEntry<V> {
         Ok(workspace)
     }
 
+    /// Restores a hibernation or recovers a persist checkpoint, rebuilding buffered operations.
     async fn restore(
         &mut self,
         image: ImageMetadata,
@@ -164,15 +225,34 @@ impl<V: Vm> WorkspaceEntry<V> {
     ) -> Result<()> {
         self.directory
             .slot(checkpoint.slot)
-            .verify_generation(checkpoint.generation)
+            .verify(checkpoint.kind, checkpoint.generation)
             .await?;
+        let mut pending = VecDeque::new();
+        for call in self.database_workspace.pending_tool_calls().await? {
+            let operation = match call.call {
+                WorkspaceOperation::WriteFile(write) => OfflineOperation::write(write),
+                _ => bail!(
+                    "Tool call {} is accepted but cannot run offline",
+                    call.number
+                ),
+            };
+            pending.push_back(OfflineCall {
+                record: call.number,
+                operation,
+            });
+        }
         remove_stale(self.directory.runtime().path())
             .await
             .context("Remove stale VM runtime")?;
+        self.directory
+            .remove_unreferenced_disks(None)
+            .await
+            .context("Remove unreferenced disk files")?;
         let workspace = Workspace::restore(&self.directory, checkpoint.slot, image)
             .await
             .context("Restore workspace")?;
         self.residency = Residency::Resident(workspace);
+        self.pending = pending;
         self.database_workspace
             .set_state(WorkspaceState::Live)
             .await

@@ -4,7 +4,7 @@ use serde_json::Value;
 use crate::{
     harness::{Event, HarnessType},
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
-    workspace::CheckpointSlot,
+    workspace::{CheckpointKind, CheckpointSlot},
 };
 
 pub type SessionId = String;
@@ -81,6 +81,7 @@ pub enum WorkspaceState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceCheckpoint {
     pub slot: CheckpointSlot,
+    pub kind: CheckpointKind,
     pub generation: u64,
     pub through: u64,
 }

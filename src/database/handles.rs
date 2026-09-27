@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use crate::{
     harness::WorkspaceCall,
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
-    workspace::CheckpointSlot,
+    workspace::{CheckpointKind, CheckpointSlot},
 };
 
 use super::{records::*, sqlite::SqliteStore};
@@ -181,20 +181,39 @@ impl Workspace {
             .await
     }
 
-    /// Commit `slot` as the hibernated checkpoint, durable through the call before `buffered_from`.
-    pub async fn hibernate(
+    /// Commit `slot` as the current checkpoint, durable through the call before `buffered_from`.
+    pub async fn commit_checkpoint(
         &mut self,
         slot: CheckpointSlot,
+        kind: CheckpointKind,
         generation: u64,
         buffered_from: Option<u64>,
     ) -> Result<WorkspaceCheckpoint> {
         let checkpoint = self
             .database
             .store
-            .hibernate_workspace(&self.record.id, slot, generation, buffered_from)
+            .commit_workspace_checkpoint(&self.record.id, slot, kind, generation, buffered_from)
             .await?;
-        self.record.state = WorkspaceState::Swapped;
+        self.record.state = match kind {
+            CheckpointKind::Persist => WorkspaceState::Live,
+            CheckpointKind::Hibernate => WorkspaceState::Swapped,
+        };
         Ok(checkpoint)
+    }
+
+    pub async fn accept_tool_call(&self, number: u64) -> Result<()> {
+        self.database
+            .store
+            .accept_tool_call(&self.record.id, number)
+            .await
+    }
+
+    /// Accepted calls a restore must replay: those above the committed checkpoint's `through`.
+    pub async fn pending_tool_calls(&self) -> Result<Vec<WorkspaceToolCall>> {
+        self.database
+            .store
+            .pending_tool_calls(&self.record.id)
+            .await
     }
 
     pub fn id(&self) -> &str {

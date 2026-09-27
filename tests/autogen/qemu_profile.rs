@@ -17,10 +17,7 @@ fn summary_excludes_warmups_and_failed_trials_but_counts_failures() {
     let result = summary(&records);
     assert_eq!(result["measured_trials"], 3);
     assert_eq!(result["failures"], 1);
-    assert_eq!(result["metrics_seconds"]["hibernate_seconds"]["mean"], 3.0);
-    assert_eq!(
-        result["metrics_seconds"]["hibernate_seconds"]["median"],
-        3.0
-    );
-    assert_eq!(summary(&[])["metrics_seconds"], json!({}));
+    assert_eq!(result["metrics"]["hibernate_seconds"]["mean"], 3.0);
+    assert_eq!(result["metrics"]["hibernate_seconds"]["median"], 3.0);
+    assert_eq!(summary(&[])["metrics"], json!({}));
 }

@@ -63,7 +63,7 @@ async fn real_local_workspaces() -> Result<()> {
                 identity_file: Some(image.join("id_ed25519")),
                 ..Default::default()
             })
-            .accelerator(Accelerator::Tcg),
+            .accelerator(accelerator()),
     )?;
     let source = tempfile::tempdir()?;
     std::fs::write(source.path().join("hello.txt"), "first\nsecond\n")?;
@@ -89,7 +89,7 @@ async fn real_local_workspaces() -> Result<()> {
     let second_thread = invocations::thread(&database, &second.id).await?;
     for id in [&first.id, &second.id] {
         assert!(root.path().join(id).join("workspace.tar.gz").is_file());
-        assert!(root.path().join(id).join("runtime/disk.qcow2").is_file());
+        assert!(root.path().join(id).join("disks/os-1.qcow2").is_file());
     }
 
     assert_eq!(
@@ -341,15 +341,11 @@ fn write_file(path: &str, content: &str, append: bool, create_parents: bool) -> 
     })
 }
 
-/// Requires qemu-img and debugfs (e2fsprogs) on the host; set HAAS_QEMU_ACCELERATOR=kvm to use KVM.
+/// Requires qemu-img and debugfs (e2fsprogs) on the host.
 #[tokio::test]
 #[ignore = "requires QEMU, HAAS_QEMU_IMAGE with qemu-guest-agent, and e2fsprogs"]
 async fn real_hibernated_file_tools_run_offline_and_replay_on_wake() -> Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let accelerator = match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
-        Ok("kvm") => Accelerator::Kvm,
-        _ => Accelerator::Tcg,
-    };
     let root = tempfile::tempdir()?;
     let database = haas::database::Database::new(
         haas::database::SqliteStore::open(root.path().join("haas.sqlite")).await?,
@@ -363,7 +359,7 @@ async fn real_hibernated_file_tools_run_offline_and_replay_on_wake() -> Result<(
                 identity_file: Some(image.join("id_ed25519")),
                 ..Default::default()
             })
-            .accelerator(accelerator),
+            .accelerator(accelerator()),
     )?;
     let source = tempfile::tempdir()?;
     std::fs::write(source.path().join("hello.txt"), "first\nsecond\n")?;
@@ -433,11 +429,38 @@ async fn real_hibernated_file_tools_run_offline_and_replay_on_wake() -> Result<(
     }
 
     manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+    manager.hint(&id, WorkspaceHint::TurnStarted).await?;
     manager.hint(&id, WorkspaceHint::TurnFinished).await?;
     let directory = VmDirectory::new(root.path().join("work").join(&id));
-    let slot = directory.slot(CheckpointSlot::One);
+    assert_eq!(
+        chains(&directory, CheckpointSlot::One)?,
+        [
+            vec!["os-1.qcow2".to_owned()],
+            vec!["workspace-1.raw".to_owned()]
+        ]
+    );
+    assert!(directory.runtime().path().is_dir());
+    execute(write_file("after-persist.txt", "persisted\n", false, false)).await?;
+
+    manager.hint(&id, WorkspaceHint::TurnFinished).await?;
+    let slot = directory.slot(CheckpointSlot::Two);
     assert!(slot.manifest().is_file());
     assert!(!directory.runtime().path().exists());
+    let [os, workspace] = chains(&directory, CheckpointSlot::Two)?;
+    assert_eq!((os.len(), workspace.len()), (1, 1));
+    assert!(workspace[0].ends_with(".raw"));
+    let mut referenced: Vec<String> = chains(&directory, CheckpointSlot::One)?
+        .into_iter()
+        .chain([os, workspace])
+        .flatten()
+        .collect();
+    referenced.sort();
+    referenced.dedup();
+    let mut files: Vec<String> = std::fs::read_dir(directory.path().join("disks"))?
+        .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
+        .collect::<Result<_>>()?;
+    files.sort();
+    assert_eq!(files, referenced);
     let checkpoint = database
         .workspace(&id)
         .await?
@@ -490,10 +513,10 @@ async fn real_hibernated_file_tools_run_offline_and_replay_on_wake() -> Result<(
     assert!(slot.manifest().is_file());
     assert!(directory.runtime().path().is_dir());
     let woken = execute(shell(
-        "cat offline/new.txt && cat \"dir with space/it's \\\"quoted\\\".txt\"",
+        "cat offline/new.txt && cat \"dir with space/it's \\\"quoted\\\".txt\" && cat after-persist.txt",
     ))
     .await?;
-    assert_eq!(woken.output, "offline\na\nb\r\nc\n\nd\ne");
+    assert_eq!(woken.output, "offline\na\nb\r\nc\n\nd\nepersisted\n");
     eprintln!(
         "offline first read {first_read:?}, cached read {cached_read:?}, wake with replay {wake:?}"
     );
@@ -502,19 +525,17 @@ async fn real_hibernated_file_tools_run_offline_and_replay_on_wake() -> Result<(
     Ok(())
 }
 
-/// Prints median lifecycle timings over HAAS_BENCH_RUNS (default 5) workspaces created from
-/// HAAS_BENCH_ARCHIVE. Set HAAS_BENCH_OFFLINE=0 where hibernated reads restore the VM.
+/// Prints median lifecycle timings over HAAS_BENCH_RUNS (default 5) workspaces from HAAS_BENCH_ARCHIVE
+/// with HAAS_BENCH_PERSISTS (default 3) persists each; HAAS_BENCH_OFFLINE=0 restores for reads.
 #[tokio::test]
 #[ignore = "benchmark; requires QEMU, HAAS_QEMU_IMAGE and HAAS_BENCH_ARCHIVE"]
 async fn benchmark_workspace_lifecycle() -> Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let archive = PathBuf::from(std::env::var("HAAS_BENCH_ARCHIVE")?);
     let runs: usize = std::env::var("HAAS_BENCH_RUNS").map_or(Ok(5), |runs| runs.parse())?;
+    let persists: usize =
+        std::env::var("HAAS_BENCH_PERSISTS").map_or(Ok(3), |persists| persists.parse())?;
     let offline = std::env::var("HAAS_BENCH_OFFLINE").as_deref() != Ok("0");
-    let accelerator = match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
-        Ok("kvm") => Accelerator::Kvm,
-        _ => Accelerator::Tcg,
-    };
     let root = tempfile::tempdir()?;
     let database = haas::database::Database::new(
         haas::database::SqliteStore::open(root.path().join("haas.sqlite")).await?,
@@ -528,7 +549,7 @@ async fn benchmark_workspace_lifecycle() -> Result<()> {
                 identity_file: Some(image.join("id_ed25519")),
                 ..Default::default()
             })
-            .accelerator(accelerator),
+            .accelerator(accelerator()),
     )?;
     let read = |path: &str| {
         WorkspaceOperation::ReadFile(ReadFile {
@@ -573,18 +594,56 @@ async fn benchmark_workspace_lifecycle() -> Result<()> {
         let (read_ms, readme) = execute(read("README.md")).await?;
         record("online ReadFile (ms)", read_ms);
 
+        let directory = VmDirectory::new(root.path().join("work").join(&id));
+        let current = async || -> Result<CheckpointSlot> {
+            Ok(database
+                .workspace(&id)
+                .await?
+                .context("Workspace missing")?
+                .checkpoint()
+                .await?
+                .context("Checkpoint missing")?
+                .slot)
+        };
         manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+        for _ in 0..persists {
+            manager.hint(&id, WorkspaceHint::TurnStarted).await?;
+            let (_, output) = execute(shell(
+                "dd if=/dev/urandom of=churn bs=1M count=8 status=none && echo ok",
+            ))
+            .await?;
+            assert_eq!(output.trim(), "ok");
+            let started = Instant::now();
+            manager.hint(&id, WorkspaceHint::TurnFinished).await?;
+            record("persist via hint (s)", started.elapsed().as_secs_f64());
+        }
+        if persists > 0 {
+            let [os, _] = chains(&directory, current().await?)?;
+            record("OS chain length after persists", os.len() as f64);
+            let (_, allocated) = directory_size(directory.path().join("disks"))?;
+            record("disks/ allocated after persists (MiB)", allocated);
+        }
+
         let started = Instant::now();
         manager.hint(&id, WorkspaceHint::TurnFinished).await?;
         record("hibernate (s)", started.elapsed().as_secs_f64());
-        let checkpoint =
-            VmDirectory::new(root.path().join("work").join(&id)).slot(CheckpointSlot::One);
-        let (logical, allocated) = size(checkpoint.disk())?;
-        record("OS disk.qcow2 logical (MiB)", logical);
-        record("OS disk.qcow2 allocated (MiB)", allocated);
-        let (logical, allocated) = size(checkpoint.workspace_disk())?;
-        record("workspace.raw logical (MiB)", logical);
-        record("workspace.raw allocated (MiB)", allocated);
+        let [os, workspace] = chains(&directory, current().await?)?;
+        record("OS chain length after hibernate", os.len() as f64);
+        let (logical, allocated) = size(directory.path().join("disks").join(&os[0]))?;
+        record("OS disk qcow2 logical (MiB)", logical);
+        record("OS disk qcow2 allocated (MiB)", allocated);
+        let (logical, allocated) = size(directory.path().join("disks").join(&workspace[0]))?;
+        record("workspace raw logical (MiB)", logical);
+        record("workspace raw allocated (MiB)", allocated);
+        let (_, allocated) = directory_size(directory.path().join("disks"))?;
+        record("disks/ allocated after hibernate (MiB)", allocated);
+        let mut slots = 0.0;
+        for slot in [CheckpointSlot::One, CheckpointSlot::Two] {
+            if directory.slot(slot).path().exists() {
+                slots += directory_size(directory.slot(slot).path().to_path_buf())?.1;
+            }
+        }
+        record("slots allocated after hibernate (MiB)", slots);
 
         if offline {
             let (first_ms, first) = execute(read("README.md")).await?;
@@ -612,6 +671,40 @@ async fn benchmark_workspace_lifecycle() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn accelerator() -> Accelerator {
+    match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
+        Ok("kvm") => Accelerator::Kvm,
+        _ => Accelerator::Tcg,
+    }
+}
+
+/// The OS and workspace disk chains a slot's manifest names, base first.
+fn chains(directory: &VmDirectory, slot: CheckpointSlot) -> Result<[Vec<String>; 2]> {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.slot(slot).manifest())?)?;
+
+    Ok(["os", "workspace"].map(|disk| {
+        manifest["disks"][disk]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap().to_owned())
+            .collect()
+    }))
+}
+
+/// Logical and allocated MiB of every file in `path`.
+fn directory_size(path: PathBuf) -> Result<(f64, f64)> {
+    let mut total = (0.0, 0.0);
+    for entry in std::fs::read_dir(path)? {
+        let metadata = entry?.metadata()?;
+        total.0 += metadata.len() as f64 / 1048576.0;
+        total.1 += (metadata.blocks() * 512) as f64 / 1048576.0;
+    }
+
+    Ok(total)
 }
 
 #[path = "workspace_manager.rs"]

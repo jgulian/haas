@@ -122,11 +122,13 @@ where
         for action in actions {
             let target_id = match &action {
                 ResidencyAction::Resume { workspace_id }
+                | ResidencyAction::Persist { workspace_id }
                 | ResidencyAction::Hibernate { workspace_id } => workspace_id,
             };
             let entry = workspaces.get_mut(target_id).context("Unknown workspace")?;
             match action {
                 ResidencyAction::Resume { .. } => entry.resume().await?,
+                ResidencyAction::Persist { .. } => entry.persist().await?,
                 ResidencyAction::Hibernate { .. } => entry.hibernate().await?,
             }
         }

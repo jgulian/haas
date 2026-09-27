@@ -5,7 +5,7 @@ use anyhow::{Result, anyhow};
 use super::{ResidencyAction, WorkspaceResidencyPolicy, WorkspaceResidencySource};
 use crate::workspace::WorkspaceHint;
 
-/// Counts active turns by workspace ID. A finished final turn hibernates its VM.
+/// Counts active turns per workspace: the last finished turn hibernates its VM, others persist it.
 #[derive(Default)]
 pub struct RefCountedTurnPolicy {
     active_turns: HashMap<String, usize>,
@@ -38,7 +38,9 @@ impl WorkspaceResidencyPolicy for RefCountedTurnPolicy {
                     }])
                 } else {
                     self.active_turns.insert(workspace_id.to_owned(), remaining);
-                    Ok(Vec::new())
+                    Ok(vec![ResidencyAction::Persist {
+                        workspace_id: workspace_id.to_owned(),
+                    }])
                 }
             }
         }

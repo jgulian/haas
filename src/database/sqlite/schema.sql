@@ -2,11 +2,13 @@ CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('live', 'swapped')),
     current_slot INTEGER CHECK (current_slot IN (1, 2)),
+    kind TEXT CHECK (kind IN ('persist', 'hibernate')),
     generation INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0),
     through INTEGER NOT NULL DEFAULT 0 CHECK (through >= 0),
     last_tool_number INTEGER NOT NULL DEFAULT 0 CHECK (last_tool_number >= 0),
     CHECK ((current_slot IS NULL) = (generation = 0)),
-    CHECK (state = 'live' OR current_slot IS NOT NULL),
+    CHECK ((current_slot IS NULL) = (kind IS NULL)),
+    CHECK (state = 'live' OR kind = 'hibernate'),
     CHECK (through <= last_tool_number)
 );
 
@@ -45,6 +47,7 @@ CREATE TABLE IF NOT EXISTS workspace_tool_calls (
     invocation_id TEXT NOT NULL,
     call TEXT NOT NULL CHECK (json_valid(call)),
     analysis TEXT NOT NULL CHECK (json_valid(analysis)),
+    accepted INTEGER NOT NULL DEFAULT 0 CHECK (accepted IN (0, 1)),
     PRIMARY KEY (workspace_id, number)
 );
 

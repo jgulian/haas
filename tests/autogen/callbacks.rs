@@ -20,7 +20,8 @@ use haas::{
     session::SessionManager,
     tools::{ToolOutput, WorkspaceOperation, analyze},
     workspace::{
-        CheckpointSlot, WorkspaceData, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest,
+        CheckpointKind, CheckpointSlot, WorkspaceData, WorkspaceManager, WorkspaceMetadata,
+        WorkspaceRequest,
     },
 };
 use serde_json::{Value, json};
@@ -302,7 +303,7 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
         .workspace("a")
         .await?
         .unwrap()
-        .hibernate(CheckpointSlot::One, 1, None)
+        .commit_checkpoint(CheckpointSlot::One, CheckpointKind::Hibernate, 1, None)
         .await?;
     assert_eq!(
         client

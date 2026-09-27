@@ -122,14 +122,13 @@ fn write(path: &str, content: &str, append: bool, create_parents: bool) -> Write
     }
 }
 
-fn pending(writes: impl IntoIterator<Item = WriteFile>) -> VecDeque<PendingWrite> {
+fn pending(writes: impl IntoIterator<Item = WriteFile>) -> VecDeque<OfflineCall> {
     writes
         .into_iter()
         .enumerate()
-        .map(|(record, write)| PendingWrite {
-            path: guest_path(&write.path),
-            write,
+        .map(|(record, write)| OfflineCall {
             record: record as u64,
+            operation: OfflineOperation::write(write),
         })
         .collect()
 }
@@ -292,7 +291,11 @@ async fn offline_writes_validate_against_checkpoint_and_buffer() -> Result<()> {
     let slot = directory.slot(CheckpointSlot::One);
     let base = slot.path();
     std::fs::create_dir(base)?;
-    std::fs::write(slot.manifest(), r#"{"generation":1}"#)?;
+    std::fs::write(
+        slot.manifest(),
+        r#"{"kind":"hibernate","generation":1,"disks":{"os":[],"workspace":[]}}"#,
+    )?;
+    std::fs::write(slot.memory(), "")?;
     std::fs::create_dir(base.join("dir"))?;
     std::fs::write(base.join("file"), "base\n")?;
     let mut checkpoint = OfflineCheckpoint::<HostVm>::new(directory.slot(CheckpointSlot::One), 1);
@@ -300,9 +303,10 @@ async fn offline_writes_validate_against_checkpoint_and_buffer() -> Result<()> {
 
     let mut rejected = async |write: WriteFile| {
         checkpoint
-            .write(write, 0, &mut VecDeque::new())
+            .write(write, 0, &VecDeque::new())
             .await
-            .unwrap_err()
+            .err()
+            .unwrap()
             .to_string()
     };
     assert!(
@@ -321,30 +325,27 @@ async fn offline_writes_validate_against_checkpoint_and_buffer() -> Result<()> {
             .contains("Not a directory")
     );
 
-    let output = checkpoint
-        .write(write("file", "more\n", true, false), 1, &mut writes)
-        .await?;
-    assert_eq!(output.output, "");
-    assert_eq!(output.exit_code, Some(0));
-    checkpoint
-        .write(write("new/deep/file", "deep", false, true), 2, &mut writes)
-        .await?;
-    checkpoint
-        .write(
-            write("new/sibling", "sibling", false, false),
-            3,
-            &mut writes,
-        )
-        .await?;
+    for (record, write) in [
+        write("file", "more\n", true, false),
+        write("new/deep/file", "deep", false, true),
+        write("new/sibling", "sibling", false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pending = checkpoint.write(write, record as u64 + 1, &writes).await?;
+        writes.push_back(pending);
+    }
     assert_eq!(
         writes.iter().map(|write| write.record).collect::<Vec<_>>(),
         [1, 2, 3]
     );
-    assert!(!base.join("new").exists(), "offline writes only buffer");
+    assert!(!base.join("new").exists(), "offline writes only validate");
     let error = checkpoint
-        .write(write("new/sibling/child", "", false, true), 4, &mut writes)
+        .write(write("new/sibling/child", "", false, true), 4, &writes)
         .await
-        .unwrap_err();
+        .err()
+        .unwrap();
     assert!(error.to_string().ends_with("sibling: Not a directory"));
     assert_eq!(writes.len(), 3);
 

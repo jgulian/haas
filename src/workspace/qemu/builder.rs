@@ -10,7 +10,7 @@ use crate::{
     network::NetworkAttachment,
     workspace::{
         helpers::{copy_sync, sync_file},
-        layout::VmDirectory,
+        layout::{DiskChains, DiskFiles, VmDirectory},
     },
 };
 
@@ -88,18 +88,23 @@ impl QemuBuilder {
                 .await
                 .context("VM directory must exist")?,
         );
-        let runtime = directory.runtime();
-        tokio::fs::create_dir(runtime.path()).await?;
+        tokio::fs::create_dir(directory.runtime().path()).await?;
+        let disks = directory.disks();
+        tokio::fs::create_dir(disks.path()).await?;
+        let chains = DiskChains {
+            os: vec![DiskFiles::os(1)],
+            workspace: vec![DiskFiles::flat_workspace(1)],
+        };
 
         checked(
             Command::new("qemu-img")
                 .args(["convert", "-f", "qcow2", "-O", "qcow2"])
                 .arg(&self.disk)
-                .arg(runtime.disk()),
+                .arg(disks.file(&chains.os[0])),
         )
         .await?;
 
-        workspace_disk::create(archive.as_ref(), &runtime.workspace_disk()).await?;
+        workspace_disk::create(archive.as_ref(), &disks.file(&chains.workspace[0])).await?;
 
         let image = directory.image();
         tokio::fs::create_dir(image.path()).await?;
@@ -114,6 +119,6 @@ impl QemuBuilder {
         sync_file(image.path()).await?;
         sync_file(directory.path()).await?;
 
-        Qemu::launch(self.config, directory, None, attachment).await
+        Qemu::launch(self.config, directory, chains, None, attachment).await
     }
 }

@@ -25,6 +25,7 @@ pub trait WorkspaceResidencySource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResidencyAction {
     Resume { workspace_id: String },
+    Persist { workspace_id: String },
     Hibernate { workspace_id: String },
 }
 

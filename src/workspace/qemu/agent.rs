@@ -35,10 +35,6 @@ impl Agent {
         Ok(())
     }
 
-    pub(super) async fn frozen(&self) -> Result<bool> {
-        Ok(self.execute("guest-fsfreeze-status").await? == "frozen")
-    }
-
     async fn execute(&self, command: &str) -> Result<Value> {
         timeout(
             Duration::from_secs(30),

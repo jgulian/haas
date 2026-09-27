@@ -8,7 +8,7 @@ mod remote;
 mod vm;
 
 pub(crate) use layout::GUEST_WORKSPACE;
-pub use layout::{CheckpointSlot, RuntimeFiles, SlotFiles, VmDirectory};
+pub use layout::{CheckpointKind, CheckpointSlot, RuntimeFiles, SlotFiles, VmDirectory};
 pub use local::{LocalWorkspaceManager, Workspace};
 pub use manager::{
     WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest,

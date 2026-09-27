@@ -10,7 +10,7 @@ use tokio::{
 };
 
 /// Pin the transfer cap and record the full effective migration configuration.
-pub(super) async fn configure(vm: &Qemu) -> Result<Value> {
+pub(super) async fn configure(vm: &Qemu, max_bandwidth: u64) -> Result<Value> {
     let socket = UnixStream::connect(vm.qmp_socket_path()).await?;
     let (read, mut write) = socket.into_split();
     let mut lines = BufReader::new(read).lines();
@@ -22,7 +22,7 @@ pub(super) async fn configure(vm: &Qemu) -> Result<Value> {
         &mut lines,
         2,
         "migrate-set-parameters",
-        json!({"max-bandwidth": 134217728}),
+        json!({"max-bandwidth": max_bandwidth}),
     )
     .await?;
     execute(

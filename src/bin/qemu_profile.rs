@@ -1,4 +1,4 @@
-//! Repeatable, untraced hibernate/restore measurements using a prepared image.
+//! Repeatable, untraced persist/hibernate/restore/recover measurements using a prepared image.
 #[path = "qemu_profile/qmp.rs"]
 mod qmp;
 #[path = "qemu_profile/spans.rs"]
@@ -13,7 +13,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use haas::workspace::{Accelerator, CheckpointSlot, Image, Qemu, SshConfig, Vm, VmDirectory};
+use haas::workspace::{
+    Accelerator, CheckpointSlot, Image, Qemu, SlotFiles, SshConfig, Vm, VmDirectory,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use spans::SpanTimings;
@@ -30,7 +32,7 @@ const READY: Duration = Duration::from_secs(240);
 #[command(
     name = "qemu-profile",
     version,
-    about = "Profile QEMU hibernate/restore with a fixed continuity workload"
+    about = "Profile QEMU persist/hibernate/restore/recover with a fixed continuity workload"
 )]
 struct Options {
     /// Prepared image directory containing disk, seed, metadata and SSH key.
@@ -51,6 +53,14 @@ struct Options {
     /// Untimed-in-summary warm-up trials before measured trials.
     #[arg(long, default_value_t = 2)]
     warmups: u32,
+
+    /// Persists per trial before the hibernation; each adds one overlay to both disk chains.
+    #[arg(long, default_value_t = 3)]
+    persists: u64,
+
+    /// Migration bandwidth cap in bytes per second; QEMU's default is 128 MiB/s.
+    #[arg(long, default_value_t = 134217728)]
+    max_bandwidth: u64,
 }
 
 async fn manifest(options: &Options) -> Result<Value> {
@@ -107,12 +117,13 @@ async fn manifest(options: &Options) -> Result<Value> {
     );
 
     Ok(json!({
-        "schema_version": 1,
-        "profile": "fresh-boot-hibernate-v1",
+        "schema_version": 2,
+        "profile": "fresh-boot-persist-hibernate-recover-v2",
         "environment": environment,
         "hashes": String::from_utf8_lossy(&hashes.stdout),
         "accelerator": options.accelerator,
-        "migration_max_bandwidth_bytes_per_second": 134217728,
+        "migration_max_bandwidth_bytes_per_second": options.max_bandwidth,
+        "persists": options.persists,
         "memory_mib": 2048,
         "cpus": 2,
         "machine": "q35",
@@ -137,6 +148,28 @@ async fn probe(vm: &Qemu) -> Result<Value> {
     Ok(serde_json::from_str(&output.stdout)?)
 }
 
+/// One persist; the pause spans stop, snapshot, migrate and cont.
+#[derive(Default, Serialize)]
+struct PersistRecord {
+    seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlays_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pause_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migrate_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cont_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publish_seconds: Option<f64>,
+    memory_bytes: u64,
+    frozen_disk_allocated_bytes: u64,
+}
+
 /// One line of trials.jsonl; fields a failed trial never reached are omitted.
 #[derive(Default, Serialize)]
 struct TrialRecord {
@@ -151,6 +184,12 @@ struct TrialRecord {
     migration_parameters: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     before: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    persists: Vec<PersistRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chain_length_after_persists: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disks_after_persists: Option<FileSize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     guest_flush_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,9 +203,11 @@ struct TrialRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     migrate_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    copy_disks_seconds: Option<f64>,
+    flatten_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     publish_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hibernated_slot: Option<FileSize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     restore_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,10 +222,14 @@ struct TrialRecord {
     restore_to_service_after_ssh_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     after: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recover_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recover_to_first_command_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovered: Option<Value>,
     #[serde(rename = "memory.bin", skip_serializing_if = "Option::is_none")]
     memory: Option<FileSize>,
-    #[serde(rename = "disk.qcow2", skip_serializing_if = "Option::is_none")]
-    disk: Option<FileSize>,
     success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -233,8 +278,7 @@ impl TrialRecord {
 
         vm.wait_until_ready().await?;
         self.boot_to_ssh_seconds = Some(timer.elapsed().as_secs_f64());
-        self.migration_parameters =
-            Some(tokio::time::timeout(Duration::from_secs(10), qmp::configure(&vm)).await??);
+        self.migration_parameters = Some(configure(&vm, options).await?);
 
         let output = vm
             .exec_with_input("cat > /tmp/haas-profile.py", WORKLOAD.as_bytes(), None)
@@ -258,31 +302,53 @@ impl TrialRecord {
         .context("workload readiness timed out")?;
         self.before = Some(before.clone());
 
+        let mut generation = 0;
+        for _ in 0..options.persists {
+            let output = vm.exec(CHURN).await?;
+            ensure!(
+                output.success(),
+                "write between persists: {}",
+                output.stderr
+            );
+            generation += 1;
+            let record = persist(&vm, &vm_directory, generation, spans).await?;
+            self.persists.push(record);
+        }
+        if generation > 0 {
+            let chains = chains(&vm_directory.slot(slot(generation))).await?;
+            self.chain_length_after_persists = Some(chains["os"].as_array().map_or(0, Vec::len));
+        }
+        self.disks_after_persists = Some(directory_size(&vm_directory.path().join("disks")).await?);
+
         let timer = Instant::now();
         let flushed = vm.exec("sync").await?;
         ensure!(flushed.success(), "guest sync failed");
         self.guest_flush_seconds = Some(timer.elapsed().as_secs_f64());
 
-        let checkpoint = vm_directory.slot(CheckpointSlot::One);
+        generation += 1;
+        let checkpoint = vm_directory.slot(slot(generation));
+        remove_slot(&checkpoint).await?;
         let timer = Instant::now();
         spans.clear();
-        let hibernated = vm.hibernate(CheckpointSlot::One, 1).await;
+        let hibernated = vm.hibernate(slot(generation), generation).await;
         self.guest_sync_seconds = spans.seconds("guest_sync");
         self.fsfreeze_seconds = spans.seconds("fsfreeze");
         self.freeze_to_stop_seconds = spans.seconds("stop");
         self.migrate_seconds = spans.seconds("migrate");
-        self.copy_disks_seconds = spans.seconds("copy_disks");
+        self.flatten_seconds = spans.seconds("flatten");
         self.publish_seconds = spans.seconds("publish");
         hibernated?;
         vm.kill().await?;
         self.hibernate_seconds = Some(timer.elapsed().as_secs_f64());
+        self.hibernated_slot = Some(slot_size(&vm_directory, &checkpoint).await?);
+        self.memory = Some(file_size(&checkpoint.memory()).await?);
 
         let runtime = vm_directory.runtime();
         tokio::fs::rename(runtime.path(), directory.join("initial-runtime")).await?;
 
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(&vm_directory, CheckpointSlot::One).await;
+        let restored = Qemu::restore(&vm_directory, slot(generation)).await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
@@ -299,13 +365,128 @@ impl TrialRecord {
             before == after,
             "guest process, memory or file continuity failed"
         );
-        restored.kill().await?;
 
-        self.memory = Some(file_size(&checkpoint.memory()).await?);
-        self.disk = Some(file_size(&checkpoint.disk()).await?);
+        configure(&restored, options).await?;
+        generation += 1;
+        persist(&restored, &vm_directory, generation, spans).await?;
+        restored.kill().await?;
+        tokio::fs::rename(runtime.path(), directory.join("restored-runtime")).await?;
+
+        let timer = Instant::now();
+        let recovered = Qemu::restore(&vm_directory, slot(generation)).await?;
+        self.recover_seconds = Some(timer.elapsed().as_secs_f64());
+        recovered.wait_until_ready().await?;
+        self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());
+        let state = probe(&recovered).await?;
+        self.recovered = Some(state.clone());
+        ensure!(before == state, "recovered continuity failed");
+        recovered.kill().await?;
 
         Ok(())
     }
+}
+
+const CHURN: &str = "dd if=/dev/urandom of=/workspace/churn bs=1M count=8 status=none && dd if=/dev/urandom of=/home/haas/churn bs=1M count=8 status=none";
+
+/// Alternates slots like the workspace manager: generation 1 goes to slot one.
+fn slot(generation: u64) -> CheckpointSlot {
+    if generation % 2 == 1 {
+        CheckpointSlot::One
+    } else {
+        CheckpointSlot::Two
+    }
+}
+
+async fn remove_slot(slot: &SlotFiles) -> Result<()> {
+    match tokio::fs::remove_dir_all(slot.path()).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
+}
+
+async fn persist(
+    vm: &Qemu,
+    directory: &VmDirectory,
+    generation: u64,
+    spans: &SpanTimings,
+) -> Result<PersistRecord> {
+    let checkpoint = directory.slot(slot(generation));
+    remove_slot(&checkpoint).await?;
+    spans.clear();
+    let timer = Instant::now();
+    vm.persist(slot(generation), generation).await?;
+    let seconds = timer.elapsed().as_secs_f64();
+
+    let chains = chains(&checkpoint).await?;
+    let mut frozen_disk_allocated_bytes = 0;
+    for disk in ["os", "workspace"] {
+        let top = chains[disk]
+            .as_array()
+            .and_then(|chain| chain.last())
+            .and_then(Value::as_str)
+            .context("manifest disk chain")?;
+        frozen_disk_allocated_bytes += file_size(&directory.path().join("disks").join(top))
+            .await?
+            .allocated_bytes;
+    }
+
+    Ok(PersistRecord {
+        seconds,
+        overlays_seconds: spans.seconds("overlays"),
+        pause_seconds: spans.seconds("pause"),
+        stop_seconds: spans.seconds("stop"),
+        snapshot_seconds: spans.seconds("snapshot"),
+        migrate_seconds: spans.seconds("migrate"),
+        cont_seconds: spans.seconds("cont"),
+        publish_seconds: spans.seconds("publish"),
+        memory_bytes: file_size(&checkpoint.memory()).await?.allocated_bytes,
+        frozen_disk_allocated_bytes,
+    })
+}
+
+async fn configure(vm: &Qemu, options: &Options) -> Result<Value> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        qmp::configure(vm, options.max_bandwidth),
+    )
+    .await?
+}
+
+async fn chains(slot: &SlotFiles) -> Result<Value> {
+    let manifest: Value = serde_json::from_slice(&tokio::fs::read(slot.manifest()).await?)?;
+
+    Ok(manifest["disks"].clone())
+}
+
+/// The slot's memory and the disk files its manifest references.
+async fn slot_size(directory: &VmDirectory, slot: &SlotFiles) -> Result<FileSize> {
+    let chains = chains(slot).await?;
+    let mut total = file_size(&slot.memory()).await?;
+    for disk in ["os", "workspace"] {
+        for name in chains[disk].as_array().context("manifest disk chain")? {
+            let name = name.as_str().context("manifest disk name")?;
+            let size = file_size(&directory.path().join("disks").join(name)).await?;
+            total.logical_bytes += size.logical_bytes;
+            total.allocated_bytes += size.allocated_bytes;
+        }
+    }
+
+    Ok(total)
+}
+
+async fn directory_size(path: &Path) -> Result<FileSize> {
+    let mut total = FileSize {
+        logical_bytes: 0,
+        allocated_bytes: 0,
+    };
+    let mut entries = tokio::fs::read_dir(path).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let size = file_size(&entry.path()).await?;
+        total.logical_bytes += size.logical_bytes;
+        total.allocated_bytes += size.allocated_bytes;
+    }
+
+    Ok(total)
 }
 
 async fn file_size(path: &Path) -> Result<FileSize> {
@@ -317,36 +498,103 @@ async fn file_size(path: &Path) -> Result<FileSize> {
     })
 }
 
-type Metric = fn(&TrialRecord) -> Option<f64>;
+type Metric = fn(&TrialRecord) -> Vec<f64>;
 
 fn summary(records: &[TrialRecord]) -> Value {
     let measured: Vec<_> = records.iter().filter(|r| !r.warmup).collect();
     let mut metrics = serde_json::Map::new();
 
-    let fields: [(&str, Metric); 13] = [
-        ("hibernate_seconds", |r| r.hibernate_seconds),
-        ("guest_sync_seconds", |r| r.guest_sync_seconds),
-        ("fsfreeze_seconds", |r| r.fsfreeze_seconds),
-        ("freeze_to_stop_seconds", |r| r.freeze_to_stop_seconds),
-        ("migrate_seconds", |r| r.migrate_seconds),
-        ("copy_disks_seconds", |r| r.copy_disks_seconds),
-        ("publish_seconds", |r| r.publish_seconds),
-        ("restore_seconds", |r| r.restore_seconds),
-        ("unpack_seconds", |r| r.unpack_seconds),
-        ("load_seconds", |r| r.load_seconds),
-        ("thaw_seconds", |r| r.thaw_seconds),
+    let fields: [(&str, Metric); 25] = [
+        ("persist_seconds", |r| {
+            r.persists.iter().map(|p| p.seconds).collect()
+        }),
+        ("persist_overlays_seconds", |r| {
+            r.persists
+                .iter()
+                .filter_map(|p| p.overlays_seconds)
+                .collect()
+        }),
+        ("persist_pause_seconds", |r| {
+            r.persists.iter().filter_map(|p| p.pause_seconds).collect()
+        }),
+        ("persist_stop_seconds", |r| {
+            r.persists.iter().filter_map(|p| p.stop_seconds).collect()
+        }),
+        ("persist_snapshot_seconds", |r| {
+            r.persists
+                .iter()
+                .filter_map(|p| p.snapshot_seconds)
+                .collect()
+        }),
+        ("persist_migrate_seconds", |r| {
+            r.persists
+                .iter()
+                .filter_map(|p| p.migrate_seconds)
+                .collect()
+        }),
+        ("persist_cont_seconds", |r| {
+            r.persists.iter().filter_map(|p| p.cont_seconds).collect()
+        }),
+        ("persist_publish_seconds", |r| {
+            r.persists
+                .iter()
+                .filter_map(|p| p.publish_seconds)
+                .collect()
+        }),
+        ("persist_memory_bytes", |r| {
+            r.persists.iter().map(|p| p.memory_bytes as f64).collect()
+        }),
+        ("persist_frozen_disk_allocated_bytes", |r| {
+            r.persists
+                .iter()
+                .map(|p| p.frozen_disk_allocated_bytes as f64)
+                .collect()
+        }),
+        ("hibernate_seconds", |r| {
+            r.hibernate_seconds.into_iter().collect()
+        }),
+        ("guest_sync_seconds", |r| {
+            r.guest_sync_seconds.into_iter().collect()
+        }),
+        ("fsfreeze_seconds", |r| {
+            r.fsfreeze_seconds.into_iter().collect()
+        }),
+        ("freeze_to_stop_seconds", |r| {
+            r.freeze_to_stop_seconds.into_iter().collect()
+        }),
+        ("migrate_seconds", |r| {
+            r.migrate_seconds.into_iter().collect()
+        }),
+        ("flatten_seconds", |r| {
+            r.flatten_seconds.into_iter().collect()
+        }),
+        ("publish_seconds", |r| {
+            r.publish_seconds.into_iter().collect()
+        }),
+        ("restore_seconds", |r| {
+            r.restore_seconds.into_iter().collect()
+        }),
+        ("unpack_seconds", |r| r.unpack_seconds.into_iter().collect()),
+        ("load_seconds", |r| r.load_seconds.into_iter().collect()),
+        ("thaw_seconds", |r| r.thaw_seconds.into_iter().collect()),
         ("restore_to_first_command_seconds", |r| {
-            r.restore_to_first_command_seconds
+            r.restore_to_first_command_seconds.into_iter().collect()
         }),
         ("restore_to_service_after_ssh_seconds", |r| {
-            r.restore_to_service_after_ssh_seconds
+            r.restore_to_service_after_ssh_seconds.into_iter().collect()
+        }),
+        ("recover_seconds", |r| {
+            r.recover_seconds.into_iter().collect()
+        }),
+        ("recover_to_first_command_seconds", |r| {
+            r.recover_to_first_command_seconds.into_iter().collect()
         }),
     ];
     for (metric, field) in fields {
         let mut values: Vec<_> = measured
             .iter()
             .filter(|r| r.success)
-            .filter_map(|r| field(r))
+            .flat_map(|r| field(r))
             .collect();
         values.sort_by(f64::total_cmp);
 
@@ -366,10 +614,10 @@ fn summary(records: &[TrialRecord]) -> Value {
     }
 
     json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "measured_trials": measured.len(),
         "failures": measured.iter().filter(|r| !r.success).count(),
-        "metrics_seconds": metrics,
+        "metrics": metrics,
     })
 }
 

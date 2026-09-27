@@ -1,13 +1,13 @@
-use std::{path::Path, time::Duration};
+use std::{fmt::Display, path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use deadpool_sqlite::{Config, Hook, HookError, Pool, Runtime};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Type};
 
 use crate::{
     harness::{Event, HarnessType, WorkspaceCall},
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
-    workspace::CheckpointSlot,
+    workspace::{CheckpointKind, CheckpointSlot},
 };
 
 use super::records::*;
@@ -90,14 +90,50 @@ fn slot_number(slot: CheckpointSlot) -> i64 {
     }
 }
 
+fn checkpoint_kind(kind: CheckpointKind) -> &'static str {
+    match kind {
+        CheckpointKind::Persist => "persist",
+        CheckpointKind::Hibernate => "hibernate",
+    }
+}
+
 fn checkpoint_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceCheckpoint> {
     Ok(WorkspaceCheckpoint {
         slot: match row.get::<_, i64>(0)? {
             1 => CheckpointSlot::One,
-            _ => CheckpointSlot::Two,
+            2 => CheckpointSlot::Two,
+            other => return Err(invalid_column(0, Type::Integer, "slot", other)),
         },
-        generation: row.get::<_, i64>(1)? as u64,
-        through: row.get::<_, i64>(2)? as u64,
+        kind: match row.get::<_, String>(1)?.as_str() {
+            "persist" => CheckpointKind::Persist,
+            "hibernate" => CheckpointKind::Hibernate,
+            other => return Err(invalid_column(1, Type::Text, "kind", other)),
+        },
+        generation: row.get::<_, i64>(2)? as u64,
+        through: row.get::<_, i64>(3)? as u64,
+    })
+}
+
+fn invalid_column(
+    index: usize,
+    column_type: Type,
+    name: &str,
+    value: impl Display,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        column_type,
+        anyhow!("Invalid checkpoint {name}: {value}").into(),
+    )
+}
+
+fn tool_call_row(workspace_id: &str, row: &Row<'_>) -> Result<WorkspaceToolCall> {
+    Ok(WorkspaceToolCall {
+        invocation_id: row.get(0)?,
+        workspace_id: workspace_id.to_owned(),
+        number: row.get::<_, i64>(1)? as u64,
+        call: serde_json::from_str(&row.get::<_, String>(2)?)?,
+        analysis: serde_json::from_str(&row.get::<_, String>(3)?)?,
     })
 }
 
@@ -441,7 +477,7 @@ impl SqliteStore {
         self.run(move |connection| {
             let checkpoint = connection
                 .query_row(
-                    "SELECT current_slot, generation, through FROM workspaces WHERE id = ?1 AND current_slot IS NOT NULL",
+                    "SELECT current_slot, kind, generation, through FROM workspaces WHERE id = ?1 AND current_slot IS NOT NULL",
                     [&id],
                     checkpoint_row,
                 )
@@ -451,22 +487,29 @@ impl SqliteStore {
         .await
     }
 
-    /// One transaction flips the committed slot, its generation and the durability watermark.
-    pub async fn hibernate_workspace(
+    /// One transaction flips the slot pointer, kind, generation and `through`; hibernating swaps.
+    pub async fn commit_workspace_checkpoint(
         &self,
         id: &str,
         slot: CheckpointSlot,
+        kind: CheckpointKind,
         generation: u64,
         buffered_from: Option<u64>,
     ) -> Result<WorkspaceCheckpoint> {
         let id = id.to_owned();
+        let state = match kind {
+            CheckpointKind::Persist => WorkspaceState::Live,
+            CheckpointKind::Hibernate => WorkspaceState::Swapped,
+        };
         self.run(move |connection| {
             let checkpoint = connection
                 .query_row(
-                    "UPDATE workspaces SET state = 'swapped', current_slot = ?2, generation = ?3, through = COALESCE(?4 - 1, last_tool_number) WHERE id = ?1 RETURNING current_slot, generation, through",
+                    "UPDATE workspaces SET state = ?2, current_slot = ?3, kind = ?4, generation = ?5, through = COALESCE(?6 - 1, last_tool_number) WHERE id = ?1 RETURNING current_slot, kind, generation, through",
                     params![
                         id,
+                        workspace_state(&state),
                         slot_number(slot),
+                        checkpoint_kind(kind),
                         sql_cursor(generation),
                         buffered_from.map(sql_cursor)
                     ],
@@ -474,6 +517,40 @@ impl SqliteStore {
                 )
                 .optional()?;
             checkpoint.with_context(|| format!("Workspace not found: {id}"))
+        })
+        .await
+    }
+
+    /// Marks a write the workspace accepted, so a restore replays it until a checkpoint holds it.
+    pub async fn accept_tool_call(&self, id: &str, number: u64) -> Result<()> {
+        let id = id.to_owned();
+        self.run(move |connection| {
+            ensure!(
+                connection.execute(
+                    "UPDATE workspace_tool_calls SET accepted = 1 WHERE workspace_id = ?1 AND number = ?2",
+                    params![id, sql_cursor(number)]
+                )? == 1,
+                "Workspace tool call not found: {id}/{number}"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// Accepted calls above the committed checkpoint's `through`, in order.
+    pub async fn pending_tool_calls(&self, id: &str) -> Result<Vec<WorkspaceToolCall>> {
+        let id = id.to_owned();
+        self.run(move |connection| {
+            let mut statement = connection.prepare(
+                "SELECT c.invocation_id, c.number, c.call, c.analysis FROM workspace_tool_calls c JOIN workspaces w ON w.id = c.workspace_id WHERE c.workspace_id = ?1 AND c.accepted = 1 AND c.number > w.through ORDER BY c.number",
+            )?;
+            let mut rows = statement.query([&id])?;
+            let mut calls = Vec::new();
+            while let Some(row) = rows.next()? {
+                calls.push(tool_call_row(&id, row)?);
+            }
+
+            Ok(calls)
         })
         .await
     }

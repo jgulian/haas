@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use haas::database::*;
 use haas::tools::analyze;
-use haas::workspace::CheckpointSlot;
+use haas::workspace::{CheckpointKind, CheckpointSlot};
 use serde_json::{Value, json};
 use tokio::sync::Barrier;
 
@@ -72,7 +72,9 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
             .workspace(&session.record().workspace_id)
             .await?
             .unwrap();
-        workspace.hibernate(CheckpointSlot::Two, 1, None).await?;
+        workspace
+            .commit_checkpoint(CheckpointSlot::Two, CheckpointKind::Hibernate, 1, None)
+            .await?;
     }
 
     let database = Database::new(SqliteStore::open(&path).await?);
@@ -101,6 +103,7 @@ async fn handles_and_records_survive_reopening() -> Result<()> {
         workspace.checkpoint().await?,
         Some(WorkspaceCheckpoint {
             slot: CheckpointSlot::Two,
+            kind: CheckpointKind::Hibernate,
             generation: 1,
             through: 0,
         })
@@ -294,7 +297,13 @@ async fn missing_records_do_not_silently_succeed() -> Result<()> {
     );
     assert!(
         store
-            .hibernate_workspace("missing", CheckpointSlot::One, 1, None)
+            .commit_workspace_checkpoint(
+                "missing",
+                CheckpointSlot::One,
+                CheckpointKind::Hibernate,
+                1,
+                None
+            )
             .await
             .is_err()
     );
@@ -380,20 +389,32 @@ async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
     assert_eq!((first.number, second.number), (1, 2));
     assert_eq!(workspace.checkpoint().await?, None);
     let checkpoint = workspace
-        .hibernate(CheckpointSlot::One, 1, Some(second.number))
+        .commit_checkpoint(
+            CheckpointSlot::One,
+            CheckpointKind::Hibernate,
+            1,
+            Some(second.number),
+        )
         .await?;
     assert_eq!(
         checkpoint,
         WorkspaceCheckpoint {
             slot: CheckpointSlot::One,
+            kind: CheckpointKind::Hibernate,
             generation: 1,
             through: first.number,
         }
     );
+    assert_eq!(workspace.record().state, WorkspaceState::Swapped);
     workspace.set_state(WorkspaceState::Live).await?;
-    let checkpoint = workspace.hibernate(CheckpointSlot::Two, 2, None).await?;
+    let checkpoint = workspace
+        .commit_checkpoint(CheckpointSlot::Two, CheckpointKind::Persist, 2, None)
+        .await?;
+    assert_eq!(checkpoint.kind, CheckpointKind::Persist);
     assert_eq!(checkpoint.through, second.number);
     assert_eq!(workspace.checkpoint().await?, Some(checkpoint));
+    assert_eq!(workspace.record().state, WorkspaceState::Live);
+    assert!(workspace.set_state(WorkspaceState::Swapped).await.is_err());
 
     let records = inspect::tool_calls(&path, "tools")?;
     assert_eq!(records.len(), 2);
@@ -434,6 +455,91 @@ async fn workspace_tools_are_durable_and_commit_exactly() -> Result<()> {
             .await
             .is_err()
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_checkpoint_slot_or_kind_is_rejected() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("checkpoints.sqlite");
+    let database = Database::new(SqliteStore::open(&path).await?);
+    database
+        .create_workspace(workspace_record("workspace"))
+        .await?;
+    let mut workspace = database.workspace("workspace").await?.unwrap();
+    workspace
+        .commit_checkpoint(CheckpointSlot::One, CheckpointKind::Persist, 1, None)
+        .await?;
+
+    let inspection = rusqlite::Connection::open(&path)?;
+    inspection.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+    for (update, expected) in [
+        (
+            "UPDATE workspaces SET kind = 'bogus'",
+            "Invalid checkpoint kind: bogus",
+        ),
+        (
+            "UPDATE workspaces SET kind = 'persist', current_slot = 3",
+            "Invalid checkpoint slot: 3",
+        ),
+    ] {
+        inspection.execute_batch(update)?;
+        let error = workspace.checkpoint().await.unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_tool_calls_are_accepted_calls_above_the_checkpoint() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("tools.sqlite");
+    let database = Database::new(SqliteStore::open(&path).await?);
+    database.create_workspace(workspace_record("tools")).await?;
+    let thread = invocations::thread(&database, "tools").await?;
+    let mut workspace = database.workspace("tools").await?.unwrap();
+    let mut numbers = Vec::new();
+    for command in ["one", "two", "three"] {
+        let call = recorded_tool(command);
+        let request = invocations::request(&thread, call.clone()).await?;
+        numbers.push(
+            workspace
+                .append_tool_call(call.clone(), analyze(&call), request.invocation_id)
+                .await?
+                .number,
+        );
+    }
+    assert!(workspace.pending_tool_calls().await?.is_empty());
+
+    workspace.accept_tool_call(numbers[0]).await?;
+    workspace.accept_tool_call(numbers[2]).await?;
+    assert!(workspace.accept_tool_call(99).await.is_err());
+    let pending = workspace.pending_tool_calls().await?;
+    assert_eq!(
+        pending.iter().map(|call| call.number).collect::<Vec<_>>(),
+        [numbers[0], numbers[2]]
+    );
+    assert_eq!(pending[1].call, recorded_tool("three"));
+
+    workspace
+        .commit_checkpoint(
+            CheckpointSlot::One,
+            CheckpointKind::Persist,
+            1,
+            Some(numbers[2]),
+        )
+        .await?;
+    let pending = workspace.pending_tool_calls().await?;
+    assert_eq!(
+        pending.iter().map(|call| call.number).collect::<Vec<_>>(),
+        [numbers[2]]
+    );
+    workspace
+        .commit_checkpoint(CheckpointSlot::Two, CheckpointKind::Persist, 2, None)
+        .await?;
+    assert!(workspace.pending_tool_calls().await?.is_empty());
 
     Ok(())
 }

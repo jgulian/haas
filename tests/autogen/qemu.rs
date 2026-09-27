@@ -78,7 +78,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
             identity_file: Some(image.join("id_ed25519")),
             ..Default::default()
         })
-        .accelerator(Accelerator::Tcg)
+        .accelerator(accelerator())
         .spawn(&archive, &original, None)
         .await?;
     vm.wait_until_ready().await?;
@@ -101,12 +101,17 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
     );
     // Occupied slots must be rejected without disturbing the source.
     assert!(vm.persist(CheckpointSlot::One, 2).await.is_err());
-    eprintln!("restoring a copy while original continues running");
+    vm.persist(CheckpointSlot::Two, 2).await?;
+    let (os, workspace) = chains(&original, CheckpointSlot::Two)?;
+    assert_eq!((os.len(), workspace.len()), (2, 2));
+
+    eprintln!("recovering a copy of the persist checkpoint while the original keeps running");
     let clone = vm_directory(root.path(), "clone")?;
     host(
         Command::new("cp")
             .args(["-a", "--sparse=always"])
             .arg(original.path().join("image"))
+            .arg(original.path().join("disks"))
             .arg(original.slot(CheckpointSlot::One).path())
             .arg(clone.path()),
     )?;
@@ -135,11 +140,14 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
     );
     eprintln!("hibernating restored instance");
     restored.hibernate(CheckpointSlot::Two, 2).await?;
+    let (os, workspace) = chains(&clone, CheckpointSlot::Two)?;
+    assert_eq!((os.len(), workspace.len()), (1, 1));
+    assert_eq!(workspace[0].extension().unwrap(), "raw");
     // Guest operations resume CPUs a hibernation left stopped for a caller that went away.
     assert!(restored.exec("true").await?.success());
     restored.kill().await?;
 
-    // Restoring copies the slot, so the same checkpoint restores repeatedly.
+    // Restoring writes to a new overlay, so the same checkpoint restores repeatedly.
     for _ in 0..2 {
         std::fs::remove_dir_all(clone.runtime().path())?;
         let resumed = Qemu::restore(&clone, CheckpointSlot::Two).await?;
@@ -160,8 +168,24 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
         );
         resumed.kill().await?;
     }
-    assert!(vm.exec("true").await?.success());
+    assert_eq!(chains(&clone, CheckpointSlot::Two)?, (os, workspace));
+
+    eprintln!("recovering the original after it dies while running");
+    assert!(
+        vm.exec("echo lost > /home/haas/checkpoint-value && sync")
+            .await?
+            .success()
+    );
     vm.kill().await?;
+    std::fs::remove_dir_all(original.runtime().path())?;
+    let recovered = Qemu::restore(&original, CheckpointSlot::Two).await?;
+    recovered.wait_until_ready().await?;
+    let check = recovered
+        .exec("cat /home/haas/checkpoint-value; kill -0 $(cat /home/haas/sleeper-pid)")
+        .await?;
+    assert!(check.success(), "{}", check.stderr);
+    assert_eq!(check.stdout.trim(), "after");
+    recovered.kill().await?;
 
     Ok(())
 }
@@ -225,7 +249,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
             identity_file: Some(image.join("id_ed25519")),
             ..Default::default()
         })
-        .accelerator(Accelerator::Tcg)
+        .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
         .spawn(&archive, &directory, Some(manager.attach(id).await?))
@@ -240,21 +264,21 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         boot.stderr
     );
     exchange_arp(&vm, &mut session).await?;
-    assert!(vm.persist(CheckpointSlot::One, 1).await.is_err());
-    assert!(!directory.slot(CheckpointSlot::One).path().exists());
+    vm.persist(CheckpointSlot::One, 1).await?;
+    exchange_arp(&vm, &mut session).await?;
 
-    vm.hibernate(CheckpointSlot::One, 1).await?;
+    vm.hibernate(CheckpointSlot::Two, 2).await?;
     vm.kill().await?;
     std::fs::remove_dir_all(directory.runtime().path())?;
     assert!(
-        Qemu::restore_with_attachment(&directory, CheckpointSlot::One, None)
+        Qemu::restore_with_attachment(&directory, CheckpointSlot::Two, None)
             .await
             .is_err()
     );
     assert!(!directory.runtime().path().exists());
     let restored = Qemu::restore_with_attachment(
         &directory,
-        CheckpointSlot::One,
+        CheckpointSlot::Two,
         Some(manager.attach(id).await?),
     )
     .await?;
@@ -308,7 +332,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
             identity_file: Some(image.join("id_ed25519")),
             ..Default::default()
         })
-        .accelerator(Accelerator::Tcg)
+        .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
         .spawn(
@@ -418,7 +442,7 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
             identity_file: Some(image.join("id_ed25519")),
             ..Default::default()
         })
-        .accelerator(Accelerator::Tcg)
+        .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
         .spawn(&archive, &directory, None)
@@ -443,7 +467,7 @@ async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
             identity_file: Some(image.join("id_ed25519")),
             ..Default::default()
         })
-        .accelerator(Accelerator::Tcg)
+        .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
         .spawn(&archive, &vm_directory(root.path(), "vm")?, None)
@@ -479,6 +503,31 @@ async fn qmp(vm: &Qemu, command: &str, arguments: Value) -> anyhow::Result<Value
     }
 }
 
+fn accelerator() -> Accelerator {
+    match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
+        Ok("kvm") => Accelerator::Kvm,
+        _ => Accelerator::Tcg,
+    }
+}
+
+/// The OS and workspace disk chains a slot's manifest names, base first.
+fn chains(
+    directory: &VmDirectory,
+    slot: CheckpointSlot,
+) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let manifest: Value = serde_json::from_slice(&std::fs::read(directory.slot(slot).manifest())?)?;
+    let chain = |disk: &str| -> Vec<PathBuf> {
+        manifest["disks"][disk]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| directory.path().join("disks").join(name.as_str().unwrap()))
+            .collect()
+    };
+
+    Ok((chain("os"), chain("workspace")))
+}
+
 fn vm_directory(root: &Path, name: &str) -> anyhow::Result<VmDirectory> {
     let directory = VmDirectory::new(root.join(name));
     std::fs::create_dir(directory.path())?;
@@ -510,15 +559,11 @@ fn host(command: &mut Command) -> anyhow::Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// Requires qemu-img, mkfs.ext4, e2fsck and debugfs on the host; set HAAS_QEMU_ACCELERATOR=kvm to use KVM.
+/// Requires qemu-img, mkfs.ext4, e2fsck and debugfs on the host.
 #[tokio::test]
 #[ignore = "requires QEMU, HAAS_QEMU_IMAGE with qemu-guest-agent, and e2fsprogs"]
 async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let accelerator = match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
-        Ok("kvm") => Accelerator::Kvm,
-        _ => Accelerator::Tcg,
-    };
     let root = tempfile::tempdir()?;
     let archive = empty_archive(root.path())?;
     let directory = vm_directory(root.path(), "vm")?;
@@ -528,7 +573,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
             identity_file: Some(image.join("id_ed25519")),
             ..Default::default()
         })
-        .accelerator(accelerator)
+        .accelerator(accelerator())
         .spawn(&archive, &directory, None)
         .await?;
     vm.wait_until_ready().await?;
@@ -554,16 +599,17 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .exec("echo offline-value > /home/haas/offline-value && echo workspace-value > /workspace/value")
         .await?;
     assert!(written.success(), "{}", written.stderr);
-    let checkpoint = directory.slot(CheckpointSlot::Two);
     vm.hibernate(CheckpointSlot::Two, 1).await?;
     vm.kill().await?;
+    let (os, workspace) = chains(&directory, CheckpointSlot::Two)?;
+    assert_eq!((os.len(), workspace.len()), (1, 1));
 
     // The Alpine cloud image puts its ext4 root on the whole disk, without a partition table.
     let raw = root.path().join("disk.raw");
     host(
         Command::new("qemu-img")
             .args(["convert", "-O", "raw"])
-            .arg(checkpoint.disk())
+            .arg(&os[0])
             .arg(&raw),
     )?;
     host(Command::new("e2fsck").arg("-fn").arg(&raw))?;
@@ -575,8 +621,9 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     assert_eq!(contents, "offline-value\n");
 
     // The workspace disk is its own whole-disk ext4 filesystem, kept sparse.
-    let workspace = checkpoint.workspace_disk();
-    let metadata = std::fs::metadata(&workspace)?;
+    let workspace = &workspace[0];
+    assert_eq!(workspace.extension().unwrap(), "raw");
+    let metadata = std::fs::metadata(workspace)?;
     let allocated = metadata.blocks() * 512;
     eprintln!(
         "checkpoint workspace.raw: {} logical bytes, {allocated} allocated bytes",
@@ -586,11 +633,11 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         allocated * 16 < metadata.len(),
         "workspace disk is not sparse"
     );
-    host(Command::new("e2fsck").arg("-fn").arg(&workspace))?;
+    host(Command::new("e2fsck").arg("-fn").arg(workspace))?;
     let contents = host(
         Command::new("debugfs")
             .args(["-R", "cat /value"])
-            .arg(&workspace),
+            .arg(workspace),
     )?;
     assert_eq!(contents, "workspace-value\n");
 

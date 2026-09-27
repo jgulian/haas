@@ -10,7 +10,10 @@ use async_trait::async_trait;
 use tokio::{process::Command, time::timeout};
 
 use super::OP_TIMEOUT;
-use crate::workspace::{OfflineDisk, OfflineFile, layout::SlotFiles};
+use crate::workspace::{
+    OfflineDisk, OfflineFile,
+    layout::{CheckpointKind, SlotFiles, disk_format},
+};
 
 /// Reads a checkpoint slot's workspace disk in place with debugfs.
 pub struct QemuOfflineDisk {
@@ -18,10 +21,17 @@ pub struct QemuOfflineDisk {
 }
 
 impl QemuOfflineDisk {
-    pub(super) fn open(slot: &SlotFiles) -> Self {
-        Self {
-            raw: slot.workspace_disk(),
-        }
+    /// Opens a hibernation's workspace disk, which hibernation flattens into one raw image.
+    pub(super) async fn open(slot: &SlotFiles) -> Result<Self> {
+        let header = slot.header().await?;
+        let raw = match header.disks.workspace.as_slice() {
+            [raw] if header.kind == CheckpointKind::Hibernate && disk_format(raw) == "raw" => raw,
+            _ => bail!("Only a hibernation's flat workspace disk is readable offline"),
+        };
+
+        Ok(Self {
+            raw: slot.disks().file(raw),
+        })
     }
 
     /// Catastrophic mode opens read-only without loading allocation bitmaps, which reads

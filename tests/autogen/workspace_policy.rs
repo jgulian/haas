@@ -9,7 +9,7 @@ impl WorkspaceResidencySource for TestWorkspace {
 }
 
 #[test]
-fn reference_count_hibernates_only_on_last_finish() -> Result<()> {
+fn reference_count_hibernates_on_last_finish_and_persists_otherwise() -> Result<()> {
     let mut policy = RefCountedTurnPolicy::default();
     let workspaces = HashMap::from([("workspace-1".into(), TestWorkspace)]);
 
@@ -24,7 +24,12 @@ fn reference_count_hibernates_only_on_last_finish() -> Result<()> {
     assert_eq!(second, first);
 
     let one_left = policy.on_hint("workspace-1", WorkspaceHint::TurnFinished, &workspaces)?;
-    assert!(one_left.is_empty());
+    assert_eq!(
+        one_left,
+        vec![ResidencyAction::Persist {
+            workspace_id: "workspace-1".into()
+        }]
+    );
 
     let last = policy.on_hint("workspace-1", WorkspaceHint::TurnFinished, &workspaces)?;
     assert_eq!(

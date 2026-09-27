@@ -14,13 +14,13 @@ pub trait Vm: Send + Sync {
     type Config: Clone + Send + Sync;
     type OfflineDisk: OfflineDisk;
 
-    /// Write a durable checkpoint of `generation` into an empty slot while continuing to run.
+    /// Write a durable, crash-consistent checkpoint of `generation` into an empty slot, running.
     async fn persist(&self, slot: CheckpointSlot, generation: u64) -> Result<()>;
 
-    /// Like `persist`, but leaves the guest stopped for `kill`; failure leaves it usable.
+    /// Write a consistent, flat-disk checkpoint and leave the guest stopped for `kill`.
     async fn hibernate(&self, slot: CheckpointSlot, generation: u64) -> Result<()>;
 
-    /// Start from a slot's checkpoint in a new runtime directory, leaving the slot unchanged.
+    /// Start from a slot's checkpoint of either kind in a new runtime, leaving the slot unchanged.
     async fn restore(directory: &VmDirectory, slot: CheckpointSlot) -> Result<Self>
     where
         Self: Sized;
