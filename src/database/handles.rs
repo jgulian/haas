@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 use crate::{
     harness::WorkspaceCall,
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
-    workspace::{CheckpointKind, CheckpointSlot},
+    vm::{CheckpointKind, CheckpointSlot},
 };
 
 use super::{records::*, sqlite::SqliteStore};

@@ -1,7 +1,10 @@
 use anyhow::{Result, ensure};
 use tokio::process::Command;
 
-use crate::workspace::{GUEST_WORKSPACE, manager::WorkspaceMetadata, qemu::ImageMetadata, vm::Vm};
+use crate::{
+    vm::{GUEST_WORKSPACE, ImageMetadata, Vm},
+    workspace::manager::WorkspaceMetadata,
+};
 
 /// Cloud-init can still be installing Git when SSH first accepts connections.
 pub(super) async fn wait_for_git(vm: &impl Vm) -> Result<()> {

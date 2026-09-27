@@ -7,7 +7,7 @@ use crate::{
     harness::{Event, HarnessType},
     session::{ClientTool, Consistency},
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
-    workspace::{CheckpointKind, CheckpointSlot},
+    vm::{CheckpointKind, CheckpointSlot},
 };
 
 pub type SessionId = String;

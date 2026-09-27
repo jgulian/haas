@@ -3,12 +3,13 @@ use anyhow::{Context, Result, ensure};
 use std::{os::unix::ffi::OsStrExt, path::Path};
 use tokio::process::Command;
 
-use crate::workspace::layout::WORKSPACE_LABEL;
-
 use super::{
-    image::{GUEST_GID, GUEST_UID},
-    offline::{debugfs_errors, debugfs_path},
-    process::checked,
+    super::{
+        config::{GUEST_GID, GUEST_UID},
+        host::checked,
+        layout::WORKSPACE_LABEL,
+    },
+    debugfs,
 };
 
 /// Logical size of each sparse workspace disk.
@@ -16,7 +17,7 @@ const SIZE_BYTES: u64 = 16 << 30;
 
 /// Extracts a tar.gz archive into a new sparse raw ext4 image whose files belong to the
 /// guest SSH user. Requires tar, mkfs.ext4 and debugfs on the host.
-pub(super) async fn create(archive: &Path, image: &Path) -> Result<()> {
+pub(crate) async fn create(archive: &Path, image: &Path) -> Result<()> {
     let staging = tempfile::Builder::new()
         .prefix(".workspace-")
         .tempdir_in(image.parent().context("Workspace disk needs a parent")?)?;
@@ -64,7 +65,7 @@ pub(super) async fn create(archive: &Path, image: &Path) -> Result<()> {
         .output()
         .await
         .context("Run debugfs; workspace disks require debugfs (e2fsprogs)")?;
-    let errors = debugfs_errors(&output.stderr);
+    let errors = debugfs::errors(&output.stderr);
     ensure!(
         output.status.success() && errors.is_empty(),
         "Set workspace file owners: {errors}"
@@ -77,7 +78,7 @@ fn owners(directory: &Path, guest: &Path, script: &mut Vec<u8>) -> Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
         let path = guest.join(entry.file_name());
-        let quoted = debugfs_path(&path)?;
+        let quoted = debugfs::quote_path(&path)?;
         for field in [format!(" uid {GUEST_UID}\n"), format!(" gid {GUEST_GID}\n")] {
             script.extend_from_slice(b"sif ");
             script.extend_from_slice(quoted.as_bytes());

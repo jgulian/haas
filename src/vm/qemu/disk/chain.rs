@@ -1,0 +1,73 @@
+//! Growing and flattening the qcow2/raw disk chains of a VM directory.
+use anyhow::{Context, Result};
+use tracing::instrument;
+
+use super::{
+    super::layout::{DiskChains, DiskFiles, disk_format},
+    qemu_img,
+};
+
+/// Creates an empty qcow2 overlay numbered `number` on each chain and returns the extended chains.
+#[instrument(skip_all)]
+pub(crate) async fn overlays(
+    disks: &DiskFiles,
+    chains: &DiskChains,
+    number: u64,
+) -> Result<DiskChains> {
+    let (os, workspace) = tokio::try_join!(
+        overlay(disks, &chains.os, DiskFiles::os(number)),
+        overlay(
+            disks,
+            &chains.workspace,
+            DiskFiles::workspace_overlay(number)
+        ),
+    )?;
+
+    Ok(DiskChains { os, workspace })
+}
+
+/// Flattens each chain into one file (sparse raw workspace, qcow2 OS), keeping chains already flat.
+#[instrument(skip_all)]
+pub(crate) async fn flatten(
+    disks: &DiskFiles,
+    chains: &DiskChains,
+    number: u64,
+) -> Result<DiskChains> {
+    let (os, workspace) = tokio::try_join!(
+        flat(disks, &chains.os, DiskFiles::os(number)),
+        flat(disks, &chains.workspace, DiskFiles::flat_workspace(number)),
+    )?;
+
+    Ok(DiskChains { os, workspace })
+}
+
+/// The backing name stays relative, so a chain resolves inside whichever `disks/` holds it.
+async fn overlay(disks: &DiskFiles, chain: &[String], name: String) -> Result<Vec<String>> {
+    let backing = chain.last().context("Disk chain is empty")?;
+    qemu_img::create_overlay(backing, disk_format(backing), &disks.file(&name))
+        .await
+        .with_context(|| format!("Create disk overlay {name}"))?;
+
+    let mut chain = chain.to_vec();
+    chain.push(name);
+
+    Ok(chain)
+}
+
+async fn flat(disks: &DiskFiles, chain: &[String], name: String) -> Result<Vec<String>> {
+    let top = chain.last().context("Disk chain is empty")?;
+    if chain.len() == 1 && disk_format(top) == disk_format(&name) {
+        return Ok(chain.to_vec());
+    }
+
+    qemu_img::convert(
+        &disks.file(top),
+        None,
+        disk_format(&name),
+        &disks.file(&name),
+    )
+    .await
+    .with_context(|| format!("Flatten disk chain into {name}"))?;
+
+    Ok(vec![name])
+}

@@ -4,17 +4,22 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
-use tokio::process::Command;
 
 use crate::{
     network::NetworkAttachment,
-    workspace::{
-        helpers::{copy_sync, sync_file},
-        layout::{DiskChains, DiskFiles, VmDirectory},
+    vm::{
+        VmDirectory,
+        fs::{copy_sync, sync_file},
     },
 };
 
-use super::{Accelerator, Qemu, SshConfig, config::Config, process::checked, workspace_disk};
+use super::{
+    Accelerator, Qemu, SshConfig,
+    config::Config,
+    disk,
+    layout::{DiskChains, DiskFiles, ImageFiles},
+    lifecycle::Machine,
+};
 
 #[derive(Clone, Debug)]
 pub struct QemuBuilder {
@@ -89,24 +94,24 @@ impl QemuBuilder {
                 .context("VM directory must exist")?,
         );
         tokio::fs::create_dir(directory.runtime().path()).await?;
-        let disks = directory.disks();
+        let disks = DiskFiles::of(&directory);
         tokio::fs::create_dir(disks.path()).await?;
         let chains = DiskChains {
             os: vec![DiskFiles::os(1)],
             workspace: vec![DiskFiles::flat_workspace(1)],
         };
 
-        checked(
-            Command::new("qemu-img")
-                .args(["convert", "-f", "qcow2", "-O", "qcow2"])
-                .arg(&self.disk)
-                .arg(disks.file(&chains.os[0])),
+        disk::convert(
+            &self.disk,
+            Some("qcow2"),
+            "qcow2",
+            &disks.file(&chains.os[0]),
         )
         .await?;
 
-        workspace_disk::create(archive.as_ref(), &disks.file(&chains.workspace[0])).await?;
+        disk::create_workspace(archive.as_ref(), &disks.file(&chains.workspace[0])).await?;
 
-        let image = directory.image();
+        let image = ImageFiles::of(&directory);
         tokio::fs::create_dir(image.path()).await?;
         if let Some(seed) = self.seed {
             copy_sync(seed, image.seed()).await?;
@@ -119,6 +124,8 @@ impl QemuBuilder {
         sync_file(image.path()).await?;
         sync_file(directory.path()).await?;
 
-        Qemu::launch(self.config, directory, chains, None, attachment).await
+        Ok(Qemu::new(
+            Machine::launch(self.config, directory, chains, None, attachment).await?,
+        ))
     }
 }

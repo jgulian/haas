@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::{
     harness::{Event, WorkspaceCall},
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
-    workspace::{CheckpointKind, CheckpointSlot},
+    vm::{CheckpointKind, CheckpointSlot},
 };
 
 use super::records::*;

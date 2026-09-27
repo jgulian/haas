@@ -6,7 +6,8 @@ use haas::{
     database::{Database, SqliteStore},
     harness::{Event, EventBatch, OpenCode, OpenCodeConfig, TurnOutcome, opencode_router},
     session::{SessionCreated, SessionManager, router as session_router},
-    workspace::{Accelerator, LocalWorkspaceManager, Qemu, SshConfig},
+    vm::qemu::{Accelerator, Qemu, SshConfig},
+    workspace::LocalWorkspaceManager,
 };
 use reqwest::multipart::{Form, Part};
 use serde_json::json;

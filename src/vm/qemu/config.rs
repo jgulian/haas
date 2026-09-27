@@ -1,8 +1,33 @@
 use anyhow::{Result, ensure};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
 
-use super::Accelerator;
+/// The SSH user's uid and gid, which own the workspace disk's files.
+pub(super) const GUEST_UID: u32 = 1001;
+pub(super) const GUEST_GID: u32 = 1001;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Accelerator {
+    Kvm,
+    Tcg,
+}
+
+impl Accelerator {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Kvm => "kvm",
+            Self::Tcg => "tcg",
+        }
+    }
+}
+
+impl fmt::Display for Accelerator {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SshConfig {
@@ -43,7 +68,7 @@ impl Config {
     }
 }
 
-pub(super) fn validate(config: &Config) -> Result<()> {
+fn validate(config: &Config) -> Result<()> {
     ensure!(
         config.memory_mib > 0 && config.cpus > 0,
         "memory and CPU count must be positive"

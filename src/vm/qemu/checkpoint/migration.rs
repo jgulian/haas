@@ -1,0 +1,124 @@
+//! QMP steps that move a VM's disks and memory into and out of a checkpoint slot.
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::{sleep, timeout};
+use tracing::instrument;
+
+use super::super::{
+    control::Qmp,
+    host::{OP_TIMEOUT, poll, shell_path},
+    layout::{DiskChains, DiskFiles, OS_DISK, Slot, WORKSPACE_DISK},
+};
+
+/// Atomically switches both drives to their prepared overlays; the previous tops stay frozen.
+#[instrument(skip_all)]
+pub(crate) async fn snapshot(qmp: &Qmp, disks: &DiskFiles, overlays: &DiskChains) -> Result<()> {
+    let action = |device: &str, chain: &[String]| -> Result<Value> {
+        let file = disks.file(chain.last().context("Disk chain is empty")?);
+        let file = file.to_str().context("Disk paths must be UTF-8")?;
+
+        Ok(json!({
+            "type": "blockdev-snapshot-sync",
+            "data": {
+                "device": device,
+                "snapshot-file": file,
+                "format": "qcow2",
+                "mode": "existing",
+            },
+        }))
+    };
+    let actions = [
+        action(OS_DISK, &overlays.os)?,
+        action(WORKSPACE_DISK, &overlays.workspace)?,
+    ];
+    qmp.execute("transaction", json!({ "actions": actions }))
+        .await?;
+
+    Ok(())
+}
+
+/// Streams the stopped guest's RAM and device state into the slot; failure cancels the migration.
+pub(crate) async fn save_memory(qmp: &Qmp, slot: &Slot) -> Result<()> {
+    let migrated = migrate(qmp, slot).await;
+    if migrated.is_err() {
+        cancel_migration(qmp).await?;
+    }
+
+    migrated
+}
+
+/// Streams saved memory into QEMU started with `-incoming defer`, then resumes it.
+#[instrument(skip_all)]
+pub(crate) async fn load(qmp: &Qmp, slot: &Slot) -> Result<()> {
+    let uri = format!("exec:cat {}", shell_path(&slot.memory())?);
+    qmp.execute("migrate-incoming", json!({ "uri": uri }))
+        .await?;
+
+    poll(OP_TIMEOUT, "restore timed out", || async {
+        let status = qmp.execute("query-status", json!({})).await?;
+
+        match status["status"].as_str() {
+            Some("paused" | "running") => Ok(Some(())),
+            Some("internal-error" | "io-error" | "shutdown") => {
+                bail!("restore failed: {status}")
+            }
+            _ => Ok(None),
+        }
+    })
+    .await?;
+    qmp.execute("cont", json!({})).await?;
+
+    Ok(())
+}
+
+#[instrument(skip_all)]
+async fn migrate(qmp: &Qmp, slot: &Slot) -> Result<()> {
+    let done = slot.memory_done();
+    let uri = format!(
+        "exec:cat > {} && touch {}",
+        shell_path(&slot.memory())?,
+        shell_path(&done)?
+    );
+    qmp.execute("migrate", json!({ "uri": uri })).await?;
+
+    poll(OP_TIMEOUT, "checkpoint migration timeout", || async {
+        let status = qmp.execute("query-migrate", json!({})).await?;
+
+        match status["status"].as_str() {
+            Some("completed") => Ok(Some(())),
+            Some("failed" | "cancelled") => bail!("migration failed: {status}"),
+            _ => Ok(None),
+        }
+    })
+    .await?;
+
+    timeout(OP_TIMEOUT, async {
+        while !done.exists() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("migration writer did not finish")
+}
+
+/// Cancellation is asynchronous: do not restart CPUs while the old
+/// migration job is still capturing memory or changing disk state.
+async fn cancel_migration(qmp: &Qmp) -> Result<()> {
+    qmp.execute("migrate_cancel", json!({})).await?;
+
+    poll(
+        OP_TIMEOUT,
+        "migration cancellation did not finish",
+        || async {
+            let state = qmp.execute("query-migrate", json!({})).await?;
+
+            Ok(matches!(
+                state["status"].as_str(),
+                None | Some("none" | "cancelled" | "failed" | "completed")
+            )
+            .then_some(()))
+        },
+    )
+    .await
+}

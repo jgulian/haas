@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use clap::Args;
 use haas::{
     database::{Database, SqliteStore},
-    workspace::{Accelerator, Image, Qemu, QemuBuilder, SshConfig},
+    vm::qemu::{Accelerator, Image, Qemu, QemuBuilder, SshConfig},
 };
 
 #[derive(Args)]

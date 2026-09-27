@@ -13,16 +13,19 @@ use crate::{
     tools::ToolOutput,
 };
 
-use crate::workspace::{
-    RefCountedTurnPolicy, ResidencyAction, Workspace, WorkspaceData, WorkspaceHint,
-    WorkspaceResidencyPolicy,
-    layout::VmDirectory,
-    manager::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
-    qemu::Qemu,
-    vm::Vm,
+use crate::{
+    vm::{Vm, VmDirectory, qemu::Qemu},
+    workspace::{
+        RefCountedTurnPolicy, ResidencyAction, Workspace, WorkspaceData, WorkspaceHint,
+        WorkspaceResidencyPolicy,
+        manager::{WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
+    },
 };
 
 use super::entry::WorkspaceEntry;
+
+/// The uploaded archive a workspace disk is built from, inside its VM directory.
+const ARCHIVE: &str = "workspace.tar.gz";
 
 /// Owns storage and routes requests to resident or hibernated workspaces.
 /// Closing removes an entry but retains its files. There is no restart recovery yet.
@@ -82,7 +85,7 @@ where
 {
     async fn create_workspace(&self, data: WorkspaceData) -> Result<WorkspaceRecord> {
         let (id, directory) = self.allocate_directory()?;
-        let archive = directory.archive();
+        let archive = directory.path().join(ARCHIVE);
         tokio::fs::copy(&data.archive, &archive)
             .await
             .context("Copy workspace archive")?;

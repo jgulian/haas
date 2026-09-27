@@ -1,7 +1,10 @@
 use bytes::Bytes;
 use haas::{
     network::{LocalNetworkManager, NetworkManager, NetworkSession},
-    workspace::{Accelerator, CheckpointSlot, Qemu, SshConfig, Vm, VmDirectory},
+    vm::{
+        CheckpointSlot, Vm, VmDirectory,
+        qemu::{Accelerator, Qemu, SshConfig},
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -115,7 +118,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
             .arg(original.slot(CheckpointSlot::One).path())
             .arg(clone.path()),
     )?;
-    let restored = Qemu::restore(&clone, CheckpointSlot::One).await?;
+    let restored = Qemu::restore(&clone, CheckpointSlot::One, None).await?;
     restored.wait_until_ready().await?;
 
     let check = restored
@@ -150,7 +153,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
     // Restoring writes to a new overlay, so the same checkpoint restores repeatedly.
     for _ in 0..2 {
         std::fs::remove_dir_all(clone.runtime().path())?;
-        let resumed = Qemu::restore(&clone, CheckpointSlot::Two).await?;
+        let resumed = Qemu::restore(&clone, CheckpointSlot::Two, None).await?;
         resumed.wait_until_ready().await?;
         assert_eq!(
             resumed
@@ -178,7 +181,7 @@ async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
     );
     vm.kill().await?;
     std::fs::remove_dir_all(original.runtime().path())?;
-    let recovered = Qemu::restore(&original, CheckpointSlot::Two).await?;
+    let recovered = Qemu::restore(&original, CheckpointSlot::Two, None).await?;
     recovered.wait_until_ready().await?;
     let check = recovered
         .exec("cat /home/haas/checkpoint-value; kill -0 $(cat /home/haas/sleeper-pid)")
@@ -271,12 +274,12 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     vm.kill().await?;
     std::fs::remove_dir_all(directory.runtime().path())?;
     assert!(
-        Qemu::restore_with_attachment(&directory, CheckpointSlot::Two, None)
+        Qemu::restore(&directory, CheckpointSlot::Two, None)
             .await
             .is_err()
     );
     assert!(!directory.runtime().path().exists());
-    let restored = Qemu::restore_with_attachment(
+    let restored = Qemu::restore(
         &directory,
         CheckpointSlot::Two,
         Some(manager.attach(id).await?),

@@ -1,47 +1,61 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     net::{
         UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
-    time::{sleep, timeout},
+    time::timeout,
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+use super::super::host::CONTROL_TIMEOUT;
+
+#[cfg(test)]
+#[path = "../../../../tests/autogen/qemu_qmp.rs"]
+mod tests;
 
 /// The QMP socket of one running QEMU process.
-pub(super) struct Qmp {
+pub(crate) struct Qmp {
     socket: PathBuf,
 }
 
 impl Qmp {
-    pub(super) fn new(socket: PathBuf) -> Self {
+    pub(crate) fn new(socket: PathBuf) -> Self {
         Self { socket }
     }
 
-    pub(super) fn socket(&self) -> &Path {
+    pub(crate) fn socket(&self) -> &Path {
         &self.socket
     }
 
-    pub(super) async fn execute(&self, command: &str, arguments: Value) -> Result<Value> {
+    pub(crate) async fn execute(&self, command: &str, arguments: Value) -> Result<Value> {
         timeout(
-            Duration::from_secs(30),
+            CONTROL_TIMEOUT,
             qmp_request(&self.socket, command, arguments),
         )
         .await
         .context("QMP timeout")?
     }
+
+    /// The host port QEMU bound for guest SSH. QMP has no structured query for user-mode
+    /// forwards, so this reads the `info usernet` table.
+    pub(crate) async fn ssh_port(&self) -> Result<u16> {
+        let table = self
+            .execute(
+                "human-monitor-command",
+                json!({ "command-line": "info usernet" }),
+            )
+            .await?;
+
+        forwarded_ssh_port(table.as_str().context("info usernet returned no text")?)
+    }
 }
 
 // Connecting per command keeps QMP stateless: QEMU serves one QMP client at a
 // time, so a held connection would lock out external clients such as qemu-profile.
-pub(super) async fn qmp_request(path: &Path, command: &str, arguments: Value) -> Result<Value> {
+pub(crate) async fn qmp_request(path: &Path, command: &str, arguments: Value) -> Result<Value> {
     let (reader, mut writer) = UnixStream::connect(path).await?.into_split();
     let mut lines = BufReader::new(reader).lines();
     let greeting: Value =
@@ -79,24 +93,14 @@ async fn qmp_execute(
     }
 }
 
-/// Retries `attempt` every poll interval until it yields a value.
-pub(super) async fn poll<T, F>(
-    limit: Duration,
-    message: &'static str,
-    mut attempt: impl FnMut() -> F,
-) -> Result<T>
-where
-    F: Future<Output = Result<Option<T>>>,
-{
-    timeout(limit, async {
-        loop {
-            if let Some(value) = attempt().await? {
-                return Ok(value);
-            }
-
-            sleep(POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .context(message)?
+fn forwarded_ssh_port(table: &str) -> Result<u16> {
+    table
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find_map(|fields| match fields.as_slice() {
+            ["TCP[HOST_FORWARD]", _, _, port, _, "22", ..] => Some(port.parse()),
+            _ => None,
+        })
+        .context("QEMU reported no SSH forward")?
+        .context("Invalid SSH forward port")
 }

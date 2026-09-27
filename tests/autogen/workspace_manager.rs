@@ -17,15 +17,18 @@ use haas::{
         Database, SqliteStore, WorkspaceCheckpoint, WorkspaceRecord, WorkspaceState,
         WorkspaceToolCall,
     },
+    network::NetworkAttachment,
     tools::{
         FileOffset, ReadFile, ReadFileOptions, Shell, WorkspaceOperation, WriteFile,
         WriteFileOptions, analyze,
     },
+    vm::{
+        CheckpointKind, CheckpointSlot, CommandOutput, ImageMetadata, OfflineDisk, OfflineFile,
+        SlotFiles, Vm, VmDirectory,
+    },
     workspace::{
-        CheckpointKind, CheckpointSlot, CommandOutput, ImageMetadata, LocalWorkspaceManager,
-        OfflineDisk, OfflineFile, RefCountedTurnPolicy, ResidencyAction, SlotFiles, Vm,
-        VmDirectory, WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceResidency,
-        WorkspaceResidencyPolicy, WorkspaceResidencySource,
+        LocalWorkspaceManager, RefCountedTurnPolicy, ResidencyAction, WorkspaceData, WorkspaceHint,
+        WorkspaceManager, WorkspaceResidency, WorkspaceResidencyPolicy, WorkspaceResidencySource,
     },
 };
 use serde_json::json;
@@ -263,7 +266,11 @@ impl Vm for TrackingVm {
         Ok(())
     }
 
-    async fn restore(directory: &VmDirectory, slot: CheckpointSlot) -> Result<Self> {
+    async fn restore(
+        directory: &VmDirectory,
+        slot: CheckpointSlot,
+        _attachment: Option<NetworkAttachment>,
+    ) -> Result<Self> {
         let label = tokio::fs::read_to_string(directory.slot(slot).path().join("label")).await?;
         let controls = CONTROLS.get();
         tokio::fs::create_dir(directory.runtime().path()).await?;
@@ -275,6 +282,14 @@ impl Vm for TrackingVm {
             directory: directory.clone(),
             controls,
         })
+    }
+
+    async fn verify_slot_files(_slot: &SlotFiles) -> Result<()> {
+        Ok(())
+    }
+
+    async fn remove_unreferenced_files(_directory: &VmDirectory) -> Result<()> {
+        Ok(())
     }
 
     async fn open_offline_disk(slot: &SlotFiles) -> Result<Self::OfflineDisk> {

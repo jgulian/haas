@@ -20,10 +20,8 @@ use haas::{
     session::Consistency,
     session::SessionManager,
     tools::{ToolOutput, WorkspaceOperation, analyze},
-    workspace::{
-        CheckpointKind, CheckpointSlot, WorkspaceData, WorkspaceManager, WorkspaceMetadata,
-        WorkspaceRequest,
-    },
+    vm::{CheckpointKind, CheckpointSlot},
+    workspace::{WorkspaceData, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
 };
 use serde_json::{Value, json};
 use server::Server;

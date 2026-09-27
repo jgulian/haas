@@ -5,12 +5,10 @@ use anyhow::{Context, Result, bail};
 use crate::{
     database::{WorkspaceCheckpoint, WorkspaceState},
     tools::{ToolOutput, WorkspaceOperation, analyze},
+    vm::{CheckpointKind, CheckpointSlot, ImageMetadata, Vm, VmDirectory},
     workspace::{
         Workspace, WorkspaceResidency, WorkspaceResidencySource,
-        layout::{CheckpointKind, CheckpointSlot, VmDirectory},
         manager::{WorkspaceMetadata, WorkspaceRequest},
-        qemu::ImageMetadata,
-        vm::Vm,
     },
 };
 
@@ -107,8 +105,7 @@ impl<V: Vm> WorkspaceEntry<V> {
             .await
             .context("Remove stopped VM runtime")?;
 
-        self.directory
-            .remove_unreferenced_disks(None)
+        V::remove_unreferenced_files(&self.directory)
             .await
             .context("Remove unreferenced disk files")
     }
@@ -223,10 +220,9 @@ impl<V: Vm> WorkspaceEntry<V> {
         image: ImageMetadata,
         checkpoint: WorkspaceCheckpoint,
     ) -> Result<()> {
-        self.directory
-            .slot(checkpoint.slot)
-            .verify(checkpoint.kind, checkpoint.generation)
-            .await?;
+        let slot = self.directory.slot(checkpoint.slot);
+        slot.verify(checkpoint.kind, checkpoint.generation).await?;
+        V::verify_slot_files(&slot).await?;
         let mut pending = VecDeque::new();
         for call in self.database_workspace.pending_tool_calls().await? {
             let operation = match call.call {
@@ -244,8 +240,7 @@ impl<V: Vm> WorkspaceEntry<V> {
         remove_stale(self.directory.runtime().path())
             .await
             .context("Remove stale VM runtime")?;
-        self.directory
-            .remove_unreferenced_disks(None)
+        V::remove_unreferenced_files(&self.directory)
             .await
             .context("Remove unreferenced disk files")?;
         let workspace = Workspace::restore(&self.directory, checkpoint.slot, image)

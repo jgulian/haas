@@ -27,9 +27,3 @@ fn qmp_socket_placement_is_independent_of_the_runtime_directory_length() {
     assert!(deep_runtime.as_os_str().len() > SUN_PATH_LIMIT);
     assert!(ensure_socket_path_fits(&socket).is_ok());
 }
-
-#[test]
-fn qmp_option_doubles_commas_and_wraps_the_path() {
-    let option = qmp_option(Path::new("/tmp/a,b/qmp.sock")).unwrap();
-    assert_eq!(option, "unix:/tmp/a,,b/qmp.sock,server=on,wait=off");
-}

@@ -8,7 +8,8 @@ use haas::{
     database::Database,
     harness::{OpenCode, OpenCodeConfig, opencode_router},
     session::{SessionManager, router as session_router},
-    workspace::{LocalWorkspaceManager, Qemu},
+    vm::qemu::Qemu,
+    workspace::LocalWorkspaceManager,
 };
 use server_options::{DatabaseOptions, LocalWorkspaceOptions};
 use tokio::net::TcpListener;

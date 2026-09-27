@@ -21,9 +21,10 @@ use haas::{
     database::{Database, SqliteStore, Thread, WorkspaceRecord, WorkspaceState},
     session::{SessionConfig, SessionManager},
     tools::ToolOutput,
+    vm::qemu::Qemu,
     workspace::{
-        LocalWorkspaceManager, Qemu, WorkspaceData, WorkspaceHint, WorkspaceManager,
-        WorkspaceMetadata, WorkspaceRequest,
+        LocalWorkspaceManager, WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceMetadata,
+        WorkspaceRequest,
     },
 };
 use mock_model::{Model as MockModel, Step, opencode_config};

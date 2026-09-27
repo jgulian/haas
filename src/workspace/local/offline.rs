@@ -8,10 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     tools::{ReadFile, ToolOutput, WorkspaceOperation, WriteFile},
-    workspace::{
-        GUEST_WORKSPACE, OfflineDisk, OfflineFile, Vm,
-        layout::{CheckpointKind, SlotFiles},
-    },
+    vm::{CheckpointKind, GUEST_WORKSPACE, OfflineDisk, OfflineFile, SlotFiles, Vm},
 };
 
 /// Whether `path` resolves inside the workspace filesystem, the only one readable offline.
@@ -130,6 +127,7 @@ impl<V: Vm> OfflineCheckpoint<V> {
                         self.slot
                             .verify(CheckpointKind::Hibernate, self.generation)
                             .await?;
+                        V::verify_slot_files(&self.slot).await?;
                         V::open_offline_disk(&self.slot)
                             .await
                             .context("Open offline checkpoint disk")?

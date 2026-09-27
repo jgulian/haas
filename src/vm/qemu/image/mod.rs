@@ -1,50 +1,21 @@
 //! Prepare a verified Alpine qcow2 base, cloud-init seed and SSH identity.
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-use super::process::checked;
-use crate::workspace::{
-    helpers::{publish, sync_file},
-    layout::{
-        GUEST_WORKSPACE, IMAGE_DISK, IMAGE_IDENTITY, IMAGE_METADATA, IMAGE_SEED, WORKSPACE_LABEL,
-    },
+use super::{
+    super::fs::{publish, sync_file},
+    config::GUEST_UID,
+    disk,
+    host::checked,
+    layout::{IMAGE_DISK, IMAGE_IDENTITY, IMAGE_SEED, WORKSPACE_LABEL},
 };
+use crate::vm::{GUEST_WORKSPACE, IMAGE_METADATA, ImageMetadata};
 
 const URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2";
 const SHA512: &str = "8d756f6fc7653daa4fb4e2e213d8a66007bcb1e5a846e28891af62c47b90685c694486c2746099ad99e9e8f5278db76b69d11dfe1e9361aa4c8406df16929a9c";
 
 const GUEST_SETUP: &str = include_str!("network-setup.sh");
-
-/// The SSH user's uid and gid, which own the workspace disk's files.
-pub(super) const GUEST_UID: u32 = 1001;
-pub(super) const GUEST_GID: u32 = 1001;
-
-/// Static guest information stored beside the source qcow2.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ImageMetadata {
-    pub platform: String,
-}
-
-impl ImageMetadata {
-    pub async fn read(disk: &Path) -> Result<Self> {
-        let path = disk
-            .parent()
-            .context("Image disk needs a parent directory")?
-            .join(IMAGE_METADATA);
-        let bytes = tokio::fs::read(&path)
-            .await
-            .with_context(|| format!("Read image metadata: {}", path.display()))?;
-        let metadata: Self = serde_json::from_slice(&bytes).context("Parse image metadata")?;
-        ensure!(
-            !metadata.platform.is_empty(),
-            "Image platform cannot be empty"
-        );
-
-        Ok(metadata)
-    }
-}
 
 #[derive(Debug)]
 pub struct Image {
@@ -114,13 +85,7 @@ pub async fn alpine(directory: impl AsRef<Path>) -> Result<Image> {
     let files = Image::in_directory(&directory);
     let disk = files.disk;
     tokio::fs::rename(download, &disk).await?;
-    checked(
-        Command::new("qemu-img")
-            .args(["resize", "-f", "qcow2"])
-            .arg(&disk)
-            .arg("16G"),
-    )
-    .await?;
+    disk::resize(&disk, "qcow2", "16G").await?;
 
     let identity_file = files.identity_file;
     checked(
@@ -132,42 +97,7 @@ pub async fn alpine(directory: impl AsRef<Path>) -> Result<Image> {
 
     let public = tokio::fs::read_to_string(identity_file.with_extension("pub")).await?;
     let data = format!(
-        r#"#cloud-config
-users:
-  - name: haas
-    uid: {uid}
-    shell: /bin/sh
-    lock_passwd: false
-    hashed_passwd: '*'
-    ssh_authorized_keys:
-      - {public_key}
-ssh_pwauth: false
-# Like bootcmd, mounts runs before cloud-init creates the SSH user.
-mounts:
-  - [LABEL={label}, {mount}, ext4, "defaults,nofail", "0", "2"]
-# bootcmd runs before cloud-init creates the SSH user, so SSH readiness implies a running agent.
-bootcmd:
-  - [apk, add, qemu-guest-agent]
-  - [rc-update, add, qemu-guest-agent, default]
-  - [rc-service, qemu-guest-agent, start]
-packages:
-  - git
-  - iproute2
-ssh_genkeytypes: [ed25519]
-disable_root: true
-write_files:
-  - path: /etc/doas.d/haas.conf
-    permissions: '0600'
-    content: |
-      permit nopass haas as root
-  - path: /etc/local.d/haas-network.start
-    permissions: '0755'
-    content: |
-{network_setup}
-runcmd:
-  - [rc-update, add, local, default]
-  - [/etc/local.d/haas-network.start]
-"#,
+        include_str!("user-data.yaml"),
         public_key = public.trim(),
         uid = GUEST_UID,
         label = WORKSPACE_LABEL,

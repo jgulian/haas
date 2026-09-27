@@ -11,7 +11,7 @@ use anyhow::Result;
 use haas::database::*;
 use haas::session::{ClientTool, Consistency};
 use haas::tools::analyze;
-use haas::workspace::{CheckpointKind, CheckpointSlot};
+use haas::vm::{CheckpointKind, CheckpointSlot};
 use serde_json::{Value, json};
 use tokio::sync::Barrier;
 

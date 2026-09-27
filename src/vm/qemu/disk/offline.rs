@@ -1,6 +1,5 @@
 use std::{
     ffi::OsString,
-    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::Output,
 };
@@ -9,11 +8,9 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use tokio::{process::Command, time::timeout};
 
-use super::OP_TIMEOUT;
-use crate::workspace::{
-    OfflineDisk, OfflineFile,
-    layout::{CheckpointKind, SlotFiles, disk_format},
-};
+use super::super::layout::{Slot, disk_format};
+use super::{super::host::OP_TIMEOUT, debugfs};
+use crate::vm::{CheckpointKind, OfflineDisk, OfflineFile, SlotFiles};
 
 /// Reads a checkpoint slot's workspace disk in place with debugfs.
 pub struct QemuOfflineDisk {
@@ -22,10 +19,16 @@ pub struct QemuOfflineDisk {
 
 impl QemuOfflineDisk {
     /// Opens a hibernation's workspace disk, which hibernation flattens into one raw image.
-    pub(super) async fn open(slot: &SlotFiles) -> Result<Self> {
+    pub(crate) async fn open(slot: &SlotFiles) -> Result<Self> {
+        let slot = Slot::from_files(slot);
         let header = slot.header().await?;
         let raw = match header.disks.workspace.as_slice() {
-            [raw] if header.kind == CheckpointKind::Hibernate && disk_format(raw) == "raw" => raw,
+            [raw]
+                if header.checkpoint.kind == CheckpointKind::Hibernate
+                    && disk_format(raw) == "raw" =>
+            {
+                raw
+            }
             _ => bail!("Only a hibernation's flat workspace disk is readable offline"),
         };
 
@@ -38,7 +41,7 @@ impl QemuOfflineDisk {
     /// never need.
     async fn debugfs(&self, command: &str, path: &Path) -> Result<Output> {
         let mut request = OsString::from(format!("{command} "));
-        request.push(debugfs_path(path)?);
+        request.push(debugfs::quote_path(path)?);
         let output = timeout(
             OP_TIMEOUT,
             Command::new("debugfs")
@@ -72,7 +75,7 @@ impl OfflineDisk for QemuOfflineDisk {
             .split_once("Type: ")
             .and_then(|(_, rest)| rest.split_whitespace().next())
         else {
-            let error = debugfs_errors(&stat.stderr);
+            let error = debugfs::errors(&stat.stderr);
             if error.contains("File not found by ext2_lookup") {
                 return Ok(OfflineFile::Missing);
             }
@@ -88,38 +91,9 @@ impl OfflineDisk for QemuOfflineDisk {
         }
 
         let contents = self.debugfs("cat", path).await?;
-        let error = debugfs_errors(&contents.stderr);
+        let error = debugfs::errors(&contents.stderr);
         ensure!(error.is_empty(), "debugfs cat {}: {error}", path.display());
 
         Ok(OfflineFile::Regular(contents.stdout))
     }
-}
-
-/// debugfs splits requests on whitespace and lines; inside quotes, "" is a literal quote.
-pub(super) fn debugfs_path(path: &Path) -> Result<OsString> {
-    let bytes = path.as_os_str().as_bytes();
-    ensure!(
-        !bytes.contains(&b'\n') && !bytes.contains(&0),
-        "debugfs cannot address paths containing newlines or NUL: {}",
-        path.display()
-    );
-    let mut quoted = vec![b'"'];
-    for byte in bytes {
-        if *byte == b'"' {
-            quoted.push(b'"');
-        }
-        quoted.push(*byte);
-    }
-    quoted.push(b'"');
-
-    Ok(OsString::from_vec(quoted))
-}
-
-/// debugfs reports failures on stderr with exit status 0, after its banner and mode notice.
-pub(super) fn debugfs_errors(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .filter(|line| !line.starts_with("debugfs ") && !line.contains("catastrophic mode"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }

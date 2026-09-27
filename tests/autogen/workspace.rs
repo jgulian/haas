@@ -16,10 +16,11 @@ use haas::{
         FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, WorkspaceOperation, WriteFile,
         WriteFileOptions,
     },
-    workspace::{
-        Accelerator, CheckpointSlot, ImageMetadata, LocalWorkspaceManager, Qemu, SshConfig,
-        VmDirectory, WorkspaceData, WorkspaceHint, WorkspaceManager,
+    vm::{
+        CheckpointSlot, ImageMetadata, VmDirectory,
+        qemu::{Accelerator, Qemu, SshConfig},
     },
+    workspace::{LocalWorkspaceManager, WorkspaceData, WorkspaceHint, WorkspaceManager},
 };
 
 fn shell(command: &str) -> WorkspaceOperation {

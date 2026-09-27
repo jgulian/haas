@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -10,42 +10,41 @@ use tokio::{
     time::timeout,
 };
 
+use super::super::host::CONTROL_TIMEOUT;
+
 /// Resets the agent's JSON parser and marks the start of a `guest-sync-delimited` reply.
 const DELIMITER: u8 = 0xFF;
 
 /// The host end of qemu-guest-agent's virtio-serial channel.
-pub(super) struct Agent {
+pub(crate) struct GuestAgent {
     socket: PathBuf,
 }
 
-impl Agent {
-    pub(super) fn new(socket: PathBuf) -> Self {
+impl GuestAgent {
+    pub(crate) fn new(socket: PathBuf) -> Self {
         Self { socket }
     }
 
-    pub(super) async fn freeze(&self) -> Result<()> {
+    pub(crate) async fn freeze(&self) -> Result<()> {
         self.execute("guest-fsfreeze-freeze").await?;
 
         Ok(())
     }
 
-    pub(super) async fn thaw(&self) -> Result<()> {
+    pub(crate) async fn thaw(&self) -> Result<()> {
         self.execute("guest-fsfreeze-thaw").await?;
 
         Ok(())
     }
 
     async fn execute(&self, command: &str) -> Result<Value> {
-        timeout(
-            Duration::from_secs(30),
-            agent_request(&self.socket, command),
-        )
-        .await
-        .context(
-            "qemu-guest-agent did not answer; the QEMU backend requires a guest image \
+        timeout(CONTROL_TIMEOUT, agent_request(&self.socket, command))
+            .await
+            .context(
+                "qemu-guest-agent did not answer; the QEMU backend requires a guest image \
              running it on org.qemu.guest_agent.0 (build one with qemu-image)",
-        )?
-        .with_context(|| format!("guest agent {command}"))
+            )?
+            .with_context(|| format!("guest agent {command}"))
     }
 }
 

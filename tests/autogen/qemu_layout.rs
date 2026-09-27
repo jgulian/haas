@@ -1,9 +1,9 @@
 use super::*;
+use crate::vm::CheckpointKind;
 
 fn header(kind: CheckpointKind, generation: u64, os: &[&str], workspace: &[&str]) -> Vec<u8> {
-    serde_json::to_vec(&CheckpointHeader {
-        kind,
-        generation,
+    serde_json::to_vec(&SlotHeader {
+        checkpoint: CheckpointHeader { kind, generation },
         disks: DiskChains {
             os: os.iter().map(|name| name.to_string()).collect(),
             workspace: workspace.iter().map(|name| name.to_string()).collect(),
@@ -25,7 +25,7 @@ fn names(path: &Path) -> Vec<String> {
 async fn disk_numbers_exceed_every_existing_position() -> Result<()> {
     let root = tempfile::tempdir()?;
     let directory = VmDirectory::new(root.path());
-    let disks = directory.disks();
+    let disks = DiskFiles::of(&directory);
     std::fs::create_dir(disks.path())?;
     assert_eq!(disks.next_number().await?, 1);
 
@@ -48,7 +48,7 @@ async fn disk_numbers_exceed_every_existing_position() -> Result<()> {
 async fn only_disk_files_no_slot_or_live_chain_names_are_removed() -> Result<()> {
     let root = tempfile::tempdir()?;
     let directory = VmDirectory::new(root.path());
-    let disks = directory.disks();
+    let disks = DiskFiles::of(&directory);
     std::fs::create_dir(disks.path())?;
     std::fs::create_dir(disks.file(".workspace-staging"))?;
     for name in [
@@ -77,7 +77,7 @@ async fn only_disk_files_no_slot_or_live_chain_names_are_removed() -> Result<()>
     std::fs::create_dir(two.path())?;
     std::fs::write(two.manifest(), b"not json")?;
 
-    assert!(directory.remove_unreferenced_disks(None).await.is_err());
+    assert!(remove_unreferenced_disks(&directory, None).await.is_err());
     assert_eq!(names(disks.path()).len(), 8);
 
     std::fs::write(
@@ -97,7 +97,7 @@ async fn only_disk_files_no_slot_or_live_chain_names_are_removed() -> Result<()>
         ],
         workspace: vec!["workspace-1.raw".into(), "workspace-2.qcow2".into()],
     };
-    directory.remove_unreferenced_disks(Some(&live)).await?;
+    remove_unreferenced_disks(&directory, Some(&live)).await?;
     assert_eq!(
         names(disks.path()),
         [
@@ -111,7 +111,7 @@ async fn only_disk_files_no_slot_or_live_chain_names_are_removed() -> Result<()>
     );
 
     std::fs::remove_dir_all(two.path())?;
-    directory.remove_unreferenced_disks(None).await?;
+    remove_unreferenced_disks(&directory, None).await?;
     assert_eq!(
         names(disks.path()),
         [".workspace-staging", "os-1.qcow2", "workspace-1.raw"]
@@ -124,7 +124,7 @@ async fn only_disk_files_no_slot_or_live_chain_names_are_removed() -> Result<()>
 async fn verification_rejects_a_mismatched_or_incomplete_slot() -> Result<()> {
     let root = tempfile::tempdir()?;
     let directory = VmDirectory::new(root.path());
-    let disks = directory.disks();
+    let disks = DiskFiles::of(&directory);
     std::fs::create_dir(disks.path())?;
     let slot = directory.slot(CheckpointSlot::One);
     std::fs::create_dir(slot.path())?;
@@ -137,7 +137,7 @@ async fn verification_rejects_a_mismatched_or_incomplete_slot() -> Result<()> {
             &["workspace-1.raw"],
         ),
     )?;
-    let error = |result: Result<CheckpointHeader>| format!("{:#}", result.unwrap_err());
+    let error = |result: Result<()>| format!("{:#}", result.unwrap_err());
 
     assert!(
         error(slot.verify(CheckpointKind::Persist, 2).await)
@@ -147,15 +147,17 @@ async fn verification_rejects_a_mismatched_or_incomplete_slot() -> Result<()> {
         error(slot.verify(CheckpointKind::Hibernate, 3).await)
             .contains("is a Persist checkpoint, but the database expects Hibernate")
     );
-    assert!(error(slot.verify(CheckpointKind::Persist, 3).await).contains("os-1.qcow2"));
-
-    std::fs::write(disks.file("os-1.qcow2"), b"")?;
-    std::fs::write(disks.file("workspace-1.raw"), b"")?;
     assert!(error(slot.verify(CheckpointKind::Persist, 3).await).contains("memory.bin"));
 
     std::fs::write(slot.memory(), b"")?;
-    let verified = slot.verify(CheckpointKind::Persist, 3).await?;
-    assert_eq!(verified.disks.workspace, ["workspace-1.raw"]);
+    slot.verify(CheckpointKind::Persist, 3).await?;
+
+    let qemu_slot = Slot::from_files(&slot);
+    assert!(error(qemu_slot.verify_disks().await).contains("os-1.qcow2"));
+
+    std::fs::write(disks.file("os-1.qcow2"), b"")?;
+    std::fs::write(disks.file("workspace-1.raw"), b"")?;
+    qemu_slot.verify_disks().await?;
 
     Ok(())
 }

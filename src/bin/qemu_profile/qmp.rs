@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use haas::workspace::Qemu;
+use haas::vm::qemu::Qemu;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},

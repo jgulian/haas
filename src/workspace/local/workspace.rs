@@ -2,12 +2,9 @@ use anyhow::{Context, Result, ensure};
 
 use crate::tools::{ToolOutput, WorkspaceOperation};
 
-use crate::workspace::{
-    GUEST_WORKSPACE,
-    layout::{CheckpointSlot, VmDirectory},
-    manager::{WorkspaceData, WorkspaceMetadata},
-    qemu::{ImageMetadata, Qemu},
-    vm::Vm,
+use crate::{
+    vm::{CheckpointSlot, GUEST_WORKSPACE, ImageMetadata, Vm, VmDirectory, qemu::Qemu},
+    workspace::manager::{WorkspaceData, WorkspaceMetadata},
 };
 
 /// One initialized VM. QEMU remains the default implementation.
@@ -67,7 +64,7 @@ impl<V: Vm> Workspace<V> {
         slot: CheckpointSlot,
         image: ImageMetadata,
     ) -> Result<Self> {
-        let vm = V::restore(directory, slot).await?;
+        let vm = V::restore(directory, slot, None).await?;
 
         if let Err(error) = vm.wait_until_ready().await {
             vm.kill()

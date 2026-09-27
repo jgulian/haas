@@ -3,7 +3,7 @@ use std::{path::Path, time::Duration};
 use anyhow::{Context, Result, ensure};
 
 use crate::tools::{FileOffset, ToolOutput, WorkspaceOperation};
-use crate::workspace::{GUEST_WORKSPACE, Vm};
+use crate::vm::{GUEST_WORKSPACE, Vm};
 
 pub(super) struct Command {
     command: String,

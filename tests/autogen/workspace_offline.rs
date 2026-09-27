@@ -5,12 +5,10 @@ use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 
 use super::*;
+use crate::network::NetworkAttachment;
 use crate::tools::{FileOffset, ReadFileOptions, WorkspaceOperation, WriteFileOptions};
-use crate::workspace::{
-    layout::{CheckpointSlot, VmDirectory},
-    local::execution,
-    qemu::{CommandOutput, ImageMetadata},
-};
+use crate::vm::{CheckpointSlot, CommandOutput, ImageMetadata, VmDirectory};
+use crate::workspace::local::execution;
 
 /// Runs online operations in the host shell, where tests address files by absolute host
 /// paths. `tools` shadows the host's file tools with BusyBox applets, matching the Alpine
@@ -49,8 +47,20 @@ impl Vm for HostVm {
         bail!("unused")
     }
 
-    async fn restore(_directory: &VmDirectory, _slot: CheckpointSlot) -> Result<Self> {
+    async fn restore(
+        _directory: &VmDirectory,
+        _slot: CheckpointSlot,
+        _attachment: Option<NetworkAttachment>,
+    ) -> Result<Self> {
         bail!("unused")
+    }
+
+    async fn verify_slot_files(_slot: &SlotFiles) -> Result<()> {
+        Ok(())
+    }
+
+    async fn remove_unreferenced_files(_directory: &VmDirectory) -> Result<()> {
+        Ok(())
     }
 
     async fn open_offline_disk(slot: &SlotFiles) -> Result<Self::OfflineDisk> {

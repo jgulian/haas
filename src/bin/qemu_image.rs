@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use haas::workspace::alpine;
+use haas::vm::qemu::alpine;
 
 #[derive(Parser)]
 #[command(

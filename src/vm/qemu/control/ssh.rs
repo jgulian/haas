@@ -2,30 +2,18 @@ use anyhow::{Context, Result};
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
-use super::{OP_TIMEOUT, config::SshConfig};
-
-#[derive(Debug)]
-pub struct CommandOutput {
-    pub stdout: String,
-    pub stderr: String,
-    pub exit_code: i32,
-}
-
-impl CommandOutput {
-    pub fn success(&self) -> bool {
-        self.exit_code == 0
-    }
-}
+use super::super::{config::SshConfig, host::OP_TIMEOUT};
+use crate::vm::CommandOutput;
 
 /// OpenSSH access to the guest through its forwarded loopback port.
-pub(super) struct Ssh {
+pub(crate) struct Ssh {
     config: SshConfig,
     port: u16,
     known_hosts: PathBuf,
 }
 
 impl Ssh {
-    pub(super) fn new(config: SshConfig, port: u16, known_hosts: PathBuf) -> Self {
+    pub(crate) fn new(config: SshConfig, port: u16, known_hosts: PathBuf) -> Self {
         Self {
             config,
             port,
@@ -33,12 +21,12 @@ impl Ssh {
         }
     }
 
-    pub(super) async fn ready(&self) -> bool {
+    pub(crate) async fn ready(&self) -> bool {
         matches!(self.exec_with_input("true", &[], None).await, Ok(out) if out.success())
     }
 
     /// Send stdin while draining output. Timeout stops SSH, but may leave the guest process running.
-    pub(super) async fn exec_with_input(
+    pub(crate) async fn exec_with_input(
         &self,
         command: &str,
         input: &[u8],

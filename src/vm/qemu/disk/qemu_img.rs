@@ -1,0 +1,42 @@
+//! `qemu-img` operations on host disk files.
+use anyhow::Result;
+use std::path::Path;
+use tokio::process::Command;
+
+use super::super::host::checked;
+
+/// `backing` stays as given, so a relative name resolves beside `file`.
+pub(super) async fn create_overlay(backing: &str, backing_format: &str, file: &Path) -> Result<()> {
+    checked(
+        Command::new("qemu-img")
+            .args(["create", "-q", "-f", "qcow2", "-F", backing_format, "-b"])
+            .arg(backing)
+            .arg(file),
+    )
+    .await
+}
+
+pub(crate) async fn convert(
+    source: &Path,
+    source_format: Option<&str>,
+    target_format: &str,
+    target: &Path,
+) -> Result<()> {
+    let mut cmd = Command::new("qemu-img");
+    cmd.arg("convert");
+    if let Some(format) = source_format {
+        cmd.args(["-f", format]);
+    }
+
+    checked(cmd.args(["-O", target_format]).arg(source).arg(target)).await
+}
+
+pub(crate) async fn resize(file: &Path, format: &str, size: &str) -> Result<()> {
+    checked(
+        Command::new("qemu-img")
+            .args(["resize", "-f", format])
+            .arg(file)
+            .arg(size),
+    )
+    .await
+}

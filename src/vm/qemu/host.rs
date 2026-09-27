@@ -1,0 +1,61 @@
+//! Host command, polling and timeout helpers shared by every part of the QEMU backend.
+use anyhow::{Context, Result, ensure};
+use std::{future::Future, path::Path, time::Duration};
+use tokio::{
+    process::Command,
+    time::{sleep, timeout},
+};
+
+/// Bounds host commands, SSH commands and checkpoint waits.
+pub(super) const OP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Bounds one QMP or guest agent request.
+pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) const QMP_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) const QMP_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+pub(super) async fn checked(cmd: &mut Command) -> Result<()> {
+    let out = timeout(OP_TIMEOUT, cmd.kill_on_drop(true).output())
+        .await
+        .context("host command timed out")??;
+    ensure!(
+        out.status.success(),
+        "host command failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+/// Retries `attempt` every poll interval until it yields a value.
+pub(super) async fn poll<T, F>(
+    limit: Duration,
+    message: &'static str,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T>
+where
+    F: Future<Output = Result<Option<T>>>,
+{
+    timeout(limit, async {
+        loop {
+            if let Some(value) = attempt().await? {
+                return Ok(value);
+            }
+
+            sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .context(message)?
+}
+
+pub(super) fn shell_path(path: &Path) -> Result<String> {
+    let text = path
+        .to_str()
+        .context("QEMU migration requires UTF-8 paths")?;
+
+    Ok(format!("'{}'", text.replace('\'', "'\\''")))
+}

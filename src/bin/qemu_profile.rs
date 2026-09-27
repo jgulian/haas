@@ -13,8 +13,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use haas::workspace::{
-    Accelerator, CheckpointSlot, Image, Qemu, SlotFiles, SshConfig, Vm, VmDirectory,
+use haas::vm::{
+    CheckpointSlot, SlotFiles, Vm, VmDirectory,
+    qemu::{Accelerator, Image, Qemu, SshConfig},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -348,7 +349,7 @@ impl TrialRecord {
 
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(&vm_directory, slot(generation)).await;
+        let restored = Qemu::restore(&vm_directory, slot(generation), None).await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
@@ -373,7 +374,7 @@ impl TrialRecord {
         tokio::fs::rename(runtime.path(), directory.join("restored-runtime")).await?;
 
         let timer = Instant::now();
-        let recovered = Qemu::restore(&vm_directory, slot(generation)).await?;
+        let recovered = Qemu::restore(&vm_directory, slot(generation), None).await?;
         self.recover_seconds = Some(timer.elapsed().as_secs_f64());
         recovered.wait_until_ready().await?;
         self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());
