@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::{
     collections::{HashMap, VecDeque},
     fmt::{self, Display, Formatter},
@@ -197,7 +200,3 @@ fn apply<'a>(
 
     file
 }
-
-#[cfg(test)]
-#[path = "../../../tests/autogen/workspace_offline.rs"]
-mod tests;

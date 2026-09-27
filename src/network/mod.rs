@@ -1,6 +1,8 @@
 mod local;
 mod relay;
 pub(crate) mod socket;
+#[cfg(test)]
+mod tests;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -40,7 +42,3 @@ impl NetworkSession {
         relay::run(self).await
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/autogen/network.rs"]
-mod tests;

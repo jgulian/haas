@@ -1,15 +1,15 @@
-#[path = "autogen/support/invocations.rs"]
+#[path = "support/invocations.rs"]
 mod invocations;
 
-#[path = "autogen/support/sse.rs"]
+#[path = "support/sse.rs"]
 mod sse;
 
 #[allow(dead_code)]
-#[path = "autogen/support/end_to_end.rs"]
+#[path = "support/end_to_end.rs"]
 mod support;
 
 #[allow(dead_code)]
-#[path = "autogen/support/server.rs"]
+#[path = "support/server.rs"]
 mod server;
 
 use std::time::Duration;

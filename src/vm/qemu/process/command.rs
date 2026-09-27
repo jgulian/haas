@@ -1,4 +1,7 @@
 //! The `qemu-system-x86_64` command line and QEMU option escaping.
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context, Result};
 use std::{fs::File, path::Path, process::Stdio};
 use tokio::process::Command;
@@ -17,10 +20,6 @@ use super::{
     },
     network,
 };
-
-#[cfg(test)]
-#[path = "../../../../tests/autogen/qemu_command.rs"]
-mod tests;
 
 /// Builds the command that starts QEMU on the tops of `disks`, starting the data NIC's adapter.
 pub(super) fn build(

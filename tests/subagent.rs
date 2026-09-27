@@ -1,11 +1,11 @@
-#[path = "autogen/support/inspect.rs"]
+#[path = "support/inspect.rs"]
 mod inspect;
 #[allow(dead_code)]
-#[path = "autogen/support/server.rs"]
+#[path = "support/server.rs"]
 mod server;
-#[path = "autogen/support/sse.rs"]
+#[path = "support/sse.rs"]
 mod sse;
-#[path = "autogen/support/end_to_end.rs"]
+#[path = "support/end_to_end.rs"]
 #[allow(dead_code)]
 mod support;
 

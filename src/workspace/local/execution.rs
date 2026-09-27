@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -133,7 +136,3 @@ fn quote(text: &str) -> Result<String> {
     ensure!(!text.contains('\0'), "Shell arguments cannot contain NUL");
     Ok(format!("'{}'", text.replace('\'', "'\\''")))
 }
-
-#[cfg(test)]
-#[path = "../../../tests/autogen/workspace_execution.rs"]
-mod tests;

@@ -1,10 +1,9 @@
 //! Durable file operations: sync after write and publish without replacing.
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context, Result};
 use std::path::Path;
-
-#[cfg(test)]
-#[path = "../../tests/autogen/vm_fs.rs"]
-mod tests;
 
 pub(super) async fn sync_file(path: impl AsRef<Path>) -> Result<()> {
     tokio::fs::File::open(path).await?.sync_all().await?;

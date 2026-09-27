@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,7 +71,3 @@ pub(super) fn replay_events(records: &[EventRecord]) -> Result<Vec<ReplayEvent>>
 
     Ok(events)
 }
-
-#[cfg(test)]
-#[path = "../../../tests/autogen/opencode_replay.rs"]
-mod tests;

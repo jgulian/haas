@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 
 use anyhow::{Result, anyhow};
@@ -50,7 +53,3 @@ impl WorkspaceResidencyPolicy for RefCountedTurnPolicy {
         self.active_turns.remove(workspace_id);
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/autogen/workspace_policy.rs"]
-mod tests;

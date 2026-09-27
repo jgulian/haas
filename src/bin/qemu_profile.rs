@@ -3,6 +3,9 @@
 mod qmp;
 #[path = "qemu_profile/spans.rs"]
 mod spans;
+#[cfg(test)]
+#[path = "qemu_profile/tests.rs"]
+mod tests;
 
 use std::{
     collections::BTreeMap,
@@ -696,7 +699,3 @@ async fn main() -> Result<()> {
 
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "../../tests/autogen/qemu_profile.rs"]
-mod tests;

@@ -2,6 +2,8 @@
 
 mod ast;
 mod recognize;
+#[cfg(test)]
+mod tests;
 
 use std::ops::Range;
 
@@ -90,7 +92,3 @@ fn parse(source: &str) -> Result<ParsedShell> {
         tree,
     })
 }
-
-#[cfg(test)]
-#[path = "../../../tests/autogen/shell.rs"]
-mod tests;

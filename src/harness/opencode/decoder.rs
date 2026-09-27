@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
@@ -352,7 +355,3 @@ pub(super) fn session_id(event: &Value) -> Option<&str> {
         .or_else(|| p["info"]["sessionID"].as_str())
         .or_else(|| p["info"]["id"].as_str())
 }
-
-#[cfg(test)]
-#[path = "../../../tests/autogen/opencode_events.rs"]
-mod tests;

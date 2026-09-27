@@ -1,8 +1,10 @@
-#[path = "support/invocations.rs"]
+#[path = "../support/invocations.rs"]
 mod invocations;
 
-#[path = "support/inspect.rs"]
+#[path = "../support/inspect.rs"]
 mod inspect;
+
+mod manager;
 
 use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -707,6 +709,3 @@ fn directory_size(path: PathBuf) -> Result<(f64, f64)> {
 
     Ok(total)
 }
-
-#[path = "workspace_manager.rs"]
-mod workspace_manager;

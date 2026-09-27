@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::{collections::HashMap, hash::BuildHasher, net::SocketAddrV4, sync::Arc, time::Duration};
 
 use anyhow::Result;
@@ -339,7 +342,3 @@ pub(super) async fn run(mut session: NetworkSession) -> Result<()> {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/autogen/network_relay.rs"]
-mod tests;

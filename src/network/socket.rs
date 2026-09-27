@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::os::fd::OwnedFd;
 
 use anyhow::{Result, ensure};
@@ -84,7 +87,3 @@ async fn exchange(stream: UnixStream, mut attachment: NetworkAttachment) -> Resu
         _ = attachment.outbound.closed() => Ok(()),
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/autogen/network_socket.rs"]
-mod tests;

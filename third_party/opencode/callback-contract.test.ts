@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "bun:test";
 import { HaasPlugin } from "../../.haas/build/plugin.js";
-import responses from "../../tests/autogen/fixtures/opencode-callbacks.json";
+import responses from "../../tests/fixtures/opencode-callbacks.json";
 import type { OverrideInput, OverrideOutput } from "./hooks.ts";
 
 const cases = [

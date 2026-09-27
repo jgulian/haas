@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -11,10 +14,6 @@ use tokio::{
 };
 
 use super::super::host::CONTROL_TIMEOUT;
-
-#[cfg(test)]
-#[path = "../../../../tests/autogen/qemu_qmp.rs"]
-mod tests;
 
 /// The QMP socket of one running QEMU process.
 pub(crate) struct Qmp {

@@ -34,6 +34,9 @@
 //! inside the guest:
 //!   GUEST_WORKSPACE (/workspace)    the workspace disk, mounted by label
 //! ```
+#[cfg(test)]
+mod tests;
+
 use std::{
     collections::HashSet,
     io::ErrorKind,
@@ -44,10 +47,6 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::vm::{CheckpointHeader, CheckpointSlot, SlotFiles, VmDirectory};
-
-#[cfg(test)]
-#[path = "../../../tests/autogen/qemu_layout.rs"]
-mod tests;
 
 pub(super) const WORKSPACE_LABEL: &str = "workspace";
 

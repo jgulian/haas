@@ -1,6 +1,8 @@
 //! The QEMU child process and the command line that starts it.
 mod command;
 mod network;
+#[cfg(test)]
+mod tests;
 
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
@@ -13,10 +15,6 @@ use crate::{
 };
 
 use super::{config::Config, layout::DiskChains};
-
-#[cfg(test)]
-#[path = "../../../../tests/autogen/qemu_process.rs"]
-mod tests;
 
 /// Longest byte length (including the NUL terminator) `sockaddr_un.sun_path` holds on Linux.
 const SUN_PATH_LIMIT: usize = 108;
