@@ -1,4 +1,7 @@
 //! Checkpoint slots: their manifest, durable commit and unpacking for restore.
+//!
+//! A slot is valid exactly when its manifest exists; everything else in it is written
+//! and synced first.
 mod migration;
 
 use anyhow::{Context, Result, ensure};
@@ -17,6 +20,7 @@ use crate::vm::VmDirectory;
 
 pub(super) use migration::{load, save_memory, snapshot};
 
+/// Everything needed to restart a VM from a slot, stored as the slot's `manifest.json`.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Manifest {
     #[serde(flatten)]
@@ -26,6 +30,12 @@ pub(super) struct Manifest {
 }
 
 /// Makes the checkpoint's disk chains, RAM and manifest durable, writing the manifest last.
+///
+/// # Assumptions
+/// - The slot's memory and every file in `manifest.header.disks` are fully written.
+///
+/// # Errors
+/// - File system errors while syncing or writing.
 #[instrument(name = "publish", skip_all)]
 pub(super) async fn commit(
     manifest: &Manifest,
@@ -51,6 +61,13 @@ pub(super) async fn commit(
 }
 
 /// Prepares a new runtime writing to fresh overlays on the slot's disks; the slot stays unchanged.
+///
+/// # Assumptions
+/// - The slot holds a complete checkpoint written by this backend, and no runtime exists.
+///
+/// # Errors
+/// - The manifest's network attachment does not match `attached`.
+/// - File system or `qemu-img` failures.
 #[instrument(skip_all)]
 pub(super) async fn unpack(
     directory: &VmDirectory,

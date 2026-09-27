@@ -22,6 +22,9 @@ use super::{
 };
 
 /// Builds the command that starts QEMU on the tops of `disks`, starting the data NIC's adapter.
+///
+/// # Errors
+/// - Paths are not UTF-8, the QEMU log cannot be created, or the adapter fails to start.
 pub(super) fn build(
     config: &Config,
     directory: &VmDirectory,

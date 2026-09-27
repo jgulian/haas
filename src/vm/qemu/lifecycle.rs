@@ -24,6 +24,10 @@ use super::{
 };
 
 /// The running VM behind a `Qemu` handle.
+///
+/// Owns the QEMU child (through [`Process`]) and the clients for its QMP, guest agent
+/// and SSH channels. Hides the pause bookkeeping: every guest operation goes through
+/// the process lock, which resumes a guest a failed or abandoned capture left stopped.
 pub(super) struct Machine {
     /// Guards the child and its network adapter, and serializes guest operations:
     /// SSH and SCP never run while a capture has the CPUs stopped, and teardown
@@ -38,6 +42,17 @@ pub(super) struct Machine {
 }
 
 impl Machine {
+    /// Starts QEMU on `disks` and waits until QMP answers.
+    ///
+    /// With `restore_version`, QEMU waits paused for incoming migration instead of booting.
+    ///
+    /// # Assumptions
+    /// - The runtime directory exists and is empty; `disks` exist in the VM's `disks/`.
+    ///
+    /// # Errors
+    /// - Invalid `config` or an identity file that cannot be resolved.
+    /// - QEMU fails to start, exits, or does not answer QMP in time; the error includes its log.
+    /// - The running QEMU's version differs from `restore_version`.
     pub(super) async fn launch(
         config: Config,
         directory: VmDirectory,
@@ -81,6 +96,21 @@ impl Machine {
         })
     }
 
+    /// Starts a new runtime from a slot, resuming the guest where it was captured.
+    ///
+    /// # Assumptions
+    /// - The slot holds a complete checkpoint written by this backend.
+    /// - The previous runtime directory was removed.
+    ///
+    /// # Errors
+    /// - File system and `qemu-img` failures while preparing overlays.
+    /// - Launch errors (see [`Self::launch`]), migration failures, or a guest agent that
+    ///   does not thaw after a hibernation. A partly started runtime is left for cleanup.
+    ///
+    /// # Steps
+    /// 1. Create fresh overlays on the slot's disk chains.
+    /// 2. Launch QEMU paused for incoming migration and stream the saved memory in.
+    /// 3. Thaw guest filesystems if the slot is a hibernation.
     pub(super) async fn restore(
         directory: &VmDirectory,
         slot: CheckpointSlot,
@@ -115,7 +145,19 @@ impl Machine {
         self.qmp.socket()
     }
 
-    /// Pauses only to snapshot the disks and save RAM, then makes the slot durable while running.
+    /// Writes a crash-consistent checkpoint, pausing only while disks and RAM are captured.
+    ///
+    /// # Assumptions
+    /// - `slot` does not exist.
+    ///
+    /// # Errors
+    /// - QMP, migration, `qemu-img` or file system failures. The guest is always resumed;
+    ///   a resume failure is attached. The slot may hold partial files.
+    ///
+    /// # Steps
+    /// 1. Remove unreferenced disk files and prepare new overlays on the current chains.
+    /// 2. Stop CPUs, switch both drives to the overlays, stream RAM into the slot, resume.
+    /// 3. Sync the frozen chains and memory, then write the manifest last.
     #[instrument(name = "persist", skip(self))]
     pub(super) async fn persist(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
         let mut process = self.running().await?;
@@ -157,7 +199,21 @@ impl Machine {
         .await
     }
 
-    /// Captures frozen filesystems and flat disks, leaving the guest stopped only on success.
+    /// Writes a flat-disk checkpoint and leaves the guest stopped and frozen for `kill`.
+    ///
+    /// # Assumptions
+    /// - `slot` does not exist.
+    /// - The guest agent is running; the image starts it before SSH becomes ready.
+    ///
+    /// # Errors
+    /// - Guest `sync`, guest agent, QMP, migration, `qemu-img` or file system failures.
+    ///   The guest is resumed and thawed; a resume failure is attached. The slot may hold
+    ///   partial files.
+    ///
+    /// # Steps
+    /// 1. Sync the guest, freeze its filesystems and stop CPUs.
+    /// 2. Stream RAM into the slot and flatten both disk chains.
+    /// 3. Sync everything, then write the manifest last.
     #[instrument(name = "hibernate", skip(self))]
     pub(super) async fn hibernate(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
         let mut process = self.running().await?;
@@ -203,6 +259,10 @@ impl Machine {
         Ok(())
     }
 
+    /// Polls guest SSH once a second until it answers.
+    ///
+    /// # Errors
+    /// - QEMU exits, or resuming a stopped guest fails.
     pub(super) async fn wait_until_ready(&self) -> Result<()> {
         loop {
             let mut process = self.running().await?;

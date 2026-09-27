@@ -16,6 +16,9 @@ use super::super::host::CONTROL_TIMEOUT;
 const DELIMITER: u8 = 0xFF;
 
 /// The host end of qemu-guest-agent's virtio-serial channel.
+///
+/// Hides the agent's resynchronization: replies left over from abandoned requests are
+/// skipped before each command.
 pub(crate) struct GuestAgent {
     socket: PathBuf,
 }

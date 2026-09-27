@@ -16,7 +16,18 @@ use super::{
 const SIZE_BYTES: u64 = 16 << 30;
 
 /// Extracts a tar.gz archive into a new sparse raw ext4 image whose files belong to the
-/// guest SSH user. Requires tar, mkfs.ext4 and debugfs on the host.
+/// guest SSH user.
+///
+/// # Assumptions
+/// - `image` does not exist and its parent directory does.
+///
+/// # Errors
+/// - `archive` cannot be extracted, or `tar`, `mkfs.ext4` or `debugfs` are missing or fail.
+///
+/// # Steps
+/// 1. Extract the archive into a staging directory beside `image`.
+/// 2. Create a sparse file and build the ext4 filesystem from the staged tree.
+/// 3. Reassign every inode to the guest user with a `debugfs` script.
 pub(crate) async fn create(archive: &Path, image: &Path) -> Result<()> {
     let staging = tempfile::Builder::new()
         .prefix(".workspace-")

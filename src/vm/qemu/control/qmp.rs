@@ -16,6 +16,9 @@ use tokio::{
 use super::super::host::CONTROL_TIMEOUT;
 
 /// The QMP socket of one running QEMU process.
+///
+/// Hides the QMP handshake: each request opens its own connection, so callers
+/// never hold connection state.
 pub(crate) struct Qmp {
     socket: PathBuf,
 }
@@ -29,6 +32,11 @@ impl Qmp {
         &self.socket
     }
 
+    /// Runs one QMP command and returns its `return` value.
+    ///
+    /// # Errors
+    /// - Connection failures, a malformed reply, a QMP error reply, or no reply within
+    ///   [`CONTROL_TIMEOUT`].
     pub(crate) async fn execute(&self, command: &str, arguments: Value) -> Result<Value> {
         timeout(
             CONTROL_TIMEOUT,

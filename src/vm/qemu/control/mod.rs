@@ -1,4 +1,7 @@
 //! Clients for the channels into a running VM, one per channel.
+//!
+//! Each client wraps one external protocol and treats every reply as untrusted.
+//! None of them track VM state; [`super::lifecycle`] decides when they may be used.
 mod guest_agent;
 mod qmp;
 mod ssh;

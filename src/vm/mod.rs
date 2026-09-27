@@ -25,6 +25,9 @@ pub(crate) const GUEST_WORKSPACE: &str = "/workspace";
 /// The name of an image's metadata file, beside its disk.
 pub(crate) const IMAGE_METADATA: &str = "metadata.json";
 
+/// A hypervisor backend's VM: one guest with a live runtime and two checkpoint slots.
+///
+/// Workspaces drive every VM through this trait and never name a backend's files.
 #[async_trait]
 pub trait Vm: Send + Sync {
     type Config: Clone + Send + Sync;
@@ -118,6 +121,9 @@ pub struct ImageMetadata {
 
 impl ImageMetadata {
     /// Reads the metadata beside `disk`.
+    ///
+    /// # Errors
+    /// - The file is missing or unreadable, is not valid metadata, or has an empty platform.
     pub async fn read(disk: &Path) -> Result<Self> {
         let path = disk
             .parent()

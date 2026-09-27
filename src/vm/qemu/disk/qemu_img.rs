@@ -1,4 +1,6 @@
 //! `qemu-img` operations on host disk files.
+//!
+//! Every function fails if `qemu-img` fails or exceeds the host command timeout.
 use anyhow::Result;
 use std::path::Path;
 use tokio::process::Command;

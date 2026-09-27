@@ -16,8 +16,7 @@ use serde::{Deserialize, Serialize};
 
 /// An operation executed inside a workspace.
 ///
-/// This is also the request contract used by remote workspace workers and the
-/// durable workspace-operation history. Paths refer to the guest filesystem;
+/// This is also the durable workspace-operation history's record. Paths refer to the guest filesystem;
 /// relative paths resolve under /workspace unless the operation supplies a
 /// working directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,4 +1,7 @@
 //! The QEMU child process and the command line that starts it.
+//!
+//! Starts QEMU and owns what must live as long as it does; talking to the running
+//! process belongs to [`super::control`].
 mod command;
 mod network;
 #[cfg(test)]
@@ -20,6 +23,13 @@ use super::{config::Config, layout::DiskChains};
 const SUN_PATH_LIMIT: usize = 108;
 
 /// A running QEMU child, the disk chains whose tops it writes, and its data NIC's adapter.
+///
+/// Owns the child (killed on drop), the temporary directory holding its QMP and guest
+/// agent sockets, and the relay network adapter.
+///
+/// # Assumptions
+/// - `disks` always names the chains QEMU is currently writing to.
+/// - `stopped` is true whenever CPUs may be stopped or filesystems frozen.
 pub(super) struct Process {
     pub(super) child: Child,
     pub(super) disks: DiskChains,
@@ -30,6 +40,11 @@ pub(super) struct Process {
 
 impl Process {
     /// Starts QEMU on the tops of `disks`; with `incoming`, it waits paused for migration.
+    ///
+    /// # Errors
+    /// - The socket directory cannot be created, or its paths exceed the Unix socket limit.
+    /// - Paths are not UTF-8, the log file cannot be created, the relay adapter fails to
+    ///   start, or QEMU cannot be spawned.
     pub(super) fn spawn(
         config: &Config,
         directory: &VmDirectory,

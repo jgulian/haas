@@ -84,6 +84,7 @@ def main():
     run(["bun", "run", "typecheck"])
     run(["bun", "run", "test"])
     run(["cargo", "test", "--locked"])
+    run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 
     if opencode:

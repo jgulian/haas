@@ -8,6 +8,12 @@ use super::{
 };
 
 /// Creates an empty qcow2 overlay numbered `number` on each chain and returns the extended chains.
+///
+/// # Assumptions
+/// - No disk file numbered `number` exists yet.
+///
+/// # Errors
+/// - `qemu-img` fails or times out.
 #[instrument(skip_all)]
 pub(crate) async fn overlays(
     disks: &DiskFiles,
@@ -27,6 +33,12 @@ pub(crate) async fn overlays(
 }
 
 /// Flattens each chain into one file (sparse raw workspace, qcow2 OS), keeping chains already flat.
+///
+/// # Assumptions
+/// - No disk file numbered `number` exists yet, and no running QEMU writes these chains.
+///
+/// # Errors
+/// - `qemu-img` fails or times out.
 #[instrument(skip_all)]
 pub(crate) async fn flatten(
     disks: &DiskFiles,

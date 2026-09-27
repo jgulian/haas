@@ -21,6 +21,7 @@ use super::{
     lifecycle::Machine,
 };
 
+/// Configuration for a first spawn from a base image, and the `Vm::Config` of [`Qemu`].
 #[derive(Clone, Debug)]
 pub struct QemuBuilder {
     config: Config,
@@ -80,7 +81,20 @@ impl QemuBuilder {
         self
     }
 
-    /// Creates the VM's runtime and image files inside an existing directory, which must lack them.
+    /// Creates the VM's disks, image files and runtime, then launches it.
+    ///
+    /// # Assumptions
+    /// - `directory` contains no runtime, disks or image files yet.
+    ///
+    /// # Errors
+    /// - `directory` does not exist; the disk, archive, seed or identity cannot be read.
+    /// - `qemu-img`, `tar`, `mkfs.ext4` or `debugfs` fail, or file system errors.
+    /// - Launch errors, as for `restore`.
+    ///
+    /// # Steps
+    /// 1. Copy the base image into a private qcow2 and build the workspace disk from `archive`.
+    /// 2. Copy the seed and SSH identity into the VM directory.
+    /// 3. Launch QEMU on the new disks.
     pub async fn spawn(
         mut self,
         archive: impl AsRef<Path>,

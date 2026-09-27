@@ -1,3 +1,4 @@
+//! User-facing VM settings and the guest user they imply.
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,7 @@ impl Default for SshConfig {
     }
 }
 
+/// The settings a VM launches with, saved in every checkpoint manifest.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Config {
     pub(super) memory_mib: u32,
@@ -58,6 +60,10 @@ pub(super) struct Config {
 
 impl Config {
     /// Validates, then fixes the identity path used for this launch.
+    ///
+    /// # Errors
+    /// - Zero memory or CPUs, an SSH user that is not `[A-Za-z0-9_-]+`, or an identity
+    ///   file that cannot be canonicalized.
     pub(super) async fn resolve(mut self) -> Result<Self> {
         validate(&self)?;
         if let Some(key) = &self.ssh.identity_file {

@@ -1,3 +1,28 @@
+//! The QEMU backend: one `qemu-system-x86_64` child per VM, with A/B checkpoint slots.
+//!
+//! A VM is spawned by [`QemuBuilder::spawn`], captured into slots with `persist`
+//! (keeps running) or `hibernate` (leaves it stopped for `kill`), and started again
+//! from a slot with `restore`.
+//!
+//! Start with [`lifecycle::Machine`], which orchestrates everything else:
+//! - [`checkpoint`]: slot manifests, durable commit, and QMP disk and memory capture.
+//! - [`process`]: the child process and its command line.
+//! - [`control`]: QMP, guest agent and SSH clients for a running VM.
+//! - [`disk`]: host disk files, from `qemu-img` chains to the ext4 workspace disk.
+//! - [`layout`]: where QEMU's files live inside a [`VmDirectory`].
+//! - [`image`]: preparing the Alpine guest image.
+//! - [`host`] and [`config`]: shared helpers, timeouts and configuration.
+//!
+//! `process`, `control` and `disk` never import each other; `checkpoint` uses only
+//! `control`, `disk` and `layout`. A helper needed by two of them belongs in `host`.
+//!
+//! # Assumptions
+//! - Only this process reads or writes a VM directory, and its files are never corrupted.
+//!
+//! # Properties
+//! - Restoring a checkpoint brings back exactly the guest files and running processes it
+//!   captured, even after the source VM dies, and a slot restores repeatedly unchanged.
+//!   ([`tests/qemu.rs::real_checkpoint_lifecycle`](https://github.com/jgulian/haas/blob/main/tests/qemu.rs))
 mod builder;
 mod checkpoint;
 mod config;
@@ -26,8 +51,12 @@ pub use image::{Image, alpine};
 use layout::Slot;
 use lifecycle::Machine;
 
-/// Owns one VM independently of the caller's stack. Drop kills a still-running
-/// child as a fallback; call shutdown/kill to await and reap termination.
+/// A cloneable handle to one running VM.
+///
+/// Owns the VM independently of the caller's stack: checkpoint operations run on a
+/// spawned task, so cancelling the caller detaches rather than interrupting a capture.
+/// Dropping the last handle kills a still-running child as a fallback; call `kill` to
+/// await and reap termination.
 #[derive(Clone)]
 pub struct Qemu {
     machine: Arc<Machine>,

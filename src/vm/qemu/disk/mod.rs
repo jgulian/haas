@@ -1,4 +1,7 @@
 //! Host-side disk files; nothing here touches a running VM.
+//!
+//! A disk chain is a list of file names in `disks/`, base first. Every file after the
+//! first is a qcow2 overlay backed by the one before it.
 mod chain;
 mod debugfs;
 mod offline;

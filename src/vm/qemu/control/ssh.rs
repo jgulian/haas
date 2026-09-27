@@ -6,6 +6,8 @@ use super::super::{config::SshConfig, host::OP_TIMEOUT};
 use crate::vm::CommandOutput;
 
 /// OpenSSH access to the guest through its forwarded loopback port.
+///
+/// Hides the connection options: batch mode, the VM's own known-hosts file, and its identity.
 pub(crate) struct Ssh {
     config: SshConfig,
     port: u16,
@@ -25,7 +27,14 @@ impl Ssh {
         matches!(self.exec_with_input("true", &[], None).await, Ok(out) if out.success())
     }
 
-    /// Send stdin while draining output. Timeout stops SSH, but may leave the guest process running.
+    /// Runs `command` in the guest, sending `input` on stdin while draining output.
+    ///
+    /// A non-zero exit status is returned in [`CommandOutput`], not as an error.
+    ///
+    /// # Errors
+    /// - SSH cannot start, stdin cannot be written to a command that succeeded, or the
+    ///   command exceeds `duration` (default [`OP_TIMEOUT`]). A timeout stops SSH but may
+    ///   leave the guest process running.
     pub(crate) async fn exec_with_input(
         &self,
         command: &str,

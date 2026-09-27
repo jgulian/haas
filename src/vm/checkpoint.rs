@@ -65,7 +65,7 @@ impl CheckpointKind {
     }
 }
 
-/// The backend-neutral part of a slot's manifest; backends flatten it into their own.
+/// The backend-neutral part of a slot's manifest; backends flatten it into their own manifest.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CheckpointHeader {
     pub(crate) kind: CheckpointKind,

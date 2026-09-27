@@ -18,6 +18,11 @@ pub(super) const QMP_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Runs a host command to completion.
+///
+/// # Errors
+/// - The command cannot start, exceeds [`OP_TIMEOUT`], or exits unsuccessfully; the
+///   error includes its stderr.
 pub(super) async fn checked(cmd: &mut Command) -> Result<()> {
     let out = timeout(OP_TIMEOUT, cmd.kill_on_drop(true).output())
         .await
@@ -31,6 +36,9 @@ pub(super) async fn checked(cmd: &mut Command) -> Result<()> {
 }
 
 /// Retries `attempt` every poll interval until it yields a value.
+///
+/// # Errors
+/// - `attempt` fails, or `limit` elapses; the timeout error carries `message`.
 pub(super) async fn poll<T, F>(
     limit: Duration,
     message: &'static str,
@@ -52,6 +60,7 @@ where
     .context(message)?
 }
 
+/// Single-quotes a path for `sh`, as QEMU runs `exec:` migration URIs through it.
 pub(super) fn shell_path(path: &Path) -> Result<String> {
     let text = path
         .to_str()

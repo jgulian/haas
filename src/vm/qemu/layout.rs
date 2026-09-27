@@ -258,6 +258,13 @@ pub(super) fn disk_format(name: &str) -> &'static str {
 }
 
 /// Deletes every disk file that neither slot's manifest nor the `live` chains name.
+///
+/// # Assumptions
+/// - `live` names the chains a running VM writes to, or no VM is running.
+///
+/// # Errors
+/// - A slot's manifest cannot be read or parsed; nothing is deleted.
+/// - File system errors while listing or removing files.
 pub(super) async fn remove_unreferenced_disks(
     directory: &VmDirectory,
     live: Option<&DiskChains>,

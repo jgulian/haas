@@ -12,13 +12,16 @@ use super::super::layout::{Slot, disk_format};
 use super::{super::host::OP_TIMEOUT, debugfs};
 use crate::vm::{CheckpointKind, OfflineDisk, OfflineFile, SlotFiles};
 
-/// Reads a checkpoint slot's workspace disk in place with debugfs.
+/// Reads a hibernation slot's workspace disk in place with `debugfs`, without starting QEMU.
 pub struct QemuOfflineDisk {
     raw: PathBuf,
 }
 
 impl QemuOfflineDisk {
     /// Opens a hibernation's workspace disk, which hibernation flattens into one raw image.
+    ///
+    /// # Errors
+    /// - The slot's manifest cannot be read, or it is not a hibernation.
     pub(crate) async fn open(slot: &SlotFiles) -> Result<Self> {
         let slot = Slot::from_files(slot);
         let header = slot.header().await?;

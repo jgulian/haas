@@ -81,6 +81,10 @@ impl SlotFiles {
     }
 
     /// Fails unless the slot holds the checkpoint the database points to, with its memory.
+    ///
+    /// # Errors
+    /// - The manifest is missing or unparsable, its kind or generation differ, or the
+    ///   memory file is missing.
     pub(crate) async fn verify(&self, kind: CheckpointKind, generation: u64) -> Result<()> {
         let header = self.header().await?;
         ensure!(

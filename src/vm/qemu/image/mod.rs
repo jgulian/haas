@@ -17,6 +17,7 @@ const SHA512: &str = "8d756f6fc7653daa4fb4e2e213d8a66007bcb1e5a846e28891af62c47b
 
 const GUEST_SETUP: &str = include_str!("network-setup.sh");
 
+/// The files of a prepared guest image directory.
 #[derive(Debug)]
 pub struct Image {
     pub disk: PathBuf,

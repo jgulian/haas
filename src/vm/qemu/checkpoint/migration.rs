@@ -12,6 +12,12 @@ use super::super::{
 };
 
 /// Atomically switches both drives to their prepared overlays; the previous tops stay frozen.
+///
+/// # Assumptions
+/// - CPUs are stopped and `overlays` extend the chains QEMU is writing by one file each.
+///
+/// # Errors
+/// - Paths are not UTF-8, or QMP rejects the transaction.
 #[instrument(skip_all)]
 pub(crate) async fn snapshot(qmp: &Qmp, disks: &DiskFiles, overlays: &DiskChains) -> Result<()> {
     let action = |device: &str, chain: &[String]| -> Result<Value> {
@@ -39,6 +45,10 @@ pub(crate) async fn snapshot(qmp: &Qmp, disks: &DiskFiles, overlays: &DiskChains
 }
 
 /// Streams the stopped guest's RAM and device state into the slot; failure cancels the migration.
+///
+/// # Errors
+/// - QMP or migration failures, or the migration or its writer exceeding the timeout.
+///   The migration is cancelled and awaited first, so CPUs may be safely resumed.
 pub(crate) async fn save_memory(qmp: &Qmp, slot: &Slot) -> Result<()> {
     let migrated = migrate(qmp, slot).await;
     if migrated.is_err() {
@@ -49,6 +59,9 @@ pub(crate) async fn save_memory(qmp: &Qmp, slot: &Slot) -> Result<()> {
 }
 
 /// Streams saved memory into QEMU started with `-incoming defer`, then resumes it.
+///
+/// # Errors
+/// - QMP failures, QEMU entering an error state, or the load exceeding the timeout.
 #[instrument(skip_all)]
 pub(crate) async fn load(qmp: &Qmp, slot: &Slot) -> Result<()> {
     let uri = format!("exec:cat {}", shell_path(&slot.memory())?);
