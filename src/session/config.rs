@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
 use crate::harness::{HarnessType, Model};
@@ -60,6 +61,23 @@ pub enum Consistency {
     #[default]
     Interactive,
     Full,
+}
+
+impl Consistency {
+    pub(crate) fn as_sql(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Full => "full",
+        }
+    }
+
+    pub(crate) fn from_sql(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "interactive" => Ok(Self::Interactive),
+            "full" => Ok(Self::Full),
+            other => bail!("Invalid session consistency: {other}"),
+        }
+    }
 }
 
 /// A tool executed by the client rather than in the workspace.

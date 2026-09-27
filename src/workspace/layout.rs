@@ -40,7 +40,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const GUEST_WORKSPACE: &str = "/workspace";
@@ -81,6 +81,21 @@ impl CheckpointSlot {
             Self::Two => "alt_two",
         }
     }
+
+    pub(crate) fn as_sql(self) -> i64 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
+
+    pub(crate) fn from_sql(value: i64) -> Result<Self> {
+        match value {
+            1 => Ok(Self::One),
+            2 => Ok(Self::Two),
+            other => bail!("Invalid checkpoint slot: {other}"),
+        }
+    }
 }
 
 /// `Persist` keeps the VM running, crash-consistent; `Hibernate` stops it with flat, clean disks.
@@ -89,6 +104,23 @@ impl CheckpointSlot {
 pub enum CheckpointKind {
     Persist,
     Hibernate,
+}
+
+impl CheckpointKind {
+    pub(crate) fn as_sql(self) -> &'static str {
+        match self {
+            Self::Persist => "persist",
+            Self::Hibernate => "hibernate",
+        }
+    }
+
+    pub(crate) fn from_sql(value: &str) -> Result<Self> {
+        match value {
+            "persist" => Ok(Self::Persist),
+            "hibernate" => Ok(Self::Hibernate),
+            other => bail!("Invalid checkpoint kind: {other}"),
+        }
+    }
 }
 
 /// Each disk's chain of file names in `disks/`, base first; the last one is the top.

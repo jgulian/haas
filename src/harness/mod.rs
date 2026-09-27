@@ -1,3 +1,5 @@
+use anyhow::{Result, bail};
+
 mod event;
 mod manager;
 mod opencode;
@@ -16,4 +18,19 @@ pub use opencode::{OpenCode, OpenCodeConfig, router as opencode_router};
 pub enum HarnessType {
     #[default]
     OpenCode,
+}
+
+impl HarnessType {
+    pub(crate) fn as_sql(self) -> &'static str {
+        match self {
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub(crate) fn from_sql(value: &str) -> Result<Self> {
+        match value {
+            "opencode" => Ok(Self::OpenCode),
+            other => bail!("Invalid harness type: {other}"),
+        }
+    }
 }

@@ -1,12 +1,11 @@
-use std::{fmt::Display, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use deadpool_sqlite::{Config, Hook, HookError, Pool, Runtime};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, types::Type};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
-    harness::{Event, HarnessType, WorkspaceCall},
-    session::Consistency,
+    harness::{Event, WorkspaceCall},
     tools::{WorkspaceOperation, WorkspaceOperationAnalysis},
     workspace::{CheckpointKind, CheckpointSlot},
 };
@@ -14,10 +13,6 @@ use crate::{
 use super::records::*;
 
 const MAX_CONNECTIONS: usize = 4;
-
-// There's a lot of bad code here, the Enum => name should be a member of the
-// specific enum we should fix this.
-// TODO
 
 /// Pooled SQLite connections. Each operation runs on Tokio's blocking pool.
 #[derive(Clone)]
@@ -81,109 +76,12 @@ fn configure_connection(connection: &mut Connection) -> rusqlite::Result<()> {
     connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
 }
 
-fn workspace_state(state: &WorkspaceState) -> &'static str {
-    match state {
-        WorkspaceState::Live => "live",
-        WorkspaceState::Swapped => "swapped",
-    }
-}
-
-fn consistency_name(consistency: Consistency) -> &'static str {
-    match consistency {
-        Consistency::Interactive => "interactive",
-        Consistency::Full => "full",
-    }
-}
-
-fn session_row(row: &Row<'_>) -> Result<StoredSessionRecord> {
-    Ok(StoredSessionRecord {
-        id: row.get(0)?,
-        workspace_id: row.get(1)?,
-        consistency: match row.get::<_, String>(2)?.as_str() {
-            "interactive" => Consistency::Interactive,
-            "full" => Consistency::Full,
-            other => return Err(anyhow!("Invalid session consistency: {other}")),
-        },
-        tools: serde_json::from_str(&row.get::<_, String>(3)?)?,
-        closed: row.get(4)?,
-    })
-}
-
-fn slot_number(slot: CheckpointSlot) -> i64 {
-    match slot {
-        CheckpointSlot::One => 1,
-        CheckpointSlot::Two => 2,
-    }
-}
-
-fn checkpoint_kind(kind: CheckpointKind) -> &'static str {
-    match kind {
-        CheckpointKind::Persist => "persist",
-        CheckpointKind::Hibernate => "hibernate",
-    }
-}
-
-fn checkpoint_row(row: &Row<'_>) -> rusqlite::Result<WorkspaceCheckpoint> {
-    Ok(WorkspaceCheckpoint {
-        slot: match row.get::<_, i64>(0)? {
-            1 => CheckpointSlot::One,
-            2 => CheckpointSlot::Two,
-            other => return Err(invalid_column(0, Type::Integer, "slot", other)),
-        },
-        kind: match row.get::<_, String>(1)?.as_str() {
-            "persist" => CheckpointKind::Persist,
-            "hibernate" => CheckpointKind::Hibernate,
-            other => return Err(invalid_column(1, Type::Text, "kind", other)),
-        },
-        generation: row.get::<_, i64>(2)? as u64,
-        through: row.get::<_, i64>(3)? as u64,
-    })
-}
-
-fn invalid_column(
-    index: usize,
-    column_type: Type,
-    name: &str,
-    value: impl Display,
-) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        index,
-        column_type,
-        anyhow!("Invalid checkpoint {name}: {value}").into(),
-    )
-}
-
-fn tool_call_row(workspace_id: &str, row: &Row<'_>) -> Result<WorkspaceToolCall> {
-    Ok(WorkspaceToolCall {
-        invocation_id: row.get(0)?,
-        workspace_id: workspace_id.to_owned(),
-        number: row.get::<_, i64>(1)? as u64,
-        call: serde_json::from_str(&row.get::<_, String>(2)?)?,
-        analysis: serde_json::from_str(&row.get::<_, String>(3)?)?,
-    })
-}
-
-fn thread_row(row: &Row<'_>) -> rusqlite::Result<StoredThreadRecord> {
-    Ok(StoredThreadRecord {
-        id: row.get(0)?,
-        session_id: row.get(1)?,
-        parent_thread_id: row.get(2)?,
-        harness_type: match row.get::<_, String>(3)?.as_str() {
-            "opencode" => HarnessType::OpenCode,
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        },
-        harness_thread_id: row.get(4)?,
-    })
-}
-
 fn insert_thread(
     connection: &Connection,
     session_id: &str,
     thread: ThreadRecord,
 ) -> Result<StoredThreadRecord> {
-    let harness_type = match thread.harness_type {
-        HarnessType::OpenCode => "opencode",
-    };
+    let harness_type = thread.harness_type.as_sql();
 
     if let Some(parent_thread_id) = &thread.parent_thread_id {
         let belongs_to_session: bool = connection.query_row(
@@ -196,7 +94,7 @@ fn insert_thread(
 
     Ok(connection.query_row(
         "INSERT INTO threads (session_id, parent_thread_id, harness_type, harness_thread_id) VALUES (?1, ?2, ?3, ?4) RETURNING id, session_id, parent_thread_id, harness_type, harness_thread_id",
-        params![session_id, thread.parent_thread_id, harness_type, thread.harness_thread_id], thread_row,
+        params![session_id, thread.parent_thread_id, harness_type, thread.harness_thread_id], StoredThreadRecord::from_row,
     )?)
 }
 
@@ -224,7 +122,7 @@ impl SqliteStore {
                 "INSERT INTO sessions (workspace_id, consistency, tools) VALUES (?1, ?2, ?3) RETURNING id",
                 params![
                     &session.workspace_id,
-                    consistency_name(session.consistency),
+                    session.consistency.as_sql(),
                     serde_json::to_string(&session.tools)?,
                 ],
                 |row| row.get::<_, String>(0),
@@ -251,7 +149,7 @@ impl SqliteStore {
                 )?
                 .query([id])?
                 .next()?
-                .map(session_row)
+                .map(StoredSessionRecord::from_row)
                 .transpose()
         })
         .await
@@ -286,7 +184,7 @@ impl SqliteStore {
 
     pub async fn get_thread(&self, id: &str) -> Result<Option<StoredThreadRecord>> {
         let id = id.to_owned();
-        self.run(move |connection| Ok(connection.query_row("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id FROM threads WHERE id = ?1", [id], thread_row).optional()?)).await
+        self.run(move |connection| Ok(connection.query_row("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id FROM threads WHERE id = ?1", [id], StoredThreadRecord::from_row).optional()?)).await
     }
 
     pub async fn list_threads(&self, session_id: &str) -> Result<Vec<StoredThreadRecord>> {
@@ -294,7 +192,7 @@ impl SqliteStore {
         self.run(move |connection| {
             require_parent(connection, "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)", &session_id)?;
             let mut statement = connection.prepare("SELECT id, session_id, parent_thread_id, harness_type, harness_thread_id FROM threads WHERE session_id = ?1 ORDER BY rowid")?;
-            Ok(statement.query_map([session_id], thread_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+            Ok(statement.query_map([session_id], StoredThreadRecord::from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         }).await
     }
 }
@@ -448,7 +346,7 @@ impl SqliteStore {
         self.run(move |connection| {
             connection.execute(
                 "INSERT INTO workspaces (id, state) VALUES (?1, ?2)",
-                params![workspace.id, workspace_state(&workspace.state)],
+                params![workspace.id, workspace.state.as_sql()],
             )?;
             Ok(())
         })
@@ -506,7 +404,7 @@ impl SqliteStore {
                 .query_row(
                     "SELECT current_slot, kind, generation, through FROM workspaces WHERE id = ?1 AND current_slot IS NOT NULL",
                     [&id],
-                    checkpoint_row,
+                    WorkspaceCheckpoint::from_row,
                 )
                 .optional()?;
             Ok(checkpoint)
@@ -534,13 +432,13 @@ impl SqliteStore {
                     "UPDATE workspaces SET state = ?2, current_slot = ?3, kind = ?4, generation = ?5, through = COALESCE(?6 - 1, last_tool_number) WHERE id = ?1 RETURNING current_slot, kind, generation, through",
                     params![
                         id,
-                        workspace_state(&state),
-                        slot_number(slot),
-                        checkpoint_kind(kind),
+                        state.as_sql(),
+                        slot.as_sql(),
+                        kind.as_sql(),
                         sql_cursor(generation),
                         buffered_from.map(sql_cursor)
                     ],
-                    checkpoint_row,
+                    WorkspaceCheckpoint::from_row,
                 )
                 .optional()?;
             checkpoint.with_context(|| format!("Workspace not found: {id}"))
@@ -574,7 +472,7 @@ impl SqliteStore {
             let mut rows = statement.query([&id])?;
             let mut calls = Vec::new();
             while let Some(row) = rows.next()? {
-                calls.push(tool_call_row(&id, row)?);
+                calls.push(WorkspaceToolCall::from_row(&id, row)?);
             }
 
             Ok(calls)
@@ -592,12 +490,10 @@ impl SqliteStore {
                 .optional()?;
             state
                 .map(|state| {
-                    let state = match state.as_str() {
-                        "live" => WorkspaceState::Live,
-                        "swapped" => WorkspaceState::Swapped,
-                        _ => return Err(anyhow!("Invalid workspace state: {state}")),
-                    };
-                    Ok(WorkspaceRecord { id, state })
+                    Ok(WorkspaceRecord {
+                        id,
+                        state: WorkspaceState::from_sql(&state)?,
+                    })
                 })
                 .transpose()
         })
@@ -610,7 +506,7 @@ impl SqliteStore {
             ensure!(
                 connection.execute(
                     "UPDATE workspaces SET state = ?1 WHERE id = ?2",
-                    params![workspace_state(&state), id]
+                    params![state.as_sql(), id]
                 )? == 1,
                 "Workspace not found: {id}"
             );
