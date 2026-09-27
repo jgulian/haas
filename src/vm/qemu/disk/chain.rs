@@ -55,7 +55,7 @@ pub(crate) async fn flatten(
 
 /// The backing name stays relative, so a chain resolves inside whichever `disks/` holds it.
 async fn overlay(disks: &DiskFiles, chain: &[String], name: String) -> Result<Vec<String>> {
-    let backing = chain.last().context("Disk chain is empty")?;
+    let backing = chain.last().expect("disk chains are never empty");
     qemu_img::create_overlay(backing, disk_format(backing), &disks.file(&name))
         .await
         .with_context(|| format!("Create disk overlay {name}"))?;
@@ -67,7 +67,7 @@ async fn overlay(disks: &DiskFiles, chain: &[String], name: String) -> Result<Ve
 }
 
 async fn flat(disks: &DiskFiles, chain: &[String], name: String) -> Result<Vec<String>> {
-    let top = chain.last().context("Disk chain is empty")?;
+    let top = chain.last().expect("disk chains are never empty");
     if chain.len() == 1 && disk_format(top) == disk_format(&name) {
         return Ok(chain.to_vec());
     }

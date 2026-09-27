@@ -98,6 +98,9 @@ impl Vm for Qemu {
     }
 
     /// Starts a new runtime writing to new overlays on the slot's disks.
+    ///
+    /// # Assumptions
+    /// - `attachment` is `Some` exactly when the checkpointed VM was spawned with one.
     #[instrument(name = "restore", skip_all)]
     async fn restore(
         directory: &VmDirectory,

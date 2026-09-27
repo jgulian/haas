@@ -39,7 +39,7 @@ pub(super) fn build(
     let seed = ImageFiles::of(directory).seed();
     let files = DiskFiles::of(directory);
     let drive_of = |id: &str, chain: &[String]| -> Result<String> {
-        let top = chain.last().context("Disk chain is empty")?;
+        let top = chain.last().expect("disk chains are never empty");
         drive(
             &files.file(top),
             &format!("format={},if=virtio,id={id}", disk_format(top)),

@@ -101,6 +101,7 @@ impl Machine {
     /// # Assumptions
     /// - The slot holds a complete checkpoint written by this backend.
     /// - The previous runtime directory was removed.
+    /// - `attachment` is `Some` exactly when the checkpointed VM was spawned with one.
     ///
     /// # Errors
     /// - File system and `qemu-img` failures while preparing overlays.
@@ -118,7 +119,7 @@ impl Machine {
     ) -> Result<Self> {
         let directory = VmDirectory::new(tokio::fs::canonicalize(directory.path()).await?);
         let slot = Slot::of(&directory, slot);
-        let (manifest, disks) = checkpoint::unpack(&directory, &slot, attachment.is_some()).await?;
+        let (manifest, disks) = checkpoint::unpack(&directory, &slot).await?;
         let kind = manifest.header.checkpoint.kind;
         let machine = Self::launch(
             manifest.config,

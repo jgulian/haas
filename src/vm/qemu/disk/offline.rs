@@ -8,9 +8,9 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use tokio::{process::Command, time::timeout};
 
-use super::super::layout::{Slot, disk_format};
+use super::super::layout::Slot;
 use super::{super::host::OP_TIMEOUT, debugfs};
-use crate::vm::{CheckpointKind, OfflineDisk, OfflineFile, SlotFiles};
+use crate::vm::{OfflineDisk, OfflineFile, SlotFiles};
 
 /// Reads a hibernation slot's workspace disk in place with `debugfs`, without starting QEMU.
 pub struct QemuOfflineDisk {
@@ -20,19 +20,16 @@ pub struct QemuOfflineDisk {
 impl QemuOfflineDisk {
     /// Opens a hibernation's workspace disk, which hibernation flattens into one raw image.
     ///
+    /// # Assumptions
+    /// - `slot` holds a complete hibernation checkpoint.
+    ///
     /// # Errors
-    /// - The slot's manifest cannot be read, or it is not a hibernation.
+    /// - The slot's manifest cannot be read.
     pub(crate) async fn open(slot: &SlotFiles) -> Result<Self> {
         let slot = Slot::from_files(slot);
         let header = slot.header().await?;
-        let raw = match header.disks.workspace.as_slice() {
-            [raw]
-                if header.checkpoint.kind == CheckpointKind::Hibernate
-                    && disk_format(raw) == "raw" =>
-            {
-                raw
-            }
-            _ => bail!("Only a hibernation's flat workspace disk is readable offline"),
+        let [raw] = header.disks.workspace.as_slice() else {
+            unreachable!("hibernation flattens the workspace chain into one raw disk");
         };
 
         Ok(Self {

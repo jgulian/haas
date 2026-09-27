@@ -54,8 +54,6 @@ pub(super) struct Config {
     pub(super) accelerator: Accelerator,
     pub(super) machine: String,
     pub(super) cpu: String,
-    #[serde(default)]
-    pub(super) socket_network: bool,
 }
 
 impl Config {

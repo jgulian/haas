@@ -40,7 +40,6 @@ impl QemuBuilder {
                 accelerator: Accelerator::Kvm,
                 machine: "q35".into(),
                 cpu: "qemu64".into(),
-                socket_network: false,
             },
             disk: disk.as_ref().into(),
             seed: None,
@@ -101,7 +100,6 @@ impl QemuBuilder {
         directory: &VmDirectory,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Qemu> {
-        self.config.socket_network = attachment.is_some();
         let directory = VmDirectory::new(
             tokio::fs::canonicalize(directory.path())
                 .await

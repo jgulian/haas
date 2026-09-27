@@ -4,7 +4,7 @@
 //! and synced first.
 mod migration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,23 +66,14 @@ pub(super) async fn commit(
 /// - The slot holds a complete checkpoint written by this backend, and no runtime exists.
 ///
 /// # Errors
-/// - The manifest's network attachment does not match `attached`.
 /// - File system or `qemu-img` failures.
 #[instrument(skip_all)]
-pub(super) async fn unpack(
-    directory: &VmDirectory,
-    slot: &Slot,
-    attached: bool,
-) -> Result<(Manifest, DiskChains)> {
+pub(super) async fn unpack(directory: &VmDirectory, slot: &Slot) -> Result<(Manifest, DiskChains)> {
     let mut manifest: Manifest = serde_json::from_slice(
         &tokio::fs::read(slot.manifest())
             .await
             .context("Read checkpoint manifest")?,
     )?;
-    ensure!(
-        manifest.config.socket_network == attached,
-        "Checkpoint network attachment does not match; socket checkpoints require an attachment"
-    );
     tokio::fs::create_dir(directory.runtime().path()).await?;
     let disks = DiskFiles::of(directory);
     let number = disks.next_number().await?;

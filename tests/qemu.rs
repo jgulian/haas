@@ -273,12 +273,6 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     vm.hibernate(CheckpointSlot::Two, 2).await?;
     vm.kill().await?;
     std::fs::remove_dir_all(directory.runtime().path())?;
-    assert!(
-        Qemu::restore(&directory, CheckpointSlot::Two, None)
-            .await
-            .is_err()
-    );
-    assert!(!directory.runtime().path().exists());
     let restored = Qemu::restore(
         &directory,
         CheckpointSlot::Two,

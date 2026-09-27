@@ -62,6 +62,9 @@ pub(super) const OS_DISK: &str = "os";
 pub(super) const WORKSPACE_DISK: &str = "workspace";
 
 /// Each disk's chain of file names in `disks/`, base first; the last one is the top.
+///
+/// # Assumptions
+/// - Neither chain is ever empty.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct DiskChains {
     pub(super) os: Vec<String>,

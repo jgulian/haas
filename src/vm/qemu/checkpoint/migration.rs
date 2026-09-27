@@ -21,7 +21,7 @@ use super::super::{
 #[instrument(skip_all)]
 pub(crate) async fn snapshot(qmp: &Qmp, disks: &DiskFiles, overlays: &DiskChains) -> Result<()> {
     let action = |device: &str, chain: &[String]| -> Result<Value> {
-        let file = disks.file(chain.last().context("Disk chain is empty")?);
+        let file = disks.file(chain.last().expect("disk chains are never empty"));
         let file = file.to_str().context("Disk paths must be UTF-8")?;
 
         Ok(json!({
