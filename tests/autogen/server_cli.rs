@@ -9,7 +9,6 @@ fn main_command() -> Command {
         "HAAS_PORT",
         "HAAS_STATE_DIR",
         "HAAS_DATABASE",
-        "HAAS_WORKSPACE_URL",
         "HAAS_QEMU_IMAGE",
         "HAAS_QEMU_ACCELERATOR",
     ] {
@@ -19,47 +18,20 @@ fn main_command() -> Command {
 }
 
 #[test]
-fn both_servers_expose_arguments() -> Result<()> {
-    for binary in [
-        env!("CARGO_BIN_EXE_main"),
-        env!("CARGO_BIN_EXE_workspace-server"),
+fn server_exposes_arguments() -> Result<()> {
+    let output = main_command().arg("--help").output()?;
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout)?;
+    for argument in [
+        "--host",
+        "--port",
+        "--state-dir",
+        "--database",
+        "--qemu-image",
+        "--qemu-accelerator",
     ] {
-        let output = Command::new(binary).arg("--help").output()?;
-        assert!(output.status.success());
-        let help = String::from_utf8(output.stdout)?;
-        for argument in [
-            "--host",
-            "--port",
-            "--state-dir",
-            "--database",
-            "--qemu-image",
-            "--qemu-accelerator",
-        ] {
-            assert!(help.contains(argument), "Missing {argument}: {help}");
-        }
+        assert!(help.contains(argument), "Missing {argument}: {help}");
     }
-    Ok(())
-}
-
-#[test]
-fn remote_rejects_explicit_local_options_but_not_defaults() -> Result<()> {
-    for option in ["--qemu-image", "--qemu-accelerator"] {
-        let output = main_command()
-            .args(["--workspace-url", "http://localhost:8788", option, "tcg"])
-            .output()?;
-        assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
-    }
-    // Use fresh state: URL validation must not depend on a developer database.
-    // Reaching URL validation proves default QEMU settings did not conflict.
-    let directory = tempfile::tempdir()?;
-    let output = main_command()
-        .args(["--workspace-url", "file:///tmp/worker"])
-        .arg("--state-dir")
-        .arg(directory.path())
-        .output()?;
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Workspace URL must use HTTP"));
     Ok(())
 }
 
@@ -70,15 +42,7 @@ fn arguments_override_environment_and_select_opencode_paths() -> Result<()> {
         .env("HAAS_HOST", "invalid")
         .env("HAAS_PORT", "invalid")
         .env("HAAS_STATE_DIR", directory.path().join("unused"))
-        .env("HAAS_WORKSPACE_URL", "not a url")
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--workspace-url",
-            "http://localhost:8788",
-        ])
+        .args(["--host", "127.0.0.1", "--port", "0"])
         .arg("--state-dir")
         .arg(directory.path().join("selected"))
         .arg("--opencode-plugin")
@@ -112,12 +76,6 @@ fn memory_databases_are_rejected() -> Result<()> {
         .output()?;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Use a SQLite file path"));
-
-    let output = Command::new(env!("CARGO_BIN_EXE_workspace-server"))
-        .args(["--database", ":memory:"])
-        .output()?;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Use a SQLite file path"));
     Ok(())
 }
 
@@ -130,13 +88,6 @@ fn missing_database_directories_are_not_created() -> Result<()> {
         .arg(&database)
         .arg("--state-dir")
         .arg(directory.path().join("state"))
-        .output()?;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("does not exist"));
-
-    let output = Command::new(env!("CARGO_BIN_EXE_workspace-server"))
-        .arg("--database")
-        .arg(&database)
         .output()?;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not exist"));

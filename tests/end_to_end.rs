@@ -8,6 +8,7 @@ mod sse;
 #[path = "autogen/support/end_to_end.rs"]
 mod support;
 
+#[allow(dead_code)]
 #[path = "autogen/support/server.rs"]
 mod server;
 

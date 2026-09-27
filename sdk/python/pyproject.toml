@@ -22,7 +22,6 @@ haas = ["py.typed"]
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
 markers = [
-    "two_process: requires local main and workspace-server binaries",
     "containers: requires Docker and --run-containers",
     "qemu: requires prepared QEMU image and --run-qemu (Docker unless --haas-binary)",
 ]

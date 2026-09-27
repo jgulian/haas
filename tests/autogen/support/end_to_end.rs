@@ -6,10 +6,7 @@ use haas::{
     database::{Database, SqliteStore},
     harness::{Event, EventBatch, OpenCode, OpenCodeConfig, TurnOutcome, opencode_router},
     session::{SessionCreated, SessionManager, router as session_router},
-    workspace::{
-        Accelerator, LocalWorkspaceManager, ProxyWorkspaceManager, Qemu, SshConfig,
-        WorkspaceManager, remote_router,
-    },
+    workspace::{Accelerator, LocalWorkspaceManager, Qemu, SshConfig},
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -30,20 +27,11 @@ pub(crate) struct Environment {
     pub(crate) model: Arc<Model>,
     pub(crate) archive: PathBuf,
     _server: Server,
-    _workspace_server: Option<Server>,
     _directory: TempDir,
 }
 
 impl Environment {
     pub(crate) async fn start(steps: Vec<Step>) -> Result<Self> {
-        Self::start_configured(steps, false).await
-    }
-
-    pub(crate) async fn start_remote(steps: Vec<Step>) -> Result<Self> {
-        Self::start_configured(steps, true).await
-    }
-
-    async fn start_configured(steps: Vec<Step>, remote: bool) -> Result<Self> {
         let image = PathBuf::from(
             std::env::var("HAAS_QEMU_IMAGE")
                 .context("Set HAAS_QEMU_IMAGE to the prepared Alpine image directory")?,
@@ -87,16 +75,6 @@ impl Environment {
             config,
         )?);
 
-        let (manager, workspace_server): (Arc<dyn WorkspaceManager>, _) = if remote {
-            let server = Server::start(remote_router(workspaces.clone(), 64 * 1024 * 1024)).await?;
-            (
-                Arc::new(ProxyWorkspaceManager::new(server.url.parse()?)?),
-                Some(server),
-            )
-        } else {
-            (workspaces.clone(), None)
-        };
-
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let service_url = format!("http://{}", listener.local_addr()?);
         let model = Model::new(steps);
@@ -117,11 +95,15 @@ impl Environment {
         let sessions = Arc::new(SessionManager::new(
             database.clone(),
             Box::new(harness),
-            manager.clone(),
+            workspaces.clone(),
         ));
         app = app
             .merge(session_router(sessions.clone(), 64 * 1024 * 1024))
-            .merge(opencode_router(database.clone(), manager, sessions));
+            .merge(opencode_router(
+                database.clone(),
+                workspaces.clone(),
+                sessions,
+            ));
         let server = Server::serve(listener, app)?;
 
         Ok(Self {
@@ -132,7 +114,6 @@ impl Environment {
             model,
             archive,
             _server: server,
-            _workspace_server: workspace_server,
             _directory: directory,
         })
     }

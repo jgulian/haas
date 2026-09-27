@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::Args;
 use haas::{
     database::{Database, SqliteStore},
@@ -33,16 +33,14 @@ impl LocalWorkspaceOptions {
 
 #[derive(Args)]
 pub(super) struct DatabaseOptions {
-    /// SQLite file shared by coordinator and worker.
+    /// SQLite database file (defaults to haas.sqlite in the state directory).
     #[arg(long, env = "HAAS_DATABASE")]
     database: Option<PathBuf>,
 }
 
 impl DatabaseOptions {
-    pub(super) async fn open(&self, default: Option<PathBuf>) -> Result<Database> {
-        let path = self.database.clone().or(default).context(
-            "--database is required for the workspace server; use the coordinator's SQLite file",
-        )?;
+    pub(super) async fn open(&self, default: PathBuf) -> Result<Database> {
+        let path = self.database.clone().unwrap_or(default);
         // Configured paths are used as given, so a typo fails instead of starting an empty database.
         let parent = path
             .parent()

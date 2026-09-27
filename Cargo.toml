@@ -70,14 +70,6 @@ path = "tests/autogen/api.rs"
 name = "qemu-profile"
 path = "src/bin/qemu_profile.rs"
 
-[[bin]]
-name = "workspace-server"
-path = "src/bin/workspace_server.rs"
-
-[[test]]
-name = "workspace_proxy"
-path = "tests/autogen/workspace_proxy.rs"
-
 [[test]]
 name = "server_cli"
 path = "tests/autogen/server_cli.rs"

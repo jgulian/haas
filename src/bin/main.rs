@@ -8,7 +8,7 @@ use haas::{
     database::Database,
     harness::{OpenCode, OpenCodeConfig, opencode_router},
     session::{SessionManager, router as session_router},
-    workspace::{LocalWorkspaceManager, ProxyWorkspaceManager, Qemu, WorkspaceManager},
+    workspace::{LocalWorkspaceManager, Qemu},
 };
 use server_options::{DatabaseOptions, LocalWorkspaceOptions};
 use tokio::net::TcpListener;
@@ -25,10 +25,6 @@ struct Options {
 
     #[arg(long, env = "HAAS_STATE_DIR", default_value = ".haas/state")]
     state_dir: PathBuf,
-
-    /// Forward workspace operations to this server instead of running local VMs.
-    #[arg(long, env = "HAAS_WORKSPACE_URL", conflicts_with_all = ["qemu_image", "qemu_accelerator"])]
-    workspace_url: Option<reqwest::Url>,
 
     #[arg(long, default_value = ".haas/bin/opencode")]
     opencode_binary: PathBuf,
@@ -54,30 +50,22 @@ async fn main() -> Result<()> {
     tokio::fs::create_dir_all(&options.state_dir)
         .await
         .context("Create state directory")?;
-    let database_path = Some(options.state_dir.join("haas.sqlite"));
-    let (database, workspaces): (Database, Arc<dyn WorkspaceManager>) = match &options.workspace_url
-    {
-        Some(url) => {
-            let database = options.database.open(database_path).await?;
-            (database, Arc::new(ProxyWorkspaceManager::new(url.clone())?))
-        }
-        None => {
-            let database = options.database.open(database_path).await?;
-            let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
-                database.clone(),
-                options.state_dir.join("workspaces"),
-                options.local.qemu(),
-            )?);
-            (database, workspaces)
-        }
-    };
+    let database = options
+        .database
+        .open(options.state_dir.join("haas.sqlite"))
+        .await?;
+    let workspaces = Arc::new(LocalWorkspaceManager::<Qemu>::new(
+        database.clone(),
+        options.state_dir.join("workspaces"),
+        options.local.qemu(),
+    )?);
     serve(options, database, workspaces).await
 }
 
 async fn serve(
     options: Options,
     database: Database,
-    workspaces: Arc<dyn WorkspaceManager>,
+    workspaces: Arc<LocalWorkspaceManager<Qemu>>,
 ) -> Result<()> {
     let Options {
         host,

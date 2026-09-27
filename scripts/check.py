@@ -111,15 +111,11 @@ def main():
                 "end_to_end",
                 "--test",
                 "subagent",
-                "--test",
-                "workspace_proxy",
                 "--",
                 "--ignored",
             ]
         )
-        run(
-            ["cargo", "build", "--locked", "--bin", "main", "--bin", "workspace-server"]
-        )
+        run(["cargo", "build", "--locked", "--bin", "main"])
         run(
             [
                 *PYTEST,

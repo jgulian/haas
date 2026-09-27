@@ -4,7 +4,6 @@ mod local;
 mod manager;
 mod policy;
 mod qemu;
-mod remote;
 mod vm;
 
 pub(crate) use layout::GUEST_WORKSPACE;
@@ -20,5 +19,4 @@ pub use policy::{
 pub use qemu::{
     Accelerator, CommandOutput, Image, ImageMetadata, Qemu, QemuBuilder, SshConfig, alpine,
 };
-pub use remote::{ProxyWorkspaceManager, router as remote_router};
 pub use vm::{OfflineDisk, OfflineFile, Vm};

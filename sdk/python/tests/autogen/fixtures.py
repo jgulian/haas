@@ -11,15 +11,10 @@ from support.environment import (
     container_environment,
     container_url,
     local_environment,
-    remote_environment,
 )
 
 
 def pytest_addoption(parser):
-    parser.addoption(
-        "--workspace-binary",
-        help="Workspace server binary for two-process tests (defaults beside --haas-binary)",
-    )
     parser.addoption(
         "--haas-binary",
         help="Run QEMU integrations with a local Haas binary instead of Docker",
@@ -37,10 +32,6 @@ def pytest_addoption(parser):
 
 def pytest_collection_modifyitems(config, items):
     for item in items:
-        if "two_process" in item.keywords and not config.getoption("--haas-binary"):
-            item.add_marker(
-                pytest.mark.skip(reason="Pass --haas-binary for two-process tests")
-            )
         if "qemu" in item.keywords and not config.getoption("--run-qemu"):
             item.add_marker(
                 pytest.mark.skip(reason="Pass --run-qemu and set HAAS_QEMU_IMAGE")
@@ -123,24 +114,4 @@ def qemu_environment(request, workspace_archive, tmp_path):
             request.getfixturevalue("haas_image"), workspace_archive, image
         )
     with run as environment:
-        yield environment
-
-
-@pytest.fixture
-def remote_workspace_environment(request, workspace_archive, tmp_path):
-    binary = Path(request.config.getoption("--haas-binary")).resolve()
-    configured = request.config.getoption("--workspace-binary")
-    worker = (
-        Path(configured).resolve()
-        if configured
-        else binary.with_name("workspace-server")
-    )
-    for executable in (binary, worker):
-        if not executable.is_file() or not os.access(executable, os.X_OK):
-            pytest.fail(
-                f"Missing executable: {executable}; build main and workspace-server first"
-            )
-    with remote_environment(
-        binary, worker, workspace_archive, qemu_image(), tmp_path
-    ) as environment:
         yield environment

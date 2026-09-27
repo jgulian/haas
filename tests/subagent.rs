@@ -1,5 +1,6 @@
 #[path = "autogen/support/inspect.rs"]
 mod inspect;
+#[allow(dead_code)]
 #[path = "autogen/support/server.rs"]
 mod server;
 #[path = "autogen/support/sse.rs"]
