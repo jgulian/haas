@@ -260,6 +260,10 @@ async fn send(
             "message.part.delta",
             json!({"sessionID":id,"partID":"text","messageID":"message","field":"text","delta":text}),
         ),
+        (
+            "message.part.updated",
+            json!({"part":{"sessionID":id,"id":"text","messageID":"message","type":"text","text":text}}),
+        ),
     ];
     for (kind, properties) in events {
         fake.event(kind, properties)
@@ -532,9 +536,16 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         ));
         assert!(matches!(
             events[2].events.as_slice(),
-            [Event::ContentUpdated { update: haas::harness::TextUpdate::Snapshot(text), .. }] if text == expected
+            [Event::ContentUpdated { text, .. }] if text == expected
         ));
-        assert!(events.iter().flat_map(|batch| &batch.events).any(|e| matches!(e, Event::ContentUpdated { update: haas::harness::TextUpdate::Delta(text), .. } if text == expected)));
+        assert!(matches!(
+            events[4].events.as_slice(),
+            [Event::ContentUpdated { part_id, text, .. }] if part_id == "text" && text.is_empty()
+        ));
+        assert!(matches!(
+            events[5].events.as_slice(),
+            [Event::ContentUpdated { part_id, text, .. }] if part_id == "text" && text == expected
+        ));
         let stored = thread.events(0, 100).await?;
         let natives: Vec<_> = stored
             .iter()
@@ -638,9 +649,9 @@ async fn concurrent_sessions_persist_typed_events_and_replay_after_stop() -> Res
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    assert_eq!(cursors, [5, 6, 7, 13, 14, 16]);
+    assert_eq!(cursors, [5, 6, 8, 14, 15, 17]);
     assert!(matches!(
-        at.events(15, 1).await?[0].event,
+        at.events(16, 1).await?[0].event,
         Some(Event::ThreadStopped)
     ));
     manager.stop_session(&b).await?;
@@ -813,13 +824,14 @@ async fn listen_streams_normalized_rows_and_resumes_after_a_cursor() -> Result<(
     )
     .await
     .unwrap();
+    fake.event("message.part.updated", json!({"part":{"sessionID":id,"messageID":"m","id":"p","type":"reasoning","text":"before after"}})).await.unwrap();
     let mut resumed = manager.listen(thread.id(), 3).await?;
     let batch = timeout(Duration::from_secs(5), resumed.recv())
         .await?
         .unwrap()?;
-    assert_eq!(batch.cursor, 4);
+    assert_eq!(batch.cursor, 5);
     assert!(
-        matches!(batch.events.as_slice(), [Event::ContentUpdated { kind: haas::harness::ContentKind::Reasoning, update: haas::harness::TextUpdate::Delta(text), .. }] if text == " after")
+        matches!(batch.events.as_slice(), [Event::ContentUpdated { kind: haas::harness::ContentKind::Reasoning, text, .. }] if text == "before after")
     );
     manager.stop_session(&session).await?;
     Ok(())

@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore},
-    harness::{Event, EventBatch, TextUpdate, TurnOutcome},
+    harness::{Event, EventBatch, TurnOutcome},
     tools::{ReadFile, WorkspaceOperation},
     workspace::WorkspaceManager,
 };
@@ -102,10 +102,7 @@ async fn one_session_executes_tools_and_persists_events() -> Result<()> {
             );
             for event in batch.events {
                 match event {
-                    Event::ContentUpdated {
-                        update: TextUpdate::Delta(text) | TextUpdate::Snapshot(text),
-                        ..
-                    } => {
+                    Event::ContentUpdated { text, .. } => {
                         saw_reply |= text.contains("Finished writing and reading the file.");
                     }
                     Event::TurnFinished {

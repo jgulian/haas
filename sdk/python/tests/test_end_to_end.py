@@ -55,7 +55,7 @@ def test_session_executes_tool_and_replays_history(qemu_environment):
         events = [event for batch in batches for event in batch.events]
         assert any(
             event["type"] == "content_updated"
-            and "Finished reading the file." in event["update"]["text"]
+            and "Finished reading the file." in event["text"]
             for event in events
         )
 

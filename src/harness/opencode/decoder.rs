@@ -16,8 +16,6 @@ enum OpenCodeEvent {
     MessageUpdated { properties: MessageUpdated },
     #[serde(rename = "message.part.updated")]
     MessagePartUpdated { properties: MessagePartUpdated },
-    #[serde(rename = "message.part.delta")]
-    MessagePartDelta { properties: MessagePartDelta },
     #[serde(rename = "session.status")]
     SessionStatus { properties: SessionStatus },
     #[serde(rename = "session.idle")]
@@ -116,16 +114,6 @@ struct CacheTokens {
 }
 
 #[derive(Deserialize)]
-struct MessagePartDelta {
-    #[serde(rename = "partID")]
-    part_id: String,
-    #[serde(rename = "messageID")]
-    message_id: String,
-    field: String,
-    delta: String,
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Status {
     Busy,
@@ -154,7 +142,6 @@ pub(super) struct Decoder {
     busy: bool,
     messages: HashSet<String>,
     finished: HashSet<String>,
-    parts: HashMap<String, ContentKind>,
     steps: HashMap<String, String>,
 }
 
@@ -182,9 +169,6 @@ impl Decoder {
             }
             Some(Event::MessageFinished { message_id, .. }) => {
                 self.finished.insert(message_id.clone());
-            }
-            Some(Event::ContentUpdated { part_id, kind, .. }) => {
-                self.parts.insert(part_id.clone(), *kind);
             }
             Some(Event::StepStarted {
                 message_id,
@@ -309,18 +293,6 @@ impl Decoder {
                 }
                 Part::Other => {}
             },
-            OpenCodeEvent::MessagePartDelta { properties: delta } => {
-                if let Some(&kind) = self.parts.get(&delta.part_id)
-                    && delta.field == "text"
-                {
-                    events.push(Event::ContentUpdated {
-                        message_id: delta.message_id,
-                        part_id: delta.part_id,
-                        kind,
-                        update: TextUpdate::Delta(delta.delta),
-                    });
-                }
-            }
             OpenCodeEvent::SessionStatus {
                 properties:
                     SessionStatus {
@@ -367,7 +339,7 @@ impl ContentPart {
             message_id: self.message_id,
             part_id: self.id,
             kind,
-            update: TextUpdate::Snapshot(self.text),
+            text: self.text,
         }
     }
 }

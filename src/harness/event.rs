@@ -15,11 +15,12 @@ pub enum Event {
         message_id: String,
         role: Role,
     },
+    /// A durable snapshot of a part's full text; later snapshots replace earlier ones.
     ContentUpdated {
         message_id: String,
         part_id: String,
         kind: ContentKind,
-        update: TextUpdate,
+        text: String,
     },
     MessageFinished {
         message_id: String,
@@ -64,14 +65,6 @@ pub enum Role {
 pub enum ContentKind {
     Text,
     Reasoning,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "text", rename_all = "snake_case")]
-pub enum TextUpdate {
-    /// Replace this part's content. OpenCode emits snapshots as well as deltas.
-    Snapshot(String),
-    Delta(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

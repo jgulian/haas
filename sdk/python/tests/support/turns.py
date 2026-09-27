@@ -62,12 +62,7 @@ def send_turn(session: Session, message: str, expected_text: str):
             batches.append(batch)
             for event in batch.events:
                 if event["type"] == "content_updated" and event["kind"] == "text":
-                    key = (event["message_id"], event["part_id"])
-                    update = event["update"]
-                    if update["type"] == "snapshot":
-                        parts[key] = update["text"]
-                    else:
-                        parts[key] = parts.get(key, "") + update["text"]
+                    parts[(event["message_id"], event["part_id"])] = event["text"]
             if batch.turn_done:
                 finished = [
                     event for event in batch.events if event["type"] == "turn_finished"

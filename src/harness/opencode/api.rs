@@ -1,8 +1,8 @@
 use crate::{
     database::{Database, EventRecord, NewEvent, Thread, ThreadId},
     harness::{
-        ContentKind, Event, Model, TextUpdate, ThreadOptions, ToolInvocationOutcome,
-        ToolInvocationPreparation, TurnOutcome, WorkspaceCall,
+        ContentKind, Event, Model, ThreadOptions, ToolInvocationOutcome, ToolInvocationPreparation,
+        TurnOutcome, WorkspaceCall,
     },
     session::SessionManager,
     tools::{
@@ -476,25 +476,18 @@ async fn run_foreground_subagent<W: WorkspaceManager + ?Sized + 'static>(
                     message_id,
                     part_id,
                     kind: ContentKind::Text,
-                    update,
-                } => {
-                    let index = parts
-                        .iter()
-                        .position(|part| part.message_id == message_id && part.part_id == part_id)
-                        .unwrap_or_else(|| {
-                            parts.push(TextPart {
-                                message_id,
-                                part_id,
-                                text: String::new(),
-                            });
-                            parts.len() - 1
-                        });
-                    let text = &mut parts[index].text;
-                    match update {
-                        TextUpdate::Snapshot(snapshot) => *text = snapshot,
-                        TextUpdate::Delta(delta) => text.push_str(&delta),
-                    }
-                }
+                    text,
+                } => match parts
+                    .iter_mut()
+                    .find(|part| part.message_id == message_id && part.part_id == part_id)
+                {
+                    Some(part) => part.text = text,
+                    None => parts.push(TextPart {
+                        message_id,
+                        part_id,
+                        text,
+                    }),
+                },
                 Event::TurnFinished {
                     outcome: TurnOutcome::Completed,
                     ..

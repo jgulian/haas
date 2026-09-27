@@ -244,21 +244,59 @@ fn stored_native_payloads_redecode_and_rebuild_state() -> Result<()> {
 
     let mut restarted = Decoder::default();
     restarted.catch_up(&log);
-    let delta = json!({"type":"message.part.delta","properties":{"sessionID":"a","messageID":"m","partID":"p","field":"text","delta":" after"}});
-    assert_eq!(restarted.decode(&delta)?, live.decode(&delta)?);
-    assert!(matches!(
-        restarted.decode(&delta)?.as_slice(),
-        [Event::ContentUpdated {
-            kind: ContentKind::Reasoning,
-            update: TextUpdate::Delta(text),
-            ..
-        }] if text == " after"
-    ));
     assert_eq!(
         restarted.decode(&status("idle"))?,
         [Event::TurnFinished {
             outcome: TurnOutcome::Completed
         }]
+    );
+    Ok(())
+}
+
+#[test]
+fn only_durable_part_snapshots_become_content_events() -> Result<()> {
+    let mut decoder = Decoder::default();
+    let mut log = Vec::new();
+    let part = |kind: &str, text: &str| {
+        json!({"type":"message.part.updated","properties":{"part":{
+            "sessionID":"a","messageID":"m","id":kind,"type":kind,"text":text
+        }}})
+    };
+    let delta = |kind: &str, text: &str| {
+        json!({"type":"message.part.delta","properties":{
+            "sessionID":"a","messageID":"m","partID":kind,"field":"text","delta":text
+        }})
+    };
+    for (kind, content_kind) in [
+        ("text", ContentKind::Text),
+        ("reasoning", ContentKind::Reasoning),
+    ] {
+        let snapshot = |text: &str| Event::ContentUpdated {
+            message_id: "m".into(),
+            part_id: kind.into(),
+            kind: content_kind,
+            text: text.into(),
+        };
+        assert_eq!(
+            ingest(&mut decoder, &mut log, part(kind, "")),
+            [snapshot("")]
+        );
+
+        for chunk in ["Hello", ", world"] {
+            assert!(ingest(&mut decoder, &mut log, delta(kind, chunk)).is_empty());
+            let stored = log.last().unwrap();
+            assert_eq!(stored.event, None);
+            assert_eq!(stored.native, Some(delta(kind, chunk)));
+        }
+
+        assert_eq!(
+            ingest(&mut decoder, &mut log, part(kind, "Hello, world")),
+            [snapshot("Hello, world")]
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(&ingest(&mut decoder, &mut log, part("text", "final"))[0])?,
+        json!({"type":"content_updated","message_id":"m","part_id":"text","kind":"text","text":"final"})
     );
     Ok(())
 }
@@ -309,9 +347,6 @@ fn unrecognized_events_and_parts_are_ignored() -> Result<()> {
         json!({"type":"session.updated","properties":{"sessionID":"a","info":{}}}),
         json!({"type":"session.status","properties":{"sessionID":"a","status":{"type":"retry"}}}),
         json!({"type":"message.part.updated","properties":{"part":{"type":"tool","sessionID":"a"}}}),
-        json!({"type":"message.part.delta","properties":{
-            "sessionID":"a","messageID":"m","partID":"unknown","field":"text","delta":"x"
-        }}),
     ] {
         assert!(decoder.decode(&event)?.is_empty());
     }
