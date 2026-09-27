@@ -7,16 +7,32 @@ mod server;
 #[path = "support/unavailable_harness.rs"]
 mod unavailable_harness;
 
-use anyhow::Result;
+#[path = "support/mock_model.rs"]
+mod mock_model;
+
+use anyhow::{Context, Result, bail, ensure};
+use async_trait::async_trait;
 use axum::{Json, Router, routing::post};
-use haas::harness::{HarnessManager, Model, OpenCode, ThreadOptions};
-use haas::{
-    database::{Database, SqliteStore},
-    workspace::{LocalWorkspaceManager, Qemu},
+use haas::harness::{
+    Event, HarnessManager, HarnessType, Model, OpenCode, OpenCodeConfig, ThreadOptions,
+    TurnOutcome, opencode_router,
 };
+use haas::{
+    database::{Database, SqliteStore, Thread, WorkspaceRecord, WorkspaceState},
+    session::SessionManager,
+    tools::ToolOutput,
+    workspace::{
+        LocalWorkspaceManager, Qemu, WorkspaceData, WorkspaceHint, WorkspaceManager,
+        WorkspaceMetadata, WorkspaceRequest,
+    },
+};
+use mock_model::{Model as MockModel, Step, opencode_config};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
-use tokio::time::{sleep, timeout};
+use tokio::{
+    net::TcpListener,
+    time::{sleep, timeout},
+};
 
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
@@ -158,4 +174,183 @@ async fn start(
     });
 
     opencode_support::start(binary, directory, plugin, database, workspaces).await
+}
+
+/// A workspace without a VM, in which every shell command prints the same line.
+struct FixedWorkspace {
+    database: Database,
+}
+
+#[async_trait]
+impl WorkspaceManager for FixedWorkspace {
+    async fn create_workspace(&self, _: WorkspaceData) -> Result<WorkspaceRecord> {
+        let record = WorkspaceRecord {
+            id: "workspace".into(),
+            state: WorkspaceState::Live,
+        };
+        self.database.create_workspace(record.clone()).await?;
+        Ok(record)
+    }
+
+    async fn hint(&self, _: &str, _: WorkspaceHint) -> Result<()> {
+        Ok(())
+    }
+
+    async fn execute(&self, _: &str, _: WorkspaceRequest) -> Result<ToolOutput> {
+        Ok(ToolOutput {
+            output: "hello from the workspace\n".into(),
+            exit_code: Some(0),
+        })
+    }
+
+    async fn metadata(&self, _: &str) -> Result<WorkspaceMetadata> {
+        Ok(WorkspaceMetadata {
+            directory: "/workspace".into(),
+            worktree: "/workspace".into(),
+            is_git_repo: false,
+            platform: "linux".into(),
+            date: "Mon Jan 01 2024".into(),
+        })
+    }
+
+    async fn close_workspace(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+type Sessions = SessionManager<Arc<FixedWorkspace>>;
+
+/// Starts the OpenCode side of HaaS as a restarted service would: an empty OpenCode store,
+/// into which each thread in `restore` is rebuilt from its log.
+async fn launch(
+    directory: &Path,
+    database: &Database,
+    workspaces: &Arc<FixedWorkspace>,
+    restore: &[Thread],
+) -> Result<(Arc<Sessions>, server::Server)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let harness = OpenCode::new(OpenCodeConfig {
+        binary: root.join(".haas/bin/opencode"),
+        directory: directory.to_owned(),
+        plugin: root.join(".haas/build/plugin.js"),
+        service_url: format!("http://{}", listener.local_addr()?).parse()?,
+    })
+    .await?;
+    for thread in restore {
+        harness.restore_thread(thread).await?;
+    }
+
+    let sessions = Arc::new(SessionManager::new(
+        database.clone(),
+        Box::new(harness),
+        workspaces.clone(),
+    ));
+    let server = server::Server::serve(
+        listener,
+        opencode_router(database.clone(), workspaces.clone(), sessions.clone()),
+    )?;
+    Ok((sessions, server))
+}
+
+async fn run_turn(sessions: &Arc<Sessions>, thread: &Thread, message: &str) -> Result<()> {
+    let after = thread
+        .events(0, usize::MAX)
+        .await?
+        .last()
+        .map_or(0, |record| record.cursor);
+    let mut events = sessions.listen(thread.id(), after).await?;
+    sessions.send(thread.id(), message).await?;
+
+    timeout(Duration::from_secs(60), async {
+        while let Some(batch) = events.recv().await {
+            for event in batch?.events {
+                if let Event::TurnFinished { outcome } = event {
+                    ensure!(
+                        outcome == TurnOutcome::Completed,
+                        "Turn failed: {outcome:?}"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        bail!("Event stream ended before the turn finished")
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "requires the patched OpenCode executable in .haas/bin/opencode"]
+async fn restored_thread_continues_with_its_history() -> Result<()> {
+    let model = MockModel::new(vec![
+        Step::Tool {
+            name: "bash",
+            args: json!({"command": "echo hello", "description": "Say hello"}),
+        },
+        Step::Text("The command printed hello."),
+        Step::Text("It printed hello from the workspace."),
+    ]);
+    let model_server = server::Server::start(model.router()).await?;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("opencode.json"),
+        serde_json::to_vec(&opencode_config(&model_server.url))?,
+    )?;
+    let database = Database::new(SqliteStore::open(directory.path().join("haas.sqlite")).await?);
+    let workspaces = Arc::new(FixedWorkspace {
+        database: database.clone(),
+    });
+
+    let (sessions, server) = launch(directory.path(), &database, &workspaces, &[]).await?;
+    let created = sessions
+        .start_session(
+            HarnessType::OpenCode,
+            WorkspaceData {
+                archive: "unused.tar.gz".into(),
+            },
+        )
+        .await?;
+    let thread = database
+        .thread(&created.initial_thread_id)
+        .await?
+        .context("Thread missing")?;
+    run_turn(&sessions, &thread, "Run the command.").await?;
+    // Stopping the service loses OpenCode's store; only the HaaS log survives.
+    drop(server);
+    drop(sessions);
+
+    let (sessions, _server) = launch(
+        directory.path(),
+        &database,
+        &workspaces,
+        std::slice::from_ref(&thread),
+    )
+    .await?;
+    run_turn(&sessions, &thread, "What did it print?").await?;
+
+    // OpenCode continues the restored history, so the log stays replayable.
+    let sequences: Vec<u64> = thread
+        .events(0, usize::MAX)
+        .await?
+        .iter()
+        .filter_map(|record| record.native.as_ref()?["durable"]["seq"].as_u64())
+        .collect();
+    assert_eq!(sequences, (0..sequences.len() as u64).collect::<Vec<_>>());
+
+    let requests = model.requests.lock().unwrap();
+    let [.., (_, before), (_, after)] = requests.as_slice() else {
+        bail!("Expected a model request on each side of the restart");
+    };
+    let before = before["messages"].as_array().context("Messages missing")?;
+    let after = after["messages"].as_array().context("Messages missing")?;
+    // The model sees the pre-restart history unchanged, then the answer and the new prompt.
+    assert_eq!(after.len(), before.len() + 2);
+    assert_eq!(after[..before.len()], before[..]);
+    assert_eq!(after[before.len()]["content"], "The command printed hello.");
+    assert!(
+        after[before.len() + 1]
+            .to_string()
+            .contains("What did it print?")
+    );
+    Ok(())
 }

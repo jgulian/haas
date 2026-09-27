@@ -1,11 +1,6 @@
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use futures_util::StreamExt;
 use haas::{
     database::{Database, SqliteStore},
@@ -16,64 +11,16 @@ use haas::{
         WorkspaceManager, remote_router,
     },
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
 use crate::{server::Server, sse};
 
-pub(crate) enum Step {
-    Tool { name: &'static str, args: Value },
-    Text(&'static str),
-}
+#[path = "mock_model.rs"]
+mod mock_model;
 
-pub(crate) struct Model {
-    steps: Vec<Step>,
-    pub(crate) requests: Mutex<Vec<(String, Value)>>,
-}
-
-async fn completion(
-    State(model): State<Arc<Model>>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> impl axum::response::IntoResponse {
-    let (delta, finish) = if headers
-        .get("x-haas-agent")
-        .is_some_and(|agent| agent == "build")
-    {
-        let mut requests = model.requests.lock().unwrap();
-        let index = requests.len();
-        let session = headers
-            .get("x-haas-session-id")
-            .and_then(|id| id.to_str().ok())
-            .unwrap_or_default();
-        requests.push((session.into(), body));
-
-        match model.steps.get(index) {
-            Some(Step::Tool { name, args }) => (
-                json!({"tool_calls": [{"index": 0, "id": format!("call_{index}"), "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}),
-                "tool_calls",
-            ),
-            Some(Step::Text(text)) => (json!({"content": text}), "stop"),
-            None => (json!({"content": "Unexpected extra model request"}), "stop"),
-        }
-    } else {
-        // Title generation is independent of the main turn.
-        (json!({"content": "Workspace tool test"}), "stop")
-    };
-
-    let chunks = [
-        json!({"id":"mock", "object":"chat.completion.chunk", "model":"mock", "choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
-        json!({"id":"mock", "object":"chat.completion.chunk", "model":"mock", "choices":[{"index":0,"delta":{},"finish_reason":finish}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}),
-    ];
-    let stream = chunks
-        .iter()
-        .map(|chunk| format!("data: {chunk}\n\n"))
-        .collect::<String>()
-        + "data: [DONE]\n\n";
-
-    ([("content-type", "text/event-stream")], stream)
-}
+pub(crate) use mock_model::{Model, Step};
 
 pub(crate) struct Environment {
     pub(crate) service_url: String,
@@ -152,21 +99,9 @@ impl Environment {
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let service_url = format!("http://{}", listener.local_addr()?);
-        let model = Arc::new(Model {
-            steps,
-            requests: Mutex::new(Vec::new()),
-        });
-        let mut app = Router::new()
-            .route("/v1/chat/completions", post(completion))
-            .with_state(model.clone());
-        let config = json!({
-            "autoupdate": false, "share": "disabled", "model": "mock/mock", "small_model": "mock/mock",
-            "provider": {"mock": {
-                "npm": "@ai-sdk/openai-compatible", "name": "mock",
-                "options": {"baseURL": format!("{service_url}/v1"), "apiKey": "mock"},
-                "models": {"mock": {"name": "mock", "limit": {"context": 32000, "output": 1000}}}
-            }}
-        });
+        let model = Model::new(steps);
+        let mut app = model.router();
+        let config = mock_model::opencode_config(&service_url);
         std::fs::write(
             harness_directory.join("opencode.json"),
             serde_json::to_vec(&config)?,

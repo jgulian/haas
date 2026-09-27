@@ -14,12 +14,14 @@ use tokio::{
 };
 
 use super::manager::{HarnessManager, ThreadId, ThreadOptions};
+use crate::database::Thread;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 
 mod api;
 mod decoder;
+mod encoder;
 
 pub use api::router;
 
@@ -27,6 +29,7 @@ pub struct OpenCode {
     // Tokio terminates the process when this owned handle is dropped.
     _process: Child,
     output: JoinHandle<()>,
+    directory: PathBuf,
     server_url: String,
     client: Client,
 }
@@ -85,10 +88,10 @@ impl OpenCode {
         );
 
         // HaaS does not rely on OpenCode's store, so every run starts from an empty one.
-        let data = tokio::fs::canonicalize(&directory)
+        let directory = tokio::fs::canonicalize(directory)
             .await
-            .context("Find the OpenCode directory")?
-            .join("data");
+            .context("Find the OpenCode directory")?;
+        let data = directory.join("data");
         match tokio::fs::remove_dir_all(&data).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(error).context("Clear OpenCode data");
@@ -132,7 +135,7 @@ impl OpenCode {
 
         let mut process = command
             .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
-            .current_dir(directory)
+            .current_dir(&directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -183,6 +186,7 @@ impl OpenCode {
         Ok(Self {
             _process: process,
             output,
+            directory,
             server_url,
             client: Client::builder()
                 .no_proxy()
@@ -278,6 +282,20 @@ impl HarnessManager for OpenCode {
 }
 
 impl OpenCode {
+    /// Rebuild a thread's native session in this server from the durable history in its log.
+    pub async fn restore_thread(&self, thread: &Thread) -> Result<()> {
+        let events = encoder::replay_events(&thread.events(0, usize::MAX).await?)
+            .with_context(|| format!("Encode thread {}", thread.id()))?;
+        self.client
+            .post(format!("{}/sync/replay", self.server_url))
+            .timeout(Duration::from_secs(30))
+            .json(&json!({"directory": self.directory, "events": events}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     async fn thread_metadata(
         &self,
         id: &str,

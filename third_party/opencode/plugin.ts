@@ -20,6 +20,9 @@ export const HaasPlugin = async (input: PatchedInput): Promise<PatchedHooks> => 
   const eventURL = `${coordinatorURL}/internal/events`;
   let eventDelivery: Promise<unknown> = Promise.resolve();
   const boundSessions = new Map<string, string>();
+  // Events published before the coordinator binds a session, such as session.created, are
+  // held until it does: replaying a session needs its durable log gap-free from sequence 0.
+  const unboundEvents = new Map<string, unknown[]>();
   async function boundSessionID(remoteID: string): Promise<string | undefined> {
     const cached = boundSessions.get(remoteID);
     if (cached) return cached;
@@ -59,12 +62,22 @@ export const HaasPlugin = async (input: PatchedInput): Promise<PatchedHooks> => 
       if (!nativeID) return;
       const delivery = eventDelivery.then(async () => {
         const haasID = await boundSessionID(nativeID);
-        if (haasID)
-          await post(eventURL, {
-            session_id: haasID,
-            thread_id: nativeID,
-            event,
-          });
+        if (!haasID) {
+          if (event.type === "session.deleted") unboundEvents.delete(nativeID);
+          else unboundEvents.set(nativeID, [...(unboundEvents.get(nativeID) ?? []), event]);
+          return;
+        }
+        const held = unboundEvents.get(nativeID) ?? [];
+        while (held.length > 0) {
+          await post(eventURL, { session_id: haasID, thread_id: nativeID, event: held[0] });
+          held.shift();
+        }
+        unboundEvents.delete(nativeID);
+        await post(eventURL, {
+          session_id: haasID,
+          thread_id: nativeID,
+          event,
+        });
       });
       eventDelivery = delivery.catch(() => {});
       await delivery;

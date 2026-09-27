@@ -28,6 +28,7 @@ async function start() {
   }> = [];
   const coordinator: { status: number; invalidToolResponse?: unknown } = { status: 200 };
   const modelConfig = { model: "test/parent", small_model: "test/small" };
+  const unbound = new Set<string>();
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -95,7 +96,7 @@ async function start() {
         },
         async get({ path }: { path: { id: string } }) {
           if (path.id === "child") return { data: { parentID: "session-2" } };
-          if (path.id === "missing") return { data: {} };
+          if (path.id === "missing" || unbound.has(path.id)) return { data: {} };
           return { data: { metadata: { haas_session_id: path.id.replace("session-", "") } } };
         },
       },
@@ -110,6 +111,7 @@ async function start() {
     requests,
     coordinator,
     modelConfig,
+    unbound,
     transform,
     override: plugin["tool.execute.override"],
   };
@@ -202,6 +204,34 @@ test("native events are forwarded in order", async () => {
     requests.slice(-2).map((request) => (request.body.event as { id: string }).id),
     ["evt-2", "evt-3"],
   );
+});
+
+test("events before binding are held until the session is bound", async () => {
+  const { plugin, requests, unbound } = await start();
+  assert.ok(plugin.event);
+  const send = (id: string, type: string, sessionID: string) =>
+    plugin.event!({
+      event: { id, type, properties: { sessionID } },
+    } as Parameters<NonNullable<typeof plugin.event>>[0]);
+  const delivered = () =>
+    requests
+      .filter((request) => request.path === "/internal/events")
+      .map((request) => [request.body.session_id, (request.body.event as { id: string }).id]);
+  unbound.add("session-4");
+  unbound.add("session-5");
+  await send("evt-created", "session.created", "session-4");
+  await send("evt-discarded", "session.created", "session-5");
+  await send("evt-deleted", "session.deleted", "session-5");
+  assert.deepEqual(delivered(), []);
+
+  unbound.clear();
+  await send("evt-bound", "session.updated", "session-4");
+  await send("evt-later", "session.idle", "session-5");
+  assert.deepEqual(delivered(), [
+    ["4", "evt-created"],
+    ["4", "evt-bound"],
+    ["5", "evt-later"],
+  ]);
 });
 
 test("tool calls are forwarded with their native arguments", async () => {
