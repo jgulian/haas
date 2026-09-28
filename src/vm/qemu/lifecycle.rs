@@ -153,7 +153,8 @@ impl Machine {
     ///
     /// # Errors
     /// - QMP, migration, `qemu-img` or file system failures. The guest is always resumed;
-    ///   a resume failure is attached. The slot may hold partial files.
+    ///   a resume failure is attached. The slot may hold partial files but no manifest,
+    ///   so it is never restorable.
     ///
     /// # Steps
     /// 1. Remove unreferenced disk files and prepare new overlays on the current chains.
@@ -209,7 +210,7 @@ impl Machine {
     /// # Errors
     /// - Guest `sync`, guest agent, QMP, migration, `qemu-img` or file system failures.
     ///   The guest is resumed and thawed; a resume failure is attached. The slot may hold
-    ///   partial files.
+    ///   partial files but no manifest, so it is never restorable.
     ///
     /// # Steps
     /// 1. Sync the guest, freeze its filesystems and stop CPUs.

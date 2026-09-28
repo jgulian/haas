@@ -18,6 +18,7 @@
 //!
 //! # Assumptions
 //! - Only this process reads or writes a VM directory, and its files are never corrupted.
+//!   A crash can leave partial files in a slot, but never a partial manifest.
 //!
 //! # Properties
 //! - Restoring a checkpoint brings back exactly the guest files and running processes it
