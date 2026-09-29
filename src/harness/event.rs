@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{database::WorkspaceId, tools::WorkspaceOperation};
+use crate::tools::WorkspaceOperation;
 
 /// Harness-neutral events of a thread's log, authored by HaaS or decoded from the harness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +106,6 @@ pub enum ToolInvocationOutcome {
 /// The workspace operation a tool call ran as; durable once `number <= workspaces.through`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceCall {
-    pub workspace_id: WorkspaceId,
+    pub workspace_id: String,
     pub number: u64,
 }
