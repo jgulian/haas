@@ -301,3 +301,26 @@ def test_network_failure_keeps_resume_cursor(session_with):
         next(stream)
     assert body.closed and stream.closed
     assert session.cursor == 1
+
+
+def test_submit_tool_result_posts_one_answer(setup):
+    client, archive, requests, _, _ = setup
+    session = client.sessions.create(archive=archive)
+    session.submit_tool_result("call/1", output="value of k")
+    assert requests[-1].url.raw_path == b"/threads/thread/tool_results/call%2F1"
+    assert json.loads(requests[-1].content) == {"output": "value of k"}
+
+    session.submit_tool_result("call-2", error="database offline")
+    assert json.loads(requests[-1].content) == {"error": "database offline"}
+
+    sent = len(requests)
+    for answer in [{}, {"output": "x", "error": "y"}]:
+        with pytest.raises(ValueError, match="exactly one"):
+            session.submit_tool_result("call-3", **answer)
+    assert len(requests) == sent
+
+
+def test_submit_tool_result_raises_when_call_is_not_pending(session_with):
+    session = session_with(lambda request: httpx.Response(404))
+    with pytest.raises(httpx.HTTPStatusError):
+        session.submit_tool_result("done", output="late")

@@ -1,7 +1,7 @@
 import { tool } from "@opencode-ai/plugin";
 
 const s = tool.schema;
-export const metadataSchema = s.object({
+export const environmentSchema = s.object({
   directory: s.string().min(1),
   worktree: s.string().min(1),
   is_git_repo: s.boolean(),
@@ -15,6 +15,20 @@ export const resultSchema = s
     metadata: s.record(s.string(), s.unknown()).optional(),
   })
   .strict();
+export const metadataSchema = s
+  .object({
+    environment: environmentSchema,
+    tools: s.array(
+      s
+        .object({
+          name: s.string().min(1),
+          description: s.string(),
+          parameters: s.string(),
+        })
+        .strict(),
+    ),
+  })
+  .strict();
 export const executionResultSchema = s.discriminatedUnion("disposition", [
   s
     .object({
@@ -25,7 +39,7 @@ export const executionResultSchema = s.discriminatedUnion("disposition", [
   s.object({ disposition: s.literal("passthrough") }).strict(),
 ]);
 
-export type Metadata = ReturnType<typeof metadataSchema.parse>;
+export type Environment = ReturnType<typeof environmentSchema.parse>;
 type EnvironmentBlock = { index: number; text: string };
 
 const fields = {
@@ -51,15 +65,19 @@ export function environmentBlock(system: string[]): EnvironmentBlock | undefined
     if (values.is_git_repo !== "yes" && values.is_git_repo !== "no")
       throw new Error("Invalid OpenCode Git metadata");
     values.is_git_repo = values.is_git_repo === "yes";
-    metadataSchema.parse(values);
+    environmentSchema.parse(values);
     return { index, text: match[0] };
   }
 }
 
-export function replaceEnvironment(system: string[], block: EnvironmentBlock, metadata: Metadata) {
-  const values = metadataSchema.parse(metadata);
+export function replaceEnvironment(
+  system: string[],
+  block: EnvironmentBlock,
+  environment: Environment,
+) {
+  const values = environmentSchema.parse(environment);
   const lines = Object.entries(fields).map(([key, label]) => {
-    const raw = values[key as keyof Metadata];
+    const raw = values[key as keyof Environment];
     const value = typeof raw === "boolean" ? (raw ? "yes" : "no") : raw;
     if (/[\r\n]/.test(value)) throw new Error(`Metadata ${key} must be a single line`);
     return `  ${label}: ${value}`;
@@ -71,12 +89,19 @@ export function replaceEnvironment(system: string[], block: EnvironmentBlock, me
   );
 }
 
-export async function post(url: string, body: unknown, signal?: AbortSignal): Promise<unknown> {
+/** idleTimeout: false disables Bun's default 5 minute socket idle timeout for this request. */
+export async function post(
+  url: string,
+  body: unknown,
+  signal?: AbortSignal,
+  options: { idleTimeout?: false } = {},
+): Promise<unknown> {
   const response = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal,
+    timeout: options.idleTimeout,
   });
   if (!response.ok)
     throw new Error(

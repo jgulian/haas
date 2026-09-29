@@ -4,14 +4,14 @@ use crate::{
         ContentKind, Event, Model, ThreadOptions, ToolInvocationOutcome, ToolInvocationPreparation,
         TurnOutcome, WorkspaceCall,
     },
-    session::SessionManager,
+    session::{ClientTool, ClientToolResult, PendingClientTool, SessionManager},
     tools::{
         FileOffset, ReadFile, ReadFileOptions, Shell, ShellOptions, ToolOutput, WorkspaceOperation,
         WriteFile, WriteFileOptions,
     },
-    workspace::{WorkspaceHint, WorkspaceManager, WorkspaceRequest},
+    workspace::{WorkspaceHint, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
@@ -27,6 +27,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::sync::oneshot;
 
 use super::decoder::{self, Decoder};
 
@@ -44,6 +45,7 @@ enum CallbackAction {
     Harness,
     Subagent(SubagentRequest),
     Workspace(WorkspaceOperation),
+    Client(PendingClientTool),
 }
 
 #[derive(Serialize)]
@@ -246,7 +248,11 @@ async fn execute<W: WorkspaceManager + ?Sized + 'static>(
         Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
     };
     // Once admitted, callback recording and completion survive a dropped HTTP request.
-    match tokio::spawn(async move { execute_recorded(state, thread, request).await }).await {
+    // Only a client tool call, which would otherwise wait forever, ends when it is dropped.
+    let (_attached, detached) = oneshot::channel();
+    match tokio::spawn(async move { execute_recorded(state, thread, request, detached).await })
+        .await
+    {
         Ok(response) => response,
         Err(error) => failure(StatusCode::BAD_GATEWAY, error),
     }
@@ -256,8 +262,9 @@ async fn execute_recorded<W: WorkspaceManager + ?Sized + 'static>(
     state: Arc<AppState<W>>,
     thread: Thread,
     request: ToolRequest,
+    detached: oneshot::Receiver<()>,
 ) -> Response {
-    let (action, workspace_id) = match prepare(&state, &request).await {
+    let (action, workspace_id) = match prepare(&state, &thread, &request).await {
         Ok(prepared) => prepared,
         Err((status, error)) => {
             let outcome = ToolInvocationOutcome::Failed {
@@ -289,12 +296,18 @@ async fn execute_recorded<W: WorkspaceManager + ?Sized + 'static>(
     };
     let on_workspace = matches!(action, CallbackAction::Workspace(_));
 
-    let result = dispatch(&state, &request, action, &workspace_id, &invocation_id)
-        .await
-        .and_then(|response| {
-            serde_json::to_value(response)
-                .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
-        });
+    let result = dispatch(
+        &state,
+        &request,
+        action,
+        &workspace_id,
+        &invocation_id,
+        detached,
+    )
+    .await
+    .and_then(|response| {
+        serde_json::to_value(response).map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
+    });
     let outcome = match &result {
         Ok(response) => ToolInvocationOutcome::Completed {
             response: response.clone(),
@@ -373,15 +386,18 @@ fn preparation(action: &CallbackAction, request: &ToolRequest) -> ToolInvocation
         CallbackAction::Harness => ToolInvocationPreparation::Harness {
             metadata: json!(request),
         },
+        CallbackAction::Client(_) => ToolInvocationPreparation::Client,
     }
 }
 
-async fn prepare<W: WorkspaceManager + ?Sized>(
+async fn prepare<W: WorkspaceManager + ?Sized + 'static>(
     state: &AppState<W>,
+    thread: &Thread,
     request: &ToolRequest,
 ) -> Result<(CallbackAction, String), (StatusCode, String)> {
     match request.origin["type"].as_str() {
         Some("local") => {}
+        Some("client") => return prepare_client(state, thread, request).await,
         Some("mcp" | "mcp_resource") => {
             return Err((
                 StatusCode::NOT_IMPLEMENTED,
@@ -403,15 +419,49 @@ async fn prepare<W: WorkspaceManager + ?Sized>(
     Ok((action, workspace_id))
 }
 
+/// Prepares a call the client answers. The call is registered before its `ToolRequested`
+/// event is recorded, so an answer that arrives right after the announcement is kept.
+///
+/// # Errors
+///
+/// 409 when OpenCode reuses a pending call ID; 502 when the session is missing or closed.
+async fn prepare_client<W: WorkspaceManager + ?Sized + 'static>(
+    state: &AppState<W>,
+    thread: &Thread,
+    request: &ToolRequest,
+) -> Result<(CallbackAction, String), (StatusCode, String)> {
+    let workspace_id = workspace_id(&state.database, &request.session_id)
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
+    let pending = state
+        .sessions
+        .expect_client_tool(thread.id(), &request.call_id)
+        .map_err(|error| (StatusCode::CONFLICT, format!("{error:#}")))?;
+
+    Ok((CallbackAction::Client(pending), workspace_id))
+}
+
 async fn dispatch<W: WorkspaceManager + ?Sized + 'static>(
     state: &AppState<W>,
     request: &ToolRequest,
     action: CallbackAction,
     workspace_id: &str,
     invocation_id: &str,
+    detached: oneshot::Receiver<()>,
 ) -> Result<CallbackResponse, (StatusCode, String)> {
     let result = match action {
         CallbackAction::Harness => return Ok(CallbackResponse::Passthrough),
+        CallbackAction::Client(pending) => tokio::select! {
+            result = pending.result() => match result {
+                Ok(ClientToolResult::Output(output)) => Ok(ToolOutput {
+                    output,
+                    exit_code: None,
+                }),
+                Ok(ClientToolResult::Error(error)) => Err(anyhow!("Client tool failed: {error}")),
+                Err(error) => Err(error),
+            },
+            _ = detached => Err(anyhow!("OpenCode abandoned the client tool call")),
+        },
         CallbackAction::Subagent(subagent) => {
             run_foreground_subagent(
                 state,
@@ -533,18 +583,58 @@ async fn coordinator_thread(
 #[derive(Deserialize)]
 struct MetadataRequest {
     session_id: String,
+    #[serde(rename = "thread_id")]
+    native_thread_id: String,
 }
 
+/// What OpenCode needs to know about one native thread's session.
+#[derive(Serialize)]
+struct SessionMetadata {
+    environment: WorkspaceMetadata,
+    tools: Vec<ClientTool>,
+}
+
+/// Serves `/internal/metadata`: the workspace environment for OpenCode's system prompt and
+/// the client tools for one native thread. Only the root thread's events reach the client,
+/// so subagent threads get no client tools.
+///
+/// Tool parameters stay JSON schema strings, as the client declared them.
+///
+/// # Errors
+///
+/// 502 when the session is missing or closed, the thread is not in it, or the workspace
+/// cannot report its environment.
 async fn metadata<W: WorkspaceManager + ?Sized>(
     State(state): State<Arc<AppState<W>>>,
     Json(request): Json<MetadataRequest>,
 ) -> Response {
-    let workspace_id = match workspace_id(&state.database, &request.session_id).await {
-        Ok(id) => id,
-        Err(error) => return failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
-    };
+    let described = async {
+        let session = state
+            .database
+            .session(&request.session_id)
+            .await?
+            .context("Session not found")?;
+        let record = session.record();
+        ensure!(!record.closed, "Session is closed");
+        let thread = session
+            .threads()
+            .await?
+            .into_iter()
+            .find(|thread| thread.record().harness_thread_id == request.native_thread_id)
+            .context("Thread not found in session")?;
 
-    match state.workspaces.metadata(&workspace_id).await {
+        let tools = if thread.record().parent_thread_id.is_some() {
+            Vec::new()
+        } else {
+            record.tools.clone()
+        };
+        let environment = state.workspaces.metadata(&record.workspace_id).await?;
+
+        Ok(SessionMetadata { environment, tools })
+    }
+    .await;
+
+    match described {
         Ok(metadata) => Json(metadata).into_response(),
         Err(error) => failure(StatusCode::BAD_GATEWAY, format!("{error:#}")),
     }

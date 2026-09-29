@@ -2,6 +2,7 @@ import type { Hooks, PluginInput } from "@opencode-ai/plugin";
 
 export type ToolOrigin =
   | { type: "local" }
+  | { type: "client" }
   | { type: "mcp"; server: string; tool: string }
   | {
       type: "mcp_resource";
@@ -27,6 +28,11 @@ export type OverrideOutput = {
   };
 };
 export type PatchedInput = PluginInput & { experimental_toolExecutionOverride?: true };
+export type SessionTool = { id: string; description: string; parameters: Record<string, unknown> };
 export type PatchedHooks = Hooks & {
   "tool.execute.override": (input: OverrideInput, output: OverrideOutput) => Promise<void>;
+  "experimental.session.tools": (
+    input: { sessionID: string },
+    output: { tools: SessionTool[] },
+  ) => Promise<void>;
 };

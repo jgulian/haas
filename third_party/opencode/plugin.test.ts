@@ -40,7 +40,19 @@ async function start() {
     res.end(
       JSON.stringify(
         req.url === "/internal/metadata"
-          ? remote
+          ? {
+              environment: remote,
+              tools: [
+                {
+                  name: "lookup",
+                  description: "Find a record.",
+                  parameters: JSON.stringify({
+                    type: "object",
+                    properties: { key: { type: "string" } },
+                  }),
+                },
+              ],
+            }
           : (coordinator.invalidToolResponse ??
               (parsed.tool === "todowrite" && parsed.origin?.type === "local"
                 ? { disposition: "passthrough" }
@@ -114,6 +126,7 @@ async function start() {
     unbound,
     transform,
     override: plugin["tool.execute.override"],
+    sessionTools: plugin["experimental.session.tools"],
   };
 }
 
@@ -162,7 +175,7 @@ test("system transform replaces only the environment", async () => {
   const { requests, transform } = await start();
   const output = { system: [host] };
   await transform(input, output);
-  assert.deepEqual(requests[0].body, { session_id: "1" });
+  assert.deepEqual(requests[0].body, { session_id: "1", thread_id: "session-1" });
   assert.match(output.system[0], /Working directory: \/remote\/\$&/);
   assert.match(output.system[0], /Is directory a git repo: yes/);
   assert.match(output.system[0], /Mon Jan 01 2024/);
@@ -279,6 +292,38 @@ test("tool calls are forwarded with their native arguments", async () => {
   );
   assert.equal(mcpOutput.result?.output, "remote result");
   await assert.rejects(override({ ...context, callID: "" }, {}), /call ID/);
+});
+
+test("session tools are fetched once per thread and dispatched remotely", async () => {
+  const { requests, sessionTools, override } = await start();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const output: { tools: Parameters<typeof sessionTools>[1]["tools"] } = { tools: [] };
+    await sessionTools({ sessionID: "session-1" }, output);
+    assert.deepEqual(output.tools, [
+      {
+        id: "lookup",
+        description: "Find a record.",
+        parameters: { type: "object", properties: { key: { type: "string" } } },
+      },
+    ]);
+  }
+  assert.deepEqual(
+    requests.filter((request) => request.path === "/internal/metadata"),
+    [{ path: "/internal/metadata", body: { session_id: "1", thread_id: "session-1" } }],
+  );
+
+  const output: OverrideOutput = {};
+  await override({ ...context, tool: "lookup", origin: { type: "client" } }, output);
+  assert.equal(output.result?.output, "remote result");
+  assert.deepEqual(requests.at(-1)?.body, {
+    session_id: "1",
+    thread_id: context.sessionID,
+    message_id: "message-2",
+    call_id: "call-3",
+    tool: "lookup",
+    origin: { type: "client" },
+    args: context.args,
+  });
 });
 
 test("task calls use trusted agent prompts and models", async () => {

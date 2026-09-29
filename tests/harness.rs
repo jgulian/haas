@@ -14,12 +14,12 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use axum::{Json, Router, routing::post};
 use haas::harness::{
-    Event, HarnessManager, Model, OpenCode, OpenCodeConfig, ThreadOptions, TurnOutcome,
-    opencode_router,
+    Event, HarnessManager, Model, OpenCode, OpenCodeConfig, ThreadOptions,
+    ToolInvocationPreparation, TurnOutcome, opencode_router,
 };
 use haas::{
     database::{Database, SqliteStore, Thread, WorkspaceRecord, WorkspaceState},
-    session::{SessionConfig, SessionManager},
+    session::{ClientTool, ClientToolResult, SessionConfig, SessionManager},
     tools::ToolOutput,
     vm::qemu::Qemu,
     workspace::{
@@ -353,5 +353,113 @@ async fn restored_thread_continues_with_its_history() -> Result<()> {
             .to_string()
             .contains("What did it print?")
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the patched OpenCode executable in .haas/bin/opencode"]
+async fn client_tool_is_offered_to_the_model_and_answered_by_the_client() -> Result<()> {
+    let model = MockModel::new(vec![
+        Step::Tool {
+            name: "lookup",
+            args: json!({"key": "k"}),
+        },
+        Step::Text("The value is ready."),
+    ]);
+    let model_server = server::Server::start(model.router()).await?;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("opencode.json"),
+        serde_json::to_vec(&opencode_config(&model_server.url))?,
+    )?;
+    let database = Database::new(SqliteStore::open(directory.path().join("haas.sqlite")).await?);
+    let workspaces = Arc::new(FixedWorkspace {
+        database: database.clone(),
+    });
+    let (sessions, _server) = launch(directory.path(), &database, &workspaces, &[]).await?;
+    let created = sessions
+        .start_session(
+            SessionConfig {
+                tools: vec![ClientTool {
+                    name: "lookup".into(),
+                    description: "Look up a value by key.".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {"key": {"type": "string"}},
+                        "required": ["key"],
+                    })
+                    .to_string(),
+                }],
+                ..SessionConfig::default()
+            },
+            WorkspaceData {
+                archive: "unused.tar.gz".into(),
+            },
+        )
+        .await?;
+    let thread_id = created.initial_thread_id;
+    let mut events = sessions.listen(&thread_id, 0).await?;
+    sessions.send(&thread_id, "Look up k.").await?;
+
+    let mut answered = Vec::new();
+    timeout(Duration::from_secs(60), async {
+        while let Some(batch) = events.recv().await {
+            for event in batch?.events {
+                match event {
+                    Event::ToolRequested {
+                        call_id,
+                        tool,
+                        args,
+                        preparation: Some(ToolInvocationPreparation::Client),
+                        ..
+                    } => {
+                        answered.push((tool, args));
+                        sessions.submit_tool_result(
+                            &thread_id,
+                            &call_id,
+                            ClientToolResult::Output("value of k".into()),
+                        )?;
+                    }
+                    Event::TurnFinished { outcome } => {
+                        ensure!(
+                            outcome == TurnOutcome::Completed,
+                            "Turn failed: {outcome:?}"
+                        );
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        bail!("Event stream ended before the turn finished")
+    })
+    .await??;
+    assert_eq!(answered, [("lookup".to_owned(), json!({"key": "k"}))]);
+
+    let requests = model.requests.lock().unwrap();
+    let [(_, first), .., (_, last)] = requests.as_slice() else {
+        bail!("Expected model requests before and after the tool call");
+    };
+    let offered = first["tools"]
+        .as_array()
+        .context("Tools missing")?
+        .iter()
+        .find(|tool| tool["function"]["name"] == "lookup")
+        .context("Client tool was not offered to the model")?;
+    assert_eq!(
+        offered["function"]["description"],
+        "Look up a value by key."
+    );
+    assert_eq!(
+        offered["function"]["parameters"]["properties"]["key"]["type"],
+        "string"
+    );
+    let tool_message = last["messages"]
+        .as_array()
+        .context("Messages missing")?
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .context("Tool result missing")?;
+    assert!(tool_message["content"].to_string().contains("value of k"));
     Ok(())
 }

@@ -1,3 +1,5 @@
+//! [`SessionManager`]: session and thread lifecycle, message delivery, event listening,
+//! and the in-memory registry of pending client tool calls.
 use std::{fmt, sync::Arc};
 
 use crate::{
@@ -8,13 +10,19 @@ use crate::{
     workspace::{WorkspaceData, WorkspaceManager},
 };
 use anyhow::{Context, Result, ensure};
+use tokio::sync::oneshot;
 
-use super::{SessionConfig, events};
+use super::{
+    SessionConfig,
+    client_tools::{ClientToolResult, PendingClientTool, Waiters},
+    events,
+};
 
 pub struct SessionManager<W: WorkspaceManager> {
     database: Database,
     harness: Box<dyn HarnessManager>,
     workspace_manager: W,
+    client_tools: Waiters,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +70,7 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
             database,
             harness,
             workspace_manager,
+            client_tools: Waiters::default(),
         }
     }
 
@@ -199,6 +208,10 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
         let mut failures = Vec::new();
 
         for thread in session.threads().await? {
+            self.client_tools
+                .lock()
+                .unwrap()
+                .retain(|(pending, _), _| pending != thread.id());
             let record = thread.record();
             if let Err(error) = self.harness.stop_thread(&record.harness_thread_id).await {
                 failures.push(format!("Stop thread {}: {error:#}", thread.id()));
@@ -246,6 +259,51 @@ impl<W: WorkspaceManager + 'static> SessionManager<W> {
         .context("Deliver message")??;
 
         Ok(())
+    }
+
+    /// Registers a client tool call on a database thread. Register before announcing the call,
+    /// so an immediate answer is not lost.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the harness reuses a call ID that is still pending.
+    pub fn expect_client_tool(&self, thread_id: &str, call_id: &str) -> Result<PendingClientTool> {
+        let key = (thread_id.to_owned(), call_id.to_owned());
+        let (sender, receiver) = oneshot::channel();
+        let mut waiters = self.client_tools.lock().unwrap();
+        ensure!(
+            !waiters.contains_key(&key),
+            "Client tool call {call_id} is already pending"
+        );
+        waiters.insert(key.clone(), sender);
+
+        Ok(PendingClientTool {
+            key,
+            waiters: self.client_tools.clone(),
+            receiver,
+        })
+    }
+
+    /// Delivers a client's answer to a pending call on a database thread.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::NotFound`] when the call is not pending: never requested, already
+    /// answered, or released.
+    pub fn submit_tool_result(
+        &self,
+        thread_id: &str,
+        call_id: &str,
+        result: ClientToolResult,
+    ) -> Result<(), SessionError> {
+        let sender = self
+            .client_tools
+            .lock()
+            .unwrap()
+            .remove(&(thread_id.to_owned(), call_id.to_owned()))
+            .ok_or(SessionError::NotFound)?;
+
+        sender.send(result).map_err(|_| SessionError::NotFound)
     }
 
     pub async fn listen(

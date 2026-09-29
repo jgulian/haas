@@ -1,3 +1,5 @@
+//! Public session HTTP API. Handlers translate [`SessionManager`] outcomes and
+//! [`SessionConfigError`] to HTTP statuses and do no session logic themselves.
 use std::sync::Arc;
 
 use axum::{
@@ -23,7 +25,7 @@ use crate::{
 };
 
 use super::{
-    SessionError, SessionManager,
+    ClientToolResult, SessionError, SessionManager,
     config::{SessionConfig, SessionConfigError},
 };
 
@@ -33,6 +35,7 @@ struct AppState<W: WorkspaceManager> {
 
 /// Session creation is multipart: a JSON `config` part and an `application/gzip` `archive`
 /// part. Uploads are buffered, capped by the caller, and copied into a temporary file.
+/// Clients answer client tool calls at `POST /threads/{thread_id}/tool_results/{call_id}`.
 pub fn router<W: WorkspaceManager + 'static>(
     sessions: Arc<SessionManager<W>>,
     max_archive_bytes: usize,
@@ -45,6 +48,10 @@ pub fn router<W: WorkspaceManager + 'static>(
         .route("/sessions/{session_id}", delete(stop::<W>))
         .route("/threads/{thread_id}/messages", post(send::<W>))
         .route("/threads/{thread_id}/events", get(listen::<W>))
+        .route(
+            "/threads/{thread_id}/tool_results/{call_id}",
+            post(submit_tool_result::<W>),
+        )
         .with_state(Arc::new(AppState { sessions }))
 }
 
@@ -219,6 +226,17 @@ async fn send<W: WorkspaceManager + 'static>(
 
     state.sessions.send(&thread_id, &request.message).await?;
     Ok(StatusCode::ACCEPTED)
+}
+
+async fn submit_tool_result<W: WorkspaceManager + 'static>(
+    State(state): State<Arc<AppState<W>>>,
+    Path((thread_id, call_id)): Path<(String, String)>,
+    Json(result): Json<ClientToolResult>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .sessions
+        .submit_tool_result(&thread_id, &call_id, result)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn listen<W: WorkspaceManager + 'static>(

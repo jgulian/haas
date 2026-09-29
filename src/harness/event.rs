@@ -93,6 +93,7 @@ pub enum ToolInvocationPreparation {
     Workspace { operation: WorkspaceOperation },
     Subagent,
     Harness { metadata: Value },
+    Client,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

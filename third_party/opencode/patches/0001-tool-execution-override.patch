@@ -52,10 +52,18 @@ index 6f05329..822e0fd 100644
          yield* Effect.addFinalizer(() => unsubscribe)
  
 diff --git a/packages/opencode/src/session/tools.ts b/packages/opencode/src/session/tools.ts
-index 99f7aec..3602a42 100644
+index 99f7aec..5af5268 100644
 --- a/packages/opencode/src/session/tools.ts
 +++ b/packages/opencode/src/session/tools.ts
-@@ -48,6 +48,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+@@ -13,6 +13,7 @@ import { Truncate } from "@/tool/truncate"
+ import { Plugin } from "@/plugin"
+ import type { TaskPromptOps } from "@/tool/task"
+ import { type Tool as AITool, tool, jsonSchema, type ToolExecutionOptions, asSchema } from "ai"
++import type { JSONSchema7 } from "@ai-sdk/provider"
+ import { Effect } from "effect"
+ import { MessageV2 } from "./message-v2"
+ import { Session } from "./session"
+@@ -48,6 +49,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
    promptOps: TaskPromptOps
  }) {
    const tools: Record<string, AITool> = {}
@@ -63,7 +71,19 @@ index 99f7aec..3602a42 100644
    const run = yield* EffectBridge.make()
    const plugin = yield* Plugin.Service
    const permission = yield* Permission.Service
-@@ -137,6 +138,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+@@ -55,6 +57,11 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+   const mcp = yield* MCP.Service
+   const truncate = yield* Truncate.Service
+   const flags = yield* RuntimeFlags.Service
++  const sessionTools = yield* plugin.trigger(
++    "experimental.session.tools",
++    { sessionID: input.session.id },
++    { tools: [] },
++  )
+ 
+   const context = (args: Record<string, unknown>, options: ToolExecutionOptions): Tool.Context => ({
+     sessionID: input.session.id,
+@@ -137,6 +144,9 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
      (client) => !!client.getServerCapabilities()?.resources,
    )
    if (hasMcpResourceServer) {
@@ -73,7 +93,7 @@ index 99f7aec..3602a42 100644
      tools[MCP_RESOURCE_TOOLS.list] = tool({
        description:
          "Lists resources provided by connected MCP servers. Resources provide context such as files, database schemas, or application-specific information.",
-@@ -385,7 +389,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+@@ -385,7 +395,7 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
      })
    }
  
@@ -82,7 +102,7 @@ index 99f7aec..3602a42 100644
  
    for (const [key, entry] of Object.entries(yield* mcp.tools())) {
      const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
-@@ -487,9 +491,54 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+@@ -487,9 +497,65 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
          }),
        )
      tools[key] = item
@@ -96,6 +116,17 @@ index 99f7aec..3602a42 100644
 +  // share the same override point. Keep original schemas and normal execution
 +  // unchanged when no plugin supplies a result. Errors never fall back locally.
 +  function intercept(resolved: Record<string, AITool>) {
++    for (const item of sessionTools.tools) {
++      if (resolved[item.id]) throw new Error(`Session tool ${item.id} conflicts with an existing tool`)
++      origins[item.id] = { type: "client" }
++      resolved[item.id] = tool({
++        description: item.description,
++        inputSchema: jsonSchema(ProviderTransform.schema(input.model, item.parameters as JSONSchema7)),
++        execute() {
++          throw new Error(`Session tool ${item.id} was not handled by tool.execute.override`)
++        },
++      })
++    }
 +    for (const [name, item] of Object.entries(resolved)) {
 +      const execute = item.execute
 +      if (!execute) continue
@@ -184,15 +215,16 @@ index c8c5fac..3a5014a 100644
                  name: "current",
                  description: "current weather",
 diff --git a/packages/plugin/src/index.ts b/packages/plugin/src/index.ts
-index edfa013..66c5279 100644
+index edfa013..7948878 100644
 --- a/packages/plugin/src/index.ts
 +++ b/packages/plugin/src/index.ts
-@@ -53,7 +53,17 @@ export type WorkspaceAdapter = {
+@@ -53,7 +53,18 @@ export type WorkspaceAdapter = {
    target(config: WorkspaceInfo): WorkspaceTarget | Promise<WorkspaceTarget>
  }
  
 +export type ToolOrigin =
 +  | { type: "local" }
++  | { type: "client" }
 +  | { type: "mcp"; server: string; tool: string }
 +  | {
 +      type: "mcp_resource"
@@ -205,10 +237,18 @@ index edfa013..66c5279 100644
    client: ReturnType<typeof createOpencodeClient>
    project: Project
    directory: string
-@@ -263,6 +273,21 @@ export interface Hooks {
+@@ -263,6 +274,29 @@ export interface Hooks {
      input: { command: string; sessionID: string; arguments: string },
      output: { parts: Part[] },
    ) => Promise<void>
++  /**
++   * Add tools for one session. They have no local implementation, so every call
++   * must be completed by a tool.execute.override result.
++   */
++  "experimental.session.tools"?: (
++    input: { sessionID: string },
++    output: { tools: { id: string; description: string; parameters: Record<string, any> }[] },
++  ) => Promise<void>
 +  /** Return a result to bypass local execution; leave result unset to execute normally. */
 +  "tool.execute.override"?: (
 +    input: {

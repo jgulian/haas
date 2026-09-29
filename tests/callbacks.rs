@@ -17,11 +17,12 @@ use haas::{
         Event, HarnessType, ToolInvocationOutcome, ToolInvocationPreparation, WorkspaceCall,
         opencode_router,
     },
-    session::Consistency,
-    session::SessionManager,
+    session::{ClientTool, Consistency, SessionManager, router as session_router},
     tools::{ToolOutput, WorkspaceOperation, analyze},
     vm::{CheckpointKind, CheckpointSlot},
-    workspace::{WorkspaceData, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest},
+    workspace::{
+        WorkspaceData, WorkspaceHint, WorkspaceManager, WorkspaceMetadata, WorkspaceRequest,
+    },
 };
 use serde_json::{Value, json};
 use server::Server;
@@ -51,7 +52,7 @@ impl WorkspaceManager for RecordingWorkspace {
         })
     }
 
-    async fn hint(&self, _: &str, _: haas::workspace::WorkspaceHint) -> Result<()> {
+    async fn hint(&self, _: &str, _: WorkspaceHint) -> Result<()> {
         Ok(())
     }
 
@@ -264,13 +265,14 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
 
     let metadata = client
         .post(format!("{}/internal/metadata", server.url))
-        .json(&json!({"session_id":b.id(),"metadata":{}}))
+        .json(&json!({"session_id":b.id(),"thread_id":"native"}))
         .send()
         .await?
         .error_for_status()?
         .json::<Value>()
         .await?;
-    assert_eq!(metadata["directory"], "/workspace");
+    assert_eq!(metadata["environment"]["directory"], "/workspace");
+    assert_eq!(metadata["tools"], json!([]));
     assert_eq!(workspaces.metadata.lock().unwrap().as_slice(), ["b"]);
 
     let mut mcp = request(a.id(), "read", json!({"filePath":"/workspace/file"}));
@@ -404,6 +406,235 @@ async fn callbacks_route_translate_and_reject_unsupported_calls() -> Result<()> 
     let mcp = find(&|call| call.origin["type"] == "mcp");
     assert_eq!(mcp.origin["server"], "mcp");
     Ok(())
+}
+
+#[tokio::test]
+async fn client_tools_are_offered_to_the_root_thread_and_answered_by_the_client() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = Database::new(SqliteStore::open(directory.path().join("client.sqlite")).await?);
+    database
+        .create_workspace(WorkspaceRecord {
+            id: "w".into(),
+            state: WorkspaceState::Live,
+        })
+        .await?;
+    let session = database
+        .create_session(SessionRecord {
+            workspace_id: "w".into(),
+            consistency: Consistency::Interactive,
+            tools: vec![ClientTool {
+                name: "lookup".into(),
+                description: "Find a record.".into(),
+                parameters: r#"{"type":"object","properties":{"key":{"type":"string"}}}"#.into(),
+            }],
+            first_thread: ThreadRecord {
+                parent_thread_id: None,
+                harness_type: HarnessType::OpenCode,
+                harness_thread_id: "native".into(),
+            },
+        })
+        .await?;
+    let root = session.threads().await?.remove(0);
+    session
+        .add_thread(ThreadRecord {
+            parent_thread_id: Some(root.id().into()),
+            harness_type: HarnessType::OpenCode,
+            harness_thread_id: "child".into(),
+        })
+        .await?;
+    let workspaces = Arc::new(RecordingWorkspace {
+        calls: Default::default(),
+        metadata: Default::default(),
+        threads: vec![root.clone()],
+        database: database.clone(),
+    });
+    let sessions = Arc::new(SessionManager::new(
+        database.clone(),
+        Box::new(UnavailableHarness),
+        workspaces.clone(),
+    ));
+    let server = Server::start(
+        opencode_router(database.clone(), workspaces.clone(), sessions.clone())
+            .merge(session_router(sessions.clone(), 1024)),
+    )
+    .await?;
+    let client = reqwest::Client::new();
+
+    let tools = async |thread: &str| {
+        let metadata = client
+            .post(format!("{}/internal/metadata", server.url))
+            .json(&json!({"session_id": session.id(), "thread_id": thread}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        anyhow::Ok(metadata["tools"].clone())
+    };
+    assert_eq!(
+        tools("native").await?,
+        json!([{
+            "name": "lookup",
+            "description": "Find a record.",
+            "parameters": r#"{"type":"object","properties":{"key":{"type":"string"}}}"#,
+        }])
+    );
+    assert_eq!(tools("child").await?, json!([]));
+
+    let results = format!("{}/threads/{}/tool_results", server.url, root.id());
+    for (call_id, answer, status, body) in [
+        (
+            "client-ok",
+            json!({"output": "found"}),
+            200,
+            json!({"disposition": "handled", "result": {"output": "found", "metadata": {"exit_code": null}}}),
+        ),
+        (
+            "client-err",
+            json!({"error": "no such key"}),
+            502,
+            json!({"error": "Client tool failed: no such key"}),
+        ),
+    ] {
+        let pending = start_client_call(&server.url, session.id(), &root, call_id).await?;
+        assert_eq!(
+            client
+                .post(format!("{results}/{call_id}"))
+                .json(&answer)
+                .send()
+                .await?
+                .status(),
+            204
+        );
+        let response = pending.await??;
+        assert_eq!(response.status(), status);
+        assert_eq!(response.json::<Value>().await?, body);
+        assert_eq!(
+            client
+                .post(format!("{results}/{call_id}"))
+                .json(&answer)
+                .send()
+                .await?
+                .status(),
+            404,
+            "A finished call no longer accepts results"
+        );
+    }
+    assert_eq!(
+        client
+            .post(format!("{results}/never-requested"))
+            .json(&json!({"output": "x"}))
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .post(format!("{results}/never-requested"))
+            .json(&json!({"output": "x", "error": "y"}))
+            .send()
+            .await?
+            .status(),
+        400
+    );
+
+    // A call OpenCode abandons, as on an aborted turn, is released rather than left waiting.
+    let abandoned = start_client_call(&server.url, session.id(), &root, "client-abandoned").await?;
+    abandoned.abort();
+    wait_until_finished(&root, "client-abandoned").await?;
+    // Stopping the session releases its pending calls, answering the harness.
+    let stopped = start_client_call(&server.url, session.id(), &root, "client-stopped").await?;
+    assert!(
+        sessions.stop_session(session.id()).await.is_err(),
+        "The harness is unavailable"
+    );
+    assert_eq!(stopped.await??.status(), 502);
+    for call_id in ["client-abandoned", "client-stopped"] {
+        assert_eq!(
+            client
+                .post(format!("{results}/{call_id}"))
+                .json(&json!({"output": "late"}))
+                .send()
+                .await?
+                .status(),
+            404
+        );
+    }
+
+    assert!(workspaces.calls.lock().unwrap().is_empty());
+    let calls = tool_calls(&root).await?;
+    assert_eq!(calls.len(), 4);
+    for call in &calls {
+        assert_eq!(call.tool, "lookup");
+        assert_eq!(call.origin, json!({"type": "client"}));
+        assert_eq!(call.preparation, Some(ToolInvocationPreparation::Client));
+        assert_eq!(call.workspace_call, None);
+    }
+    assert!(matches!(
+        &calls[0].outcome,
+        ToolInvocationOutcome::Completed { response } if response["result"]["output"] == "found"
+    ));
+    assert!(matches!(
+        &calls[1].outcome,
+        ToolInvocationOutcome::Failed { http_status: 502, error } if error == "Client tool failed: no such key"
+    ));
+    assert!(matches!(
+        &calls[2].outcome,
+        ToolInvocationOutcome::Failed { error, .. } if error == "OpenCode abandoned the client tool call"
+    ));
+    assert!(matches!(
+        &calls[3].outcome,
+        ToolInvocationOutcome::Failed { error, .. } if error.contains("released without a result")
+    ));
+    Ok(())
+}
+
+/// Sends a client tool callback and waits until the call is announced in the log.
+async fn start_client_call(
+    url: &str,
+    session_id: &str,
+    thread: &Thread,
+    call_id: &str,
+) -> Result<tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>> {
+    let mut call = request(session_id, "lookup", json!({"key": "k"}));
+    call["call_id"] = json!(call_id);
+    call["origin"] = json!({"type": "client"});
+    let pending = tokio::spawn(
+        reqwest::Client::new()
+            .post(format!("{url}/internal/tools"))
+            .json(&call)
+            .send(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !tool_requested(thread, call_id).await? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    Ok(pending)
+}
+
+async fn wait_until_finished(thread: &Thread, call_id: &str) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let finished = thread.events(0, 10_000).await?.iter().any(|record| {
+                matches!(&record.event, Some(Event::ToolFinished { call_id: done, .. }) if done == call_id)
+            });
+            if finished {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
+
+async fn tool_requested(thread: &Thread, call_id: &str) -> Result<bool> {
+    Ok(thread.events(0, 10_000).await?.iter().any(|record| {
+        matches!(&record.event, Some(Event::ToolRequested { call_id: requested, .. }) if requested == call_id)
+    }))
 }
 
 /// A tool call as its `tool_requested` and `tool_finished` events describe it.

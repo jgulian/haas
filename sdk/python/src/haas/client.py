@@ -56,10 +56,8 @@ class Sessions:
         model uses the "provider/model" form. The server recognizes consistency
         "full" but currently rejects it as unsupported.
 
-        tools is Status: preview. The session API stores each tool's name,
-        description, and parameters schema, but does not yet offer them to the
-        model or call their handlers. It is promoted once the server routes
-        client tool calls back through the SDK.
+        tools are offered to the model on the session's initial thread. Their
+        calls wait for Session.submit_tool_result; handlers are not run for you.
         """
         client = self._client
         config: dict[str, object] = {
@@ -159,6 +157,27 @@ class Session:
         self._stream = stream
         client._streams.add(stream)
         return stream
+
+    def submit_tool_result(
+        self, call_id: str, *, output: str | None = None, error: str | None = None
+    ) -> None:
+        """Answer a pending client tool call with exactly one of output or error.
+
+        Pending calls appear as tool_requested events whose preparation owner is
+        "client". The call waits, without a deadline, until it is answered, its
+        turn is aborted, or the session stops. Answering a call that is no longer
+        pending raises an HTTP 404 error.
+        """
+        if (output is None) == (error is None):
+            raise ValueError("Provide exactly one of output or error")
+
+        client = self._client
+        response = client._http.post(
+            client._url(self._thread_path(f"tool_results/{quote(call_id, safe='')}")),
+            json={"output": output} if error is None else {"error": error},
+            timeout=client._timeout,
+        )
+        response.raise_for_status()
 
     def stop(self) -> None:
         """Stop remote resources, preserving history. Safe to call again."""

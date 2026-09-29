@@ -272,7 +272,7 @@ async fn empty_session_config_uses_defaults() -> Result<()> {
 async fn invalid_session_configs_are_rejected_before_creation() -> Result<()> {
     let fixture = start(None).await?;
     let tool = |name: &str| json!({"name": name, "description": "", "parameters": "{}"});
-    let cases: [(Value, u16); 8] = [
+    let cases: [(Value, u16); 10] = [
         (json!({"unknown": true}), 400),
         (json!({"harness": "unknown"}), 400),
         (json!({"consistency": "tool"}), 400),
@@ -284,6 +284,14 @@ async fn invalid_session_configs_are_rejected_before_creation() -> Result<()> {
         ),
         (json!({"tools": [tool("lookup"), tool("lookup")]}), 400),
         (json!({"tools": [tool(" ")]}), 400),
+        (
+            json!({"tools": [{"name": "lookup", "description": "", "parameters": "[]"}]}),
+            400,
+        ),
+        (
+            json!({"tools": [{"name": "lookup", "description": "", "parameters": "{"}]}),
+            400,
+        ),
     ];
     for (config, status) in cases {
         assert_eq!(

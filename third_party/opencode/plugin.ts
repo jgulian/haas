@@ -1,5 +1,5 @@
 import { tool } from "@opencode-ai/plugin";
-import type { PatchedHooks, PatchedInput } from "./hooks.ts";
+import type { PatchedHooks, PatchedInput, SessionTool } from "./hooks.ts";
 import {
   environmentBlock,
   executionResultSchema,
@@ -18,6 +18,17 @@ export const HaasPlugin = async (input: PatchedInput): Promise<PatchedHooks> => 
   const executorURL = `${coordinatorURL}/internal/tools`;
   const metadataURL = `${coordinatorURL}/internal/metadata`;
   const eventURL = `${coordinatorURL}/internal/events`;
+  // Client tools are fixed when a coordinator session starts, so one fetch per thread suffices.
+  const clientTools = new Map<string, Promise<SessionTool[]>>();
+  async function metadata(nativeID: string) {
+    return metadataSchema.parse(
+      await post(
+        metadataURL,
+        { session_id: await sessionID(nativeID), thread_id: nativeID },
+        AbortSignal.timeout(10_000),
+      ),
+    );
+  }
   let eventDelivery: Promise<unknown> = Promise.resolve();
   const boundSessions = new Map<string, string>();
   // Events published before the coordinator binds a session, such as session.created, are
@@ -94,6 +105,22 @@ export const HaasPlugin = async (input: PatchedInput): Promise<PatchedHooks> => 
       output.headers["X-HaaS-Agent"] = input.agent;
       output.headers["X-HaaS-Session-ID"] = await sessionID(input.sessionID);
     },
+    "experimental.session.tools": async (input, output) => {
+      let tools = clientTools.get(input.sessionID);
+      if (!tools) {
+        // HaaS validated each schema string as a JSON object when the session started.
+        tools = metadata(input.sessionID).then(({ tools }) =>
+          tools.map(({ name, description, parameters }) => ({
+            id: name,
+            description,
+            parameters: JSON.parse(parameters),
+          })),
+        );
+        clientTools.set(input.sessionID, tools);
+        tools.catch(() => clientTools.delete(input.sessionID));
+      }
+      output.tools.push(...(await tools));
+    },
     "tool.execute.override": async (input, output) => {
       if (!input.callID) throw new Error("OpenCode did not provide a tool call ID");
       let args = input.args;
@@ -144,6 +171,9 @@ export const HaasPlugin = async (input: PatchedInput): Promise<PatchedHooks> => 
             args,
           },
           input.abort,
+          // Tool calls, including client tools awaiting an answer, run until they finish
+          // or OpenCode aborts them.
+          { idleTimeout: false },
         ),
       );
       // Passthrough leaves the patched dispatcher responsible for native execution.
@@ -156,16 +186,7 @@ export const HaasPlugin = async (input: PatchedInput): Promise<PatchedHooks> => 
       // Auxiliary calls such as title generation have no environment block.
       if (!block) return;
       if (!input.sessionID) throw new Error("OpenCode did not provide a session ID");
-      const metadata = metadataSchema.parse(
-        await post(
-          metadataURL,
-          {
-            session_id: await sessionID(input.sessionID),
-          },
-          AbortSignal.timeout(10_000),
-        ),
-      );
-      replaceEnvironment(output.system, block, metadata);
+      replaceEnvironment(output.system, block, (await metadata(input.sessionID)).environment);
     },
   };
 };

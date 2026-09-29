@@ -1,7 +1,10 @@
+//! The session-wide contract a client fixes at creation: harness, consistency, model,
+//! system prompt and client tools. [`SessionConfig::parse`] is its only entry point.
 use std::collections::HashSet;
 
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::harness::{HarnessType, Model};
 
@@ -25,6 +28,12 @@ pub(super) enum SessionConfigError {
 
 impl SessionConfig {
     /// Parses and validates a client-submitted JSON config.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionConfigError::Invalid`] for malformed JSON, unknown fields, empty or duplicate
+    /// tool names, or tool parameters that are not a JSON object;
+    /// [`SessionConfigError::Unsupported`] for the `full` consistency model.
     pub(super) fn parse(text: &str) -> Result<Self, SessionConfigError> {
         let config: Self = serde_json::from_str(text).map_err(|error| {
             SessionConfigError::Invalid(format!("Invalid session config: {error}"))
@@ -45,6 +54,12 @@ impl SessionConfig {
             if !names.insert(tool.name.as_str()) {
                 return Err(SessionConfigError::Invalid(format!(
                     "Duplicate tool name: {}",
+                    tool.name
+                )));
+            }
+            if serde_json::from_str::<Map<String, Value>>(&tool.parameters).is_err() {
+                return Err(SessionConfigError::Invalid(format!(
+                    "Tool {} parameters must be a JSON object schema",
                     tool.name
                 )));
             }
