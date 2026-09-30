@@ -1,96 +1,91 @@
-from dataclasses import dataclass
-from typing import Any, Literal, TypedDict
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
-Event = dict[str, Any]
-
-Consistency = Literal["interactive", "full"]
+Executor = Literal["workspace", "client", "mcp"]
 
 
-class Completed(TypedDict):
-    type: Literal["completed"]
+class HaasError(Exception):
+    """A request the API refused, or an API that couldn't be reached."""
 
 
-class Interrupted(TypedDict):
-    type: Literal["interrupted"]
-    reason: str | None
+class InvalidRequest(HaasError):
+    """The API rejected the request as malformed (HTTP 400)."""
 
 
-class Failed(TypedDict):
-    type: Literal["failed"]
-    message: str
+class NotFound(HaasError):
+    """The thread or workspace doesn't exist (HTTP 404)."""
 
 
-TurnOutcome = Completed | Interrupted | Failed
+class Conflict(HaasError):
+    """The thread or workspace is dead (HTTP 409)."""
 
 
-class TokenUsage(TypedDict):
-    """Model token counts; input excludes cache and output excludes reasoning."""
-
-    input: int
-    output: int
-    reasoning: int | None
-    cache_read: int | None
-    cache_write: int | None
+class ApiUnavailable(HaasError):
+    """The API stayed unreachable for longer than the client's give_up_after."""
 
 
 @dataclass(frozen=True)
-class HaasUsage:
-    """HaaS resource usage for the run, not cumulative session lifetime.
+class Consistency:
+    """Which delivered results are never rolled back; see the workspace's consistency flags."""
 
-    Durations are seconds. None means unreported; zero means measured as zero.
-    """
-
-    vm_awake_seconds: float | None = None
-    vm_asleep_seconds: float | None = None
+    model: bool = False
+    external_tool: bool = False
+    workspace: bool = False
 
 
 @dataclass(frozen=True)
-class RunUsage:
-    """Independently reported model and HaaS usage for one run."""
+class Tool:
+    """A tool offered to a thread's model. Client tools are answered by a Responder."""
 
-    tokens: TokenUsage | None = None
-    haas: HaasUsage | None = None
-
-
-@dataclass(frozen=True)
-class RunResult:
-    """One finished run, shared by buffered and streaming execution.
-
-    Events retain their server fields and delivery order, without cursor batches.
-    Final output excludes reasoning and commentary; None means no final answer.
-    Usage holds run-scoped token and HaaS totals when available.
-    Failed and interrupted runs also have results; inspect outcome before using output.
-    """
-
-    events: list[Event]
-    outcome: TurnOutcome
-    final_output: str | None = None
-    usage: RunUsage | None = None
+    name: str
+    description: str
+    parameters: dict[str, Any] = field(default_factory=lambda: {"type": "object"})
+    executor: Executor = "client"
 
 
 @dataclass(frozen=True)
-class EventBatch:
-    cursor: int
-    events: list[Event]
+class LogRow:
+    event_id: int
+    type: Literal["request", "response", "log", "rollback"]
+    target: str | None
+    responds_to: int | None
+    data: Any
 
     @property
-    def turn_done(self) -> bool:
-        """True for any finished turn, including failed or interrupted turns."""
-        return any(event["type"] == "turn_finished" for event in self.events)
+    def event(self) -> dict[str, Any] | None:
+        """The harness event a log row carries, such as a turn_finished event."""
+        if self.type == "log" and isinstance(self.data, dict):
+            return self.data.get("event")
+        return None
 
-    @classmethod
-    def parse(cls, data: Any) -> "EventBatch":
-        if not isinstance(data, dict):
-            raise TypeError("Expected an event batch object")
+    @property
+    def rolled_back(self) -> range | None:
+        """For a rollback row, the event IDs it deleted, which readers should drop."""
+        if self.type == "rollback":
+            return range(self.data["from"], self.data["through"] + 1)
+        return None
 
-        cursor = data.get("cursor")
-        events = data.get("events")
-        if type(cursor) is not int or cursor < 1:
-            raise ValueError("Expected a positive event cursor")
-        if not isinstance(events, list) or any(
-            not isinstance(event, dict) or not isinstance(event.get("type"), str)
-            for event in events
-        ):
-            raise ValueError("Expected a list of event objects with a type")
 
-        return cls(cursor=cursor, events=events)
+@dataclass(frozen=True)
+class LogPage:
+    rows: list[LogRow]
+    next: int
+
+
+@dataclass(frozen=True)
+class ModelCall:
+    """A model request: body is the OpenAI Responses API request the harness built."""
+
+    workspace_id: int
+    thread_id: int
+    request_id: int
+    body: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    workspace_id: int
+    thread_id: int
+    request_id: int
+    name: str
+    arguments: Any

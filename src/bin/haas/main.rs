@@ -1,0 +1,47 @@
+//! Runs every unit in one process, sharing one database pool and one router. The API is the
+//! only unit so far; the harness and workspace managers join here with their own `Args`,
+//! config, router and run loop.
+
+use anyhow::{Context, Result};
+use axum::Router;
+use clap::Parser;
+use haas::{
+    api::{ApiArgs, ApiConfig},
+    service::{SharedArgs, shutdown_signal},
+};
+use tokio::net::TcpListener;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(
+    name = "haas",
+    version,
+    about = "Run every OpenHaaS unit in one process"
+)]
+struct Cli {
+    #[command(flatten)]
+    shared: SharedArgs,
+    #[command(flatten)]
+    api: ApiArgs,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .init();
+    let cli = Cli::parse();
+    let shared = cli.shared.open().await?;
+    let api = ApiConfig::new(shared, cli.api);
+    let router = Router::new().merge(api.router());
+
+    let listener = TcpListener::bind(api.listen)
+        .await
+        .with_context(|| format!("Listen on {}", api.listen))?;
+    tokio::select! {
+        served = axum::serve(listener, router) => served?,
+        stopped = shutdown_signal() => stopped?,
+    }
+
+    Ok(())
+}

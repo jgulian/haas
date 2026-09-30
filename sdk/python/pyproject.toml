@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openhaas"
 version = "0.1.0"
-description = "Synchronous Python client for HaaS"
-requires-python = ">=3.10"
-dependencies = ["httpx>=0.27,<1"]
+description = "Asyncio Python client for HaaS"
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.27,<1", "tenacity>=8.2,<10", "websockets>=13,<17"]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "testcontainers>=4,<5"]
+test = ["pytest>=8"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -21,7 +21,3 @@ haas = ["py.typed"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "tests"]
-markers = [
-    "containers: requires Docker and --run-containers",
-    "qemu: requires prepared QEMU image and --run-qemu (Docker unless --haas-binary)",
-]

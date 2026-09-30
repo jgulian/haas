@@ -1,0 +1,111 @@
+//! Creating and deleting workspaces. The workspace manager builds and cleans them up.
+
+use axum::{
+    Json,
+    extract::{Multipart, Path, State, multipart::Field},
+    http::StatusCode,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tempfile::NamedTempFile;
+use tokio::{fs::File, io::AsyncWriteExt};
+use uuid::Uuid;
+
+use super::error::ApiError;
+use crate::{
+    database::{Consistency, Keyed, WorkspaceId},
+    file_store::ObjectKey,
+    service::Shared,
+};
+
+/// The `config` part of a create request.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceConfig {
+    #[serde(default)]
+    consistency: Consistency,
+    idempotency_key: Option<String>,
+}
+
+/// `POST /workspaces`: a multipart body with a `config` part, then an optional `archive` part.
+/// The archive is stored before the row is inserted, and deleted again when no new row points
+/// at it.
+pub(super) async fn create(
+    State(shared): State<Shared>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let config = match multipart.next_field().await? {
+        Some(field) if field.name() == Some("config") => {
+            serde_json::from_slice::<WorkspaceConfig>(&field.bytes().await?)
+                .map_err(|error| ApiError::bad_request(format!("Invalid config: {error}")))?
+        }
+        _ => return Err(ApiError::bad_request("The first part must be `config`")),
+    };
+    let archive = match multipart.next_field().await? {
+        None => None,
+        Some(field) if field.name() == Some("archive") => Some(receive(field).await?),
+        Some(_) => return Err(ApiError::bad_request("The second part must be `archive`")),
+    };
+    if multipart.next_field().await?.is_some() {
+        return Err(ApiError::bad_request("Expected at most two parts"));
+    }
+
+    let key = match &archive {
+        Some(file) => {
+            let key = ObjectKey::new(format!("archives/{}.tar.gz", Uuid::new_v4()))?;
+            shared.file_store.put_file(&key, file.path()).await?;
+            Some(key)
+        }
+        None => None,
+    };
+    let created = shared
+        .database
+        .create_workspace(
+            key.as_ref().map(ObjectKey::as_str),
+            config.consistency,
+            config.idempotency_key.as_deref(),
+        )
+        .await;
+    let (status, id) = match created {
+        Ok(Keyed::Created(id)) => (StatusCode::CREATED, id),
+        Ok(Keyed::Existing(id)) => {
+            if let Some(key) = &key {
+                shared.file_store.delete(key).await?;
+            }
+            (StatusCode::OK, id)
+        }
+        Err(error) => {
+            if let Some(key) = &key {
+                shared.file_store.delete(key).await?;
+            }
+            return Err(error.into());
+        }
+    };
+
+    Ok((status, Json(json!({ "workspace_id": id }))))
+}
+
+/// Streams an uploaded part to a temporary file, which is deleted when dropped.
+async fn receive(mut field: Field<'_>) -> Result<NamedTempFile, ApiError> {
+    let temporary = NamedTempFile::new()?;
+    let mut file = File::from_std(temporary.reopen()?);
+    while let Some(chunk) = field.chunk().await? {
+        file.write_all(&chunk).await?;
+    }
+    file.sync_all().await?;
+
+    Ok(temporary)
+}
+
+/// `DELETE /workspaces/{id}`: marks the workspace and its threads dead.
+pub(super) async fn delete(
+    State(shared): State<Shared>,
+    Path(id): Path<WorkspaceId>,
+) -> Result<StatusCode, ApiError> {
+    if shared.database.workspace(id).await?.is_none() {
+        return Err(ApiError::not_found("No such workspace"));
+    }
+    shared.database.mark_workspace_dead(id).await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}

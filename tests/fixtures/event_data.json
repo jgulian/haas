@@ -1,0 +1,19 @@
+{
+  "requests": [
+    {"type": "model", "body": {"model": "gpt-5", "input": [], "stream": true}},
+    {"type": "tool", "name": "lookup", "arguments": {"id": "12"}, "executor": "client"}
+  ],
+  "responses": [
+    {"type": "user_message", "text": "Fix the bug"},
+    {"type": "user_message", "text": "Fix the bug", "idempotency_key": "fix-12"},
+    {"type": "interrupt"},
+    {"type": "interrupt", "idempotency_key": "stop-1"},
+    {"type": "model_result", "events": [{"type": "response.completed"}]},
+    {"type": "tool_result", "output": "ticket 12"},
+    {"type": "tool_result", "error": "no such ticket"}
+  ],
+  "logs": [
+    {"event": {"type": "turn_finished", "outcome": {"type": "completed"}}, "native": null},
+    {"event": null, "native": {"part": 3}}
+  ]
+}

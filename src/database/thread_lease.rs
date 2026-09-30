@@ -11,7 +11,7 @@ use super::{
 };
 
 /// The right to run one thread's harness. Every write checks that the lease is still held: a
-/// claim by another worker or a revocation takes it away.
+/// claim by another worker or a rollback takes it away.
 pub struct ThreadLease {
     database: Database,
     thread: ThreadRecord,
@@ -28,7 +28,7 @@ pub enum Commit {
     /// Nothing was written: something was appended to the log after the harness read it.
     /// Reopen the harness from the log and advance again.
     Stale,
-    /// Nothing was written: another worker or a revocation took the lease.
+    /// Nothing was written: another worker or a rollback took the lease.
     LeaseLost,
 }
 
@@ -157,7 +157,7 @@ impl ThreadLease {
                         &data,
                     )
                     .await?;
-                    let created = child.insert(&mut *transaction, 2).await?;
+                    let created = child.insert(&mut *transaction, 2, None).await?;
                     sqlx::query(
                         "INSERT INTO thread_log (thread_id, event_id, type, event_data) \
                          VALUES ($1, 1, 'response', $2)",

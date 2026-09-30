@@ -72,6 +72,7 @@ def main():
     )
     run([*PYTHON, "ruff", "check", *PYTHON_SOURCES])
     run([*PYTHON, "ruff", "format", "--check", *PYTHON_SOURCES])
+    run([*PYTHON, "pyright", "sdk/python"])
     run(["bun", "run", "format", "--check"])
     run(["bun", "run", "typecheck"])
     run(["bun", "run", "test"])

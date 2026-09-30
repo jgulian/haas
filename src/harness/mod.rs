@@ -1,5 +1,6 @@
 use anyhow::{Result, bail};
 
+pub mod contract;
 mod event;
 
 pub use event::{

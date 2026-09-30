@@ -11,4 +11,4 @@ package = false
 members = ["sdk/python"]
 
 [dependency-groups]
-dev = ["pytest>=8,<9", "ruff>=0.11,<1"]
+dev = ["pyright>=1.1.400,<2", "pytest>=8,<9", "ruff>=0.11,<1"]

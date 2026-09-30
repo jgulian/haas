@@ -1,0 +1,551 @@
+//! The API against a real SQLite file and file store, driven over HTTP and the websocket. The
+//! harness manager is played through the public database API.
+
+mod support;
+
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use haas::{
+    database::{EntryType, EventId, NewEntry, NewThread, Target, ThreadId, WorkspaceId},
+    file_store::ObjectKey,
+    harness::HarnessType,
+};
+use support::{Server, harness_writes, request};
+
+#[tokio::test]
+async fn a_client_answers_a_model_call_and_follows_the_thread() -> Result<()> {
+    let server = Server::start().await?;
+    let workspace = server.create_workspace(json!({})).await?;
+    let thread = server.create_thread(workspace, json!([])).await?;
+    let message = server
+        .post(
+            &format!("/threads/{thread}/messages"),
+            json!({ "text": "Say hi" }),
+        )
+        .await?;
+    assert_eq!(message.0, 201);
+
+    let log = server.log(thread, 0, 0).await?;
+    assert_eq!(log["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        log["rows"][0]["data"],
+        json!({ "type": "user_message", "text": "Say hi" })
+    );
+    let next = log["next"].as_i64().unwrap();
+
+    let mut socket = server.subscribe(&[workspace]).await?;
+    let ids = harness_writes(
+        &server.database,
+        ThreadId(thread),
+        vec![request(
+            Target::Model,
+            json!({ "type": "model", "body": {} }),
+        )],
+    )
+    .await?;
+    let delivered = socket.next_json().await?;
+    assert_eq!(
+        delivered,
+        json!({
+            "type": "request",
+            "workspace_id": workspace,
+            "thread_id": thread,
+            "request_id": ids[0].0,
+            "target": "model",
+            "data": { "type": "model", "body": {} },
+        })
+    );
+
+    let answer = json!({ "type": "model_result", "events": [{ "type": "response.completed" }] });
+    socket
+        .send_json(json!({
+            "type": "answer",
+            "thread_id": thread,
+            "request_id": ids[0].0,
+            "data": answer,
+        }))
+        .await?;
+    assert_eq!(
+        socket.next_json().await?,
+        json!({ "type": "accepted", "thread_id": thread, "request_id": ids[0].0 })
+    );
+
+    let log = server.log(thread, next, 5000).await?;
+    let rows = log["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["type"], "response");
+    assert_eq!(rows[1]["responds_to"], ids[0].0);
+    assert_eq!(rows[1]["data"], answer);
+    let stored = server
+        .database
+        .read_log(ThreadId(thread), ids[0], 10)
+        .await?;
+    assert_eq!(stored[0].entry_type, EntryType::Response);
+    assert_eq!(stored[0].responds_to, Some(ids[0]));
+    socket.expect_silence().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_long_poll_returns_when_a_row_arrives_or_the_wait_ends() -> Result<()> {
+    let server = Server::start().await?;
+    let workspace = server.create_workspace(json!({})).await?;
+    let thread = server.create_thread(workspace, json!([])).await?;
+
+    let empty = server.log(thread, 0, 300).await?;
+    assert_eq!(empty, json!({ "rows": [], "next": 0 }));
+
+    let waiting = {
+        let server = server.clone();
+        tokio::spawn(async move { server.log(thread, 0, 10_000).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    server
+        .post(
+            &format!("/threads/{thread}/messages"),
+            json!({ "text": "late" }),
+        )
+        .await?;
+    let log: Value = waiting.await??;
+    assert_eq!(log["rows"][0]["data"]["text"], "late");
+    assert_eq!(log["next"], log["rows"][0]["event_id"]);
+    assert_eq!(EventId(log["next"].as_i64().unwrap()), EventId(1));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> Result<()> {
+    let server = Server::start().await?;
+    let config = json!({ "consistency": { "model": true }, "idempotency_key": "repo" });
+    let (status, body) = server
+        .post_workspace(config.clone(), Some(b"archive bytes"))
+        .await?;
+    assert_eq!(status, 201, "{body}");
+    let id = body["workspace_id"].as_i64().unwrap();
+
+    let record = server.database.workspace(WorkspaceId(id)).await?.unwrap();
+    assert!(record.consistency.model);
+    assert!(!record.consistency.workspace);
+    let pointer = ObjectKey::new(record.artifact_pointer.unwrap())?;
+    assert!(pointer.as_str().starts_with("archives/"), "{pointer}");
+    assert_eq!(
+        &server.shared.file_store.get_bytes(&pointer).await?[..],
+        b"archive bytes"
+    );
+
+    let (status, body) = server.post_workspace(config, Some(b"again")).await?;
+    assert_eq!((status, body["workspace_id"].as_i64()), (200, Some(id)));
+    let archives = ObjectKey::new("archives")?;
+    assert_eq!(
+        server.shared.file_store.list(&archives).await?,
+        [pointer],
+        "the repeated upload is deleted"
+    );
+
+    let (status, _) = server
+        .post_workspace(json!({ "unknown": 1 }), Some(b"bad"))
+        .await?;
+    assert_eq!(status, 400);
+    assert_eq!(server.shared.file_store.list(&archives).await?.len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_thread_checks_its_tools_and_workspace_and_a_repeated_key_creates_nothing() -> Result<()>
+{
+    let server = Server::start().await?;
+    let workspace = server.create_workspace(json!({})).await?;
+    let tool = json!({
+        "name": "lookup",
+        "description": "Read a ticket",
+        "parameters": { "type": "object" },
+        "executor": "client",
+    });
+    let body = |tools: Value, workspace: i64| {
+        json!({
+            "workspace_id": workspace,
+            "harness": "codex",
+            "tools": tools,
+            "idempotency_key": "main",
+        })
+    };
+
+    let (status, _) = server
+        .post("/threads", body(json!([tool, tool]), workspace))
+        .await?;
+    assert_eq!(status, 400, "tool names are unique");
+    let (status, _) = server.post("/threads", body(json!([tool]), 999)).await?;
+    assert_eq!(status, 404);
+
+    let (status, created) = server
+        .post("/threads", body(json!([tool]), workspace))
+        .await?;
+    assert_eq!(status, 201);
+    let (status, repeated) = server
+        .post("/threads", body(json!([tool]), workspace))
+        .await?;
+    assert_eq!((status, &repeated), (200, &created));
+    let record = server
+        .database
+        .thread(ThreadId(created["thread_id"].as_i64().unwrap()))
+        .await?
+        .unwrap();
+    assert_eq!(record.harness, HarnessType::Codex);
+    assert_eq!(record.available_tools, json!([tool]));
+    assert_eq!(record.parent_thread_id, None);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn messages_and_interrupts_are_responses_and_deleting_is_idempotent() -> Result<()> {
+    let server = Server::start().await?;
+    let workspace = server.create_workspace(json!({})).await?;
+    let thread = server.create_thread(workspace, json!([])).await?;
+
+    let (status, _) = server
+        .post(
+            &format!("/threads/{thread}/messages"),
+            json!({ "text": "hi", "idempotency_key": "send-1" }),
+        )
+        .await?;
+    assert_eq!(status, 201);
+    let (status, _) = server
+        .post(&format!("/threads/{thread}/interrupt"), json!({}))
+        .await?;
+    assert_eq!(status, 201);
+    let (status, _) = server
+        .post(&format!("/threads/{thread}/messages"), json!({}))
+        .await?;
+    assert_eq!(status, 400, "a message needs text");
+    let (status, _) = server
+        .post("/threads/999/messages", json!({ "text": "hi" }))
+        .await?;
+    assert_eq!(status, 404);
+
+    let log = server.log(thread, 0, 0).await?;
+    let data = log["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["type"].clone(), row["data"].clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        data,
+        [
+            (
+                json!("response"),
+                json!({ "type": "user_message", "text": "hi", "idempotency_key": "send-1" })
+            ),
+            (json!("response"), json!({ "type": "interrupt" })),
+        ]
+    );
+
+    let other = server.create_thread(workspace, json!([])).await?;
+    assert_eq!(server.delete(&format!("/threads/{thread}")).await?, 204);
+    assert_eq!(server.delete(&format!("/threads/{thread}")).await?, 204);
+    assert_eq!(server.delete("/threads/999").await?, 404);
+    let (status, _) = server
+        .post(
+            &format!("/threads/{thread}/messages"),
+            json!({ "text": "hi" }),
+        )
+        .await?;
+    assert_eq!(status, 409);
+
+    assert_eq!(
+        server.delete(&format!("/workspaces/{workspace}")).await?,
+        204
+    );
+    assert_eq!(
+        server.delete(&format!("/workspaces/{workspace}")).await?,
+        204
+    );
+    assert!(
+        !server
+            .database
+            .thread(ThreadId(other))
+            .await?
+            .unwrap()
+            .alive
+    );
+    let (status, _) = server
+        .post(
+            "/threads",
+            json!({ "workspace_id": workspace, "harness": "opencode", "tools": [] }),
+        )
+        .await?;
+    assert_eq!(status, 409, "a dead workspace takes no threads");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_model_client_and_mcp_requests_are_delivered_and_answers_are_checked() -> Result<()> {
+    let server = Server::start().await?;
+    let workspace = server.create_workspace(json!({})).await?;
+    let thread = server.create_thread(workspace, json!([])).await?;
+    server
+        .post(
+            &format!("/threads/{thread}/messages"),
+            json!({ "text": "go" }),
+        )
+        .await?;
+    let ids = harness_writes(
+        &server.database,
+        ThreadId(thread),
+        vec![
+            request(Target::Workspace, json!({ "type": "tool", "name": "bash" })),
+            request(Target::Client, json!({ "type": "tool", "name": "open" })),
+            request(Target::Mcp, json!({ "type": "tool", "name": "search" })),
+        ],
+    )
+    .await?;
+
+    let mut socket = server.subscribe(&[workspace]).await?;
+    let delivered = [socket.next_json().await?, socket.next_json().await?];
+    assert_eq!(
+        delivered.map(|message| (message["request_id"].clone(), message["target"].clone())),
+        [
+            (json!(ids[1].0), json!("client")),
+            (json!(ids[2].0), json!("mcp")),
+        ]
+    );
+    socket.expect_silence().await?;
+
+    let answer = |request: EventId, data: Value| {
+        json!({
+            "type": "answer",
+            "thread_id": thread,
+            "request_id": request.0,
+            "data": data,
+        })
+    };
+    let rejected = |request: EventId, reason: &str| {
+        json!({
+            "type": "rejected",
+            "thread_id": thread,
+            "request_id": request.0,
+            "reason": reason,
+        })
+    };
+    let output = json!({ "type": "tool_result", "output": "opened" });
+
+    socket
+        .send_json(answer(
+            ids[1],
+            json!({ "type": "model_result", "events": [] }),
+        ))
+        .await?;
+    assert_eq!(socket.next_json().await?, rejected(ids[1], "invalid"));
+    socket.send_json(answer(ids[0], output.clone())).await?;
+    assert_eq!(
+        socket.next_json().await?,
+        rejected(ids[0], "invalid"),
+        "workspace requests aren't the client's"
+    );
+    socket
+        .send_json(answer(EventId(99), output.clone()))
+        .await?;
+    assert_eq!(
+        socket.next_json().await?,
+        rejected(EventId(99), "not_pending")
+    );
+
+    socket.send_json(answer(ids[1], output.clone())).await?;
+    assert_eq!(socket.next_json().await?["type"], "accepted");
+    socket.send_json(answer(ids[1], output.clone())).await?;
+    assert_eq!(socket.next_json().await?, rejected(ids[1], "not_pending"));
+    let stored = server
+        .database
+        .read_log(ThreadId(thread), EventId(0), 100)
+        .await?;
+    let response = stored
+        .iter()
+        .find(|row| row.responds_to == Some(ids[1]))
+        .unwrap();
+    assert_eq!(response.data, output);
+    socket.expect_silence().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_subagent_thread_is_covered_by_its_workspace_subscription() -> Result<()> {
+    let server = Server::start().await?;
+    let workspace = server.create_workspace(json!({})).await?;
+    let parent = server.create_thread(workspace, json!([])).await?;
+    server
+        .post(
+            &format!("/threads/{parent}/messages"),
+            json!({ "text": "go" }),
+        )
+        .await?;
+    let mut socket = server.subscribe(&[workspace]).await?;
+
+    let child = NewThread {
+        parent_thread_id: Some(ThreadId(parent)),
+        workspace_id: WorkspaceId(workspace),
+        harness: HarnessType::OpenCode,
+        system_prompt: None,
+        available_tools: json!([]),
+    };
+    harness_writes(
+        &server.database,
+        ThreadId(parent),
+        vec![NewEntry::Subagent {
+            data: json!({ "type": "subagent" }),
+            child,
+            prompt: json!({ "type": "user_message", "text": "look" }),
+        }],
+    )
+    .await?;
+    let child = ThreadId(parent + 1);
+    let ids = harness_writes(
+        &server.database,
+        child,
+        vec![request(
+            Target::Model,
+            json!({ "type": "model", "body": {} }),
+        )],
+    )
+    .await?;
+
+    let delivered = socket.next_json().await?;
+    assert_eq!(delivered["thread_id"], child.0);
+    assert_eq!(delivered["request_id"], ids[0].0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()> {
+    let server = Server::start().await?;
+    let workspace = server.create_workspace(json!({})).await?;
+    let thread = server.create_thread(workspace, json!([])).await?;
+    let tool = || request(Target::Client, json!({ "type": "tool", "name": "open" }));
+    let send = |text: &'static str| {
+        let server = server.clone();
+        async move {
+            server
+                .post(
+                    &format!("/threads/{thread}/messages"),
+                    json!({ "text": text }),
+                )
+                .await
+        }
+    };
+    let mut socket = server.subscribe(&[workspace]).await?;
+
+    // A rollback deletes the request.
+    send("one").await?;
+    let rolled_back = harness_writes(&server.database, ThreadId(thread), vec![tool()]).await?[0];
+    assert_eq!(socket.next_json().await?["request_id"], rolled_back.0);
+    let lease = server
+        .database
+        .claim_workspace("workspace", Duration::from_secs(30))
+        .await?
+        .unwrap();
+    assert!(lease.rollback(&[(ThreadId(thread), rolled_back)]).await?);
+    assert_eq!(
+        socket.next_json().await?,
+        json!({ "type": "withdrawn", "thread_id": thread, "request_id": rolled_back.0 })
+    );
+    let marker = server.log(thread, rolled_back.0, 0).await?;
+    assert_eq!(marker["rows"][0]["type"], "rollback");
+    assert_eq!(
+        marker["rows"][0]["data"],
+        json!({ "from": rolled_back.0, "through": rolled_back.0 })
+    );
+
+    // An interrupt closes the turn's open requests at once, before the harness sees it.
+    send("two").await?;
+    let interrupted =
+        harness_writes(&server.database, ThreadId(thread), vec![tool(), tool()]).await?;
+    assert_eq!(socket.next_json().await?["request_id"], interrupted[0].0);
+    assert_eq!(socket.next_json().await?["request_id"], interrupted[1].0);
+    server
+        .post(&format!("/threads/{thread}/interrupt"), json!({}))
+        .await?;
+    let withdrawn = [socket.next_json().await?, socket.next_json().await?];
+    assert!(
+        withdrawn
+            .iter()
+            .all(|message| message["type"] == "withdrawn")
+    );
+    socket
+        .send_json(json!({
+            "type": "answer",
+            "thread_id": thread,
+            "request_id": interrupted[0].0,
+            "data": { "type": "tool_result", "output": "late" },
+        }))
+        .await?;
+    assert_eq!(socket.next_json().await?["reason"], "not_pending");
+
+    // A turn end closes the requests before it, so they're never delivered.
+    harness_writes(
+        &server.database,
+        ThreadId(thread),
+        vec![
+            tool(),
+            NewEntry::Log(json!({
+                "event": {
+                    "type": "turn_finished",
+                    "outcome": { "type": "interrupted", "reason": null },
+                },
+            })),
+        ],
+    )
+    .await?;
+    socket.expect_silence().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_newest_subscriber_takes_the_workspace_even_through_another_process() -> Result<()> {
+    let server = Server::start().await?;
+    let workspace = server.create_workspace(json!({})).await?;
+    let thread = server.create_thread(workspace, json!([])).await?;
+    server
+        .post(
+            &format!("/threads/{thread}/messages"),
+            json!({ "text": "go" }),
+        )
+        .await?;
+    let ids = harness_writes(
+        &server.database,
+        ThreadId(thread),
+        vec![request(
+            Target::Model,
+            json!({ "type": "model", "body": {} }),
+        )],
+    )
+    .await?;
+
+    let mut first = server.subscribe(&[workspace]).await?;
+    assert_eq!(first.next_json().await?["request_id"], ids[0].0);
+    let other = server.another().await?;
+    let mut second = other.subscribe(&[workspace]).await?;
+    assert_eq!(first.next_close().await?, Some(4000));
+    assert_eq!(
+        second.next_json().await?["request_id"],
+        ids[0].0,
+        "the unanswered request goes to the new owner"
+    );
+
+    let mut refused = server.connect().await?;
+    refused
+        .send_json(json!({ "type": "subscribe", "workspaces": [999] }))
+        .await?;
+    assert_eq!(refused.next_json().await?["type"], "error");
+
+    Ok(())
+}

@@ -5,16 +5,18 @@
 CREATE TABLE IF NOT EXISTS workspaces (
     id {identity},
     state TEXT NOT NULL CHECK (state IN ('requested', 'ready', 'dead')),
-    requestor TEXT NOT NULL,
     artifact_pointer TEXT,
     checkpoint_pointer TEXT,
-    -- Which kinds of delivered results are never revoked; see `Consistency`. Flags are 0 or 1,
     -- because sqlx's Any driver can't read SQLite's BOOLEAN.
     model_consistency BIGINT NOT NULL CHECK (model_consistency IN (0, 1)),
     external_tool_consistency BIGINT NOT NULL CHECK (external_tool_consistency IN (0, 1)),
     workspace_consistency BIGINT NOT NULL CHECK (workspace_consistency IN (0, 1)),
-    -- Only increases, so revoked work never shares a sequence index with new work.
     next_sequence_index BIGINT NOT NULL DEFAULT 1,
+    -- Identifies one create call, so a retry finds the workspace it already made.
+    idempotency_key TEXT UNIQUE,
+    -- The API connection that answers this workspace's model, client and MCP requests. Each
+    -- new subscriber overwrites it.
+    responder TEXT,
     lease_expiration BIGINT,
     lease_owner TEXT,
     -- Increases on every claim; every leased write checks it.
@@ -29,18 +31,18 @@ CREATE TABLE IF NOT EXISTS threads (
     state TEXT NOT NULL CHECK (state IN ('alive', 'dead')),
     system_prompt TEXT,
     available_tools TEXT NOT NULL,
-    requestor TEXT NOT NULL,
-    -- Only increases, so a revoked event ID is never given to a new event.
     next_event_id BIGINT NOT NULL DEFAULT 1,
+    idempotency_key TEXT,
     lease_expiration BIGINT,
     lease_owner TEXT,
-    lease_token BIGINT NOT NULL DEFAULT 0
+    lease_token BIGINT NOT NULL DEFAULT 0,
+    UNIQUE (workspace_id, idempotency_key)
 );
 
 CREATE TABLE IF NOT EXISTS thread_log (
     thread_id BIGINT NOT NULL REFERENCES threads (id),
     event_id BIGINT NOT NULL,
-    type TEXT NOT NULL CHECK (type IN ('request', 'response', 'log')),
+    type TEXT NOT NULL CHECK (type IN ('request', 'response', 'log', 'rollback')),
     target TEXT CHECK (target IN ('model', 'workspace', 'client', 'mcp', 'thread')),
     responds_to BIGINT,
     event_data TEXT NOT NULL,

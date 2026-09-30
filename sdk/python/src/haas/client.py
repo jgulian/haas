@@ -1,194 +1,306 @@
 import json
-from collections.abc import Sequence
+import os
+import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
+from dataclasses import asdict
 from pathlib import Path
-from urllib.parse import quote
+from typing import Any, Self
 
 import httpx
 
-from .models import Consistency
-from .stream import EventStream
-from .tools import Tool
+from .models import (
+    Conflict,
+    Consistency,
+    HaasError,
+    InvalidRequest,
+    LogPage,
+    LogRow,
+    ModelCall,
+    NotFound,
+    Tool,
+    ToolCall,
+)
+from .responder import Responder
+from .retry import Retryable, retry
+from .state import State
+
+# How long each long poll waits on the server for new rows.
+FOLLOW_WAIT_MS = 30_000
 
 
 class Haas:
+    """An asyncio client for the HaaS API. Use it as an async context manager.
+
+    `base_url` defaults to the `HAAS_URL` environment variable.
+
+    With `state`, a local file records the IDs behind idempotency keys, log cursors and
+    answers not yet accepted, so a restarted program picks up where it left off. While the API
+    is unreachable or failing, every call retries with backoff, forever or until
+    `give_up_after` seconds of failure, and then raises ApiUnavailable.
+    """
+
     def __init__(
         self,
-        base_url: str = "http://localhost:8787",
+        base_url: str | None = None,
         *,
-        timeout: float = 300,
-        http_client: httpx.Client | None = None,
+        state: str | Path | None = None,
+        give_up_after: float | None = None,
     ) -> None:
-        self._base_url = base_url.rstrip("/")
-        self._timeout = timeout
-        self._http = http_client if http_client is not None else httpx.Client()
-        self._streams: set[EventStream] = set()
-        self.sessions = Sessions(self)
+        base_url = base_url or os.environ.get("HAAS_URL")
+        if not base_url:
+            raise HaasError("Pass base_url or set HAAS_URL to the HaaS API's URL")
+        self.base_url = base_url.rstrip("/")
+        self._give_up_after = give_up_after
+        self._state = State(state, self.base_url) if state is not None else None
+        self._http = httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=httpx.Timeout(60, read=FOLLOW_WAIT_MS / 1000 + 30),
+        )
 
-    def _url(self, path: str) -> str:
-        return f"{self._base_url}{path}"
+    async def __aenter__(self) -> Self:
+        return self
 
-    def close(self) -> None:
-        """Close local streams and connections, leaving remote sessions running.
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.close()
 
-        A supplied http_client is also owned and closed by this client.
-        """
-        for stream in tuple(self._streams):
-            stream.close()
-        self._http.close()
+    async def close(self) -> None:
+        await self._http.aclose()
+        if self._state is not None:
+            self._state.close()
+
+    async def create_workspace(
+        self,
+        archive: str | Path | None = None,
+        *,
+        idempotency_key: str | None = None,
+        consistency: Consistency | None = None,
+    ) -> "Workspace":
+        """Upload a gzip tar archive, if any, and ask for a workspace built from it."""
+        saved = self._saved("workspaces", idempotency_key)
+        if saved is not None:
+            return Workspace(self, saved)
+
+        config = {
+            "consistency": asdict(consistency or Consistency()),
+            "idempotency_key": idempotency_key or new_key(),
+        }
+        files: list[tuple[str, Any]] = [
+            ("config", (None, json.dumps(config), "application/json"))
+        ]
+        if archive is not None:
+            path = Path(archive)
+            files.append(
+                ("archive", (path.name, path.read_bytes(), "application/gzip"))
+            )
+        body = await self._request("POST", "/workspaces", files=files)
+        self._save("workspaces", idempotency_key, body["workspace_id"])
+        return Workspace(self, body["workspace_id"])
+
+    def workspace(self, workspace_id: int) -> "Workspace":
+        return Workspace(self, workspace_id)
+
+    def thread(self, thread_id: int) -> "Thread":
+        return Thread(self, thread_id)
+
+    def responder(
+        self,
+        workspaces: Iterable["Workspace | int"],
+        *,
+        model: Callable[[ModelCall], Awaitable[list[dict[str, Any]]]] | None = None,
+        tools: Mapping[str, Callable[[Any, ToolCall], Awaitable[str]]] | None = None,
+        mcp: Callable[[ToolCall], Awaitable[str]] | None = None,
+    ) -> Responder:
+        """Answer the model, client-tool and MCP requests of every thread on the workspaces."""
+        return Responder(
+            self.base_url,
+            [w.id if isinstance(w, Workspace) else w for w in workspaces],
+            model=model,
+            tools=tools or {},
+            mcp=mcp,
+            state=self._state,
+            give_up_after=self._give_up_after,
+        )
+
+    def _saved(self, kind: str, name: str | None) -> int | None:
+        if self._state is None or name is None:
+            return None
+        return self._state.key(kind, name)
+
+    def _save(self, kind: str, name: str | None, id: int) -> None:
+        if self._state is not None and name is not None:
+            self._state.set_key(kind, name, id)
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        return await retry(
+            self._give_up_after, lambda: self._attempt(method, path, **kwargs)
+        )
+
+    async def _attempt(self, method: str, path: str, **kwargs: Any) -> Any:
+        """One request. Raises Retryable when the API is unreachable or fails with a 5xx."""
+        try:
+            response = await self._http.request(method, path, **kwargs)
+        except httpx.TransportError as error:
+            raise Retryable(f"{method} {path}: {error!r}") from error
+        if response.status_code >= 500:
+            raise Retryable(f"{method} {path}: {response.status_code}")
+        if response.is_success:
+            return response.json() if response.content else None
+
+        try:
+            message = response.json()["error"]
+        except (ValueError, KeyError, TypeError):
+            message = response.text
+        error = {400: InvalidRequest, 404: NotFound, 409: Conflict}.get(
+            response.status_code, HaasError
+        )
+        raise error(f"{method} {path}: {response.status_code} {message}")
 
 
-class Sessions:
-    def __init__(self, client: Haas) -> None:
+def new_key() -> str:
+    """A key for a call the program didn't name, so retrying it can't repeat it."""
+    return uuid.uuid4().hex
+
+
+class Workspace:
+    def __init__(self, client: Haas, workspace_id: int) -> None:
         self._client = client
+        self.id = workspace_id
 
-    def create(
+    async def create_thread(
         self,
         *,
-        archive: str | Path,
         harness: str = "opencode",
-        consistency: Consistency = "interactive",
-        model: str | None = None,
         system_prompt: str | None = None,
-        tools: Sequence[Tool] = (),
-    ) -> "Session":
-        """Upload a workspace archive and start a session with a fixed configuration.
-
-        model uses the "provider/model" form. The server recognizes consistency
-        "full" but currently rejects it as unsupported.
-
-        tools are offered to the model on the session's initial thread. Their
-        calls wait for Session.submit_tool_result; handlers are not run for you.
-        """
+        tools: Iterable[Tool] = (),
+        idempotency_key: str | None = None,
+    ) -> "Thread":
         client = self._client
-        config: dict[str, object] = {
-            "harness": harness,
-            "consistency": consistency,
-            "tools": [
-                {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": tool.parameters,
-                }
-                for tool in tools
-            ],
-        }
-        if model is not None:
-            config["model"] = model
-        if system_prompt is not None:
-            config["system_prompt"] = system_prompt
+        name = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
+        saved = client._saved("threads", name)
+        if saved is not None:
+            return Thread(client, saved)
 
-        path = Path(archive)
-        with path.open("rb") as source:
-            response = client._http.post(
-                client._url("/sessions"),
-                files={
-                    "config": (None, json.dumps(config), "application/json"),
-                    "archive": (path.name, source, "application/gzip"),
-                },
-                timeout=client._timeout,
-            )
-        response.raise_for_status()
-        data = response.json()
-        return Session(client, data["session_id"], data["thread_id"])
+        body = await client._request(
+            "POST",
+            "/threads",
+            json={
+                "workspace_id": self.id,
+                "harness": harness,
+                "system_prompt": system_prompt,
+                "tools": [asdict(tool) for tool in tools],
+                "idempotency_key": idempotency_key or new_key(),
+            },
+        )
+        client._save("threads", name, body["thread_id"])
+        return Thread(client, body["thread_id"])
+
+    async def delete(self) -> None:
+        """Mark the workspace and its threads dead. Deleting again succeeds."""
+        await self._client._request("DELETE", f"/workspaces/{self.id}")
 
 
-class Session:
-    def __init__(self, client: Haas, session_id: str, thread_id: str) -> None:
+class Thread:
+    def __init__(self, client: Haas, thread_id: int) -> None:
         self._client = client
-        self.id = session_id
-        self.thread_id = thread_id
-        self._cursor = 0
-        self._stream: EventStream | None = None
-        self._stopped = False
+        self.id = thread_id
 
-    @property
-    def cursor(self) -> int:
-        """Last batch delivered by this handle, not a processing acknowledgement."""
-        return self._cursor
-
-    def _thread_path(self, suffix: str) -> str:
-        return f"/threads/{quote(self.thread_id, safe='')}/{suffix}"
-
-    def send(self, message: str) -> None:
-        if self._stopped:
-            raise RuntimeError("Session has been stopped")
-
-        client = self._client
-        response = client._http.post(
-            client._url(self._thread_path("messages")),
-            json={"message": message},
-            timeout=client._timeout,
+    async def send(self, text: str, *, idempotency_key: str | None = None) -> int:
+        """Send a user message once, however often it's retried; returns its event ID."""
+        return await self._append(
+            "messages", {"type": "user_message", "text": text}, idempotency_key
         )
-        response.raise_for_status()
 
-    def listen(self, *, after: int | None = None) -> EventStream:
-        """Open a blocking listener. Close it before opening another on this handle.
+    async def interrupt(self, *, idempotency_key: str | None = None) -> int:
+        """Interrupt the current turn; returns the interrupt's event ID."""
+        return await self._append("interrupt", {"type": "interrupt"}, idempotency_key)
 
-        Defaults to the last delivered cursor. Supplying after explicitly allows
-        replay, including after stop. No automatic reconnection is performed.
-        """
-        if self._stream is not None:
-            raise RuntimeError("Close the existing listener before listening again")
-        cursor = self._cursor if after is None else after
-        if type(cursor) is not int or cursor < 0:
-            raise ValueError("after must be a nonnegative integer")
-
+    async def _append(
+        self, path: str, data: dict[str, Any], idempotency_key: str | None
+    ) -> int:
+        """Posts a message or interrupt. The server doesn't deduplicate them, so before
+        repeating one whose first attempt may have landed, it looks for the key in the log."""
         client = self._client
-        request = client._http.build_request(
-            "GET",
-            client._url(self._thread_path("events")),
-            params={"after": cursor},
-            headers={"accept": "text/event-stream"},
-            timeout=httpx.Timeout(client._timeout, read=None),
-        )
-        response = client._http.send(request, stream=True)
-        try:
-            if not response.is_success:
-                response.read()
-            response.raise_for_status()
-            content_type = response.headers.get("content-type", "").split(";", 1)[0]
-            if content_type != "text/event-stream":
-                raise ValueError("Expected a text/event-stream response")
-        except Exception:
-            response.close()
-            raise
+        kind = "messages" if path == "messages" else "interrupts"
+        name = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
+        saved = client._saved(kind, name)
+        if saved is not None:
+            return saved
 
-        stream = EventStream(response, self, cursor)
-        self._stream = stream
-        client._streams.add(stream)
-        return stream
+        key = idempotency_key or new_key()
+        # A key the program chose may have been sent by an earlier run that died.
+        search = idempotency_key is not None
 
-    def submit_tool_result(
-        self, call_id: str, *, output: str | None = None, error: str | None = None
-    ) -> None:
-        """Answer a pending client tool call with exactly one of output or error.
-
-        Pending calls appear as tool_requested events whose preparation owner is
-        "client". The call waits, without a deadline, until it is answered, its
-        turn is aborted, or the session stops. Answering a call that is no longer
-        pending raises an HTTP 404 error.
-        """
-        if (output is None) == (error is None):
-            raise ValueError("Provide exactly one of output or error")
-
-        client = self._client
-        response = client._http.post(
-            client._url(self._thread_path(f"tool_results/{quote(call_id, safe='')}")),
-            json={"output": output} if error is None else {"error": error},
-            timeout=client._timeout,
-        )
-        response.raise_for_status()
-
-    def stop(self) -> None:
-        """Stop remote resources, preserving history. Safe to call again."""
-        if not self._stopped:
-            client = self._client
-            response = client._http.delete(
-                client._url(f"/sessions/{quote(self.id, safe='')}"),
-                timeout=client._timeout,
+        async def attempt() -> int:
+            nonlocal search
+            if search:
+                found = await self._find(data["type"], key)
+                if found is not None:
+                    return found
+            search = True
+            body = await client._attempt(
+                "POST",
+                f"/threads/{self.id}/{path}",
+                json={
+                    **{k: v for k, v in data.items() if k != "type"},
+                    "idempotency_key": key,
+                },
             )
-            response.raise_for_status()
-            self._stopped = True
+            return body["event_id"]
 
-        if self._stream is not None:
-            self._stream.close()
+        event_id = await retry(client._give_up_after, attempt)
+        client._save(kind, name, event_id)
+        return event_id
+
+    async def _find(self, kind: str, key: str) -> int | None:
+        """The event ID of the message or interrupt carrying `key`, if the log has one."""
+        after = 0
+        while True:
+            body = await self._client._attempt(
+                "GET", f"/threads/{self.id}/log", params={"after": after, "limit": 1000}
+            )
+            for row in body["rows"]:
+                data = row["data"]
+                if (
+                    row["type"] == "response"
+                    and isinstance(data, dict)
+                    and data.get("type") == kind
+                    and data.get("idempotency_key") == key
+                ):
+                    return row["event_id"]
+            if not body["rows"]:
+                return None
+            after = body["next"]
+
+    async def read(self, after: int = 0, limit: int = 100, wait_ms: int = 0) -> LogPage:
+        """Log rows after `after`, waiting up to wait_ms for the first one."""
+        body = await self._client._request(
+            "GET",
+            f"/threads/{self.id}/log",
+            params={"after": after, "limit": limit, "wait_ms": wait_ms},
+        )
+        return LogPage(rows=[LogRow(**row) for row in body["rows"]], next=body["next"])
+
+    async def follow(
+        self, after: int | None = None, *, replay: bool = False
+    ) -> AsyncGenerator[LogRow, None]:
+        """Yield log rows as they arrive, forever.
+
+        By default it resumes after the last row the program consumed, as saved in the state
+        file (or from the start without one); `replay` starts from the beginning and `after`
+        after that event. A row counts as consumed once the program asks for the next one.
+        A `rollback` row means the events in its `rolled_back` range were deleted: drop them.
+        """
+        state = self._client._state
+        if after is None:
+            after = 0 if replay or state is None else state.cursor(self.id)
+        while True:
+            page = await self.read(after, limit=1000, wait_ms=FOLLOW_WAIT_MS)
+            for row in page.rows:
+                yield row
+                after = row.event_id
+                if state is not None:
+                    state.set_cursor(self.id, after)
+
+    async def delete(self) -> None:
+        """Mark the thread dead. Deleting again succeeds."""
+        await self._client._request("DELETE", f"/threads/{self.id}")

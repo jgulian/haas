@@ -1,5 +1,7 @@
 //! OpenHaaS: persistent harness sessions backed by managed workspace VMs.
 //!
+//! - [`api`]: the HTTP API and websocket clients use, backed only by the database and file store.
+//! - [`service`]: what every unit's binary shares: flags, handles and the shutdown signal.
 //! - [`database`]: the shared tables the services coordinate through, on SQLite or Postgres.
 //! - [`file_store`]: durable storage of immutable files, kept in a local directory.
 //! - [`harness`]: coding-agent harnesses such as OpenCode, and their events.
@@ -7,10 +9,12 @@
 //! - [`vm`]: the VMs behind workspaces, with QEMU as the backend.
 //! - [`tools`]: the workspace operations harnesses request.
 //! - [`network`]: relay networking attached to workspace VMs.
+pub mod api;
 pub mod database;
 pub mod file_store;
 pub mod harness;
 pub mod network;
+pub mod service;
 pub mod tools;
 pub mod vm;
 pub mod workspace;

@@ -1,19 +1,23 @@
 //! Row types and column values shared by the database's operations.
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Any, Executor, Row, any::AnyRow};
 
 use crate::harness::HarnessType;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct WorkspaceId(pub i64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ThreadId(pub i64);
 
-/// An event's position in its thread's log. IDs only increase, even across revocations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// An event's position in its thread's log. IDs only increase, even across rollbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct EventId(pub i64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +41,8 @@ impl WorkspaceState {
 }
 
 /// The kind of a log row, from the harness's point of view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EntryType {
     /// Written by the harness: work it needs from someone else.
     Request,
@@ -45,6 +50,9 @@ pub enum EntryType {
     Response,
     /// Written by the harness, answering nothing.
     Log,
+    /// Written by a rollback: the range of events it deleted, as `{"from", "through"}`.
+    /// Harnesses skip it, and log readers drop the events it names.
+    Rollback,
 }
 
 impl EntryType {
@@ -53,6 +61,7 @@ impl EntryType {
             Self::Request => "request",
             Self::Response => "response",
             Self::Log => "log",
+            Self::Rollback => "rollback",
         }
     }
 
@@ -61,13 +70,15 @@ impl EntryType {
             "request" => Ok(Self::Request),
             "response" => Ok(Self::Response),
             "log" => Ok(Self::Log),
+            "rollback" => Ok(Self::Rollback),
             other => bail!("Invalid log entry type: {other}"),
         }
     }
 }
 
 /// Who answers a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Target {
     Model,
     Workspace,
@@ -100,13 +111,14 @@ impl Target {
     }
 }
 
-/// Which kinds of results, once delivered to a harness, are never revoked. It belongs to the
+/// Which kinds of results, once delivered to a harness, are never rolled back. It belongs to the
 /// workspace because only a workspace result is speculative until a checkpoint contains it;
-/// every other result is revoked only because it followed one. Every thread on the workspace,
-/// subagents included, follows it. A subagent request always waits, so it's never revoked.
+/// every other result is rolled back only because it followed one. Every thread on the workspace,
+/// subagents included, follows it. A subagent request always waits, so it's never rolled back.
 ///
 /// Status: stored when a workspace is created. The executors that wait on it don't exist yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Consistency {
     /// A model request waits until every earlier workspace result in its thread is durable.
     pub model: bool,
@@ -114,7 +126,7 @@ pub struct Consistency {
     /// is durable.
     pub external_tool: bool,
     /// A workspace result is delivered only once a checkpoint contains it, so nothing is ever
-    /// revoked and the other two hold as well.
+    /// rolled back and the other two hold as well.
     pub workspace: bool,
 }
 
@@ -122,7 +134,6 @@ pub struct Consistency {
 pub struct WorkspaceRecord {
     pub id: WorkspaceId,
     pub state: WorkspaceState,
-    pub requestor: String,
     pub artifact_pointer: Option<String>,
     pub checkpoint_pointer: Option<String>,
     pub consistency: Consistency,
@@ -133,7 +144,6 @@ impl WorkspaceRecord {
         Ok(Self {
             id: WorkspaceId(row.try_get("id")?),
             state: WorkspaceState::from_sql(&row.try_get::<String, _>("state")?)?,
-            requestor: row.try_get("requestor")?,
             artifact_pointer: row.try_get("artifact_pointer")?,
             checkpoint_pointer: row.try_get("checkpoint_pointer")?,
             consistency: Consistency {
@@ -153,7 +163,6 @@ pub struct NewThread {
     pub harness: HarnessType,
     pub system_prompt: Option<String>,
     pub available_tools: Value,
-    pub requestor: String,
 }
 
 impl NewThread {
@@ -162,10 +171,11 @@ impl NewThread {
         &self,
         executor: impl Executor<'e, Database = Any>,
         next_event_id: i64,
+        idempotency_key: Option<&str>,
     ) -> Result<ThreadId> {
         let row = sqlx::query(
             "INSERT INTO threads (parent_thread_id, workspace_id, harness, state, system_prompt, \
-             available_tools, requestor, next_event_id) \
+             available_tools, next_event_id, idempotency_key) \
              VALUES ($1, $2, $3, 'alive', $4, $5, $6, $7) RETURNING id",
         )
         .bind(self.parent_thread_id.map(|id| id.0))
@@ -173,8 +183,8 @@ impl NewThread {
         .bind(self.harness.as_sql())
         .bind(self.system_prompt.as_deref())
         .bind(self.available_tools.to_string())
-        .bind(self.requestor.as_str())
         .bind(next_event_id)
+        .bind(idempotency_key)
         .fetch_one(executor)
         .await?;
 
@@ -191,7 +201,6 @@ pub struct ThreadRecord {
     pub alive: bool,
     pub system_prompt: Option<String>,
     pub available_tools: Value,
-    pub requestor: String,
 }
 
 impl ThreadRecord {
@@ -207,14 +216,14 @@ impl ThreadRecord {
             system_prompt: row.try_get("system_prompt")?,
             available_tools: serde_json::from_str(&row.try_get::<String, _>("available_tools")?)
                 .context("Parse available tools")?,
-            requestor: row.try_get("requestor")?,
         })
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LogRow {
     pub event_id: EventId,
+    #[serde(rename = "type")]
     pub entry_type: EntryType,
     /// Set on requests only.
     pub target: Option<Target>,
@@ -271,6 +280,48 @@ impl WorkspaceEvent {
             sequence_index: row.try_get("sequence_index")?,
             thread_id: ThreadId(row.try_get("thread_id")?),
             request: EventId(row.try_get("request_event_id")?),
+            data: serde_json::from_str(&row.try_get::<String, _>("event_data")?)
+                .context("Parse request data")?,
+        })
+    }
+}
+
+/// The outcome of an insert that carries a client-chosen key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keyed<T> {
+    Created(T),
+    /// An earlier insert used the same key; nothing new was written.
+    Existing(T),
+}
+
+/// The outcome of [`Database::append_response`](super::Database::append_response).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Append {
+    Appended(EventId),
+    /// The thread is dead or missing.
+    ThreadNotAlive,
+    /// `responds_to` names no request in the thread (for example one a rollback deleted), or
+    /// that request already has a response.
+    NotAnswerable,
+}
+
+/// A request that nobody has answered yet, on a workspace a responder owns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingRequest {
+    pub workspace_id: WorkspaceId,
+    pub thread_id: ThreadId,
+    pub request: EventId,
+    pub target: Target,
+    pub data: Value,
+}
+
+impl PendingRequest {
+    pub(super) fn from_row(row: &AnyRow) -> Result<Self> {
+        Ok(Self {
+            workspace_id: WorkspaceId(row.try_get("workspace_id")?),
+            thread_id: ThreadId(row.try_get("thread_id")?),
+            request: EventId(row.try_get("event_id")?),
+            target: Target::from_sql(&row.try_get::<String, _>("target")?)?,
             data: serde_json::from_str(&row.try_get::<String, _>("event_data")?)
                 .context("Parse request data")?,
         })

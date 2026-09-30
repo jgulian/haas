@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{Any, Row, Transaction};
 
 use super::{Database, EventId, ThreadId, WorkspaceEvent, WorkspaceRecord, millis, now_millis};
@@ -82,7 +82,7 @@ impl WorkspaceLease {
     /// held, in which case nothing is written.
     ///
     /// # Errors
-    /// - The event's request no longer exists (a revocation deleted it) or already has a
+    /// - The event's request no longer exists (a rollback deleted it) or already has a
     ///   response.
     pub async fn respond(
         &self,
@@ -160,11 +160,12 @@ impl WorkspaceLease {
         Ok(updated.is_some())
     }
 
-    /// Revokes speculative work in one transaction. For each `(thread, from)`, deletes `from`
+    /// Rolls back speculative work in one transaction. For each `(thread, from)`, deletes `from`
     /// and every later event of the thread, with the workspace events of deleted requests,
-    /// and takes the thread's lease away so its current worker can't write anymore. Returns
+    /// appends a `rollback` row naming the deleted range so log readers can drop it, and
+    /// takes the thread's lease away so its current worker can't write anymore. Returns
     /// `false` when this lease is no longer held, in which case nothing changes.
-    pub async fn revoke(&self, cuts: &[(ThreadId, EventId)]) -> Result<bool> {
+    pub async fn rollback(&self, cuts: &[(ThreadId, EventId)]) -> Result<bool> {
         let mut transaction = self.database.pool.begin().await?;
         if !self.fence(&mut transaction).await? {
             return Ok(false);
@@ -176,12 +177,22 @@ impl WorkspaceLease {
                 .bind(from.0)
                 .execute(&mut *transaction)
                 .await?;
-            sqlx::query(
+            let allocated = sqlx::query(
                 "UPDATE threads SET lease_token = lease_token + 1, lease_owner = NULL, \
-                     lease_expiration = NULL \
-                 WHERE id = $1",
+                     lease_expiration = NULL, next_event_id = next_event_id + 1 \
+                 WHERE id = $1 RETURNING next_event_id",
             )
             .bind(thread.0)
+            .fetch_one(&mut *transaction)
+            .await?;
+            let marker = allocated.try_get::<i64, _>("next_event_id")? - 1;
+            sqlx::query(
+                "INSERT INTO thread_log (thread_id, event_id, type, event_data) \
+                 VALUES ($1, $2, 'rollback', $3)",
+            )
+            .bind(thread.0)
+            .bind(marker)
+            .bind(json!({ "from": from.0, "through": marker - 1 }).to_string())
             .execute(&mut *transaction)
             .await?;
         }
