@@ -1,0 +1,510 @@
+use std::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+
+use anyhow::Result;
+use haas::{
+    database::{
+        Commit, Consistency, Database, EntryType, EventId, LogRow, NewEntry, NewThread, Target,
+        ThreadId, WorkspaceId, WorkspaceState,
+    },
+    harness::HarnessType,
+};
+use serde_json::{Value, json};
+use sqlx::{AnyConnection, AssertSqlSafe, Connection, any::install_default_drivers, raw_sql};
+use tempfile::TempDir;
+
+const LEASE: Duration = Duration::from_secs(30);
+
+/// A fresh, empty database, kept alive for the test.
+struct TestDatabase {
+    database: Database,
+    name: &'static str,
+    _directory: Option<TempDir>,
+}
+
+/// A fresh SQLite file, and a fresh Postgres database when `HAAS_TEST_POSTGRES_URL` names a
+/// server (for example `postgres://postgres@127.0.0.1:5432/postgres`).
+async fn databases() -> Result<Vec<TestDatabase>> {
+    let directory = tempfile::tempdir()?;
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        directory.path().join("haas.sqlite").display()
+    );
+    let mut databases = vec![TestDatabase {
+        database: Database::open(&url).await?,
+        name: "sqlite",
+        _directory: Some(directory),
+    }];
+
+    if let Ok(server) = std::env::var("HAAS_TEST_POSTGRES_URL") {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "haas_test_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        install_default_drivers();
+        let mut admin = AnyConnection::connect(&server).await?;
+        raw_sql(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut admin)
+            .await?;
+        let (base, _) = server.rsplit_once('/').expect("the URL names a database");
+        databases.push(TestDatabase {
+            database: Database::open(&format!("{base}/{name}")).await?,
+            name: "postgres",
+            _directory: None,
+        });
+    }
+
+    Ok(databases)
+}
+
+async fn thread(database: &Database) -> Result<(WorkspaceId, ThreadId)> {
+    let workspace = database
+        .create_workspace(
+            "user-1",
+            Some("workspaces/1/archive.tar.gz"),
+            Consistency {
+                model: true,
+                external_tool: false,
+                workspace: false,
+            },
+        )
+        .await?;
+    let thread = database.create_thread(&new_thread(workspace, None)).await?;
+
+    Ok((workspace, thread))
+}
+
+fn new_thread(workspace: WorkspaceId, parent: Option<ThreadId>) -> NewThread {
+    NewThread {
+        parent_thread_id: parent,
+        workspace_id: workspace,
+        harness: HarnessType::OpenCode,
+        system_prompt: Some("Answer briefly.".into()),
+        available_tools: json!([{ "name": "echo" }]),
+        requestor: "user-1".into(),
+    }
+}
+
+fn request(target: Target, data: Value) -> NewEntry {
+    NewEntry::Request { target, data }
+}
+
+fn committed(commit: Commit) -> Vec<EventId> {
+    match commit {
+        Commit::Committed { ids, .. } => ids,
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+fn kinds(rows: &[LogRow]) -> Vec<(i64, EntryType, Option<i64>)> {
+    rows.iter()
+        .map(|row| {
+            (
+                row.event_id.0,
+                row.entry_type,
+                row.responds_to.map(|id| id.0),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn only_sqlite_files_and_postgres_urls_open() {
+    for url in [
+        "sqlite::memory:",
+        "sqlite:haas.sqlite?mode=memory",
+        "mysql://localhost/haas",
+    ] {
+        assert!(Database::open(url).await.is_err(), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, thread) = thread(&database).await?;
+
+        let record = database.workspace(workspace).await?.unwrap();
+        assert_eq!(record.state, WorkspaceState::Requested, "{name}");
+        assert_eq!(
+            record.artifact_pointer.as_deref(),
+            Some("workspaces/1/archive.tar.gz")
+        );
+        assert_eq!(record.checkpoint_pointer, None);
+        assert_eq!(
+            record.consistency,
+            Consistency {
+                model: true,
+                external_tool: false,
+                workspace: false,
+            }
+        );
+        let record = database.thread(thread).await?.unwrap();
+        assert!(record.alive, "{name}");
+        assert_eq!(record.workspace_id, workspace);
+        assert_eq!(record.harness, HarnessType::OpenCode);
+        assert_eq!(record.available_tools, json!([{ "name": "echo" }]));
+
+        database.mark_thread_dead(thread).await?;
+        database.mark_thread_dead(thread).await?;
+        database.mark_workspace_dead(workspace).await?;
+        assert!(!database.thread(thread).await?.unwrap().alive, "{name}");
+        assert_eq!(
+            database.workspace(workspace).await?.unwrap().state,
+            WorkspaceState::Dead
+        );
+        assert!(
+            database
+                .append_response(thread, None, &json!("late"))
+                .await
+                .is_err(),
+            "{name}: a dead thread takes no responses"
+        );
+        assert!(database.claim_thread("worker", LEASE).await?.is_none());
+        assert!(database.claim_workspace("worker", LEASE).await?.is_none());
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, thread) = thread(&database).await?;
+        assert!(
+            database.claim_thread("harness", LEASE).await?.is_none(),
+            "{name}"
+        );
+
+        // A user message gives the harness work.
+        let message = database
+            .append_response(thread, None, &json!({ "user": "Echo hello" }))
+            .await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert!(
+            database.claim_thread("other", LEASE).await?.is_none(),
+            "{name}"
+        );
+        let responses = database
+            .read_log(thread, lease.consumed_through(), 100)
+            .await?;
+        assert_eq!(kinds(&responses), [(1, EntryType::Response, None)]);
+
+        let ids = committed(
+            lease
+                .commit(
+                    message,
+                    vec![
+                        NewEntry::Log(json!({ "step": 1 })),
+                        request(Target::Workspace, json!({ "tool": "echo" })),
+                        request(Target::Client, json!({ "tool": "open" })),
+                    ],
+                    true,
+                )
+                .await?,
+        );
+        assert_eq!(ids, [EventId(2), EventId(3), EventId(4)], "{name}");
+        assert!(database.claim_thread("harness", LEASE).await?.is_none());
+
+        // The workspace service takes the workspace request, and only that one.
+        let workspace_lease = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        assert_eq!(workspace_lease.workspace().id, workspace);
+        let event = workspace_lease.next_event().await?.unwrap();
+        assert_eq!(event.request, EventId(3), "{name}");
+        assert_eq!(event.sequence_index, 1);
+        assert_eq!(event.data, json!({ "tool": "echo" }));
+        let response = workspace_lease
+            .respond(
+                &event,
+                &json!({ "output": "hello" }),
+                Some(&json!({ "ms": 5 })),
+            )
+            .await?
+            .unwrap();
+        assert_eq!(response, EventId(5));
+        assert!(workspace_lease.next_event().await?.is_none(), "{name}");
+        assert!(workspace_lease.mark_ready().await?);
+        assert!(
+            workspace_lease
+                .set_checkpoint("workspaces/1/checkpoints/1")
+                .await?
+        );
+        workspace_lease.release().await?;
+        let record = database.workspace(workspace).await?.unwrap();
+        assert_eq!(record.state, WorkspaceState::Ready);
+        assert_eq!(
+            record.checkpoint_pointer.as_deref(),
+            Some("workspaces/1/checkpoints/1")
+        );
+
+        // The result is a response after the harness's last entry, so the thread has work again.
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert_eq!(lease.consumed_through(), EventId(4), "{name}");
+        let responses = database
+            .read_log(thread, lease.consumed_through(), 100)
+            .await?;
+        assert_eq!(kinds(&responses), [(5, EntryType::Response, Some(3))]);
+        let log = database.read_log(thread, message, 100).await?;
+        assert_eq!(
+            kinds(&log),
+            [
+                (2, EntryType::Log, None),
+                (3, EntryType::Request, None),
+                (4, EntryType::Request, None),
+                (5, EntryType::Response, Some(3)),
+            ]
+        );
+        assert_eq!(log[2].target, Some(Target::Client));
+        lease.release().await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_response_must_answer_an_existing_request_once() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (_, thread) = thread(&database).await?;
+        let message = database.append_response(thread, None, &json!("hi")).await?;
+        assert!(
+            database
+                .append_response(thread, Some(EventId(99)), &json!("result"))
+                .await
+                .is_err(),
+            "{name}: no such request"
+        );
+
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        let ids = committed(
+            lease
+                .commit(message, vec![request(Target::Model, json!({}))], true)
+                .await?,
+        );
+        database
+            .append_response(thread, Some(ids[0]), &json!("result"))
+            .await?;
+        assert!(
+            database
+                .append_response(thread, Some(ids[0]), &json!("again"))
+                .await
+                .is_err(),
+            "{name}: one response per request"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_taken_over_lease_can_no_longer_write() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (_, thread) = thread(&database).await?;
+        let message = database.append_response(thread, None, &json!("hi")).await?;
+
+        // A worker that dies without releasing leaves the thread claimable once its lease
+        // expires, even with no new responses.
+        let crashed = database
+            .claim_thread("crashed", Duration::from_millis(1))
+            .await?
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let current = database.claim_thread("current", LEASE).await?.unwrap();
+
+        assert!(!crashed.renew(LEASE).await?, "{name}");
+        assert_eq!(
+            crashed
+                .commit(message, vec![NewEntry::Log(json!("stale"))], false)
+                .await?,
+            Commit::LeaseLost
+        );
+        crashed.release().await?;
+        assert!(
+            current.renew(LEASE).await?,
+            "{name}: a stale release changes nothing"
+        );
+        let ids = committed(
+            current
+                .commit(message, vec![NewEntry::Log(json!("fresh"))], false)
+                .await?,
+        );
+        assert_eq!(ids, [EventId(2)], "{name}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revocation_deletes_speculative_work_and_fences_the_harness() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (_, thread) = thread(&database).await?;
+        let message = database.append_response(thread, None, &json!("hi")).await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        let first = committed(
+            lease
+                .commit(
+                    message,
+                    vec![request(Target::Workspace, json!({ "tool": "first" }))],
+                    true,
+                )
+                .await?,
+        );
+
+        // The workspace answers speculatively and the harness moves on.
+        let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let event = workspace.next_event().await?.unwrap();
+        let speculative = workspace
+            .respond(&event, &json!("speculative"), None)
+            .await?
+            .unwrap();
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        let second = committed(
+            lease
+                .commit(
+                    speculative,
+                    vec![request(Target::Workspace, json!({ "tool": "second" }))],
+                    false,
+                )
+                .await?,
+        );
+        assert_eq!(first, [EventId(2)], "{name}");
+        assert_eq!(second, [EventId(4)]);
+
+        // Revoking from the speculative result deletes it and everything after it.
+        assert!(workspace.revoke(&[(thread, speculative)]).await?);
+        assert_eq!(
+            kinds(&database.read_log(thread, EventId(0), 100).await?),
+            [
+                (1, EntryType::Response, None),
+                (2, EntryType::Request, None)
+            ]
+        );
+        assert_eq!(
+            lease
+                .commit(speculative, vec![NewEntry::Log(json!("stale"))], false)
+                .await?,
+            Commit::LeaseLost,
+            "{name}: the harness's lease was taken away"
+        );
+        assert!(
+            database
+                .append_response(thread, Some(second[0]), &json!("late"))
+                .await
+                .is_err(),
+            "{name}: a late result for a revoked request fails"
+        );
+
+        // The first request is queued again, and new events never reuse revoked IDs.
+        let event = workspace.next_event().await?.unwrap();
+        assert_eq!(event.request, first[0]);
+        let replacement = workspace
+            .respond(&event, &json!("replacement"), None)
+            .await?
+            .unwrap();
+        assert_eq!(replacement, EventId(5), "{name}");
+        assert!(workspace.next_event().await?.is_none());
+
+        // The replacement is new to the harness, which picks up after its last kept entry.
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert_eq!(lease.consumed_through(), first[0], "{name}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_subagent_request_creates_its_child_thread_in_the_same_commit() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, parent) = thread(&database).await?;
+        let message = database.append_response(parent, None, &json!("hi")).await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        let ids = committed(
+            lease
+                .commit(
+                    message,
+                    vec![NewEntry::Subagent {
+                        data: json!({ "task": "look around" }),
+                        child: new_thread(workspace, Some(parent)),
+                        prompt: json!({ "user": "Look around" }),
+                    }],
+                    true,
+                )
+                .await?,
+        );
+
+        let child = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert_eq!(child.thread().parent_thread_id, Some(parent), "{name}");
+        assert_eq!(child.thread().workspace_id, workspace);
+        let log = database
+            .read_log(child.thread().id, EventId(0), 100)
+            .await?;
+        assert_eq!(kinds(&log), [(1, EntryType::Response, None)]);
+        assert_eq!(log[0].data, json!({ "user": "Look around" }));
+        assert_eq!(
+            database.read_log(parent, message, 100).await?[0].target,
+            Some(Target::Thread)
+        );
+        assert_eq!(ids, [EventId(2)]);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (_, thread) = thread(&database).await?;
+        let first = database
+            .append_response(thread, None, &json!("first"))
+            .await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+
+        // A message arriving while the harness runs makes its batch stale.
+        let second = database
+            .append_response(thread, None, &json!("second"))
+            .await?;
+        assert_eq!(
+            lease
+                .commit(first, vec![NewEntry::Log(json!("answer"))], false)
+                .await?,
+            Commit::Stale,
+            "{name}"
+        );
+        assert_eq!(database.read_log(thread, EventId(0), 100).await?.len(), 2);
+        assert!(
+            lease.renew(LEASE).await?,
+            "{name}: a stale batch keeps the lease"
+        );
+
+        let ids = committed(
+            lease
+                .commit(second, vec![NewEntry::Log(json!("answer"))], false)
+                .await?,
+        );
+        assert_eq!(ids, [EventId(3)], "{name}");
+
+        // An empty batch still records that the harness consumed the log.
+        let empty = database
+            .append_response(thread, None, &json!("third"))
+            .await?;
+        assert_eq!(
+            lease.commit(empty, Vec::new(), true).await?,
+            Commit::Committed {
+                ids: Vec::new(),
+                through: EventId(5),
+            }
+        );
+        let log = database.read_log(thread, empty, 100).await?;
+        assert_eq!(kinds(&log), [(5, EntryType::Log, None)]);
+        assert_eq!(log[0].data, Value::Null);
+        assert!(
+            database.claim_thread("harness", LEASE).await?.is_none(),
+            "{name}: nothing is new to the harness"
+        );
+    }
+
+    Ok(())
+}

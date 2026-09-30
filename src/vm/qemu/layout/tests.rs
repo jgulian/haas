@@ -121,7 +121,7 @@ async fn only_disk_files_no_slot_or_live_chain_names_are_removed() -> Result<()>
 }
 
 #[tokio::test]
-async fn verification_rejects_a_mismatched_or_incomplete_slot() -> Result<()> {
+async fn disk_verification_rejects_missing_chain_files() -> Result<()> {
     let root = tempfile::tempdir()?;
     let directory = VmDirectory::new(root.path());
     let disks = DiskFiles::of(&directory);
@@ -138,19 +138,6 @@ async fn verification_rejects_a_mismatched_or_incomplete_slot() -> Result<()> {
         ),
     )?;
     let error = |result: Result<()>| format!("{:#}", result.unwrap_err());
-
-    assert!(
-        error(slot.verify(CheckpointKind::Persist, 2).await)
-            .contains("holds generation 3, but the database expects generation 2")
-    );
-    assert!(
-        error(slot.verify(CheckpointKind::Hibernate, 3).await)
-            .contains("is a Persist checkpoint, but the database expects Hibernate")
-    );
-    assert!(error(slot.verify(CheckpointKind::Persist, 3).await).contains("memory.bin"));
-
-    std::fs::write(slot.memory(), b"")?;
-    slot.verify(CheckpointKind::Persist, 3).await?;
 
     let qemu_slot = Slot::from_files(&slot);
     assert!(error(qemu_slot.verify_disks().await).contains("os-1.qcow2"));

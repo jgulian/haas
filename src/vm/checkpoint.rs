@@ -1,5 +1,4 @@
 //! Checkpoint identity shared by every backend: which slot, what kind, which generation.
-use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// One of a VM's two checkpoint slots; the database records which one is current.
@@ -10,32 +9,10 @@ pub enum CheckpointSlot {
 }
 
 impl CheckpointSlot {
-    pub(crate) fn other(self) -> Self {
-        match self {
-            Self::One => Self::Two,
-            Self::Two => Self::One,
-        }
-    }
-
     pub(super) fn directory(self) -> &'static str {
         match self {
             Self::One => "alt_one",
             Self::Two => "alt_two",
-        }
-    }
-
-    pub(crate) fn as_sql(self) -> i64 {
-        match self {
-            Self::One => 1,
-            Self::Two => 2,
-        }
-    }
-
-    pub(crate) fn from_sql(value: i64) -> Result<Self> {
-        match value {
-            1 => Ok(Self::One),
-            2 => Ok(Self::Two),
-            other => bail!("Invalid checkpoint slot: {other}"),
         }
     }
 }
@@ -46,23 +23,6 @@ impl CheckpointSlot {
 pub enum CheckpointKind {
     Persist,
     Hibernate,
-}
-
-impl CheckpointKind {
-    pub(crate) fn as_sql(self) -> &'static str {
-        match self {
-            Self::Persist => "persist",
-            Self::Hibernate => "hibernate",
-        }
-    }
-
-    pub(crate) fn from_sql(value: &str) -> Result<Self> {
-        match value {
-            "persist" => Ok(Self::Persist),
-            "hibernate" => Ok(Self::Hibernate),
-            other => bail!("Invalid checkpoint kind: {other}"),
-        }
-    }
 }
 
 /// The backend-neutral part of a slot's manifest; backends flatten it into their own manifest.

@@ -26,32 +26,24 @@ def run(command):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--opencode",
+        "--postgres",
         action="store_true",
-        help="Also run real OpenCode integrations that need no VM (requires bun run setup)",
-    )
-    parser.add_argument(
-        "--docker",
-        action="store_true",
-        help="Also run Python container integrations (requires Docker)",
+        help="Also run the database tests against Postgres; requires HAAS_TEST_POSTGRES_URL",
     )
     parser.add_argument(
         "--qemu",
         action="store_true",
-        help="Also run real QEMU integrations; implies --opencode, requires HAAS_QEMU_IMAGE",
+        help="Also run real QEMU integrations; requires HAAS_QEMU_IMAGE",
     )
     args = parser.parse_args()
-    opencode = args.opencode or args.qemu
 
     for executable in ["cargo", "bun", "uv"]:
         if shutil.which(executable) is None:
             parser.error(f"{executable} must be installed and on PATH")
-    if opencode and not os.access(ROOT / ".haas/bin/opencode", os.X_OK):
-        parser.error("OpenCode is missing; run bun run setup first")
-    if args.docker:
-        if shutil.which("docker") is None:
-            parser.error("Docker must be installed and on PATH")
-        run(["docker", "info"])
+    if args.postgres and not os.environ.get("HAAS_TEST_POSTGRES_URL"):
+        parser.error(
+            "Set HAAS_TEST_POSTGRES_URL to a Postgres server whose user can create databases"
+        )
     if args.qemu:
         image = os.environ.get("HAAS_QEMU_IMAGE")
         if not image:
@@ -87,60 +79,10 @@ def main():
     run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 
-    if opencode:
-        run(["cargo", "test", "--locked", "--test", "harness", "--", "--ignored"])
+    if args.postgres:
+        run(["cargo", "test", "--locked", "--test", "database"])
     if args.qemu:
-        run(
-            [
-                "cargo",
-                "test",
-                "--locked",
-                "--test",
-                "qemu",
-                "--test",
-                "workspace",
-                "--",
-                "--ignored",
-            ]
-        )
-        run(
-            [
-                "cargo",
-                "test",
-                "--locked",
-                "--test",
-                "end_to_end",
-                "--test",
-                "subagent",
-                "--",
-                "--ignored",
-            ]
-        )
-        run(["cargo", "build", "--locked", "--bin", "main"])
-        run(
-            [
-                *PYTEST,
-                "sdk/python",
-                "-m",
-                "qemu",
-                "--run-qemu",
-                "--haas-binary",
-                str(ROOT / "target/debug/main"),
-                "-ra",
-            ]
-        )
-    if args.docker:
-        # Docker alone runs the container API tests; with --qemu it adds the QEMU SDK tests.
-        run(
-            [
-                *PYTEST,
-                "sdk/python",
-                "-m",
-                "containers",
-                "--run-qemu" if args.qemu else "--run-containers",
-                "-ra",
-            ]
-        )
+        run(["cargo", "test", "--locked", "--test", "qemu", "--", "--ignored"])
 
     print("\nAll selected checks passed.")
 

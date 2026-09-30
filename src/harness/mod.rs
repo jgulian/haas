@@ -1,15 +1,11 @@
 use anyhow::{Result, bail};
 
 mod event;
-mod manager;
-mod opencode;
 
 pub use event::{
     ContentKind, Event, Role, TokenUsage, ToolInvocationOutcome, ToolInvocationPreparation,
     TurnOutcome, WorkspaceCall,
 };
-pub use manager::{EventBatch, EventStream, HarnessManager, Model, ThreadId, ThreadOptions};
-pub use opencode::{OpenCode, OpenCodeConfig, router as opencode_router};
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
@@ -18,18 +14,21 @@ pub use opencode::{OpenCode, OpenCodeConfig, router as opencode_router};
 pub enum HarnessType {
     #[default]
     OpenCode,
+    Codex,
 }
 
 impl HarnessType {
     pub(crate) fn as_sql(self) -> &'static str {
         match self {
             Self::OpenCode => "opencode",
+            Self::Codex => "codex",
         }
     }
 
     pub(crate) fn from_sql(value: &str) -> Result<Self> {
         match value {
             "opencode" => Ok(Self::OpenCode),
+            "codex" => Ok(Self::Codex),
             other => bail!("Invalid harness type: {other}"),
         }
     }

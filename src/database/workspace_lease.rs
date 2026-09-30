@@ -1,0 +1,206 @@
+//! A workspace worker's lease on one workspace, and the writes it fences.
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+use sqlx::{Any, Row, Transaction};
+
+use super::{Database, EventId, ThreadId, WorkspaceEvent, WorkspaceRecord, millis, now_millis};
+
+/// The right to run one workspace. Every write checks that the lease is still held, so a
+/// worker whose lease was taken over can't record results or move the checkpoint.
+pub struct WorkspaceLease {
+    database: Database,
+    workspace: WorkspaceRecord,
+    token: i64,
+}
+
+impl WorkspaceLease {
+    pub(super) fn new(database: Database, workspace: WorkspaceRecord, token: i64) -> Self {
+        Self {
+            database,
+            workspace,
+            token,
+        }
+    }
+
+    /// The workspace as it was when claimed.
+    pub fn workspace(&self) -> &WorkspaceRecord {
+        &self.workspace
+    }
+
+    /// Extends the lease. Returns `false` when it's no longer held.
+    pub async fn renew(&self, duration: Duration) -> Result<bool> {
+        let renewed = sqlx::query(
+            "UPDATE workspaces SET lease_expiration = $1 \
+             WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL RETURNING id",
+        )
+        .bind(now_millis() + millis(duration))
+        .bind(self.workspace.id.0)
+        .bind(self.token)
+        .fetch_optional(&self.database.pool)
+        .await?;
+
+        Ok(renewed.is_some())
+    }
+
+    /// Ends the lease. Does nothing if it's no longer held.
+    pub async fn release(self) -> Result<()> {
+        sqlx::query(
+            "UPDATE workspaces SET lease_owner = NULL, lease_expiration = NULL \
+             WHERE id = $1 AND lease_token = $2",
+        )
+        .bind(self.workspace.id.0)
+        .bind(self.token)
+        .execute(&self.database.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// The first request, in the workspace's order, that has no response yet.
+    pub async fn next_event(&self) -> Result<Option<WorkspaceEvent>> {
+        sqlx::query(
+            "SELECT e.sequence_index, e.thread_id, e.request_event_id, l.event_data \
+             FROM workspace_events e \
+             JOIN thread_log l ON l.thread_id = e.thread_id AND l.event_id = e.request_event_id \
+             WHERE e.workspace_id = $1 AND NOT EXISTS ( \
+                 SELECT 1 FROM thread_log r \
+                 WHERE r.thread_id = e.thread_id AND r.responds_to = e.request_event_id) \
+             ORDER BY e.sequence_index LIMIT 1",
+        )
+        .bind(self.workspace.id.0)
+        .fetch_optional(&self.database.pool)
+        .await?
+        .map(|row| WorkspaceEvent::from_row(&row))
+        .transpose()
+    }
+
+    /// Records an event's response in its thread's log, and optional implementation details
+    /// on the event. Returns the response's event ID, or `None` when the lease is no longer
+    /// held, in which case nothing is written.
+    ///
+    /// # Errors
+    /// - The event's request no longer exists (a revocation deleted it) or already has a
+    ///   response.
+    pub async fn respond(
+        &self,
+        event: &WorkspaceEvent,
+        data: &Value,
+        metadata: Option<&Value>,
+    ) -> Result<Option<EventId>> {
+        let mut transaction = self.database.pool.begin().await?;
+        if !self.fence(&mut transaction).await? {
+            return Ok(None);
+        }
+
+        let allocated = sqlx::query(
+            "UPDATE threads SET next_event_id = next_event_id + 1 \
+             WHERE id = $1 RETURNING next_event_id",
+        )
+        .bind(event.thread_id.0)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let event_id = allocated.try_get::<i64, _>("next_event_id")? - 1;
+        sqlx::query(
+            "INSERT INTO thread_log (thread_id, event_id, type, responds_to, event_data) \
+             VALUES ($1, $2, 'response', $3, $4)",
+        )
+        .bind(event.thread_id.0)
+        .bind(event_id)
+        .bind(event.request.0)
+        .bind(data.to_string())
+        .execute(&mut *transaction)
+        .await
+        .context("Record the workspace response")?;
+        if let Some(metadata) = metadata {
+            sqlx::query(
+                "UPDATE workspace_events SET metadata = $1 \
+                 WHERE workspace_id = $2 AND sequence_index = $3",
+            )
+            .bind(metadata.to_string())
+            .bind(self.workspace.id.0)
+            .bind(event.sequence_index)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+
+        Ok(Some(EventId(event_id)))
+    }
+
+    /// Marks a requested workspace ready. Returns `false` when the lease is no longer held.
+    pub async fn mark_ready(&self) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE workspaces SET state = 'ready' \
+             WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL RETURNING id",
+        )
+        .bind(self.workspace.id.0)
+        .bind(self.token)
+        .fetch_optional(&self.database.pool)
+        .await?;
+
+        Ok(updated.is_some())
+    }
+
+    /// Points the workspace at a newly published checkpoint; this is the checkpoint's commit.
+    /// Returns `false` when the lease is no longer held.
+    pub async fn set_checkpoint(&self, pointer: &str) -> Result<bool> {
+        let updated = sqlx::query(
+            "UPDATE workspaces SET checkpoint_pointer = $1 \
+             WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL RETURNING id",
+        )
+        .bind(pointer)
+        .bind(self.workspace.id.0)
+        .bind(self.token)
+        .fetch_optional(&self.database.pool)
+        .await?;
+
+        Ok(updated.is_some())
+    }
+
+    /// Revokes speculative work in one transaction. For each `(thread, from)`, deletes `from`
+    /// and every later event of the thread, with the workspace events of deleted requests,
+    /// and takes the thread's lease away so its current worker can't write anymore. Returns
+    /// `false` when this lease is no longer held, in which case nothing changes.
+    pub async fn revoke(&self, cuts: &[(ThreadId, EventId)]) -> Result<bool> {
+        let mut transaction = self.database.pool.begin().await?;
+        if !self.fence(&mut transaction).await? {
+            return Ok(false);
+        }
+
+        for (thread, from) in cuts {
+            sqlx::query("DELETE FROM thread_log WHERE thread_id = $1 AND event_id >= $2")
+                .bind(thread.0)
+                .bind(from.0)
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query(
+                "UPDATE threads SET lease_token = lease_token + 1, lease_owner = NULL, \
+                     lease_expiration = NULL \
+                 WHERE id = $1",
+            )
+            .bind(thread.0)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+
+        Ok(true)
+    }
+
+    /// Checks the lease inside `transaction` and locks the workspace row for its duration.
+    async fn fence(&self, transaction: &mut Transaction<'_, Any>) -> Result<bool> {
+        let held = sqlx::query(
+            "UPDATE workspaces SET lease_token = lease_token \
+             WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL RETURNING id",
+        )
+        .bind(self.workspace.id.0)
+        .bind(self.token)
+        .fetch_optional(&mut **transaction)
+        .await?;
+
+        Ok(held.is_some())
+    }
+}

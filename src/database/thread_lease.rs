@@ -1,0 +1,278 @@
+//! A harness worker's lease on one thread, and the writes it fences.
+
+use std::time::Duration;
+
+use anyhow::Result;
+use serde_json::Value;
+use sqlx::{Any, Row, Transaction};
+
+use super::{
+    Database, EventId, NewEntry, Target, ThreadRecord, millis, now_millis, records::EntryType,
+};
+
+/// The right to run one thread's harness. Every write checks that the lease is still held: a
+/// claim by another worker or a revocation takes it away.
+pub struct ThreadLease {
+    database: Database,
+    thread: ThreadRecord,
+    token: i64,
+    consumed_through: EventId,
+}
+
+/// What happened to a harness batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Commit {
+    /// The batch is in the log. `through` is its last event, which is also everything the
+    /// harness has now consumed.
+    Committed { ids: Vec<EventId>, through: EventId },
+    /// Nothing was written: something was appended to the log after the harness read it.
+    /// Reopen the harness from the log and advance again.
+    Stale,
+    /// Nothing was written: another worker or a revocation took the lease.
+    LeaseLost,
+}
+
+impl ThreadLease {
+    pub(super) fn new(
+        database: Database,
+        thread: ThreadRecord,
+        token: i64,
+        consumed_through: EventId,
+    ) -> Self {
+        Self {
+            database,
+            thread,
+            token,
+            consumed_through,
+        }
+    }
+
+    /// The thread as it was when claimed.
+    pub fn thread(&self) -> &ThreadRecord {
+        &self.thread
+    }
+
+    /// The harness's last entry when the thread was claimed. Every response after it is new to
+    /// the harness, because a batch commits only against the log it read.
+    pub fn consumed_through(&self) -> EventId {
+        self.consumed_through
+    }
+
+    /// Extends the lease. Returns `false` when it's no longer held.
+    pub async fn renew(&self, duration: Duration) -> Result<bool> {
+        let renewed = sqlx::query(
+            "UPDATE threads SET lease_expiration = $1 \
+             WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL RETURNING id",
+        )
+        .bind(now_millis() + millis(duration))
+        .bind(self.thread.id.0)
+        .bind(self.token)
+        .fetch_optional(&self.database.pool)
+        .await?;
+
+        Ok(renewed.is_some())
+    }
+
+    /// Commits one harness batch in a single transaction, only if the log is unchanged since
+    /// the worker read it through `read_through`: the entries in order, a workspace event for
+    /// every workspace request, and a child thread for every subagent. An empty batch still
+    /// writes one `log` row with `null` data, recording that the harness consumed the log.
+    /// With `release`, the lease ends in the same transaction.
+    ///
+    /// # Assumptions
+    /// - Each subagent's child names this thread as its parent and this thread's workspace.
+    pub async fn commit(
+        &self,
+        read_through: EventId,
+        mut entries: Vec<NewEntry>,
+        release: bool,
+    ) -> Result<Commit> {
+        let committed = entries.len();
+        if entries.is_empty() {
+            entries.push(NewEntry::Log(Value::Null));
+        }
+        let count = entries.len() as i64;
+        let mut transaction = self.database.pool.begin().await?;
+        let Some(allocated) = sqlx::query(
+            "UPDATE threads SET next_event_id = next_event_id + $1 \
+             WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL \
+               AND next_event_id = $4 \
+             RETURNING next_event_id",
+        )
+        .bind(count)
+        .bind(self.thread.id.0)
+        .bind(self.token)
+        .bind(read_through.0 + 1)
+        .fetch_optional(&mut *transaction)
+        .await?
+        else {
+            return self.rejection(&mut transaction).await;
+        };
+        let first = allocated.try_get::<i64, _>("next_event_id")? - count;
+        let mut next_sequence = self.reserve_sequence(&mut transaction, &entries).await?;
+
+        let mut ids = Vec::with_capacity(entries.len());
+        for (offset, entry) in entries.into_iter().enumerate() {
+            let event_id = first + offset as i64;
+            match entry {
+                NewEntry::Log(data) => {
+                    self.insert(&mut transaction, event_id, EntryType::Log, None, &data)
+                        .await?;
+                }
+                NewEntry::Request { target, data } => {
+                    self.insert(
+                        &mut transaction,
+                        event_id,
+                        EntryType::Request,
+                        Some(target),
+                        &data,
+                    )
+                    .await?;
+                    if target == Target::Workspace {
+                        sqlx::query(
+                            "INSERT INTO workspace_events \
+                             (workspace_id, sequence_index, thread_id, request_event_id) \
+                             VALUES ($1, $2, $3, $4)",
+                        )
+                        .bind(self.thread.workspace_id.0)
+                        .bind(next_sequence)
+                        .bind(self.thread.id.0)
+                        .bind(event_id)
+                        .execute(&mut *transaction)
+                        .await?;
+                        next_sequence += 1;
+                    }
+                }
+                NewEntry::Subagent {
+                    data,
+                    child,
+                    prompt,
+                } => {
+                    let request = Some(Target::Thread);
+                    self.insert(
+                        &mut transaction,
+                        event_id,
+                        EntryType::Request,
+                        request,
+                        &data,
+                    )
+                    .await?;
+                    let created = child.insert(&mut *transaction, 2).await?;
+                    sqlx::query(
+                        "INSERT INTO thread_log (thread_id, event_id, type, event_data) \
+                         VALUES ($1, 1, 'response', $2)",
+                    )
+                    .bind(created.0)
+                    .bind(prompt.to_string())
+                    .execute(&mut *transaction)
+                    .await?;
+                }
+            }
+            ids.push(EventId(event_id));
+        }
+
+        if release {
+            sqlx::query(
+                "UPDATE threads SET lease_owner = NULL, lease_expiration = NULL WHERE id = $1",
+            )
+            .bind(self.thread.id.0)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        ids.truncate(committed);
+
+        Ok(Commit::Committed {
+            ids,
+            through: EventId(first + count - 1),
+        })
+    }
+
+    /// Ends the lease without writing anything else. Does nothing if it's no longer held.
+    pub async fn release(self) -> Result<()> {
+        sqlx::query(
+            "UPDATE threads SET lease_owner = NULL, lease_expiration = NULL \
+             WHERE id = $1 AND lease_token = $2",
+        )
+        .bind(self.thread.id.0)
+        .bind(self.token)
+        .execute(&self.database.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Why a commit's guarded update matched nothing: the lease is gone, or the log moved on.
+    async fn rejection(&self, transaction: &mut Transaction<'_, Any>) -> Result<Commit> {
+        let held = sqlx::query(
+            "SELECT id FROM threads \
+             WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL",
+        )
+        .bind(self.thread.id.0)
+        .bind(self.token)
+        .fetch_optional(&mut **transaction)
+        .await?;
+
+        Ok(match held {
+            Some(_) => Commit::Stale,
+            None => Commit::LeaseLost,
+        })
+    }
+
+    /// Reserves one workspace sequence index per workspace request, returning the first.
+    async fn reserve_sequence(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+        entries: &[NewEntry],
+    ) -> Result<i64> {
+        let requests = entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    NewEntry::Request {
+                        target: Target::Workspace,
+                        ..
+                    }
+                )
+            })
+            .count() as i64;
+        if requests == 0 {
+            return Ok(0);
+        }
+
+        let reserved = sqlx::query(
+            "UPDATE workspaces SET next_sequence_index = next_sequence_index + $1 \
+             WHERE id = $2 RETURNING next_sequence_index",
+        )
+        .bind(requests)
+        .bind(self.thread.workspace_id.0)
+        .fetch_one(&mut **transaction)
+        .await?;
+
+        Ok(reserved.try_get::<i64, _>("next_sequence_index")? - requests)
+    }
+
+    async fn insert(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+        event_id: i64,
+        entry_type: EntryType,
+        target: Option<Target>,
+        data: &Value,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO thread_log (thread_id, event_id, type, target, event_data) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(self.thread.id.0)
+        .bind(event_id)
+        .bind(entry_type.as_sql())
+        .bind(target.map(Target::as_sql))
+        .bind(data.to_string())
+        .execute(&mut **transaction)
+        .await?;
+
+        Ok(())
+    }
+}

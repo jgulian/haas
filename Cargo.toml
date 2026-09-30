@@ -8,10 +8,6 @@ publish = false
 unreachable_pub = "deny"
 
 [[bin]]
-name = "main"
-path = "src/bin/main.rs"
-
-[[bin]]
 name = "qemu-image"
 path = "src/bin/qemu_image.rs"
 
@@ -25,6 +21,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "s
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "sqlite", "postgres"] }
 tempfile = "3"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "time", "sync", "fs", "signal"] }
 clap = { version = "4", features = ["derive", "env"] }
