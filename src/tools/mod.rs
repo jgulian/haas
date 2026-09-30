@@ -1,36 +1,17 @@
-//! Backend-independent tool requests. Shell commands retain their shell semantics.
+//! The tool contract: what a harness sends when a native tool needs someone outside the harness,
+//! and the answers it gets back. `workspace` goes to the workspace, `agents` to the harness
+//! manager, and `client` to the client. `tests/fixtures/tools.json` pins the JSON.
 
-mod offset;
-mod parser;
-mod read_file;
-mod shell;
-mod write_file;
+mod agents;
+mod client;
+#[cfg(test)]
+mod tests;
+mod workspace;
 
-pub use offset::FileOffset;
-pub use parser::{WorkspaceOperationAnalysis, analyze};
-pub use read_file::{ReadFile, ReadFileOptions};
-pub use shell::{Shell, ShellOptions};
-pub use write_file::{WriteFile, WriteFileOptions};
-
-use serde::{Deserialize, Serialize};
-
-/// An operation executed inside a workspace.
-///
-/// This is also the durable workspace-operation history's record. Paths refer to the guest filesystem;
-/// relative paths resolve under /workspace unless the operation supplies a
-/// working directory.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "tool", content = "args", rename_all = "snake_case")]
-pub enum WorkspaceOperation {
-    Shell(Shell),
-    ReadFile(ReadFile),
-    WriteFile(WriteFile),
-}
-
-/// Displayable tool output. Execution failures use the workspace's Result;
-/// a completed shell command may return a nonzero exit code here.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolOutput {
-    pub output: String,
-    pub exit_code: Option<i32>,
-}
+pub use agents::{
+    AgentInput, AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus, Fork,
+};
+pub use client::{Ask, AskAnswer, AskOption, AskQuestion};
+pub use workspace::{
+    CommandResult, ShellRequest, WorkspaceRequest, WorkspaceResult, WriteStdinRequest,
+};
