@@ -1,5 +1,5 @@
-//! Runs every unit in one process, sharing one database pool: the API and the harness manager so
-//! far. The workspace service joins here with its own `Args` and run loop.
+//! Runs every unit in one process, sharing one database pool: the API, the harness manager and
+//! the workspace service.
 
 use anyhow::{Context, Result};
 use axum::Router;
@@ -8,6 +8,7 @@ use haas::{
     api::{ApiArgs, ApiConfig},
     harness::manager::{self, HarnessManagerArgs},
     service::{SharedArgs, shutdown_signal},
+    workspace::{self, WorkspaceArgs},
 };
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -25,6 +26,8 @@ struct Cli {
     api: ApiArgs,
     #[command(flatten)]
     harness: HarnessManagerArgs,
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
 }
 
 #[tokio::main]
@@ -42,7 +45,8 @@ async fn main() -> Result<()> {
         .with_context(|| format!("Listen on {}", api.listen))?;
     tokio::select! {
         served = axum::serve(listener, router) => served?,
-        managed = manager::run(shared, cli.harness) => managed?,
+        managed = manager::run(shared.clone(), cli.harness) => managed?,
+        ran = workspace::run(shared, cli.workspace) => ran?,
         stopped = shutdown_signal() => stopped?,
     }
 

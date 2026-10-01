@@ -18,6 +18,7 @@ PYTHON_SOURCES = [
     "third_party/codex/fetch.py",
     "src/harness/codex/apply_patch.py",
     "src/harness/opencode/files.py",
+    "src/workspace/runner.py",
 ]
 
 

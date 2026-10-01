@@ -5,7 +5,7 @@
 //! - [`database`]: the shared tables the services coordinate through, on SQLite or Postgres.
 //! - [`file_store`]: durable storage of immutable files, kept in a local directory.
 //! - [`harness`]: the harness contract, its OpenCode and Codex implementations, and their events.
-//! - [`workspace`]: a workspace VM and the operations run inside it.
+//! - [`workspace`]: the workspace service, which builds workspace VMs and runs their requests.
 //! - [`vm`]: the VMs behind workspaces, with QEMU as the backend.
 //! - [`tools`]: the workspace operations harnesses request.
 //! - [`timing`]: the poll intervals, lease durations and timeouts the units choose.

@@ -1,0 +1,197 @@
+use std::{path::Path, process::Stdio};
+
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use tokio::{io::AsyncWriteExt, process::Command};
+
+use super::RUNNER;
+
+async fn call(sessions: &Path, operation: Value) -> Result<Value> {
+    let mut child = Command::new("python3")
+        .arg("-c")
+        .arg(RUNNER)
+        .arg(sessions)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(operation.to_string().as_bytes()).await?;
+    drop(stdin);
+    let output = child.wait_with_output().await?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// Starts `request` as session 1 and returns its reply once it exits.
+async fn run_to_exit(sessions: &Path, request: Value) -> Result<Value> {
+    call(
+        sessions,
+        json!({ "op": "start", "session": 1, "request": request }),
+    )
+    .await?;
+    let exited = call(sessions, json!({ "op": "wait", "session": 1, "ms": 5000 })).await?;
+    ensure!(exited == json!(true), "The command did not exit");
+
+    call(sessions, json!({ "op": "read", "session": 1, "offset": 0 })).await
+}
+
+#[tokio::test]
+async fn a_command_runs_to_completion_with_merged_output_and_its_exit_code() -> Result<()> {
+    let sessions = tempfile::tempdir()?;
+    let request = json!({
+        "tool": "shell",
+        "argv": ["sh", "-c", "echo out; echo err >&2; pwd; exit 3"],
+        "workdir": "/tmp",
+    });
+    let reply = run_to_exit(sessions.path(), request.clone()).await?;
+    assert_eq!(
+        reply,
+        json!({ "output": "out\nerr\n/tmp\n", "end": 13, "exit_code": 3, "timed_out": false })
+    );
+
+    // Starting the same session again finds it instead of running the command twice.
+    call(
+        sessions.path(),
+        json!({ "op": "start", "session": 1, "request": request }),
+    )
+    .await?;
+    let again = call(
+        sessions.path(),
+        json!({ "op": "read", "session": 1, "offset": 0 }),
+    )
+    .await?;
+    assert_eq!(again, reply);
+
+    call(sessions.path(), json!({ "op": "remove", "session": 1 })).await?;
+    call(sessions.path(), json!({ "op": "remove", "session": 1 })).await?;
+    assert!(!sessions.path().join("1").exists());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn stdin_is_written_then_closed() -> Result<()> {
+    let sessions = tempfile::tempdir()?;
+    let reply = run_to_exit(
+        sessions.path(),
+        json!({ "tool": "shell", "argv": ["cat"], "workdir": "/", "stdin": "hello" }),
+    )
+    .await?;
+
+    assert_eq!(reply["output"], "hello");
+    assert_eq!(reply["exit_code"], 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_yielded_command_keeps_running_and_takes_each_write_once() -> Result<()> {
+    let sessions = tempfile::tempdir()?;
+    call(
+        sessions.path(),
+        json!({
+            "op": "start",
+            "session": 1,
+            "request": {
+                "tool": "shell",
+                "argv": ["sh", "-c", "echo ready; read a; read b; echo got $a $b"],
+                "workdir": "/",
+                "yield_time_ms": 300,
+            },
+        }),
+    )
+    .await?;
+    let exited = call(
+        sessions.path(),
+        json!({ "op": "wait", "session": 1, "ms": 300 }),
+    )
+    .await?;
+    assert_eq!(exited, json!(false));
+    let first = call(
+        sessions.path(),
+        json!({ "op": "read", "session": 1, "offset": 0 }),
+    )
+    .await?;
+    assert_eq!(first["output"], "ready\n");
+    assert_eq!(first["exit_code"], Value::Null);
+
+    for (seq, chars) in [(2, "x\n"), (2, "x\n"), (3, "y\n")] {
+        call(
+            sessions.path(),
+            json!({ "op": "write", "session": 1, "seq": seq, "chars": chars }),
+        )
+        .await?;
+    }
+    call(
+        sessions.path(),
+        json!({ "op": "wait", "session": 1, "ms": 5000 }),
+    )
+    .await?;
+    let finished = call(
+        sessions.path(),
+        json!({ "op": "read", "session": 1, "offset": first["end"] }),
+    )
+    .await?;
+    assert_eq!(finished["output"], "got x y\n");
+    assert_eq!(finished["exit_code"], 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_past_its_timeout_is_killed() -> Result<()> {
+    let sessions = tempfile::tempdir()?;
+    let reply = run_to_exit(
+        sessions.path(),
+        json!({ "tool": "shell", "argv": ["sleep", "10"], "workdir": "/", "timeout_ms": 200 }),
+    )
+    .await?;
+
+    assert_eq!(reply["timed_out"], true);
+    assert_eq!(reply["exit_code"], 137);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tty_command_sees_a_terminal() -> Result<()> {
+    let sessions = tempfile::tempdir()?;
+    let reply = run_to_exit(
+        sessions.path(),
+        json!({
+            "tool": "shell",
+            "argv": ["sh", "-c", "test -t 0 && test -t 1 && echo tty"],
+            "workdir": "/",
+            "tty": true,
+        }),
+    )
+    .await?;
+
+    assert_eq!(reply["output"], "tty\r\n");
+    assert_eq!(reply["exit_code"], 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_that_cannot_start_exits_127() -> Result<()> {
+    for argv in [json!(["/missing/program"]), json!(["nul\u{0}byte"])] {
+        let sessions = tempfile::tempdir()?;
+        let reply = run_to_exit(
+            sessions.path(),
+            json!({ "tool": "shell", "argv": argv, "workdir": "/" }),
+        )
+        .await?;
+
+        assert_eq!(reply["exit_code"], 127, "{argv}");
+        assert_ne!(reply["output"], "", "{argv}");
+    }
+
+    Ok(())
+}

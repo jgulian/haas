@@ -637,6 +637,41 @@ async fn a_dead_workspace_kills_its_threads_and_takes_no_new_ones() -> Result<()
 }
 
 #[tokio::test]
+async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, _) = thread(&database).await?;
+        let lease = database
+            .claim_workspace("crashed", Duration::from_millis(1))
+            .await?
+            .unwrap();
+        assert!(lease.set_checkpoint("workspaces/1/saves/1").await?);
+        database.mark_workspace_dead(workspace).await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // The holder died without releasing it, so another one stops and releases it.
+        let lease = database.claim_workspace("other", LEASE).await?.unwrap();
+        assert_eq!(lease.workspace().state, WorkspaceState::Dead, "{name}");
+        lease.release().await?;
+        assert!(
+            database.claim_workspace("other", LEASE).await?.is_none(),
+            "{name}: a released dead workspace has no more work"
+        );
+        assert_eq!(
+            database
+                .workspace(workspace)
+                .await?
+                .unwrap()
+                .checkpoint_pointer
+                .as_deref(),
+            Some("workspaces/1/saves/1"),
+            "{name}: its latest save is kept"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests() -> Result<()> {
     for TestDatabase { database, name, .. } in databases().await? {
         let (workspace, thread) = thread(&database).await?;

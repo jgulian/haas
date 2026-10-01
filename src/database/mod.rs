@@ -478,8 +478,9 @@ impl Database {
         )))
     }
 
-    /// Leases a live workspace with work: one still to build, requests without responses, or a
-    /// previous holder whose lease expired without releasing it.
+    /// Leases a workspace with work: a live one still to build or with requests without
+    /// responses, or any workspace whose previous holder's lease expired without releasing
+    /// it, so a dead one is still stopped and released.
     pub async fn claim_workspace(
         &self,
         owner: &str,
@@ -491,14 +492,14 @@ impl Database {
                  lease_token = lease_token + 1 \
              WHERE id = ( \
                  SELECT w.id FROM workspaces w \
-                 WHERE w.state <> 'dead' \
-                   AND (w.lease_expiration IS NULL OR w.lease_expiration < $3) \
-                   AND (w.state = 'requested' OR w.lease_owner IS NOT NULL OR EXISTS ( \
-                       SELECT 1 FROM workspace_events e \
-                       WHERE e.workspace_id = w.id AND NOT EXISTS ( \
-                           SELECT 1 FROM thread_log r \
-                           WHERE r.thread_id = e.thread_id \
-                             AND r.responds_to = e.request_event_id))) \
+                 WHERE (w.lease_expiration IS NULL OR w.lease_expiration < $3) \
+                   AND (w.lease_owner IS NOT NULL OR (w.state <> 'dead' AND ( \
+                       w.state = 'requested' OR EXISTS ( \
+                           SELECT 1 FROM workspace_events e \
+                           WHERE e.workspace_id = w.id AND NOT EXISTS ( \
+                               SELECT 1 FROM thread_log r \
+                               WHERE r.thread_id = e.thread_id \
+                                 AND r.responds_to = e.request_event_id))))) \
                  ORDER BY w.id LIMIT 1) \
                AND (lease_expiration IS NULL OR lease_expiration < $3) \
              RETURNING {WORKSPACE_COLUMNS}, lease_token"

@@ -16,9 +16,12 @@ bootcmd:
   - [apk, add, qemu-guest-agent]
   - [rc-update, add, qemu-guest-agent, default]
   - [rc-service, qemu-guest-agent, start]
+  # The workspace runner keeps its sessions here; /run is tmpfs, emptied on every boot.
+  - [install, -d, -o, "{uid}", -g, "{uid}", /run/haas]
 packages:
   - git
   - iproute2
+  - python3
 ssh_genkeytypes: [ed25519]
 disable_root: true
 write_files:
