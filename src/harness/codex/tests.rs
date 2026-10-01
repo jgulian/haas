@@ -1,16 +1,16 @@
 use std::path::PathBuf;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
-use crate::database::ThreadId;
+use crate::database::{EventId, ThreadId};
 use crate::harness::contract::ToolResult;
 use crate::harness::test_support::{
-    TestLog, answer, call_result, events, interrupt, items_result, metadata, requests, root,
-    text_result, thread, tool_events, user,
+    TestLog, answer, call_result, events, interrupt, items_result, metadata, request_row, requests,
+    root, text_result, thread, tool_events, user,
 };
 use crate::tools::{
-    AgentRequest, AgentResponse, AgentState, AgentStatus, CommandResult, WorkspaceMetadata,
+    AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus, CommandResult, ToolCall,
     WorkspaceResult,
 };
 
@@ -272,20 +272,19 @@ async fn real_codex_reopens_after_a_rollback() {
 #[ignore = "requires the codex CLI (tested with codex-cli 0.159.0); set HAAS_CODEX_BIN to choose one"]
 async fn real_codex_answers_native_tools_through_haas() {
     let harness = start().await;
-    let thread = thread();
+    let thread = ThreadConfiguration {
+        model: "gpt-5.5".into(),
+        ..thread()
+    };
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Work")]);
     let out = harness.advance(&mut session, responses).await.unwrap();
     let ids = log.commit(out);
-    let catalog_model = WorkspaceMetadata {
-        model: "gpt-5.5".into(),
-        ..metadata()
-    };
     let responses = log.deliver(|| {
         vec![answer(
             ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(catalog_model.clone())),
+            Response::Workspace(WorkspaceResult::Metadata(metadata())),
         )]
     });
     let out = harness.advance(&mut session, responses).await.unwrap();
@@ -570,18 +569,19 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
 #[ignore = "requires the codex CLI (tested with codex-cli 0.159.0); set HAAS_CODEX_BIN to choose one"]
 async fn real_codex_offers_classic_tools_to_a_catalog_model() {
     let harness = start().await;
-    let thread = thread();
+    let thread = ThreadConfiguration {
+        model: "gpt-6-sol".into(),
+        ..thread()
+    };
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Hi")]);
     let out = harness.advance(&mut session, responses).await.unwrap();
     let ids = log.commit(out);
-    let mut catalog_model = metadata();
-    catalog_model.model = "gpt-6-sol".into();
     let responses = log.deliver(|| {
         vec![answer(
             ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(catalog_model.clone())),
+            Response::Workspace(WorkspaceResult::Metadata(metadata())),
         )]
     });
     let out = harness.advance(&mut session, responses).await.unwrap();
@@ -630,4 +630,58 @@ async fn real_codex_offers_classic_tools_to_a_catalog_model() {
         "{body}"
     );
     harness.freeze(session).await.unwrap();
+}
+
+#[test]
+fn a_full_fork_copies_through_the_last_finished_turn_without_abandoned_requests() {
+    let row = |id: i64, entry: LogEntry| LogRow {
+        id: EventId(id),
+        entry,
+    };
+    let log = |id: i64, event: Event| {
+        row(
+            id,
+            LogEntry::Log {
+                event: Some(event),
+                native: None,
+            },
+        )
+    };
+    let lookup = Request::Client(ToolCall {
+        name: "lookup".into(),
+        arguments: json!({}),
+    });
+    let history = vec![
+        row(1, user("Find it")),
+        log(2, Event::TurnStarted),
+        request_row(3, json!("call_1"), lookup),
+        request_row(4, Value::Null, Request::Model { body: json!({}) }),
+        row(5, answer(EventId(4), text_result("r1", "Found it."))),
+        log(
+            6,
+            Event::TurnFinished {
+                outcome: TurnOutcome::Completed,
+            },
+        ),
+        row(7, user("Look again")),
+        log(8, Event::TurnStarted),
+        request_row(
+            9,
+            json!("call_2"),
+            Request::Agent(AgentRequest::Spawn(AgentSpawn {
+                prompt: "Help".into(),
+                name: None,
+                agent: None,
+                fork: Fork::All,
+                model: None,
+                reasoning_effort: None,
+            })),
+        ),
+    ];
+
+    let forked = CodexHarness::fork(&history, Fork::All).unwrap();
+    let ids: Vec<_> = forked.iter().map(|row| row.id.0).collect();
+    assert_eq!(ids, [1, 2, 4, 5, 6]);
+    assert_eq!(CodexHarness::fork(&history, Fork::None), Some(Vec::new()));
+    assert_eq!(CodexHarness::fork(&history, Fork::Turns(1)), None);
 }

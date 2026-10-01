@@ -673,10 +673,11 @@ fn spawn_agent(arguments: &str, agents: &Agents, names: &[String]) -> Result<Pla
         .agent_type
         .map(|role| role.trim().to_owned())
         .filter(|role| !role.is_empty());
+    let nickname = agents.nickname(names);
     Ok(Plan::Agent {
         request: AgentRequest::Spawn(AgentSpawn {
             prompt,
-            name: None,
+            name: Some(nickname.clone()),
             agent,
             fork: if args.fork_context {
                 Fork::All
@@ -686,7 +687,7 @@ fn spawn_agent(arguments: &str, agents: &Agents, names: &[String]) -> Result<Pla
             model: args.model,
             reasoning_effort: args.reasoning_effort,
         }),
-        context: json!({ "nickname": agents.nickname(names) }),
+        context: json!({ "nickname": nickname }),
     })
 }
 

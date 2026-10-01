@@ -8,6 +8,7 @@
 //! - [`workspace`]: a workspace VM and the operations run inside it.
 //! - [`vm`]: the VMs behind workspaces, with QEMU as the backend.
 //! - [`tools`]: the workspace operations harnesses request.
+//! - [`timing`]: the poll intervals, lease durations and timeouts the units choose.
 //! - [`network`]: relay networking attached to workspace VMs.
 pub mod api;
 pub mod database;
@@ -15,6 +16,7 @@ pub mod file_store;
 pub mod harness;
 pub mod network;
 pub mod service;
+mod timing;
 pub mod tools;
 pub mod vm;
 pub mod workspace;

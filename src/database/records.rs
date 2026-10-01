@@ -85,7 +85,7 @@ pub enum Target {
     Workspace,
     /// A tool call the client answers, including the thread's MCP tools.
     Client,
-    /// A subagent: a child thread answers it.
+    /// A subagent request, answered by the harness manager's agent answerer.
     Thread,
 }
 
@@ -162,6 +162,29 @@ pub struct NewThread {
     pub harness: HarnessType,
     pub system_prompt: Option<String>,
     pub available_tools: Value,
+    pub metadata: ThreadMetadata,
+}
+
+/// What a thread was created with, beyond its harness, prompt and tools. Only the model is
+/// required; a subagent's child takes its spawn's values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadMetadata {
+    /// The model that answers the thread's model requests.
+    pub model: String,
+    /// The name the thread's parent shows for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// OpenCode's agent profile, such as `explore`. Codex ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Codex's reasoning effort, such as `high`. OpenCode ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// A forked child's last row copied from its parent: its own log starts after it. Only a
+    /// spawn sets it; the API rejects it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_through: Option<EventId>,
 }
 
 impl NewThread {
@@ -174,14 +197,15 @@ impl NewThread {
     ) -> Result<ThreadId> {
         let row = sqlx::query(
             "INSERT INTO threads (parent_thread_id, workspace_id, harness, state, system_prompt, \
-             available_tools, next_event_id, idempotency_key) \
-             VALUES ($1, $2, $3, 'alive', $4, $5, $6, $7) RETURNING id",
+             available_tools, metadata, next_event_id, idempotency_key) \
+             VALUES ($1, $2, $3, 'alive', $4, $5, $6, $7, $8) RETURNING id",
         )
         .bind(self.parent_thread_id.map(|id| id.0))
         .bind(self.workspace_id.0)
         .bind(self.harness.as_sql())
         .bind(self.system_prompt.as_deref())
         .bind(self.available_tools.to_string())
+        .bind(serde_json::to_string(&self.metadata)?)
         .bind(next_event_id)
         .bind(idempotency_key)
         .fetch_one(executor)
@@ -200,6 +224,7 @@ pub struct ThreadRecord {
     pub alive: bool,
     pub system_prompt: Option<String>,
     pub available_tools: Value,
+    pub metadata: ThreadMetadata,
 }
 
 impl ThreadRecord {
@@ -215,6 +240,8 @@ impl ThreadRecord {
             system_prompt: row.try_get("system_prompt")?,
             available_tools: serde_json::from_str(&row.try_get::<String, _>("available_tools")?)
                 .context("Parse available tools")?,
+            metadata: serde_json::from_str(&row.try_get::<String, _>("metadata")?)
+                .context("Parse thread metadata")?,
         })
     }
 }
@@ -251,17 +278,7 @@ impl LogRow {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NewEntry {
     Log(Value),
-    Request {
-        target: Target,
-        data: Value,
-    },
-    /// A `Target::Thread` request, whose child thread is created in the same transaction
-    /// with `prompt` as its first response.
-    Subagent {
-        data: Value,
-        child: NewThread,
-        prompt: Value,
-    },
+    Request { target: Target, data: Value },
 }
 
 /// A workspace request waiting for its response, in the workspace's order.

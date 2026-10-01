@@ -21,7 +21,7 @@ async def response(harness, thread_id, request_id, timeout=10.0):
 async def thread_on_new_workspace(haas):
     workspace = await haas.create_workspace()
     thread = await workspace.create_thread(
-        tools=[Tool("slow", "Waits"), Tool("fail", "Fails")]
+        model="gpt-5", tools=[Tool("slow", "Waits"), Tool("fail", "Fails")]
     )
     return workspace, thread
 

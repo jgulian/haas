@@ -173,15 +173,17 @@ pub(super) fn thread() -> ThreadConfiguration {
                 "required": ["text"],
             }),
         }],
+        model: "gpt-5.1-codex".into(),
+        agent: None,
+        reasoning_effort: None,
     }
 }
 
-pub(super) fn metadata() -> WorkspaceMetadata {
+pub(crate) fn metadata() -> WorkspaceMetadata {
     WorkspaceMetadata {
         directory: "/workspace/project".into(),
         git_root: Some("/workspace/project".into()),
         platform: "linux".into(),
-        model: "gpt-5.1-codex".into(),
         time: "2026-09-30T12:00:00Z".parse().unwrap(),
     }
 }
@@ -222,7 +224,7 @@ pub(super) fn answer(request: EventId, response: Response) -> LogEntry {
 }
 
 /// A stream answering with one assistant message.
-pub(super) fn text_result(id: &str, text: &str) -> Response {
+pub(crate) fn text_result(id: &str, text: &str) -> Response {
     let item = json!({
         "type": "message", "id": format!("msg_{id}"), "role": "assistant", "status": "completed",
         "content": [{ "type": "output_text", "text": text, "annotations": [] }],
@@ -288,10 +290,10 @@ fn stream(id: &str, items: Vec<Value>, deltas: Vec<Value>) -> Response {
 }
 
 /// The repository root, where `bun run setup` puts OpenCode and its plugin under `.haas`.
-pub(super) fn root() -> &'static Path {
+pub(crate) fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
-pub(super) fn repository_path(relative: &str) -> PathBuf {
+pub(crate) fn repository_path(relative: &str) -> PathBuf {
     root().join(relative)
 }

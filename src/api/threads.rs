@@ -11,18 +11,18 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
-use super::{POLL_INTERVAL, error::ApiError};
+use super::error::ApiError;
 use crate::{
-    database::{Append, EventId, Keyed, NewThread, ThreadId, WorkspaceId},
+    database::{Append, EventId, Keyed, NewThread, ThreadId, ThreadMetadata, WorkspaceId},
     harness::{
         HarnessType,
         contract::{Response, ToolDefinition},
     },
     service::Shared,
+    timing::{LOG_MAX_WAIT_MS, POLL_INTERVAL},
 };
 
 const MAX_LIMIT: i64 = 1000;
-const MAX_WAIT_MS: u64 = 60_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +31,7 @@ pub(super) struct CreateThread {
     harness: HarnessType,
     system_prompt: Option<String>,
     tools: Vec<ToolDefinition>,
+    metadata: ThreadMetadata,
     idempotency_key: Option<String>,
 }
 
@@ -70,6 +71,11 @@ pub(super) async fn create(
     body: Result<Json<CreateThread>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let Json(body) = body?;
+    if body.metadata.forked_through.is_some() {
+        return Err(ApiError::bad_request(
+            "forked_through is set only by a spawn",
+        ));
+    }
     let mut names = HashSet::new();
     for tool in &body.tools {
         if tool.name.is_empty() || !names.insert(tool.name.as_str()) {
@@ -94,6 +100,7 @@ pub(super) async fn create(
         harness: body.harness,
         system_prompt: body.system_prompt,
         available_tools: json!(body.tools),
+        metadata: body.metadata,
     };
     let (status, id) = match shared
         .database
@@ -185,9 +192,10 @@ pub(super) async fn log(
     Path(id): Path<ThreadId>,
     Query(query): Query<LogQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if query.after < 0 || !(1..=MAX_LIMIT).contains(&query.limit) || query.wait_ms > MAX_WAIT_MS {
+    if query.after < 0 || !(1..=MAX_LIMIT).contains(&query.limit) || query.wait_ms > LOG_MAX_WAIT_MS
+    {
         return Err(ApiError::bad_request(format!(
-            "Expected after >= 0, 1 <= limit <= {MAX_LIMIT} and wait_ms <= {MAX_WAIT_MS}"
+            "Expected after >= 0, 1 <= limit <= {MAX_LIMIT} and wait_ms <= {LOG_MAX_WAIT_MS}"
         )));
     }
 

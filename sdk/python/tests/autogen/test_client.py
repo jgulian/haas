@@ -35,8 +35,10 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
             )
             tool = Tool("lookup", "Read a ticket")
             with pytest.raises(InvalidRequest):
-                await workspace.create_thread(tools=[tool, tool])
-            thread = await workspace.create_thread(harness="codex", tools=[tool])
+                await workspace.create_thread(model="gpt-5", tools=[tool, tool])
+            thread = await workspace.create_thread(
+                model="gpt-5", harness="codex", tools=[tool]
+            )
             await thread.send("hi")
             await thread.interrupt()
             log = await thread.read()
@@ -66,7 +68,7 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
                 await thread.send("hi")
             await workspace.delete()
             with pytest.raises(Conflict):
-                await workspace.create_thread()
+                await workspace.create_thread(model="gpt-5")
 
     run(scenario)
 
@@ -79,7 +81,9 @@ def test_idempotency_keys_create_and_send_once_across_restarts(server, tmp_path)
     async def first_run():
         async with Haas(server.url, state=state) as haas:
             workspace = await haas.create_workspace(archive, idempotency_key="repo")
-            thread = await workspace.create_thread(idempotency_key="main")
+            thread = await workspace.create_thread(
+                model="gpt-5", idempotency_key="main"
+            )
             message = await thread.send("hi", idempotency_key="hi-1")
             assert await thread.send("hi", idempotency_key="hi-1") == message
             return workspace.id, thread.id, message
@@ -93,7 +97,9 @@ def test_idempotency_keys_create_and_send_once_across_restarts(server, tmp_path)
         # Saved keys return without calling the API, so there's nothing to upload again.
         async with Haas(server.url, state=state, give_up_after=0) as haas:
             workspace = await haas.create_workspace(archive, idempotency_key="repo")
-            thread = await workspace.create_thread(idempotency_key="main")
+            thread = await workspace.create_thread(
+                model="gpt-5", idempotency_key="main"
+            )
             assert (workspace.id, thread.id) == (workspace_id, thread_id)
             assert await thread.send("hi", idempotency_key="hi-1") == message
 
@@ -105,7 +111,9 @@ def test_idempotency_keys_create_and_send_once_across_restarts(server, tmp_path)
         # Without the state file, the server's keys and the log still prevent repeats.
         async with Haas(server.url) as haas:
             workspace = await haas.create_workspace(archive, idempotency_key="repo")
-            thread = await workspace.create_thread(idempotency_key="main")
+            thread = await workspace.create_thread(
+                model="gpt-5", idempotency_key="main"
+            )
             assert (workspace.id, thread.id) == (workspace_id, thread_id)
             assert await thread.send("hi", idempotency_key="hi-1") == message
             assert len((await thread.read()).rows) == 1
@@ -149,7 +157,7 @@ def test_follow_resumes_after_the_last_consumed_row(server, harness, tmp_path):
 
     async def first_run():
         async with Haas(server.url, state=state) as haas:
-            thread = await (await haas.create_workspace()).create_thread()
+            thread = await (await haas.create_workspace()).create_thread(model="gpt-5")
             for text in ["one", "two", "three"]:
                 await thread.send(text)
             rows = thread.follow()
@@ -184,7 +192,7 @@ def test_follow_resumes_after_the_last_consumed_row(server, harness, tmp_path):
 def test_calls_wait_out_an_api_restart_and_give_up_when_told(server):
     async def scenario():
         async with Haas(server.url) as haas:
-            thread = await (await haas.create_workspace()).create_thread()
+            thread = await (await haas.create_workspace()).create_thread(model="gpt-5")
             server.stop()
             restart = asyncio.create_task(asyncio.to_thread(restart_later, server))
             message = await thread.send("sent during the outage")

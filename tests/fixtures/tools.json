@@ -14,7 +14,7 @@
     {"command": {"output": "", "timed_out": true, "wall_time_ms": 120000}},
     {"error": "unknown session 7"},
     "checkpoint",
-    {"metadata": {"directory": "/workspace", "git_root": null, "platform": "linux", "model": "gpt-5", "time": 1790794175829}}
+    {"metadata": {"directory": "/workspace", "git_root": null, "platform": "linux", "time": 1790794175829}}
   ],
   "agent_requests": [
     {"agent": "spawn", "prompt": "Find the bug", "name": "t1", "fork": {"turns": 3}, "model": "gpt-6-luna"},

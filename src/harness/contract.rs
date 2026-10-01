@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::Event;
 use crate::{
     database::EventId,
-    tools::{AgentRequest, AgentResponse, ToolCall, WorkspaceRequest, WorkspaceResult},
+    tools::{AgentRequest, AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult},
 };
 
 /// Work the harness needs from someone else. Each variant is one answerer, so the variant alone
@@ -30,6 +30,18 @@ pub enum Request {
     /// A native tool call the client answers: one of the thread's own tools, however the client
     /// runs it, or a question for the user.
     Client(ToolCall),
+}
+
+impl Request {
+    /// A stored `request` row's data, which holds the request beside its `native`, split into
+    /// the two. A request without `native` gets `null`.
+    pub(crate) fn from_stored(mut data: Value) -> serde_json::Result<(Self, Value)> {
+        let native = data
+            .as_object_mut()
+            .and_then(|data| data.remove("native"))
+            .unwrap_or(Value::Null);
+        Ok((Self::deserialize(&data)?, native))
+    }
 }
 
 /// A `response` row: written by others and addressed to the harness. Each answer's variant is
@@ -115,6 +127,15 @@ pub enum LogEntry {
 pub struct ThreadConfiguration {
     pub system_prompt: Option<String>,
     pub tools: Vec<ToolDefinition>,
+    /// The model that answers the thread's model requests. OpenCode names it to the model and
+    /// chooses its base prompt by it; both harnesses put it in their requests.
+    pub model: String,
+    /// OpenCode's agent profile, such as `explore`, sent with each message. Codex's app-server
+    /// has no parameter for one, so Codex ignores it.
+    pub agent: Option<String>,
+    /// Codex's reasoning effort, sent as `effort` with each turn. OpenCode has no field for it,
+    /// so OpenCode ignores it.
+    pub reasoning_effort: Option<String>,
 }
 
 /// A harness implementation. The harness manager holds a [`Harness::Session`] for as long as it
@@ -147,4 +168,10 @@ pub trait Harness {
 
     /// Release the running session. The log is enough to open it again on any harness manager.
     async fn freeze(&self, session: Self::Session) -> Result<(), ()>;
+
+    /// The rows a child forked from a thread starts its log with, built from the thread's
+    /// `history` alone: no session needs to be open, here or anywhere. The rows keep their event
+    /// IDs, so responses still name their requests. `Fork::None` gives an empty log; `None`
+    /// means this harness can't fork that way.
+    fn fork(history: &[LogRow], fork: Fork) -> Option<Vec<LogRow>>;
 }

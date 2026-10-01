@@ -45,6 +45,10 @@ name = "haas-api"
 path = "src/bin/haas-api/main.rs"
 
 [[bin]]
+name = "haas-harness"
+path = "src/bin/haas-harness/main.rs"
+
+[[bin]]
 name = "qemu-profile"
 path = "src/bin/qemu_profile.rs"
 

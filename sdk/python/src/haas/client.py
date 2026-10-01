@@ -167,17 +167,31 @@ class Workspace:
     async def create_thread(
         self,
         *,
+        model: str,
         harness: str = "opencode",
         system_prompt: str | None = None,
         tools: Iterable[Tool] = (),
+        name: str | None = None,
+        agent: str | None = None,
+        reasoning_effort: str | None = None,
         idempotency_key: str | None = None,
     ) -> "Thread":
         client = self._client
-        name = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
-        saved = client._saved("threads", name)
+        saved_as = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
+        saved = client._saved("threads", saved_as)
         if saved is not None:
             return Thread(client, saved)
 
+        metadata = {
+            key: value
+            for key, value in (
+                ("name", name),
+                ("agent", agent),
+                ("reasoning_effort", reasoning_effort),
+            )
+            if value is not None
+        }
+        metadata["model"] = model
         body = await client._request(
             "POST",
             "/threads",
@@ -186,10 +200,11 @@ class Workspace:
                 "harness": harness,
                 "system_prompt": system_prompt,
                 "tools": [asdict(tool) for tool in tools],
+                "metadata": metadata,
                 "idempotency_key": idempotency_key or new_key(),
             },
         )
-        client._save("threads", name, body["thread_id"])
+        client._save("threads", saved_as, body["thread_id"])
         return Thread(client, body["thread_id"])
 
     async def delete(self) -> None:

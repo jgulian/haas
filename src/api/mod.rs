@@ -8,7 +8,7 @@ mod responder;
 mod threads;
 mod workspaces;
 
-use std::{future::Future, net::SocketAddr, time::Duration};
+use std::{future::Future, net::SocketAddr};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -20,16 +20,12 @@ use tokio::net::TcpListener;
 
 use crate::service::Shared;
 
-/// How often long polls and websockets re-read the database. Nothing notifies them, so this
-/// bounds how late they see a change.
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
-
 /// The API's flags. They carry an `api-` prefix so every unit's flags fit in one command.
 #[derive(Debug, clap::Args)]
 pub struct ApiArgs {
     /// The address the API listens on.
     #[arg(long, env = "HAAS_API_LISTEN", default_value = "127.0.0.1:8787")]
-    pub api_listen: SocketAddr,
+    api_listen: SocketAddr,
 }
 
 pub struct ApiConfig {

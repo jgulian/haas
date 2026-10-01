@@ -24,7 +24,7 @@ mod tools;
 
 use std::{
     path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -39,12 +39,15 @@ use self::{
     tools::{CallOutcome, Plan},
 };
 use super::{
-    TurnOutcome,
+    Metadata, TurnOutcome,
     contract::{Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration, ToolResult},
     event::Event,
     gateway::{Gateway, ModelCall},
 };
-use crate::tools::{AgentResponse, CommandResult, ToolCall, WorkspaceRequest, WorkspaceResult};
+use crate::{
+    timing::OPENCODE_CONNECT_TIMEOUT,
+    tools::{AgentResponse, CommandResult, Fork, ToolCall, WorkspaceRequest, WorkspaceResult},
+};
 
 /// The header the plugin sets on model calls, naming the OpenCode session.
 const SESSION_HEADER: &str = "x-haas-session";
@@ -58,7 +61,7 @@ pub(crate) struct OpenCodeHarnessConfig {
     /// The bundled thread plugin, `.haas/build/thread.js`.
     pub(crate) plugin: PathBuf,
     /// The context and output limits OpenCode assumes for every model; each thread's model name
-    /// comes from its workspace metadata.
+    /// comes from its configuration.
     pub(crate) context_limit: u64,
     pub(crate) output_limit: u64,
 }
@@ -81,7 +84,7 @@ impl OpenCodeHarness {
         let server = Server::start(&config, gateway.base_url()).await?;
         let client = Client::builder()
             .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(OPENCODE_CONNECT_TIMEOUT)
             .build()
             .map_err(|error| tracing::error!("Build the OpenCode client: {error}"))?;
 
@@ -182,7 +185,7 @@ impl OpenCodeHarness {
         session: &mut OpenCodeSession,
         out: &mut Vec<LogEntry>,
     ) -> Result<(), ()> {
-        if session.metadata.is_none() || session.redrive.is_some() {
+        if session.metadata.workspace.is_none() || session.redrive.is_some() {
             return Ok(());
         }
         for text in std::mem::take(&mut session.queued) {
@@ -199,11 +202,7 @@ impl OpenCodeHarness {
     }
 
     async fn send(&self, session: &mut OpenCodeSession, text: String) -> Result<(), ()> {
-        let model = &session
-            .metadata
-            .as_ref()
-            .ok_or_else(|| tracing::error!("A message needs workspace metadata first"))?
-            .model;
+        let model = &session.metadata.model;
         let mut body = json!({
             "parts": [{ "type": "text", "text": text }],
             "model": { "providerID": PROVIDER, "modelID": model },
@@ -211,6 +210,9 @@ impl OpenCodeHarness {
         });
         if let Some(system) = &session.system_prompt {
             body["system"] = json!(system);
+        }
+        if let Some(agent) = &session.metadata.agent {
+            body["agent"] = json!(agent);
         }
         let path = format!("/session/{}/message", session.id);
         self.call(Method::POST, &path, Some(body)).await?;
@@ -527,7 +529,12 @@ impl Harness for OpenCodeHarness {
             thread_tools,
             tools: Value::Array(tools),
             system_prompt: thread.system_prompt.clone(),
-            metadata: restored.metadata,
+            metadata: Metadata {
+                model: thread.model.clone(),
+                agent: thread.agent.clone(),
+                reasoning_effort: thread.reasoning_effort.clone(),
+                workspace: restored.metadata,
+            },
             flushed: restored
                 .events
                 .last()
@@ -612,7 +619,7 @@ impl Harness for OpenCodeHarness {
                 Response::Workspace(WorkspaceResult::Metadata(metadata)) => {
                     // Otherwise a late answer to a request an interrupt abandoned.
                     if target.is_some() {
-                        session.metadata = Some(metadata);
+                        session.metadata.workspace = Some(metadata);
                         let body = json!({ "metadata": session.thread_metadata() });
                         let path = format!("/session/{}", session.id);
                         self.call(Method::PATCH, &path, Some(body)).await?;
@@ -644,7 +651,7 @@ impl Harness for OpenCodeHarness {
         if waiting_on_calls && !session.waiting_on_calls() && !interrupted {
             continue_loop = true;
         }
-        if !session.queued.is_empty() && session.metadata.is_none() {
+        if !session.queued.is_empty() && session.metadata.workspace.is_none() {
             let metadata = Request::Workspace(WorkspaceRequest::Metadata);
             if !session
                 .requests
@@ -687,6 +694,15 @@ impl Harness for OpenCodeHarness {
             let _ = driver.await;
         }
         result
+    }
+
+    /// OpenCode can't fork: its log rows carry the session's own ID, and a child opened from
+    /// copies would replace the parent's live session.
+    fn fork(_history: &[LogRow], fork: Fork) -> Option<Vec<LogRow>> {
+        match fork {
+            Fork::None => Some(Vec::new()),
+            Fork::All | Fork::Turns(_) => None,
+        }
     }
 }
 

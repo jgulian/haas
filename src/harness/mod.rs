@@ -1,17 +1,33 @@
 //! Harnesses behind one contract. `contract` holds the log's `event_data` types and the `Harness`
 //! trait the harness manager drives; `opencode` and `codex` implement it and share the model
-//! `gateway`. `event` holds the harness-neutral events a thread records. Start at `contract`.
+//! `gateway`. `event` holds the harness-neutral events a thread records. `manager` is the
+//! harness manager unit, which claims threads and drives their sessions through the contract.
+//! Start at `contract`.
 use anyhow::{Result, bail};
 
-mod codex;
+use crate::tools::WorkspaceMetadata;
+
+pub(crate) mod codex;
 pub mod contract;
 mod event;
 mod gateway;
-mod opencode;
+pub mod manager;
+pub(crate) mod opencode;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 pub use event::{ContentKind, Event, Role, TokenUsage, TurnOutcome};
+
+/// What a session tells the model about where and as what it runs: the thread-level fields,
+/// fixed when the session opens, and the workspace's answer to its metadata request once it
+/// arrives.
+#[derive(Clone, Debug, Default)]
+struct Metadata {
+    model: String,
+    agent: Option<String>,
+    reasoning_effort: Option<String>,
+    workspace: Option<WorkspaceMetadata>,
+}
 
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,

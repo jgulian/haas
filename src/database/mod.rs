@@ -12,14 +12,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use sqlx::{
-    AnyPool, AssertSqlSafe, Row,
+    Any, AnyPool, AssertSqlSafe, Row, Transaction,
     any::{AnyPoolOptions, install_default_drivers},
     raw_sql,
 };
 
 pub use records::{
     Append, Consistency, EntryType, EventId, Keyed, LogRow, NewEntry, NewThread, PendingRequest,
-    Target, ThreadId, ThreadRecord, WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
+    Target, ThreadId, ThreadMetadata, ThreadRecord, WorkspaceEvent, WorkspaceId, WorkspaceRecord,
+    WorkspaceState,
 };
 pub use thread_lease::{Commit, ThreadLease};
 pub use workspace_lease::WorkspaceLease;
@@ -31,7 +32,7 @@ const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, checkpoint_pointer
                                  workspace_consistency";
 
 const THREAD_COLUMNS: &str = "id, parent_thread_id, workspace_id, harness, state, system_prompt, \
-                              available_tools";
+                              available_tools, metadata";
 
 /// A connection pool to the shared database. Cloning shares the pool.
 #[derive(Clone)]
@@ -203,52 +204,91 @@ impl Database {
         data: &Value,
     ) -> Result<Append> {
         let mut transaction = self.pool.begin().await?;
-        // Every writer of a thread's log updates its row first, so holding it serializes the
-        // checks below with other appends, commits and rollbacks.
-        let Some(allocated) = sqlx::query(
-            "UPDATE threads SET next_event_id = next_event_id + 1 \
-             WHERE id = $1 AND state = 'alive' RETURNING next_event_id",
-        )
-        .bind(thread.0)
-        .fetch_optional(&mut *transaction)
-        .await?
-        else {
-            return Ok(Append::ThreadNotAlive);
-        };
-        let event_id = allocated.try_get::<i64, _>("next_event_id")? - 1;
-
-        if let Some(request) = responds_to {
-            let answerable = sqlx::query(
-                "SELECT event_id FROM thread_log q \
-                 WHERE q.thread_id = $1 AND q.event_id = $2 AND q.type = 'request' \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM thread_log r \
-                       WHERE r.thread_id = q.thread_id AND r.responds_to = q.event_id)",
-            )
-            .bind(thread.0)
-            .bind(request.0)
-            .fetch_optional(&mut *transaction)
-            .await?;
-            if answerable.is_none() {
-                return Ok(Append::NotAnswerable);
-            }
+        let appended = append(&mut transaction, thread, responds_to, data).await?;
+        if matches!(appended, Append::Appended(_)) {
+            transaction.commit().await?;
         }
 
-        sqlx::query(
-            "INSERT INTO thread_log \
-             (thread_id, event_id, type, responds_to, event_data) \
-             VALUES ($1, $2, 'response', $3, $4)",
-        )
-        .bind(thread.0)
-        .bind(event_id)
-        .bind(responds_to.map(|id| id.0))
-        .bind(data.to_string())
-        .execute(&mut *transaction)
-        .await
-        .context("Append the response")?;
-        transaction.commit().await?;
+        Ok(appended)
+    }
 
-        Ok(Append::Appended(EventId(event_id)))
+    /// Answers `parent`'s spawn `request` in one transaction: creates `child` with the `forked`
+    /// rows copied as they are, adds `prompt` as the next response, then appends `answer(child)`
+    /// as the request's response. Nothing is written unless the answer is appended, and the
+    /// returned [`Append`] is the answer's.
+    ///
+    /// # Assumptions
+    /// - `forked` is in log order, and the child's `metadata.forked_through` names its last row.
+    pub async fn spawn(
+        &self,
+        parent: ThreadId,
+        request: EventId,
+        child: &NewThread,
+        forked: &[LogRow],
+        prompt: &Value,
+        answer: impl FnOnce(ThreadId) -> Result<Value>,
+    ) -> Result<Append> {
+        let mut transaction = self.pool.begin().await?;
+        let prompt_id = forked.last().map_or(1, |row| row.event_id.0 + 1);
+        let created = child.insert(&mut *transaction, prompt_id + 1, None).await?;
+        for row in forked {
+            sqlx::query(
+                "INSERT INTO thread_log \
+                 (thread_id, event_id, type, target, responds_to, event_data) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(created.0)
+            .bind(row.event_id.0)
+            .bind(row.entry_type.as_sql())
+            .bind(row.target.map(Target::as_sql))
+            .bind(row.responds_to.map(|id| id.0))
+            .bind(row.data.to_string())
+            .execute(&mut *transaction)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO thread_log (thread_id, event_id, type, event_data) \
+             VALUES ($1, $2, 'response', $3)",
+        )
+        .bind(created.0)
+        .bind(prompt_id)
+        .bind(prompt.to_string())
+        .execute(&mut *transaction)
+        .await?;
+        let appended = append(&mut transaction, parent, Some(request), &answer(created)?).await?;
+        if matches!(appended, Append::Appended(_)) {
+            transaction.commit().await?;
+        }
+
+        Ok(appended)
+    }
+
+    /// Answers `caller`'s `request` in one transaction: appends `message`, if any, to
+    /// `target`, then appends `answer` as the request's response, given the message's event ID
+    /// when `target` was alive to take it. Nothing is written unless the answer is appended,
+    /// and the returned [`Append`] is the answer's.
+    pub async fn interact(
+        &self,
+        caller: ThreadId,
+        request: EventId,
+        target: ThreadId,
+        message: Option<&Value>,
+        answer: impl FnOnce(Option<EventId>) -> Result<Value>,
+    ) -> Result<Append> {
+        let mut transaction = self.pool.begin().await?;
+        let written = match message {
+            Some(message) => match append(&mut transaction, target, None, message).await? {
+                Append::Appended(id) => Some(id),
+                _ => None,
+            },
+            None => None,
+        };
+        let appended = append(&mut transaction, caller, Some(request), &answer(written)?).await?;
+        if matches!(appended, Append::Appended(_)) {
+            transaction.commit().await?;
+        }
+
+        Ok(appended)
     }
 
     /// Log rows after `after`, in order.
@@ -309,17 +349,24 @@ impl Database {
             .collect()
     }
 
-    /// Requests with one of `targets` and no response, on alive threads of the workspaces
-    /// `connection` is the responder for, ordered by thread and event.
+    /// Requests with one of `targets` and no response on alive threads, ordered by thread and
+    /// event. With a `connection`, only threads of the workspaces it is the responder for.
     ///
     /// # Assumptions
     /// - `targets` is not empty.
     pub async fn pending_requests(
         &self,
-        connection: &str,
+        connection: Option<&str>,
         targets: &[Target],
     ) -> Result<Vec<PendingRequest>> {
-        let placeholders = (2..targets.len() + 2)
+        let (responder, first) = match connection {
+            Some(_) => (
+                "JOIN workspaces w ON w.id = t.workspace_id AND w.responder = $1",
+                2,
+            ),
+            None => ("", 1),
+        };
+        let placeholders = (first..targets.len() + first)
             .map(|index| format!("${index}"))
             .collect::<Vec<_>>()
             .join(", ");
@@ -327,15 +374,17 @@ impl Database {
             "SELECT t.workspace_id, l.thread_id, l.event_id, l.target, l.event_data \
              FROM thread_log l \
              JOIN threads t ON t.id = l.thread_id \
-             JOIN workspaces w ON w.id = t.workspace_id \
-             WHERE w.responder = $1 AND t.state = 'alive' AND l.type = 'request' \
+             {responder} \
+             WHERE t.state = 'alive' AND l.type = 'request' \
                AND l.target IN ({placeholders}) \
                AND NOT EXISTS ( \
                    SELECT 1 FROM thread_log r \
                    WHERE r.thread_id = l.thread_id AND r.responds_to = l.event_id) \
              ORDER BY l.thread_id, l.event_id"
-        )))
-        .bind(connection);
+        )));
+        if let Some(connection) = connection {
+            query = query.bind(connection);
+        }
         for target in targets {
             query = query.bind(target.as_sql());
         }
@@ -345,6 +394,35 @@ impl Database {
             .await?
             .iter()
             .map(PendingRequest::from_row)
+            .collect()
+    }
+
+    /// Child threads in the order they were created: `parent`'s, or every thread that has a
+    /// parent when `parent` is `None`. With `alive_only`, dead children are left out.
+    pub async fn children(
+        &self,
+        parent: Option<ThreadId>,
+        alive_only: bool,
+    ) -> Result<Vec<ThreadRecord>> {
+        let mut filter = match parent {
+            Some(_) => "parent_thread_id = $1".to_owned(),
+            None => "parent_thread_id IS NOT NULL".to_owned(),
+        };
+        if alive_only {
+            filter.push_str(" AND state = 'alive'");
+        }
+        let mut query = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {THREAD_COLUMNS} FROM threads WHERE {filter} ORDER BY id"
+        )));
+        if let Some(parent) = parent {
+            query = query.bind(parent.0);
+        }
+
+        query
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(ThreadRecord::from_row)
             .collect()
     }
 
@@ -440,6 +518,60 @@ impl Database {
         })
         .transpose()
     }
+}
+
+/// Appends a response to `thread`'s log inside `transaction`, which the caller commits.
+async fn append(
+    transaction: &mut Transaction<'_, Any>,
+    thread: ThreadId,
+    responds_to: Option<EventId>,
+    data: &Value,
+) -> Result<Append> {
+    // Every writer of a thread's log updates its row first, so holding it serializes the
+    // checks below with other appends, commits and rollbacks.
+    let Some(allocated) = sqlx::query(
+        "UPDATE threads SET next_event_id = next_event_id + 1 \
+         WHERE id = $1 AND state = 'alive' RETURNING next_event_id",
+    )
+    .bind(thread.0)
+    .fetch_optional(&mut **transaction)
+    .await?
+    else {
+        return Ok(Append::ThreadNotAlive);
+    };
+    let event_id = allocated.try_get::<i64, _>("next_event_id")? - 1;
+
+    if let Some(request) = responds_to {
+        let answerable = sqlx::query(
+            "SELECT event_id FROM thread_log q \
+             WHERE q.thread_id = $1 AND q.event_id = $2 AND q.type = 'request' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM thread_log r \
+                   WHERE r.thread_id = q.thread_id AND r.responds_to = q.event_id)",
+        )
+        .bind(thread.0)
+        .bind(request.0)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        if answerable.is_none() {
+            return Ok(Append::NotAnswerable);
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO thread_log \
+         (thread_id, event_id, type, responds_to, event_data) \
+         VALUES ($1, $2, 'response', $3, $4)",
+    )
+    .bind(thread.0)
+    .bind(event_id)
+    .bind(responds_to.map(|id| id.0))
+    .bind(data.to_string())
+    .execute(&mut **transaction)
+    .await
+    .context("Append the response")?;
+
+    Ok(Append::Appended(EventId(event_id)))
 }
 
 fn now_millis() -> i64 {

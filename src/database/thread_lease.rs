@@ -74,13 +74,10 @@ impl ThreadLease {
     }
 
     /// Commits one harness batch in a single transaction, only if the log is unchanged since
-    /// the worker read it through `read_through`: the entries in order, a workspace event for
-    /// every workspace request, and a child thread for every subagent. An empty batch still
+    /// the worker read it through `read_through`: the entries in order, and a workspace event
+    /// for every workspace request. An empty batch still
     /// writes one `log` row with `null` data, recording that the harness consumed the log.
     /// With `release`, the lease ends in the same transaction.
-    ///
-    /// # Assumptions
-    /// - Each subagent's child names this thread as its parent and this thread's workspace.
     pub async fn commit(
         &self,
         read_through: EventId,
@@ -142,30 +139,6 @@ impl ThreadLease {
                         .await?;
                         next_sequence += 1;
                     }
-                }
-                NewEntry::Subagent {
-                    data,
-                    child,
-                    prompt,
-                } => {
-                    let request = Some(Target::Thread);
-                    self.insert(
-                        &mut transaction,
-                        event_id,
-                        EntryType::Request,
-                        request,
-                        &data,
-                    )
-                    .await?;
-                    let created = child.insert(&mut *transaction, 2, None).await?;
-                    sqlx::query(
-                        "INSERT INTO thread_log (thread_id, event_id, type, event_data) \
-                         VALUES ($1, 1, 'response', $2)",
-                    )
-                    .bind(created.0)
-                    .bind(prompt.to_string())
-                    .execute(&mut *transaction)
-                    .await?;
                 }
             }
             ids.push(EventId(event_id));

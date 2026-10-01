@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS threads (
     state TEXT NOT NULL CHECK (state IN ('alive', 'dead')),
     system_prompt TEXT,
     available_tools TEXT NOT NULL,
+    -- `ThreadMetadata` as JSON: the model, name, agent and reasoning effort it was created with,
+    -- and where a forked child's copy of its parent's log ends.
+    metadata TEXT NOT NULL,
     next_event_id BIGINT NOT NULL DEFAULT 1,
     idempotency_key TEXT,
     lease_expiration BIGINT,

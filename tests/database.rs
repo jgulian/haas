@@ -7,7 +7,7 @@ use anyhow::Result;
 use haas::{
     database::{
         Append, Commit, Consistency, Database, EntryType, EventId, Keyed, LogRow, NewEntry,
-        NewThread, Target, ThreadId, WorkspaceId, WorkspaceState,
+        NewThread, Target, ThreadId, ThreadMetadata, WorkspaceId, WorkspaceState,
     },
     harness::HarnessType,
 };
@@ -93,6 +93,13 @@ fn new_thread(workspace: WorkspaceId, parent: Option<ThreadId>) -> NewThread {
         harness: HarnessType::OpenCode,
         system_prompt: Some("Answer briefly.".into()),
         available_tools: json!([{ "name": "echo" }]),
+        metadata: ThreadMetadata {
+            model: "gpt-5".into(),
+            name: None,
+            agent: None,
+            reasoning_effort: None,
+            forked_through: None,
+        },
     }
 }
 
@@ -442,7 +449,8 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
 }
 
 #[tokio::test]
-async fn a_subagent_request_creates_its_child_thread_in_the_same_commit() -> Result<()> {
+async fn a_spawn_creates_its_forked_child_and_answers_the_request_in_one_transaction() -> Result<()>
+{
     for TestDatabase { database, name, .. } in databases().await? {
         let (workspace, parent) = thread(&database).await?;
         let message = append(&database, parent, None, json!("hi")).await?;
@@ -451,29 +459,55 @@ async fn a_subagent_request_creates_its_child_thread_in_the_same_commit() -> Res
             lease
                 .commit(
                     message,
-                    vec![NewEntry::Subagent {
+                    vec![NewEntry::Request {
+                        target: Target::Thread,
                         data: json!({ "task": "look around" }),
-                        child: new_thread(workspace, Some(parent)),
-                        prompt: json!({ "user": "Look around" }),
                     }],
-                    true,
+                    false,
                 )
                 .await?,
         );
-
-        let child = database.claim_thread("harness", LEASE).await?.unwrap();
-        assert_eq!(child.thread().parent_thread_id, Some(parent), "{name}");
-        assert_eq!(child.thread().workspace_id, workspace);
-        let log = database
-            .read_log(child.thread().id, EventId(0), 100)
+        // The child starts with a copy of the parent's message.
+        let forked = database.read_log(parent, EventId(0), 1).await?;
+        let mut child = new_thread(workspace, Some(parent));
+        child.metadata.forked_through = Some(message);
+        let prompt = json!({ "user": "Look around" });
+        let spawned = database
+            .spawn(parent, ids[0], &child, &forked, &prompt, |child| {
+                Ok(json!({ "child": child }))
+            })
             .await?;
-        assert_eq!(kinds(&log), [(1, EntryType::Response, None)]);
-        assert_eq!(log[0].data, json!({ "user": "Look around" }));
+        assert_eq!(spawned, Append::Appended(EventId(3)), "{name}");
+
+        let children = database.children(Some(parent), false).await?;
+        assert_eq!(children.len(), 1, "{name}");
+        assert_eq!(children[0].workspace_id, workspace);
+        assert_eq!(children[0].metadata.forked_through, Some(message), "{name}");
+        let log = database.read_log(children[0].id, EventId(0), 100).await?;
         assert_eq!(
-            database.read_log(parent, message, 100).await?[0].target,
-            Some(Target::Thread)
+            kinds(&log),
+            [
+                (1, EntryType::Response, None),
+                (2, EntryType::Response, None),
+            ]
         );
-        assert_eq!(ids, [EventId(2)]);
+        assert_eq!((&log[0].data, &log[1].data), (&json!("hi"), &prompt));
+        let parent_log = database.read_log(parent, ids[0], 100).await?;
+        assert_eq!(kinds(&parent_log), [(3, EntryType::Response, Some(2))]);
+        assert_eq!(parent_log[0].data, json!({ "child": children[0].id }));
+
+        // An answered spawn creates no second child.
+        let again = database
+            .spawn(parent, ids[0], &child, &[], &prompt, |child| {
+                Ok(json!({ "child": child }))
+            })
+            .await?;
+        assert_eq!(again, Append::NotAnswerable, "{name}");
+        assert_eq!(
+            database.children(Some(parent), false).await?.len(),
+            1,
+            "{name}"
+        );
     }
 
     Ok(())
@@ -624,7 +658,7 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
         let targets = [Target::Model, Target::Client];
         assert!(
             database
-                .pending_requests("first", &targets)
+                .pending_requests(Some("first"), &targets)
                 .await?
                 .is_empty(),
             "{name}: nobody owns the workspace yet"
@@ -632,7 +666,7 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
 
         assert!(database.take_responder(&[workspace], "first").await?);
         assert_eq!(database.owned_workspaces("first").await?, [workspace]);
-        let pending = database.pending_requests("first", &targets).await?;
+        let pending = database.pending_requests(Some("first"), &targets).await?;
         assert_eq!(
             pending
                 .iter()
@@ -646,7 +680,7 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
         assert_eq!(pending[0].data, json!({ "call": 1 }));
         assert_eq!(
             database
-                .pending_requests("first", &[Target::Client])
+                .pending_requests(Some("first"), &[Target::Client])
                 .await?
                 .len(),
             1
@@ -654,7 +688,10 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
 
         append(&database, thread, Some(ids[0]), json!("answer")).await?;
         assert_eq!(
-            database.pending_requests("first", &targets).await?.len(),
+            database
+                .pending_requests(Some("first"), &targets)
+                .await?
+                .len(),
             1,
             "{name}: an answered request is no longer pending"
         );
@@ -663,19 +700,22 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
         assert!(database.owned_workspaces("first").await?.is_empty());
         assert!(
             database
-                .pending_requests("first", &targets)
+                .pending_requests(Some("first"), &targets)
                 .await?
                 .is_empty()
         );
         assert_eq!(
-            database.pending_requests("second", &targets).await?.len(),
+            database
+                .pending_requests(Some("second"), &targets)
+                .await?
+                .len(),
             1
         );
 
         database.mark_thread_dead(thread).await?;
         assert!(
             database
-                .pending_requests("second", &targets)
+                .pending_requests(Some("second"), &targets)
                 .await?
                 .is_empty(),
             "{name}: a dead thread's requests are not pending"

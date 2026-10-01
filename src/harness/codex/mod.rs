@@ -46,7 +46,7 @@ use super::{
     event::Event,
     gateway::{Gateway, ModelCalls},
 };
-use crate::tools::{AgentResponse, ToolCall, WorkspaceRequest, WorkspaceResult};
+use crate::tools::{AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult};
 
 /// The header Codex sets on model calls, naming its thread.
 const THREAD_HEADER: &str = "thread-id";
@@ -126,7 +126,8 @@ impl CodexHarness {
         items: Vec<Value>,
         input: Vec<String>,
     ) -> Result<(), ()> {
-        let metadata = session.state.metadata.as_ref().ok_or_else(|| {
+        let metadata = &session.state.metadata;
+        let workspace = metadata.workspace.as_ref().ok_or_else(|| {
             tracing::error!("A Codex thread needs workspace metadata");
         })?;
         let started = self
@@ -134,7 +135,7 @@ impl CodexHarness {
             .call(
                 "thread/start",
                 json!({
-                    "cwd": metadata.directory,
+                    "cwd": workspace.directory,
                     "model": metadata.model,
                     "dynamicTools": session.tools,
                     "developerInstructions": session.system_prompt,
@@ -158,13 +159,11 @@ impl CodexHarness {
             .into_iter()
             .map(|text| json!({ "type": "text", "text": text, "text_elements": [] }))
             .collect();
-        let turn = self
-            .server
-            .call(
-                "turn/start",
-                json!({ "threadId": thread_id, "input": input }),
-            )
-            .await?;
+        let mut params = json!({ "threadId": thread_id, "input": input });
+        if let Some(effort) = &session.state.metadata.reasoning_effort {
+            params["effort"] = json!(effort);
+        }
+        let turn = self.server.call("turn/start", params).await?;
         session.live = Some(Live {
             server: Some(self.server.clone()),
             thread_id,
@@ -307,9 +306,10 @@ impl CodexSession {
     /// Answer or request every call of the last model result, all at once; the next thread gets
     /// their outputs.
     fn request_calls(&mut self, upstream: &Upstream, out: &mut Vec<LogEntry>) -> Result<(), ()> {
-        let metadata = self.state.metadata.as_ref().ok_or(())?;
+        let metadata = &self.state.metadata;
+        let workspace = metadata.workspace.as_ref().ok_or(())?;
         let place = Place {
-            directory: &metadata.directory,
+            directory: &workspace.directory,
             agent_names: &upstream.agent_names,
             truncation: Truncation::of(
                 upstream.catalog["models"]
@@ -427,11 +427,15 @@ impl Harness for CodexHarness {
                 })
             })
             .collect();
+        let mut state = State::read(history)?;
+        state.metadata.model = thread.model.clone();
+        state.metadata.agent = thread.agent.clone();
+        state.metadata.reasoning_effort = thread.reasoning_effort.clone();
         Ok(CodexSession {
             tools,
             thread_tools: thread.tools.iter().map(|tool| tool.name.clone()).collect(),
             system_prompt: thread.system_prompt.clone(),
-            state: State::read(history)?,
+            state,
             live: None,
             redrive: None,
         })
@@ -489,7 +493,7 @@ impl Harness for CodexHarness {
                     }
                 }
                 (Response::Workspace(WorkspaceResult::Metadata(metadata)), Some(_)) => {
-                    session.state.metadata = Some(metadata);
+                    session.state.metadata.workspace = Some(metadata);
                 }
                 (
                     Response::Agent(AgentResponse::Message {
@@ -547,7 +551,7 @@ impl Harness for CodexHarness {
             if state.queued.is_empty() {
                 break;
             }
-            if state.metadata.is_none() {
+            if state.metadata.workspace.is_none() {
                 let metadata = Request::Workspace(WorkspaceRequest::Metadata);
                 if !state
                     .requests
@@ -587,6 +591,46 @@ impl Harness for CodexHarness {
 
     async fn freeze(&self, mut session: Self::Session) -> Result<(), ()> {
         self.stop_thread(&mut session).await
+    }
+
+    /// A full fork copies the history through the thread's last finished turn, leaving out
+    /// requests that turn abandoned without an answer. The open turn, which holds the spawn
+    /// itself, isn't copied. A turn count can't be cut out of the log, because every model
+    /// request's input holds the whole history before it.
+    fn fork(history: &[LogRow], fork: Fork) -> Option<Vec<LogRow>> {
+        match fork {
+            Fork::None => Some(Vec::new()),
+            Fork::Turns(_) => None,
+            Fork::All => {
+                let end = history.iter().rposition(|row| {
+                    matches!(
+                        row.entry,
+                        LogEntry::Log {
+                            event: Some(Event::TurnFinished { .. }),
+                            ..
+                        }
+                    )
+                });
+                let copied = end.map_or(&history[..0], |end| &history[..=end]);
+                let answered: HashSet<_> = copied
+                    .iter()
+                    .filter_map(|row| match row.entry {
+                        LogEntry::Response { responds_to, .. } => responds_to,
+                        _ => None,
+                    })
+                    .collect();
+                Some(
+                    copied
+                        .iter()
+                        .filter(|row| {
+                            !matches!(row.entry, LogEntry::Request { .. })
+                                || answered.contains(&row.id)
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            }
+        }
     }
 }
 

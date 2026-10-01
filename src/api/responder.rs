@@ -18,13 +18,13 @@ use serde_json::Value;
 use tokio::time::{MissedTickBehavior, interval};
 use uuid::Uuid;
 
-use super::POLL_INTERVAL;
 use crate::{
     database::{
         Append, Database, EntryType, EventId, PendingRequest, Target, ThreadId, WorkspaceId,
     },
     harness::{Event, contract::Response},
     service::Shared,
+    timing::POLL_INTERVAL,
 };
 
 /// The close code telling a client that a newer connection took one of its workspaces. It
@@ -247,7 +247,7 @@ impl Responder {
     async fn open_requests(&mut self) -> Result<Vec<PendingRequest>> {
         let pending = self
             .database
-            .pending_requests(&self.id, &self.targets)
+            .pending_requests(Some(&self.id), &self.targets)
             .await?;
         let mut open = Vec::with_capacity(pending.len());
         // Pending requests come ordered by thread, then event.

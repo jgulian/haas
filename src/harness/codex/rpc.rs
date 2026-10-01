@@ -10,9 +10,9 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 
+use crate::timing::CODEX_CALL_TIMEOUT;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -103,7 +103,7 @@ impl AppServer {
             .insert(id, sender);
         self.send(json!({ "id": id, "method": method, "params": params }))
             .await?;
-        match timeout(Duration::from_secs(60), receiver).await {
+        match timeout(CODEX_CALL_TIMEOUT, receiver).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => {
                 tracing::error!("Codex {method} failed: {error}");

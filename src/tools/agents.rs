@@ -1,6 +1,6 @@
-//! Subagent requests, answered by the harness manager rather than inside a harness, and their
-//! responses. Harnesses translate native tools such as OpenCode's `task` and Codex's
-//! `spawn_agent` into these. `tests/fixtures/tools.json` pins the JSON; start at [`AgentRequest`].
+//! Subagent requests, answered by the harness manager's agent answerer rather than inside a
+//! harness, and their responses. Harnesses translate native tools such as OpenCode's `task` and
+//! Codex's `spawn_agent` into these. `tests/fixtures/tools.json` pins the JSON; start at [`AgentRequest`].
 //!
 //! Status: proposed. The `start_turn` flag, addressing any thread in the tree, and resumable
 //! close are proposals awaiting review (see `tool-parity.md`).

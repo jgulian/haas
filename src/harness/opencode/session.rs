@@ -8,15 +8,12 @@ use tokio::{sync::oneshot, task::JoinHandle};
 
 use super::{native::View, tools::Place};
 use crate::harness::{
-    TurnOutcome,
+    Metadata, TurnOutcome,
     contract::{LogEntry, Request},
     event::Event,
     gateway::ModelCalls,
 };
-use crate::{
-    database::EventId,
-    tools::{ToolCall, WorkspaceMetadata},
-};
+use crate::{database::EventId, tools::ToolCall};
 
 pub(crate) struct OpenCodeSession {
     pub(super) id: String,
@@ -25,7 +22,7 @@ pub(crate) struct OpenCodeSession {
     pub(super) thread_tools: HashSet<String>,
     pub(super) tools: Value,
     pub(super) system_prompt: Option<String>,
-    pub(super) metadata: Option<WorkspaceMetadata>,
+    pub(super) metadata: Metadata,
     /// The last durable sequence number in the log.
     pub(super) flushed: Option<u64>,
     pub(super) view: View,
@@ -53,7 +50,7 @@ impl OpenCodeSession {
     /// The session's OpenCode metadata record, which the thread plugin reads.
     pub(super) fn thread_metadata(&self) -> Value {
         let mut thread = json!({ "tools": self.tools });
-        if let Some(metadata) = &self.metadata {
+        if let Some(metadata) = &self.metadata.workspace {
             // "Today's date" as JavaScript's `toDateString` prints it, such as `Wed Sep 30 2026`,
             // from the metadata's time in UTC rather than this host's clock.
             let date = metadata.time.format("%a %b %d %Y").to_string();
@@ -82,7 +79,7 @@ impl OpenCodeSession {
 
     /// Where the thread's tools act, from its workspace metadata.
     pub(super) fn place(&self) -> Result<Place<'_>, ()> {
-        let metadata = self.metadata.as_ref().ok_or_else(|| {
+        let metadata = self.metadata.workspace.as_ref().ok_or_else(|| {
             tracing::error!("A tool call needs workspace metadata first");
         })?;
         Ok(Place {

@@ -17,10 +17,11 @@ use super::{
 use crate::{
     database::EventId,
     harness::{
+        Metadata,
         contract::{LogEntry, LogRow, Request, Response, ToolResult},
         event::Event,
     },
-    tools::{AgentResponse, WorkspaceMetadata, WorkspaceRequest, WorkspaceResult},
+    tools::{AgentResponse, WorkspaceRequest, WorkspaceResult},
 };
 
 /// The user message Codex adds to the history when a turn is interrupted (codex-cli 0.159.0).
@@ -31,7 +32,8 @@ const TURN_ABORTED: &str = "<turn_aborted>\nThe user interrupted the previous tu
 /// Everything a session knows between Codex threads; the log alone rebuilds it.
 #[derive(Default)]
 pub(super) struct State {
-    pub(super) metadata: Option<WorkspaceMetadata>,
+    /// The model is set when the session opens; the log holds only the workspace's part.
+    pub(super) metadata: Metadata,
     /// Model-visible items without Codex's initial context.
     pub(super) history: Vec<Value>,
     /// The input (without initial context) of the model request waiting for its result.
@@ -146,7 +148,7 @@ impl State {
                     match (response.clone(), target) {
                         (Response::Model { events }, Some(_)) => state.deliver(&events),
                         (Response::Workspace(WorkspaceResult::Metadata(metadata)), Some(_)) => {
-                            state.metadata = Some(metadata);
+                            state.metadata.workspace = Some(metadata);
                         }
                         // Queued messages come back with the queue marker that follows.
                         (
@@ -176,7 +178,7 @@ impl State {
     /// time: Codex writes this host's local date and timezone there, which the model must not
     /// see. The time is UTC, so the timezone becomes `Etc/UTC`.
     pub(super) fn dated(&self, mut body: Value, initial_context: usize) -> Value {
-        let Some(metadata) = &self.metadata else {
+        let Some(metadata) = &self.metadata.workspace else {
             return body;
         };
         // As Codex formats `current_date`.

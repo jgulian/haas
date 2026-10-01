@@ -13,7 +13,7 @@ def test_a_responder_answers_a_model_call_and_the_log_shows_it(server, harness):
     async def scenario():
         async with Haas(server.url) as haas:
             workspace = await haas.create_workspace()
-            thread = await workspace.create_thread()
+            thread = await workspace.create_thread(model="gpt-5")
             message = await thread.send("Say hi")
 
             rows = thread.follow()

@@ -129,7 +129,12 @@ impl Server {
         let (status, body) = self
             .post(
                 "/threads",
-                json!({ "workspace_id": workspace, "harness": "opencode", "tools": tools }),
+                json!({
+                    "workspace_id": workspace,
+                    "harness": "opencode",
+                    "tools": tools,
+                    "metadata": { "model": "gpt-5" },
+                }),
             )
             .await?;
         ensure!(status == 201, "create thread: {status} {body}");

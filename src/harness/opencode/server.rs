@@ -1,7 +1,7 @@
 //! The patched OpenCode server process one harness runs, configured to send model calls to the
 //! gateway and to load the thread plugin.
 
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{path::PathBuf, process::Stdio};
 
 use serde_json::json;
 use tempfile::TempDir;
@@ -13,6 +13,7 @@ use tokio::{
 };
 
 use super::{OpenCodeHarnessConfig, PROVIDER, TEMPLATE_MODEL};
+use crate::timing::OPENCODE_START_TIMEOUT;
 
 pub(super) struct Server {
     // Tokio terminates the process when this owned handle is dropped.
@@ -79,7 +80,7 @@ impl Server {
             .map_err(|error| tracing::error!("Launch OpenCode: {error}"))?;
         let stdout = process.stdout.take().ok_or(())?;
         let mut lines = BufReader::new(stdout).lines();
-        let url = timeout(Duration::from_secs(60), async {
+        let url = timeout(OPENCODE_START_TIMEOUT, async {
             loop {
                 let line = lines.next_line().await.ok().flatten()?;
                 tracing::info!(target: "opencode", "{line}");

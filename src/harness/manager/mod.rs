@@ -1,0 +1,337 @@
+//! The harness manager: claims threads with work, runs each one's harness session, and commits
+//! what the harness returns. It meets the other units only through the database: it reads
+//! thread logs and writes harness entries. It uses `harness` for the sessions and `database`
+//! for the log. Start at [`run`].
+
+mod agents;
+#[cfg(test)]
+mod tests;
+
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::time::sleep;
+
+use crate::{
+    database::{
+        self, Commit, Database, EntryType, EventId, NewEntry, Target, ThreadId, ThreadLease,
+    },
+    harness::{
+        Event, HarnessType,
+        codex::{CodexHarness, CodexHarnessConfig},
+        contract::{
+            Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration, ToolDefinition,
+        },
+        opencode::{OpenCodeHarness, OpenCodeHarnessConfig},
+    },
+    service::Shared,
+    timing::{POLL_INTERVAL, THREAD_LEASE, THREAD_RENEW_INTERVAL},
+};
+
+/// Log rows read per query.
+const PAGE: i64 = 500;
+
+/// The harness manager's flags. They carry a `harness-` prefix so every unit's flags fit in one
+/// command.
+#[derive(Debug, clap::Args)]
+pub struct HarnessManagerArgs {
+    /// The patched OpenCode executable, `.haas/bin/opencode` after `bun run setup`.
+    #[arg(long, env = "HAAS_HARNESS_OPENCODE_BIN")]
+    harness_opencode_bin: PathBuf,
+    /// The bundled thread plugin, `.haas/build/thread.js` after `bun run setup`.
+    #[arg(long, env = "HAAS_HARNESS_OPENCODE_PLUGIN")]
+    harness_opencode_plugin: PathBuf,
+    /// The context limit, in tokens, OpenCode assumes for every model.
+    #[arg(long, env = "HAAS_HARNESS_CONTEXT_LIMIT")]
+    harness_context_limit: u64,
+    /// The output limit, in tokens, OpenCode assumes for every model.
+    #[arg(long, env = "HAAS_HARNESS_OUTPUT_LIMIT")]
+    harness_output_limit: u64,
+    /// The Codex CLI, codex-cli 0.159.0.
+    #[arg(long, env = "HAAS_HARNESS_CODEX_BIN")]
+    harness_codex_bin: PathBuf,
+    /// Where `bun run setup` ran: Codex's fetched files are under its `.haas/codex`.
+    #[arg(long, env = "HAAS_HARNESS_CODEX_ROOT")]
+    harness_codex_root: PathBuf,
+}
+
+/// One running instance of each harness, shared by every thread this manager drives.
+#[derive(Clone)]
+struct Harnesses {
+    opencode: Arc<OpenCodeHarness>,
+    codex: Arc<CodexHarness>,
+}
+
+/// Starts both harnesses, then claims and drives threads, with the agent answerer beside them,
+/// until an error stops either. Each claimed thread runs as its own task; a task that fails
+/// logs the failure and lets its lease expire, so another claim reopens the thread from its log.
+///
+/// # Errors
+/// - A harness fails to start, or the database fails while claiming.
+pub async fn run(shared: Shared, args: HarnessManagerArgs) -> Result<()> {
+    let opencode = OpenCodeHarness::start(OpenCodeHarnessConfig {
+        binary: args.harness_opencode_bin,
+        plugin: args.harness_opencode_plugin,
+        context_limit: args.harness_context_limit,
+        output_limit: args.harness_output_limit,
+    })
+    .await
+    .map_err(|()| anyhow!("Start the OpenCode harness"))?;
+    let codex = CodexHarness::start(CodexHarnessConfig {
+        binary: args.harness_codex_bin,
+        root: args.harness_codex_root,
+    })
+    .await
+    .map_err(|()| anyhow!("Start the Codex harness"))?;
+    let harnesses = Harnesses {
+        opencode: Arc::new(opencode),
+        codex: Arc::new(codex),
+    };
+    let owner = format!("harness-manager-{}", uuid::Uuid::new_v4());
+    tokio::select! {
+        claimed = claim(&shared.database, &harnesses, &owner) => claimed,
+        answered = agents::run(shared.database.clone()) => answered,
+    }
+}
+
+/// Claims every thread with work as it appears and starts a task to drive it.
+async fn claim(database: &Database, harnesses: &Harnesses, owner: &str) -> Result<()> {
+    loop {
+        let Some(lease) = database.claim_thread(owner, THREAD_LEASE).await? else {
+            sleep(POLL_INTERVAL).await;
+            continue;
+        };
+        let database = database.clone();
+        let harnesses = harnesses.clone();
+        tokio::spawn(async move {
+            let thread = lease.thread().id;
+            let driven = match lease.thread().harness {
+                HarnessType::OpenCode => drive(&*harnesses.opencode, lease, &database).await,
+                HarnessType::Codex => drive(&*harnesses.codex, lease, &database).await,
+            };
+            if let Err(error) = driven {
+                tracing::error!("Thread {}: {error:#}", thread.0);
+            }
+        });
+    }
+}
+
+/// Runs one claimed thread: opens its session from the log, then advances it with every new
+/// row and commits what it returns, until nothing it asked for is unanswered. Then it freezes
+/// the session and releases the thread in the same commit.
+///
+/// # Steps
+/// 1. Read the log. Rows through the harness's last entry rebuild the session; later rows are
+///    new to it.
+/// 2. Advance with the new rows and the rows of the previous commit, and commit the batch.
+/// 3. Wait for new rows, renewing the lease, and go back to 2.
+///
+/// A stale commit, a lost lease or a harness error drops the session; the next claim reopens
+/// it from the log.
+///
+/// # Errors
+/// - The database fails, or the log holds a row the harness contract can't read.
+/// - The harness fails to open or advance the session.
+async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database) -> Result<()> {
+    let thread = lease.thread().clone();
+    let configuration = ThreadConfiguration {
+        system_prompt: thread.system_prompt.clone(),
+        tools: Vec::<ToolDefinition>::deserialize(&thread.available_tools)
+            .context("Read the thread's tools")?,
+        model: thread.metadata.model.clone(),
+        agent: thread.metadata.agent.clone(),
+        reasoning_effort: thread.metadata.reasoning_effort.clone(),
+    };
+    let rows = read_stored(database, thread.id, EventId(0))
+        .await?
+        .into_iter()
+        .map(log_row)
+        .collect::<Result<Vec<_>>>()?;
+    let mut read_through = rows.last().map_or(EventId(0), |row| row.id);
+    let (history, mut rows): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|row| row.id <= lease.consumed_through());
+    let mut unanswered = HashMap::new();
+    track(&mut unanswered, &history);
+    let Ok(mut session) = harness.open(&configuration, &history).await else {
+        lease.release().await?;
+        bail!("The harness could not open the session");
+    };
+
+    loop {
+        track(&mut unanswered, &rows);
+        let Ok(entries) = harness.advance(&mut session, rows).await else {
+            lease.release().await?;
+            bail!("The harness could not advance the session");
+        };
+        let batch = entries.iter().map(new_entry).collect::<Result<Vec<_>>>()?;
+        let asks = entries
+            .iter()
+            .any(|entry| matches!(entry, LogEntry::Request { .. }));
+        let idle = unanswered.is_empty() && !asks;
+        let committed = match lease.commit(read_through, batch, idle).await? {
+            Commit::Committed { ids, through } => {
+                read_through = through;
+                entries
+                    .into_iter()
+                    .zip(ids)
+                    .map(|(entry, id)| LogRow { id, entry })
+                    .collect::<Vec<_>>()
+            }
+            Commit::Stale => {
+                // Something arrived after the session read the log: the next claim reopens it.
+                lease.release().await?;
+                return Ok(());
+            }
+            Commit::LeaseLost => return Ok(()),
+        };
+        track(&mut unanswered, &committed);
+        if idle {
+            // Dropping the session after a failed freeze is all the cleanup there is.
+            let _ = harness.freeze(session).await;
+            return Ok(());
+        }
+
+        let Some(new) = wait(database, &lease, read_through).await? else {
+            return Ok(());
+        };
+        if new
+            .iter()
+            .any(|row| matches!(row.entry, LogEntry::Rollback { .. }))
+        {
+            // A rollback took the lease and shortened the log; the next claim reopens it.
+            return Ok(());
+        }
+        read_through = new.last().map_or(read_through, |row| row.id);
+        rows = committed;
+        rows.extend(new);
+    }
+}
+
+/// Waits for log rows after `after`, renewing the lease meanwhile. Returns `None` once the
+/// lease is lost.
+async fn wait(
+    database: &Database,
+    lease: &ThreadLease,
+    after: EventId,
+) -> Result<Option<Vec<LogRow>>> {
+    let thread = lease.thread().id;
+    let mut renewed = Instant::now();
+    loop {
+        let rows = read_stored(database, thread, after)
+            .await?
+            .into_iter()
+            .map(log_row)
+            .collect::<Result<Vec<_>>>()?;
+        if !rows.is_empty() {
+            return Ok(Some(rows));
+        }
+        if renewed.elapsed() >= THREAD_RENEW_INTERVAL {
+            if !lease.renew(THREAD_LEASE).await? {
+                return Ok(None);
+            }
+            renewed = Instant::now();
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+/// Every log row after `after`, as stored.
+async fn read_stored(
+    database: &Database,
+    thread: ThreadId,
+    after: EventId,
+) -> Result<Vec<database::LogRow>> {
+    let mut rows = Vec::new();
+    let mut after = after;
+    loop {
+        let page = database.read_log(thread, after, PAGE).await?;
+        let full = page.len() as i64 == PAGE;
+        after = page.last().map_or(after, |row| row.event_id);
+        rows.extend(page);
+        if !full {
+            return Ok(rows);
+        }
+    }
+}
+
+/// Keeps `unanswered` to the request rows among those seen that have no response yet.
+fn track(unanswered: &mut HashMap<EventId, Request>, rows: &[LogRow]) {
+    for row in rows {
+        match &row.entry {
+            LogEntry::Request { request, .. } => {
+                unanswered.insert(row.id, request.clone());
+            }
+            LogEntry::Response {
+                responds_to: Some(request),
+                ..
+            } => {
+                unanswered.remove(request);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A stored log row as the harness contract reads it.
+///
+/// # Errors
+/// - The row's `event_data` doesn't fit its type, which only a writer outside the contract can
+///   cause.
+fn log_row(row: database::LogRow) -> Result<LogRow> {
+    let data = row.data;
+    let entry = match row.entry_type {
+        EntryType::Request => {
+            let (request, native) = Request::from_stored(data)?;
+            LogEntry::Request { request, native }
+        }
+        EntryType::Response => LogEntry::Response {
+            response: Response::deserialize(&data)?,
+            responds_to: row.responds_to,
+        },
+        EntryType::Log => LogEntry::Log {
+            event: Option::<Event>::deserialize(&data["event"])?,
+            native: Some(data["native"].clone()).filter(|native| !native.is_null()),
+        },
+        EntryType::Rollback => LogEntry::Rollback {
+            from: EventId::deserialize(&data["from"])?,
+        },
+    };
+    Ok(LogRow {
+        id: row.event_id,
+        entry,
+    })
+}
+
+/// A harness entry as the database commits it: a request beside its target and its `native`,
+/// or a log row, `null` when it has neither an event nor `native`.
+///
+/// # Errors
+/// - The harness returned a response or a rollback, which only other writers add.
+fn new_entry(entry: &LogEntry) -> Result<NewEntry> {
+    match entry {
+        LogEntry::Request { request, native } => {
+            let target = match request {
+                Request::Model { .. } => Target::Model,
+                Request::Workspace(_) => Target::Workspace,
+                Request::Agent(_) => Target::Thread,
+                Request::Client(_) => Target::Client,
+            };
+            let mut data = serde_json::to_value(request)?;
+            data["native"] = native.clone();
+            Ok(NewEntry::Request { target, data })
+        }
+        LogEntry::Log {
+            event: None,
+            native: None,
+        } => Ok(NewEntry::Log(Value::Null)),
+        LogEntry::Log { event, native } => {
+            Ok(NewEntry::Log(json!({ "event": event, "native": native })))
+        }
+        LogEntry::Response { .. } | LogEntry::Rollback { .. } => {
+            bail!("A harness returned an entry only other writers add")
+        }
+    }
+}

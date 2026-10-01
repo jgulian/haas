@@ -9,7 +9,10 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use haas::{
-    database::{EntryType, EventId, NewEntry, NewThread, Target, ThreadId, WorkspaceId},
+    database::{
+        EntryType, EventId, Keyed, NewEntry, NewThread, Target, ThreadId, ThreadMetadata,
+        WorkspaceId,
+    },
     file_store::ObjectKey,
     harness::HarnessType,
 };
@@ -171,6 +174,7 @@ async fn a_thread_checks_its_tools_and_workspace_and_a_repeated_key_creates_noth
             "workspace_id": workspace,
             "harness": "codex",
             "tools": tools,
+            "metadata": { "model": "gpt-5" },
             "idempotency_key": "main",
         })
     };
@@ -179,6 +183,14 @@ async fn a_thread_checks_its_tools_and_workspace_and_a_repeated_key_creates_noth
         .post("/threads", body(json!([tool, tool]), workspace))
         .await?;
     assert_eq!(status, 400, "tool names are unique");
+    let mut no_model = body(json!([tool]), workspace);
+    no_model["metadata"] = json!({});
+    let (status, _) = server.post("/threads", no_model).await?;
+    assert_eq!(status, 400, "a thread needs a model");
+    let mut forked = body(json!([tool]), workspace);
+    forked["metadata"]["forked_through"] = json!(1);
+    let (status, _) = server.post("/threads", forked).await?;
+    assert_eq!(status, 400, "only a spawn forks");
     let (status, _) = server.post("/threads", body(json!([tool]), 999)).await?;
     assert_eq!(status, 404);
 
@@ -277,7 +289,12 @@ async fn messages_and_interrupts_are_responses_and_deleting_is_idempotent() -> R
     let (status, _) = server
         .post(
             "/threads",
-            json!({ "workspace_id": workspace, "harness": "opencode", "tools": [] }),
+            json!({
+                "workspace_id": workspace,
+                "harness": "opencode",
+                "tools": [],
+                "metadata": { "model": "gpt-5" },
+            }),
         )
         .await?;
     assert_eq!(status, 409, "a dead workspace takes no threads");
@@ -393,18 +410,17 @@ async fn a_subagent_thread_is_covered_by_its_workspace_subscription() -> Result<
         harness: HarnessType::OpenCode,
         system_prompt: None,
         available_tools: json!([]),
+        metadata: ThreadMetadata {
+            model: "gpt-5".into(),
+            name: None,
+            agent: None,
+            reasoning_effort: None,
+            forked_through: None,
+        },
     };
-    harness_writes(
-        &server.database,
-        ThreadId(parent),
-        vec![NewEntry::Subagent {
-            data: json!({ "type": "subagent" }),
-            child,
-            prompt: json!({ "type": "user_message", "text": "look" }),
-        }],
-    )
-    .await?;
-    let child = ThreadId(parent + 1);
+    let Some(Keyed::Created(child)) = server.database.create_thread(&child, None).await? else {
+        unreachable!("the workspace is alive");
+    };
     let ids = harness_writes(
         &server.database,
         child,

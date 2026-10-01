@@ -85,8 +85,8 @@ pub struct CommandResult {
     pub wall_time_ms: u64,
 }
 
-/// Where the model's tools act, which model answers, and what time it is, as the harness
-/// describes them to the model.
+/// Where the model's tools act and what time it is, as the workspace answers the harness's
+/// metadata request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceMetadata {
@@ -96,9 +96,6 @@ pub struct WorkspaceMetadata {
     pub git_root: Option<String>,
     /// The workspace's operating system, such as `linux`.
     pub platform: String,
-    /// The model that answers the thread's model requests. OpenCode names it to the model and
-    /// chooses its base prompt by it; both harnesses put it in their requests.
-    pub model: String,
     /// The current time (UTC), as the workspace read it, encoded as milliseconds since the Unix
     /// epoch. Every date the model sees comes from it, never the host clock.
     #[serde(with = "chrono::serde::ts_milliseconds")]
