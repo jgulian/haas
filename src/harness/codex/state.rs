@@ -228,8 +228,8 @@ impl State {
                 let result = match result {
                     WorkspaceResult::Command(result) => Ok(result),
                     WorkspaceResult::Error(error) => Err(error),
-                    // Metadata only answers the metadata request.
-                    WorkspaceResult::Metadata(_) => return,
+                    // Metadata and checkpoint results answer their own requests, not calls.
+                    WorkspaceResult::Metadata(_) | WorkspaceResult::Checkpoint => return,
                 };
                 let is_error = result.is_err();
                 let context = self.contexts.get(call_id).unwrap_or(&Value::Null);

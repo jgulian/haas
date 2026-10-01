@@ -1,6 +1,6 @@
-//! What a harness asks of the workspace: its metadata, and the two workspace tools every native
-//! harness tool maps onto. `tests/fixtures/tools.json` pins the JSON. Types only: the workspace
-//! manager answers them. Start at [`WorkspaceRequest`].
+//! What a harness asks of the workspace: its metadata, the two workspace tools every native
+//! harness tool maps onto, and checkpoints. `tests/fixtures/tools.json` pins the JSON. Types only:
+//! the workspace service answers them. Start at [`WorkspaceRequest`].
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,11 @@ pub enum WorkspaceRequest {
     Metadata,
     Shell(ShellRequest),
     WriteStdin(WriteStdinRequest),
+    /// Checkpoint the workspace through at least the workspace request at sequence index
+    /// `through`.
+    Checkpoint {
+        through: i64,
+    },
 }
 
 /// Run a command in the workspace. Without `yield_time_ms` it runs to completion; with it, the
@@ -58,6 +63,8 @@ pub enum WorkspaceResult {
     Command(CommandResult),
     /// The workspace could not run it, for example because the session is unknown.
     Error(String),
+    /// The workspace was checkpointed.
+    Checkpoint,
 }
 
 /// What a command produced, for both workspace tools.
