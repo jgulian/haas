@@ -236,7 +236,7 @@ async fn answer_spawn(
         metadata: ThreadMetadata {
             model: spawn.model.clone().unwrap_or(parent.metadata.model),
             name: spawn.name.clone(),
-            agent: spawn.agent.clone(),
+            agent: spawn.agent_type.clone(),
             reasoning_effort: spawn
                 .reasoning_effort
                 .clone()

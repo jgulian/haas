@@ -17,7 +17,7 @@
     {"metadata": {"directory": "/workspace", "git_root": null, "platform": "linux", "time": 1790794175829}}
   ],
   "agent_requests": [
-    {"agent": "spawn", "prompt": "Find the bug", "name": "t1", "fork": {"turns": 3}, "model": "gpt-6-luna"},
+    {"agent": "spawn", "prompt": "Find the bug", "name": "t1", "agent_type": "explore", "fork": {"turns": 3}, "model": "gpt-6-luna"},
     {"agent": "spawn", "prompt": "Say hi", "fork": "all"},
     {"agent": "interact", "thread": 12, "input": {"message": {"text": "More", "start_turn": true}}},
     {"agent": "interact", "thread": 1, "input": {"message": {"text": "Note", "start_turn": false}}},

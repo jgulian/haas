@@ -50,7 +50,7 @@ fn harness_only_variants_encode_like_the_shared_ones() {
     ]);
     let responses = serde_json::json!([
         { "type": "workspace", "metadata": {
-            "directory": "/workspace", "git_root": null, "platform": "linux", "model": "gpt-5",
+            "directory": "/workspace", "git_root": null, "platform": "linux",
             "time": 1_790_794_175_829_u64,
         }},
         { "type": "workspace", "command": { "output": "a\n", "exit_code": 0, "wall_time_ms": 3 } },

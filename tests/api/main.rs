@@ -421,6 +421,17 @@ async fn a_subagent_thread_is_covered_by_its_workspace_subscription() -> Result<
     let Some(Keyed::Created(child)) = server.database.create_thread(&child, None).await? else {
         unreachable!("the workspace is alive");
     };
+    // The parent's harness consumes its message; a message gives the child's harness something
+    // to claim it for.
+    harness_writes(&server.database, ThreadId(parent), Vec::new()).await?;
+    server
+        .database
+        .append_response(
+            child,
+            None,
+            &json!({ "type": "user_message", "text": "look" }),
+        )
+        .await?;
     let ids = harness_writes(
         &server.database,
         child,

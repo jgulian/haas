@@ -231,7 +231,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
     let spawn = AgentRequest::Spawn(AgentSpawn {
         prompt: "Find it".into(),
         name: Some("Ada".into()),
-        agent: Some("explore".into()),
+        agent_type: Some("explore".into()),
         fork: Default::default(),
         model: Some("gpt-5-mini".into()),
         reasoning_effort: None,
@@ -429,7 +429,7 @@ async fn a_forked_child_starts_from_its_parent_s_finished_turns_without_notices_
     let spawn = AgentRequest::Spawn(AgentSpawn {
         prompt: "Help".into(),
         name: None,
-        agent: None,
+        agent_type: None,
         fork: Fork::All,
         model: None,
         reasoning_effort: None,

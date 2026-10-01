@@ -34,9 +34,10 @@ pub struct AgentSpawn {
     /// The name the harness shows for the child, such as Codex's v2 `task_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The harness's own agent profile for the child, such as OpenCode's `explore`.
+    /// The harness's own agent profile for the child, such as OpenCode's `explore`. Not named
+    /// `agent`, which is the request's tag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
+    pub agent_type: Option<String>,
     /// How much of the caller's history the child starts with.
     #[serde(default, skip_serializing_if = "Fork::is_none")]
     pub fork: Fork,

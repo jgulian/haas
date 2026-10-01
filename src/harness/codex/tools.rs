@@ -678,7 +678,7 @@ fn spawn_agent(arguments: &str, agents: &Agents, names: &[String]) -> Result<Pla
         request: AgentRequest::Spawn(AgentSpawn {
             prompt,
             name: Some(nickname.clone()),
-            agent,
+            agent_type: agent,
             fork: if args.fork_context {
                 Fork::All
             } else {

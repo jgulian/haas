@@ -671,7 +671,7 @@ fn a_full_fork_copies_through_the_last_finished_turn_without_abandoned_requests(
             Request::Agent(AgentRequest::Spawn(AgentSpawn {
                 prompt: "Help".into(),
                 name: None,
-                agent: None,
+                agent_type: None,
                 fork: Fork::All,
                 model: None,
                 reasoning_effort: None,
