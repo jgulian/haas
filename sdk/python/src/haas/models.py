@@ -1,8 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-Executor = Literal["workspace", "client", "mcp"]
-
 
 class HaasError(Exception):
     """A request the API refused, or an API that couldn't be reached."""
@@ -40,7 +38,6 @@ class Tool:
     name: str
     description: str
     parameters: dict[str, Any] = field(default_factory=lambda: {"type": "object"})
-    executor: Executor = "client"
 
 
 @dataclass(frozen=True)
@@ -60,9 +57,10 @@ class LogRow:
 
     @property
     def rolled_back(self) -> range | None:
-        """For a rollback row, the event IDs it deleted, which readers should drop."""
+        """For a rollback row, the event IDs it deleted, which readers should drop: everything from
+        its `from` up to the row itself."""
         if self.type == "rollback":
-            return range(self.data["from"], self.data["through"] + 1)
+            return range(self.data["from"], self.event_id)
         return None
 
 

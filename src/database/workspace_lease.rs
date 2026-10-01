@@ -192,7 +192,7 @@ impl WorkspaceLease {
             )
             .bind(thread.0)
             .bind(marker)
-            .bind(json!({ "from": from.0, "through": marker - 1 }).to_string())
+            .bind(json!({ "from": from.0 }).to_string())
             .execute(&mut *transaction)
             .await?;
         }

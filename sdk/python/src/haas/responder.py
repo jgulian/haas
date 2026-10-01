@@ -20,7 +20,7 @@ Key = tuple[int, int]
 
 
 class Responder:
-    """Answers the model, client-tool and MCP requests of every thread on some workspaces.
+    """Answers the model and client-tool requests of every thread on some workspaces.
 
     Each request's handler runs as its own task, so a slow handler never blocks the
     connection or other handlers. `await run()` answers until cancelled, or until a newer
@@ -38,7 +38,6 @@ class Responder:
         *,
         model: Callable[[ModelCall], Awaitable[list[dict[str, Any]]]] | None,
         tools: Mapping[str, Callable[[Any, ToolCall], Awaitable[str]]],
-        mcp: Callable[[ToolCall], Awaitable[str]] | None,
         state: State | None,
         give_up_after: float | None,
     ) -> None:
@@ -46,12 +45,11 @@ class Responder:
         self._workspaces = workspaces
         self._model = model
         self._tools = dict(tools)
-        self._mcp = mcp
         self._state = state
         self._give_up_after = give_up_after
         self._targets = [
             target
-            for target, present in (("model", model), ("client", tools), ("mcp", mcp))
+            for target, present in (("model", model), ("client", tools))
             if present
         ]
         self._socket: ClientConnection | None = None
@@ -178,26 +176,21 @@ class Responder:
             except Exception as error:
                 logger.exception("The model handler failed")
                 events = [{"type": "error", "message": str(error)}]
-            return {"type": "model_result", "events": events}
+            return {"type": "model", "events": events}
 
         call = ToolCall(*ids, name=data["name"], arguments=data["arguments"])
         try:
-            if message["target"] == "mcp":
-                if self._mcp is None:
-                    return None
-                output = await self._mcp(call)
-            else:
-                handler = self._tools.get(call.name)
-                if handler is None:
-                    logger.warning(
-                        "No handler for tool %r; leaving it unanswered", call.name
-                    )
-                    return None
-                output = await handler(call.arguments, call)
+            handler = self._tools.get(call.name)
+            if handler is None:
+                logger.warning(
+                    "No handler for tool %r; leaving it unanswered", call.name
+                )
+                return None
+            output = await handler(call.arguments, call)
         except Exception as error:
             logger.exception("The handler for tool %r failed", call.name)
-            return {"type": "tool_result", "error": str(error)}
-        return {"type": "tool_result", "output": output}
+            return {"type": "client", "error": str(error)}
+        return {"type": "client", "output": output}
 
     async def _send_answer(self, key: Key, answer: dict[str, Any]) -> None:
         """Sends an answer if connected; otherwise it goes when the request arrives again."""

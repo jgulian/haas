@@ -1,7 +1,7 @@
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::{Log, Request, Response};
+use super::{Event, Request, Response};
 
 /// Every fixture decodes as `T` and encodes back unchanged.
 fn round_trips<T: Serialize + DeserializeOwned>(fixtures: &Value) {
@@ -16,7 +16,49 @@ fn the_shared_fixtures_round_trip() {
     let fixtures: Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/event_data.json")).unwrap();
 
-    round_trips::<Request>(&fixtures["requests"]);
+    // A request row's `event_data` is the request with the harness's `native` key beside it.
+    let requests: Vec<Value> = fixtures["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fixture| {
+            let mut request = fixture.clone();
+            assert!(request.as_object_mut().unwrap().remove("native").is_some());
+            request
+        })
+        .collect();
+    round_trips::<Request>(&Value::Array(requests));
     round_trips::<Response>(&fixtures["responses"]);
-    round_trips::<Log>(&fixtures["logs"]);
+    let events: Vec<Value> = fixtures["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|log| log["event"].clone())
+        .collect();
+    round_trips::<Option<Event>>(&Value::Array(events));
+}
+
+#[test]
+fn harness_only_variants_encode_like_the_shared_ones() {
+    let requests = serde_json::json!([
+        { "type": "workspace", "tool": "metadata" },
+        { "type": "workspace", "tool": "shell", "argv": ["bash", "-c", "ls"], "workdir": "/workspace" },
+        { "type": "workspace", "tool": "write_stdin", "session_id": 3, "yield_time_ms": 250 },
+        { "type": "agent", "agent": "spawn", "prompt": "Say hi", "fork": "all" },
+        { "type": "agent", "agent": "list" },
+        { "type": "client", "name": "question", "arguments": { "questions": [] } },
+    ]);
+    let responses = serde_json::json!([
+        { "type": "workspace", "metadata": {
+            "directory": "/workspace", "git_root": null, "platform": "linux", "model": "gpt-5",
+            "time": 1_790_794_175_829_u64,
+        }},
+        { "type": "workspace", "command": { "output": "a\n", "exit_code": 0, "wall_time_ms": 3 } },
+        { "type": "workspace", "error": "unknown session 7" },
+        { "type": "agent", "agent": "spawned", "thread": 12 },
+        { "type": "agent", "agent": "notify", "thread": 12, "status": { "completed": "Done." } },
+    ]);
+
+    round_trips::<Request>(&requests);
+    round_trips::<Response>(&responses);
 }

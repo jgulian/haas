@@ -51,8 +51,137 @@ index 6f05329..822e0fd 100644
          })
          yield* Effect.addFinalizer(() => unsubscribe)
  
+diff --git a/packages/opencode/src/provider/provider.ts b/packages/opencode/src/provider/provider.ts
+index 867ef2c..0f34bdb 100644
+--- a/packages/opencode/src/provider/provider.ts
++++ b/packages/opencode/src/provider/provider.ts
+@@ -1883,6 +1883,11 @@ const layer = Layer.effect(
+       }
+ 
+       const info = provider.models[modelID]
++      // A provider with `anyModel` serves any model name, with its one configured model's settings.
++      const template = provider.options?.anyModel === true ? Object.values(provider.models)[0] : undefined
++      if (!info && template) {
++        return { ...template, id: modelID, name: modelID, api: { ...template.api, id: modelID } }
++      }
+       if (!info) {
+         const current = modelSuggestions(provider, modelID, runtimeFlags.enableExperimentalModels)
+         const suggestions = current.length
+diff --git a/packages/opencode/src/server/routes/instance/httpapi/groups/session.ts b/packages/opencode/src/server/routes/instance/httpapi/groups/session.ts
+index 959a303..9fa5b8c 100644
+--- a/packages/opencode/src/server/routes/instance/httpapi/groups/session.ts
++++ b/packages/opencode/src/server/routes/instance/httpapi/groups/session.ts
+@@ -94,6 +94,7 @@ export const SessionPaths = {
+   summarize: `${root}/:sessionID/summarize`,
+   prompt: `${root}/:sessionID/message`,
+   promptAsync: `${root}/:sessionID/prompt_async`,
++  continue: `${root}/:sessionID/continue`,
+   command: `${root}/:sessionID/command`,
+   shell: `${root}/:sessionID/shell`,
+   revert: `${root}/:sessionID/revert`,
+@@ -340,6 +341,18 @@ export const SessionApi = HttpApi.make("session")
+               "Create and send a new message to a session asynchronously, starting the session if needed and returning immediately.",
+           }),
+         ),
++        HttpApiEndpoint.post("continue", SessionPaths.continue, {
++          params: { sessionID: SessionID },
++          query: WorkspaceRoutingQuery,
++          success: described(SessionV1.WithParts, "Last assistant message"),
++          error: [HttpApiError.BadRequest, ApiNotFoundError],
++        }).annotateMerge(
++          OpenApi.annotations({
++            identifier: "session.continue",
++            summary: "Continue session",
++            description: "Run the session loop without a new message, for example after tool results were written.",
++          }),
++        ),
+         HttpApiEndpoint.post("command", SessionPaths.command, {
+           params: { sessionID: SessionID },
+           query: WorkspaceRoutingQuery,
+diff --git a/packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts b/packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts
+index 6625850..c2993bc 100644
+--- a/packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts
++++ b/packages/opencode/src/server/routes/instance/httpapi/handlers/session.ts
+@@ -328,6 +328,16 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session",
+       return HttpApiSchema.NoContent.make()
+     })
+ 
++    const continueLoop = Effect.fn("SessionHttpApi.continue")(function* (ctx: {
++      params: { sessionID: SessionID }
++    }) {
++      yield* requireSession(ctx.params.sessionID)
++      const message = yield* promptSvc.loop({ sessionID: ctx.params.sessionID })
++      return HttpServerResponse.stream(Stream.make(JSON.stringify(message)).pipe(Stream.encodeText), {
++        contentType: "application/json",
++      })
++    })
++
+     const command = Effect.fn("SessionHttpApi.command")(function* (ctx: {
+       params: { sessionID: SessionID }
+       payload: typeof CommandPayload.Type
+@@ -430,6 +440,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session",
+       .handle("summarize", summarize)
+       .handle("prompt", prompt)
+       .handle("promptAsync", promptAsync)
++      .handle("continue", continueLoop)
+       .handle("command", command)
+       .handle("shell", shell)
+       .handle("revert", revert)
+diff --git a/packages/opencode/src/session/processor.ts b/packages/opencode/src/session/processor.ts
+index 9f85309..c2aef6e 100644
+--- a/packages/opencode/src/session/processor.ts
++++ b/packages/opencode/src/session/processor.ts
+@@ -183,6 +183,20 @@ const layer = Layer.effect(
+         yield* settleToolCall(toolCallID)
+       })
+ 
++      // Leave the call running after its step ends. Settling it keeps cleanup from aborting it.
++      const deferToolCall = Effect.fn("SessionProcessor.deferToolCall")(function* (
++        toolCallID: string,
++        deferred: Record<string, unknown>,
++      ) {
++        const match = yield* readToolCall(toolCallID)
++        if (!match || match.part.state.status !== "running") return
++        yield* session.updatePart({
++          ...match.part,
++          state: { ...match.part.state, metadata: { ...match.part.state.metadata, haas_deferred: deferred } },
++        })
++        yield* settleToolCall(toolCallID)
++      })
++
+       const failToolCall = Effect.fn("SessionProcessor.failToolCall")(function* (toolCallID: string, error: unknown) {
+         const match = yield* readToolCall(toolCallID)
+         if (!match || match.part.state.status !== "running") return false
+@@ -381,6 +395,10 @@ const layer = Layer.effect(
+           }
+ 
+           case "tool-result": {
++            if (isRecord(value.result.value) && isRecord(value.result.value.haas_deferred)) {
++              yield* deferToolCall(value.id, value.result.value.haas_deferred)
++              return
++            }
+             const toolCall = yield* readToolCall(value.id)
+             if (!toolCall && value.result.type === "error") return
+             if (value.result.type === "error") {
+diff --git a/packages/opencode/src/session/prompt.ts b/packages/opencode/src/session/prompt.ts
+index 0f85d44..79ab1ed 100644
+--- a/packages/opencode/src/session/prompt.ts
++++ b/packages/opencode/src/session/prompt.ts
+@@ -1108,6 +1108,12 @@ const layer = Layer.effect(
+               (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
+             ) ?? false
+ 
++          // Deferred calls are answered outside this process; stop until they complete.
++          const deferred = lastAssistantMsg?.parts.some(
++            (part) => part.type === "tool" && part.state.status === "running" && !!part.state.metadata?.haas_deferred,
++          )
++          if (deferred) break
++
+           if (
+             lastAssistant?.finish &&
+             !["tool-calls", "unknown"].includes(lastAssistant.finish) &&
 diff --git a/packages/opencode/src/session/tools.ts b/packages/opencode/src/session/tools.ts
-index 99f7aec..5af5268 100644
+index 99f7aec..f533174 100644
 --- a/packages/opencode/src/session/tools.ts
 +++ b/packages/opencode/src/session/tools.ts
 @@ -13,6 +13,7 @@ import { Truncate } from "@/tool/truncate"
@@ -102,7 +231,7 @@ index 99f7aec..5af5268 100644
  
    for (const [key, entry] of Object.entries(yield* mcp.tools())) {
      const item = McpCatalog.convertTool(entry.def, entry.client, entry.timeout)
-@@ -487,9 +497,65 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
+@@ -487,9 +497,71 @@ export const resolve = Effect.fn("SessionTools.resolve")(function* (input: {
          }),
        )
      tools[key] = item
@@ -116,6 +245,10 @@ index 99f7aec..5af5268 100644
 +  // share the same override point. Keep original schemas and normal execution
 +  // unchanged when no plugin supplies a result. Errors never fall back locally.
 +  function intercept(resolved: Record<string, AITool>) {
++    const builtins = sessionTools.builtins
++    if (builtins) {
++      for (const name of Object.keys(resolved)) if (!builtins.includes(name)) delete resolved[name]
++    }
 +    for (const item of sessionTools.tools) {
 +      if (resolved[item.id]) throw new Error(`Session tool ${item.id} conflicts with an existing tool`)
 +      origins[item.id] = { type: "client" }
@@ -151,6 +284,8 @@ index 99f7aec..5af5268 100644
 +            {} as Parameters<NonNullable<import("@opencode-ai/plugin").Hooks["tool.execute.override"]>>[1],
 +          ),
 +        )
++        // A deferred call keeps its part running; the processor recognizes this marker.
++        if (override.deferred !== undefined) return { output: "", title: "", metadata: {}, haas_deferred: override.deferred }
 +        if (override.result === undefined) return execute(args, options)
 +        const result = override.result
 +        const output = {
@@ -215,7 +350,7 @@ index c8c5fac..3a5014a 100644
                  name: "current",
                  description: "current weather",
 diff --git a/packages/plugin/src/index.ts b/packages/plugin/src/index.ts
-index edfa013..7948878 100644
+index edfa013..3cef499 100644
 --- a/packages/plugin/src/index.ts
 +++ b/packages/plugin/src/index.ts
 @@ -53,7 +53,18 @@ export type WorkspaceAdapter = {
@@ -237,7 +372,7 @@ index edfa013..7948878 100644
    client: ReturnType<typeof createOpencodeClient>
    project: Project
    directory: string
-@@ -263,6 +274,29 @@ export interface Hooks {
+@@ -263,6 +274,38 @@ export interface Hooks {
      input: { command: string; sessionID: string; arguments: string },
      output: { parts: Part[] },
    ) => Promise<void>
@@ -247,9 +382,17 @@ index edfa013..7948878 100644
 +   */
 +  "experimental.session.tools"?: (
 +    input: { sessionID: string },
-+    output: { tools: { id: string; description: string; parameters: Record<string, any> }[] },
++    output: {
++      tools: { id: string; description: string; parameters: Record<string, any> }[]
++      /** When set, only these existing tools remain beside the session tools. */
++      builtins?: string[]
++    },
 +  ) => Promise<void>
-+  /** Return a result to bypass local execution; leave result unset to execute normally. */
++  /**
++   * Return a result to bypass local execution; leave result unset to execute normally.
++   * Set deferred instead to leave the call running after its step ends: the session stops
++   * until the part is completed through the part update route and the loop is continued.
++   */
 +  "tool.execute.override"?: (
 +    input: {
 +      tool: string
@@ -262,6 +405,7 @@ index edfa013..7948878 100644
 +    },
 +    output: {
 +      result?: { output: string; title?: string; metadata?: Record<string, any> }
++      deferred?: Record<string, any>
 +    },
 +  ) => Promise<void>
    "tool.execute.before"?: (

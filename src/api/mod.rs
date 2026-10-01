@@ -1,5 +1,5 @@
 //! The HTTP API and websocket clients use: they create and delete workspaces and threads, send
-//! messages and interrupts, follow thread logs, and answer model, client and MCP requests. It
+//! messages and interrupts, follow thread logs, and answer model and client requests. It
 //! reads and writes only the database and the file store, so any number of API processes can
 //! serve one database. Start at [`ApiConfig::router`]; `responder` holds the websocket.
 

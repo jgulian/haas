@@ -1,0 +1,566 @@
+use serde_json::json;
+
+use super::*;
+use crate::harness::test_support::{
+    TestLog, answer, call_result, events, interrupt, metadata, repository_path, requests,
+    text_result, thread, tool_events, user,
+};
+use crate::harness::{Role, contract::LogEntry};
+use crate::tools::{CommandResult, WorkspaceRequest, WorkspaceResult};
+
+async fn start() -> OpenCodeHarness {
+    OpenCodeHarness::start(OpenCodeHarnessConfig {
+        binary: repository_path(".haas/bin/opencode"),
+        plugin: repository_path(".haas/build/thread.js"),
+        context_limit: 100_000,
+        output_limit: 4_000,
+    })
+    .await
+    .expect("OpenCode starts")
+}
+
+fn kinds(entries: &[LogEntry]) -> Vec<&'static str> {
+    requests(entries)
+        .into_iter()
+        .map(|request| match request {
+            Request::Model { .. } => "model",
+            Request::Workspace(WorkspaceRequest::Metadata) => "metadata",
+            Request::Workspace(_) => "workspace",
+            Request::Agent(_) => "agent",
+            Request::Client(_) => "tool",
+        })
+        .collect()
+}
+
+fn model_body(entries: &[LogEntry]) -> &Value {
+    match requests(entries)[..] {
+        [Request::Model { body }] => body,
+        _ => panic!("expected one model request, got {:?}", kinds(entries)),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_freezes_during_model_and_tool_calls() {
+    let harness = start().await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+
+    // The first message waits for the workspace's metadata.
+    let responses = log.deliver(|| vec![user("Echo hello")]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    assert_eq!(kinds(&out), ["metadata"]);
+    let ids = log.commit(out);
+
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Metadata(metadata())),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let body = model_body(&out);
+    let mut tools: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    tools.sort();
+    // OpenCode's workspace tools for a GPT model, which gets `apply_patch` instead of `edit` and
+    // `write`; `task` is off.
+    assert_eq!(
+        tools,
+        [
+            "apply_patch",
+            "bash",
+            "echo",
+            "glob",
+            "grep",
+            "question",
+            "read",
+            "todowrite"
+        ],
+        "{body}"
+    );
+    // Today's date comes from the workspace metadata's time, not this host's clock.
+    assert!(
+        body.to_string().contains("Today's date: Wed Sep 30 2026"),
+        "{body}"
+    );
+    assert!(
+        body.to_string()
+            .contains("Working directory: /workspace/project"),
+        "{body}"
+    );
+    // The model name comes from the workspace metadata.
+    assert_eq!(body["model"], "gpt-5.1-codex");
+    assert!(
+        body.to_string()
+            .contains("You are powered by the model named gpt-5.1-codex"),
+        "{body}"
+    );
+    let ids = log.commit(out);
+
+    // A session frozen during a model call replays to the start of that step, which asks again.
+    harness.freeze(session).await.unwrap();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            call_result("r1", &[("call_1", "echo", json!({ "text": "hello" }))]),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    match requests(&out)[..] {
+        [Request::Client(ToolCall { name, arguments })] => {
+            assert_eq!(name, "echo");
+            assert_eq!(arguments, &json!({ "text": "hello" }));
+        }
+        _ => panic!("expected one tool call, got {:?}", kinds(&out)),
+    }
+    let ids = log.commit(out);
+    harness.freeze(session).await.unwrap();
+
+    // Another server resumes the deferred call from the log alone.
+    let other = start().await;
+    let mut session = log.open(&other, &thread).await.unwrap();
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Client(ToolResult::Output("hello".into())),
+        )]
+    });
+    let out = other.advance(&mut session, responses).await.unwrap();
+    let body = model_body(&out);
+    let outputs: Vec<&Value> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .collect();
+    assert_eq!(outputs.len(), 1, "{body}");
+    assert_eq!(outputs[0]["call_id"], "call_1");
+    assert_eq!(outputs[0]["output"], "hello");
+    let ids = log.commit(out);
+
+    // The harness manager keeps this session, so the result goes to the held call directly.
+    let responses = log.deliver(|| vec![answer(ids[0], text_result("r2", "Done."))]);
+    let out = other.advance(&mut session, responses).await.unwrap();
+    assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
+    let finished = events(&out);
+    assert!(finished.iter().any(|event| matches!(
+        event,
+        Event::ContentUpdated { text, .. } if text == "Done."
+    )));
+    assert!(matches!(
+        finished.last(),
+        Some(Event::TurnFinished {
+            outcome: TurnOutcome::Completed
+        })
+    ));
+    log.commit(out);
+
+    // A failed model call fails the turn.
+    let responses = log.deliver(|| vec![user("Again")]);
+    let out = other.advance(&mut session, responses).await.unwrap();
+    let ids = log.commit(out);
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Model {
+                events: vec![json!({
+                    "type": "response.failed",
+                    "sequence_number": 0,
+                    "response": { "error": { "code": "invalid_prompt", "message": "Rejected" } },
+                })],
+            },
+        )]
+    });
+    let out = other.advance(&mut session, responses).await.unwrap();
+    assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
+    assert!(
+        matches!(
+            events(&out).last(),
+            Some(Event::TurnFinished {
+                outcome: TurnOutcome::Failed { .. }
+            })
+        ),
+        "{:?}",
+        events(&out)
+    );
+    log.commit(out);
+    other.freeze(session).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_reopens_after_a_rollback() {
+    let harness = start().await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+
+    let responses = log.deliver(|| vec![user("Echo hello")]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let ids = log.commit(out);
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Metadata(metadata())),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let ids = log.commit(out);
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            call_result("r1", &[("call_1", "echo", json!({ "text": "hello" }))]),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let tool = log.commit(out)[0];
+
+    // The session moves on from a speculative result before the rollback.
+    let speculative = log.next_id();
+    let responses = log.deliver(|| {
+        vec![answer(
+            tool,
+            Response::Client(ToolResult::Output("speculative".into())),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    assert_eq!(
+        outputs(model_body(&out)),
+        [("call_1".to_owned(), r#""speculative""#.to_owned())]
+    );
+    log.commit(out);
+
+    // The rollback deletes that result and everything after it, and the harness manager
+    // drops its session. Reopening on the same server must not keep any of the deleted events.
+    log.rollback(speculative);
+    drop(session);
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| {
+        vec![answer(
+            tool,
+            Response::Client(ToolResult::Output("replacement".into())),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let body = model_body(&out);
+    assert_eq!(
+        outputs(body),
+        [("call_1".to_owned(), r#""replacement""#.to_owned())]
+    );
+    assert!(!body["input"].to_string().contains("speculative"), "{body}");
+    let ids = log.commit(out);
+
+    let responses = log.deliver(|| vec![answer(ids[0], text_result("r2", "Done."))]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    assert!(matches!(
+        events(&out).last(),
+        Some(Event::TurnFinished {
+            outcome: TurnOutcome::Completed
+        })
+    ));
+    log.commit(out);
+    harness.freeze(session).await.unwrap();
+}
+
+fn outputs(body: &Value) -> Vec<(String, String)> {
+    body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| {
+            (
+                item["call_id"].as_str().unwrap().to_owned(),
+                item["output"].to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
+    let harness = start().await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Say hi, then echo twice")]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let ids = log.commit(out);
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Metadata(metadata())),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let ids = log.commit(out);
+
+    // The session is kept throughout, so results name requests it never learned the IDs of.
+    let bash = json!({ "command": "echo hi", "description": "Say hi" });
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            call_result("r1", &[("call_bash", "bash", bash.clone())]),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    match requests(&out)[..] {
+        [Request::Workspace(WorkspaceRequest::Shell(shell))] => {
+            assert_eq!(shell.argv[4], "echo hi");
+            assert_eq!(shell.workdir, "/workspace/project");
+            assert_eq!(shell.timeout_ms, Some(120_100));
+        }
+        _ => panic!("expected a shell call, got {:?}", kinds(&out)),
+    }
+    assert_eq!(
+        tool_events(&out),
+        [&Event::ToolStarted {
+            call_id: "call_bash".into(),
+            tool: "bash".into(),
+            arguments: bash,
+        }]
+    );
+    let ids = log.commit(out);
+
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Command(CommandResult {
+                output: "hi\n".into(),
+                exit_code: Some(0),
+                session_id: None,
+                timed_out: false,
+                wall_time_ms: 5,
+            })),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let body = model_body(&out);
+    assert_eq!(
+        outputs(body),
+        [("call_bash".to_owned(), json!("hi\n").to_string())]
+    );
+    assert_eq!(
+        tool_events(&out),
+        [&Event::ToolFinished {
+            call_id: "call_bash".into(),
+            output: "hi\n".into(),
+            is_error: false,
+        }]
+    );
+    let ids = log.commit(out);
+
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            call_result(
+                "r2",
+                &[
+                    ("call_a", "echo", json!({ "text": "a" })),
+                    ("call_b", "echo", json!({ "text": "b" })),
+                ],
+            ),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    assert_eq!(kinds(&out), ["tool", "tool"]);
+    log.commit(out);
+
+    // An interrupt fails the open calls and ends the turn; the next message starts a new one.
+    let responses = log.deliver(|| vec![interrupt()]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    assert!(requests(&out).is_empty());
+    assert!(matches!(
+        events(&out).last(),
+        Some(Event::TurnFinished {
+            outcome: TurnOutcome::Interrupted { .. }
+        })
+    ));
+    let aborted = |call_id: &str| Event::ToolFinished {
+        call_id: call_id.into(),
+        output: "Tool execution aborted".into(),
+        is_error: true,
+    };
+    assert_eq!(tool_events(&out), [&aborted("call_a"), &aborted("call_b")]);
+    log.commit(out);
+
+    let responses = log.deliver(|| vec![user("Again")]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    assert!(matches!(events(&out).first(), Some(Event::TurnStarted)));
+    let body = model_body(&out);
+    let failed: Vec<String> = outputs(body).into_iter().map(|(call, _)| call).collect();
+    assert_eq!(failed, ["call_bash", "call_a", "call_b"], "{body}");
+    // The processor's own output for calls an abort cut short.
+    assert!(
+        body.to_string().contains("Tool execution aborted"),
+        "{body}"
+    );
+    let ids = log.commit(out);
+    harness.freeze(session).await.unwrap();
+
+    // The whole log replays, including the interrupted turn.
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![answer(ids[0], text_result("r3", "Stopped."))]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
+    assert!(
+        matches!(
+            events(&out).last(),
+            Some(Event::TurnFinished {
+                outcome: TurnOutcome::Completed
+            })
+        ),
+        "{:?}",
+        events(&out)
+    );
+    log.commit(out);
+    harness.freeze(session).await.unwrap();
+
+    let assistant_messages = log
+        .rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                &row.entry,
+                LogEntry::Log {
+                    event: Some(Event::MessageStarted {
+                        role: Role::Assistant,
+                        ..
+                    }),
+                    ..
+                }
+            )
+        })
+        .count();
+    // One per step: the task call, the echo calls and the answer. No step is logged twice.
+    assert_eq!(assistant_messages, 3);
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_runs_todos_itself_and_asks_the_user_through_the_client() {
+    let harness = start().await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Plan, then ask me")]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let ids = log.commit(out);
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Metadata(metadata())),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let ids = log.commit(out);
+
+    let todos = json!({ "todos": [{ "content": "Ask", "status": "pending", "priority": "high" }] });
+    let question = json!({ "questions": [{
+        "question": "Which one?", "header": "Pick",
+        "options": [{ "label": "A", "description": "The first" }, { "label": "B", "description": "The second" }],
+    }]});
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            call_result(
+                "r1",
+                &[
+                    ("call_todo", "todowrite", todos.clone()),
+                    ("call_ask", "question", question.clone()),
+                ],
+            ),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    // The todo list is OpenCode's own; only the question leaves the harness, as it is.
+    match requests(&out)[..] {
+        [Request::Client(ToolCall { name, arguments })] => {
+            assert_eq!(name, "question");
+            assert_eq!(arguments, &question);
+        }
+        _ => panic!("expected one question, got {:?}", kinds(&out)),
+    }
+    let ids = log.commit(out);
+
+    let reply = "User has answered your questions: \"Which one?\"=\"B\".";
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Client(ToolResult::Output(reply.into())),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let outputs = outputs(model_body(&out));
+    assert_eq!(outputs[0].0, "call_todo");
+    assert!(
+        outputs[0].1.contains(r#"\"content\": \"Ask\""#),
+        "{outputs:?}"
+    );
+    assert_eq!(
+        outputs[1],
+        ("call_ask".to_owned(), json!(reply).to_string())
+    );
+    log.commit(out);
+    harness.freeze(session).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_allows_its_doom_loop_and_answers_parallel_calls() {
+    let harness = start().await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Echo x three times")]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let ids = log.commit(out);
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Metadata(metadata())),
+        )]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let ids = log.commit(out);
+
+    // Three identical calls in one step are OpenCode's doom loop, which is allowed without asking.
+    let same = json!({ "text": "x" });
+    let calls = [
+        ("call_1", "echo", same.clone()),
+        ("call_2", "echo", same.clone()),
+        ("call_3", "echo", same),
+    ];
+    let responses = log.deliver(|| vec![answer(ids[0], call_result("r1", &calls))]);
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    assert_eq!(kinds(&out), ["tool", "tool", "tool"]);
+    let ids = log.commit(out);
+
+    // The kept session learned all three requests' IDs from the commit.
+    let responses = log.deliver(|| {
+        vec![
+            answer(ids[2], Response::Client(ToolResult::Output("three".into()))),
+            answer(ids[0], Response::Client(ToolResult::Output("one".into()))),
+            answer(
+                ids[1],
+                Response::Client(ToolResult::Error("two failed".into())),
+            ),
+        ]
+    });
+    let out = harness.advance(&mut session, responses).await.unwrap();
+    let outputs = outputs(model_body(&out));
+    let calls: Vec<&str> = outputs.iter().map(|(call, _)| call.as_str()).collect();
+    assert_eq!(calls, ["call_1", "call_2", "call_3"]);
+    assert!(outputs[0].1.contains("one") && outputs[2].1.contains("three"));
+    assert!(outputs[1].1.contains("two failed"), "{outputs:?}");
+    log.commit(out);
+    harness.freeze(session).await.unwrap();
+}

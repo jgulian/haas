@@ -1,4 +1,4 @@
-//! The websocket through which a client answers the model, client and MCP requests of its
+//! The websocket through which a client answers the model and client requests of its
 //! workspaces' threads. A connection subscribes once, becomes its workspaces' only responder,
 //! and then polls the database: it sends each open request once, withdraws requests that are
 //! no longer open, and writes the client's answers as responses. Start at [`Responder`].
@@ -23,10 +23,7 @@ use crate::{
     database::{
         Append, Database, EntryType, EventId, PendingRequest, Target, ThreadId, WorkspaceId,
     },
-    harness::{
-        Event,
-        contract::{Log, Response},
-    },
+    harness::{Event, contract::Response},
     service::Shared,
 };
 
@@ -67,7 +64,7 @@ enum ClientMessage {
 
 impl ClientMessage {
     fn default_targets() -> Vec<Target> {
-        vec![Target::Model, Target::Client, Target::Mcp]
+        vec![Target::Model, Target::Client]
     }
 }
 
@@ -172,7 +169,7 @@ impl Responder {
         {
             return Self::refuse_socket(
                 socket,
-                "Subscribe to at least one workspace and some of model, client and mcp",
+                "Subscribe to at least one workspace and to model or client requests",
             )
             .await;
         }
@@ -285,11 +282,8 @@ impl Responder {
                             )
                     }
                     EntryType::Log => matches!(
-                        Option::<Log>::deserialize(&row.data),
-                        Ok(Some(Log {
-                            event: Some(Event::TurnFinished { .. }),
-                            ..
-                        }))
+                        Event::deserialize(&row.data["event"]),
+                        Ok(Event::TurnFinished { .. })
                     ),
                     EntryType::Request | EntryType::Rollback => false,
                 };
@@ -375,8 +369,7 @@ impl Responder {
         };
         let fits = matches!(
             (target, Response::deserialize(data)),
-            (Target::Model, Ok(Response::ModelResult { .. }))
-                | (Target::Client | Target::Mcp, Ok(Response::ToolResult(_)))
+            (Target::Model, Ok(Response::Model { .. })) | (Target::Client, Ok(Response::Client(_)))
         );
         if !self.targets.contains(&target) || !fits {
             return Ok(Some(Rejection::Invalid));

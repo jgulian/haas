@@ -50,16 +50,16 @@ def test_handlers_run_concurrently_and_failures_become_errors(server, harness):
                 unknown = harness.request_tool(thread.id, "unknown", {})
 
                 assert (await response(harness, thread.id, model_request))["type"] == (
-                    "model_result"
+                    "model"
                 )
                 assert await response(harness, thread.id, failing) == {
-                    "type": "tool_result",
+                    "type": "client",
                     "error": "no such ticket",
                 }
                 assert harness.response_to(thread.id, slow_request) is None
                 release.set()
                 assert await response(harness, thread.id, slow_request) == {
-                    "type": "tool_result",
+                    "type": "client",
                     "output": "done",
                 }
                 assert harness.response_to(thread.id, unknown) is None
@@ -133,7 +133,7 @@ def test_a_responder_rides_out_an_api_restart(server, harness):
                 await asyncio.sleep(0.5)
                 await asyncio.to_thread(server.start)
                 assert await response(harness, thread.id, request) == {
-                    "type": "tool_result",
+                    "type": "client",
                     "output": "done",
                 }
             assert calls == [request], (
@@ -167,7 +167,7 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
 
     workspace_id, thread_id, request = run(first_run)
     assert json.loads(state.read_text())["answers"] == {
-        f"{thread_id}/{request}": {"type": "tool_result", "output": "ticket 12"}
+        f"{thread_id}/{request}": {"type": "client", "output": "ticket 12"}
     }
     server.start()
 
@@ -180,7 +180,7 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
             haas.responder([workspace_id], tools={"slow": never}),
         ):
             assert await response(harness, thread_id, request) == {
-                "type": "tool_result",
+                "type": "client",
                 "output": "ticket 12",
             }
             await asyncio.sleep(0.3)

@@ -59,7 +59,7 @@ async fn a_client_answers_a_model_call_and_follows_the_thread() -> Result<()> {
         })
     );
 
-    let answer = json!({ "type": "model_result", "events": [{ "type": "response.completed" }] });
+    let answer = json!({ "type": "model", "events": [{ "type": "response.completed" }] });
     socket
         .send_json(json!({
             "type": "answer",
@@ -165,7 +165,6 @@ async fn a_thread_checks_its_tools_and_workspace_and_a_repeated_key_creates_noth
         "name": "lookup",
         "description": "Read a ticket",
         "parameters": { "type": "object" },
-        "executor": "client",
     });
     let body = |tools: Value, workspace: i64| {
         json!({
@@ -287,7 +286,7 @@ async fn messages_and_interrupts_are_responses_and_deleting_is_idempotent() -> R
 }
 
 #[tokio::test]
-async fn only_model_client_and_mcp_requests_are_delivered_and_answers_are_checked() -> Result<()> {
+async fn only_model_and_client_requests_are_delivered_and_answers_are_checked() -> Result<()> {
     let server = Server::start().await?;
     let workspace = server.create_workspace(json!({})).await?;
     let thread = server.create_thread(workspace, json!([])).await?;
@@ -301,21 +300,23 @@ async fn only_model_client_and_mcp_requests_are_delivered_and_answers_are_checke
         &server.database,
         ThreadId(thread),
         vec![
-            request(Target::Workspace, json!({ "type": "tool", "name": "bash" })),
-            request(Target::Client, json!({ "type": "tool", "name": "open" })),
-            request(Target::Mcp, json!({ "type": "tool", "name": "search" })),
+            request(
+                Target::Workspace,
+                json!({ "type": "workspace", "tool": "shell", "argv": ["ls"], "workdir": "/" }),
+            ),
+            request(
+                Target::Client,
+                json!({ "type": "client", "name": "open", "arguments": {} }),
+            ),
         ],
     )
     .await?;
 
     let mut socket = server.subscribe(&[workspace]).await?;
-    let delivered = [socket.next_json().await?, socket.next_json().await?];
+    let delivered = socket.next_json().await?;
     assert_eq!(
-        delivered.map(|message| (message["request_id"].clone(), message["target"].clone())),
-        [
-            (json!(ids[1].0), json!("client")),
-            (json!(ids[2].0), json!("mcp")),
-        ]
+        (delivered["request_id"].clone(), delivered["target"].clone()),
+        (json!(ids[1].0), json!("client"))
     );
     socket.expect_silence().await?;
 
@@ -335,13 +336,10 @@ async fn only_model_client_and_mcp_requests_are_delivered_and_answers_are_checke
             "reason": reason,
         })
     };
-    let output = json!({ "type": "tool_result", "output": "opened" });
+    let output = json!({ "type": "client", "output": "opened" });
 
     socket
-        .send_json(answer(
-            ids[1],
-            json!({ "type": "model_result", "events": [] }),
-        ))
+        .send_json(answer(ids[1], json!({ "type": "model", "events": [] })))
         .await?;
     assert_eq!(socket.next_json().await?, rejected(ids[1], "invalid"));
     socket.send_json(answer(ids[0], output.clone())).await?;
@@ -429,7 +427,12 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
     let server = Server::start().await?;
     let workspace = server.create_workspace(json!({})).await?;
     let thread = server.create_thread(workspace, json!([])).await?;
-    let tool = || request(Target::Client, json!({ "type": "tool", "name": "open" }));
+    let tool = || {
+        request(
+            Target::Client,
+            json!({ "type": "client", "name": "open", "arguments": {} }),
+        )
+    };
     let send = |text: &'static str| {
         let server = server.clone();
         async move {
@@ -459,10 +462,7 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
     );
     let marker = server.log(thread, rolled_back.0, 0).await?;
     assert_eq!(marker["rows"][0]["type"], "rollback");
-    assert_eq!(
-        marker["rows"][0]["data"],
-        json!({ "from": rolled_back.0, "through": rolled_back.0 })
-    );
+    assert_eq!(marker["rows"][0]["data"], json!({ "from": rolled_back.0 }));
 
     // An interrupt closes the turn's open requests at once, before the harness sees it.
     send("two").await?;
@@ -484,7 +484,7 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
             "type": "answer",
             "thread_id": thread,
             "request_id": interrupted[0].0,
-            "data": { "type": "tool_result", "output": "late" },
+            "data": { "type": "client", "output": "late" },
         }))
         .await?;
     assert_eq!(socket.next_json().await?["reason"], "not_pending");

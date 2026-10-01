@@ -31,7 +31,7 @@ def test_a_responder_answers_a_model_call_and_the_log_shows_it(server, harness):
 
             assert answer.responds_to == request
             assert answer.data == {
-                "type": "model_result",
+                "type": "model",
                 "events": [{"type": "response.completed", "echo": "hi"}],
             }
             assert [call.request_id for call in calls] == [request]

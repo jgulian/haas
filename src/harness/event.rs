@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tools::WorkspaceOperation;
-
 /// Harness-neutral events of a thread's log, authored by HaaS or decoded from the harness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -26,19 +24,6 @@ pub enum Event {
         message_id: String,
         reason: Option<String>,
     },
-    ToolRequested {
-        call_id: String,
-        message_id: String,
-        tool: String,
-        origin: Value,
-        args: Value,
-        preparation: Option<ToolInvocationPreparation>,
-    },
-    ToolFinished {
-        call_id: String,
-        outcome: ToolInvocationOutcome,
-        workspace_call: Option<WorkspaceCall>,
-    },
     StepStarted {
         message_id: String,
         step_id: String,
@@ -48,6 +33,19 @@ pub enum Event {
         step_id: String,
         reason: Option<String>,
         usage: Option<TokenUsage>,
+    },
+    /// The model called a tool, named and with arguments as the harness shows them natively.
+    ToolStarted {
+        call_id: String,
+        tool: String,
+        arguments: Value,
+    },
+    /// A tool call's output, exactly as the model sees it. `is_error` marks a call that failed or
+    /// was aborted.
+    ToolFinished {
+        call_id: String,
+        output: String,
+        is_error: bool,
     },
     Compacted,
     ThreadStopped,
@@ -84,28 +82,4 @@ pub struct TokenUsage {
     pub reasoning: Option<u64>,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
-}
-
-/// How HaaS prepared a tool call; absent when the call was rejected before dispatch.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "owner", rename_all = "snake_case")]
-pub enum ToolInvocationPreparation {
-    Workspace { operation: WorkspaceOperation },
-    Subagent,
-    Harness { metadata: Value },
-    Client,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ToolInvocationOutcome {
-    Completed { response: Value },
-    Failed { http_status: u16, error: String },
-}
-
-/// The workspace operation a tool call ran as; durable once `number <= workspaces.through`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceCall {
-    pub workspace_id: String,
-    pub number: u64,
 }

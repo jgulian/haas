@@ -108,15 +108,13 @@ class Haas:
         *,
         model: Callable[[ModelCall], Awaitable[list[dict[str, Any]]]] | None = None,
         tools: Mapping[str, Callable[[Any, ToolCall], Awaitable[str]]] | None = None,
-        mcp: Callable[[ToolCall], Awaitable[str]] | None = None,
     ) -> Responder:
-        """Answer the model, client-tool and MCP requests of every thread on the workspaces."""
+        """Answer the model and client-tool requests of every thread on the workspaces."""
         return Responder(
             self.base_url,
             [w.id if isinstance(w, Workspace) else w for w in workspaces],
             model=model,
             tools=tools or {},
-            mcp=mcp,
             state=self._state,
             give_up_after=self._give_up_after,
         )

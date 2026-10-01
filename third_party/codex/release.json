@@ -1,0 +1,16 @@
+{
+  "package": "@openai/codex",
+  "version": "0.159.0",
+  "tag": "rust-v0.159.0",
+  "directory": ".haas/codex",
+  "files": {
+    "models.json": {
+      "path": "codex-rs/models-manager/models.json",
+      "sha256": "a5e25107506f0934cb62144c093c72bf8c7fa5de1436f4aa02fe54769d789618"
+    },
+    "agent_names.txt": {
+      "path": "codex-rs/core/assets/agent/agent_names.txt",
+      "sha256": "f6ae12de892a2543bd109cd4da292e98f41c58ce29f0756f5e1eb8ef477e75f9"
+    }
+  }
+}

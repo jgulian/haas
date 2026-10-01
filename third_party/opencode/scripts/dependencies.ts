@@ -14,9 +14,3 @@ const installed = Bun.spawnSync(
   { cwd: dependencies, stdout: "inherit", stderr: "inherit" },
 );
 if (installed.exitCode !== 0) process.exit(installed.exitCode);
-
-// Tests execute the bundle while TypeScript follows the plugin's source types.
-await Bun.write(
-  join(root, ".haas", "build", "plugin.d.ts"),
-  'export { HaasPlugin } from "../../third_party/opencode/plugin.ts";\n',
-);

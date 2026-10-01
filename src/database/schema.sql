@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     next_sequence_index BIGINT NOT NULL DEFAULT 1,
     -- Identifies one create call, so a retry finds the workspace it already made.
     idempotency_key TEXT UNIQUE,
-    -- The API connection that answers this workspace's model, client and MCP requests. Each
+    -- The API connection that answers this workspace's model and client requests. Each
     -- new subscriber overwrites it.
     responder TEXT,
     lease_expiration BIGINT,
@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS thread_log (
     thread_id BIGINT NOT NULL REFERENCES threads (id),
     event_id BIGINT NOT NULL,
     type TEXT NOT NULL CHECK (type IN ('request', 'response', 'log', 'rollback')),
-    target TEXT CHECK (target IN ('model', 'workspace', 'client', 'mcp', 'thread')),
+    target TEXT CHECK (target IN ('model', 'workspace', 'client', 'thread')),
     responds_to BIGINT,
     event_data TEXT NOT NULL,
     PRIMARY KEY (thread_id, event_id),

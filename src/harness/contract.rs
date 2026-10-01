@@ -1,29 +1,39 @@
 //! The JSON stored as `event_data` in thread log rows, shared by every unit that reads or writes
-//! them and by the Python SDK (`tests/fixtures/event_data.json` pins the encodings). Only the
-//! variants the API reads or writes are here; the harness manager adds the rest of the contract.
+//! them and by the Python SDK (`tests/fixtures/event_data.json` pins the encodings), and the
+//! [`Harness`] trait the harness manager drives. Implementations never touch the database: the
+//! manager claims threads, reads their logs and commits what `advance` returns.
 
 #[cfg(test)]
 mod tests;
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Event;
+use crate::{
+    database::EventId,
+    tools::{AgentRequest, AgentResponse, ToolCall, WorkspaceRequest, WorkspaceResult},
+};
 
-/// Work the harness needs from someone else: a `request` row.
+/// Work the harness needs from someone else. Each variant is one answerer, so the variant alone
+/// names the row's `target`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     /// One OpenAI Responses API call (`POST /responses`), as the harness built it.
     Model { body: Value },
-    Tool {
-        name: String,
-        arguments: Value,
-        executor: Executor,
-    },
+    /// The workspace's metadata, or a native tool call translated to one workspace tool call.
+    Workspace(WorkspaceRequest),
+    /// A native subagent tool call, answered by the harness manager (target `thread`).
+    Agent(AgentRequest),
+    /// A native tool call the client answers: one of the thread's own tools, however the client
+    /// runs it, or a question for the user.
+    Client(ToolCall),
 }
 
-/// A `response` row: written by others and addressed to the harness.
+/// A `response` row: written by others and addressed to the harness. Each answer's variant is
+/// named after the request it answers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
@@ -40,10 +50,14 @@ pub enum Response {
     },
     /// Every server-sent event's `data` of the Responses API stream, in order. A call that
     /// failed before the model answered is a single `error` event.
-    ModelResult {
+    Model {
         events: Vec<Value>,
     },
-    ToolResult(ToolResult),
+    Workspace(WorkspaceResult),
+    /// The answer to an agent request, or a notice from another thread, which has no
+    /// `responds_to`.
+    Agent(AgentResponse),
+    Client(ToolResult),
 }
 
 /// A tool call's result. A command that ran and exited non-zero is an `Output`, with the exit
@@ -55,25 +69,6 @@ pub enum ToolResult {
     Error(String),
 }
 
-/// A `log` row: harness output that answers nothing. An empty batch's row is `null` instead.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Log {
-    #[serde(default)]
-    pub event: Option<Event>,
-    /// Owned by the harness implementation; nobody else reads it.
-    #[serde(default)]
-    pub native: Option<Value>,
-}
-
-/// Who runs a tool call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Executor {
-    Workspace,
-    Client,
-    Mcp,
-}
-
 /// A tool offered to a thread's model, stored in the thread's `available_tools`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,5 +77,74 @@ pub struct ToolDefinition {
     pub description: String,
     /// JSON Schema the model is shown for the tool's arguments.
     pub parameters: Value,
-    pub executor: Executor,
+}
+
+/// One stored row of a thread's log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogRow {
+    pub id: EventId,
+    pub entry: LogEntry,
+}
+
+/// A thread log row's content: its type column picks the variant, and `event_data` holds the
+/// rest, except `responds_to`, which has its own column. The harness writes requests and logs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LogEntry {
+    /// `event_data` is the request's JSON with `native` beside its fields. `native` is the
+    /// harness's own key for the request, owned by the harness implementation; the harness reads
+    /// it back from the row, with the row's ID, so it never tracks IDs itself.
+    Request { request: Request, native: Value },
+    /// `responds_to` is the request a result answers, and `None` for user messages and
+    /// interrupts.
+    Response {
+        response: Response,
+        responds_to: Option<EventId>,
+    },
+    /// Harness output that answers nothing, as `{"event", "native"}`; `native` is owned by the
+    /// harness implementation. An empty batch writes one with neither, stored as `null`.
+    Log {
+        event: Option<Event>,
+        native: Option<Value>,
+    },
+    /// Records that a rollback deleted every event from `from` up to this row. Harnesses skip it.
+    Rollback { from: EventId },
+}
+
+/// A thread's fixed configuration: what the harness needs to run, and nothing used for routing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadConfiguration {
+    pub system_prompt: Option<String>,
+    pub tools: Vec<ToolDefinition>,
+}
+
+/// A harness implementation. The harness manager holds a [`Harness::Session`] for as long as it
+/// holds the thread's lease, and drops it after a stale commit, a rollback or any error, so the
+/// next claim reopens it from the log.
+#[async_trait]
+pub trait Harness {
+    /// A running session, owned by one harness manager while it holds the thread's lease.
+    type Session: Send;
+
+    /// Start a session, or rebuild a frozen one from its log. A new thread has an empty history.
+    async fn open(
+        &self,
+        thread: &ThreadConfiguration,
+        history: &[LogRow],
+    ) -> Result<Self::Session, ()>;
+
+    /// Read the log rows added since the session last saw the log, and run until the session
+    /// needs something from outside. The session is waiting if any request it wrote is
+    /// unanswered, and idle otherwise.
+    ///
+    /// `rows` are in log order and include the entries the previous `advance` returned, now
+    /// committed with their IDs. The harness manager drops a session after a stale commit, a
+    /// rollback or any error, so `rows` never hold a rollback.
+    async fn advance(
+        &self,
+        session: &mut Self::Session,
+        rows: Vec<LogRow>,
+    ) -> Result<Vec<LogEntry>, ()>;
+
+    /// Release the running session. The log is enough to open it again on any harness manager.
+    async fn freeze(&self, session: Self::Session) -> Result<(), ()>;
 }

@@ -15,6 +15,9 @@ PYTHON_SOURCES = [
     "sdk/python",
     "scripts",
     "third_party/opencode/build.py",
+    "third_party/codex/fetch.py",
+    "src/harness/codex/apply_patch.py",
+    "src/harness/opencode/files.py",
 ]
 
 
@@ -31,6 +34,16 @@ def main():
         help="Also run the database tests against Postgres; requires HAAS_TEST_POSTGRES_URL",
     )
     parser.add_argument(
+        "--opencode",
+        action="store_true",
+        help="Also run the real OpenCode harness tests (requires bun run setup)",
+    )
+    parser.add_argument(
+        "--codex",
+        action="store_true",
+        help="Also run the real Codex harness tests (requires codex on PATH or HAAS_CODEX_BIN)",
+    )
+    parser.add_argument(
         "--qemu",
         action="store_true",
         help="Also run real QEMU integrations; requires HAAS_QEMU_IMAGE",
@@ -44,6 +57,10 @@ def main():
         parser.error(
             "Set HAAS_TEST_POSTGRES_URL to a Postgres server whose user can create databases"
         )
+    if args.opencode and not os.access(ROOT / ".haas/bin/opencode", os.X_OK):
+        parser.error("OpenCode is missing; run bun run setup first")
+    if args.codex and not (os.environ.get("HAAS_CODEX_BIN") or shutil.which("codex")):
+        parser.error("Codex is missing; install it or set HAAS_CODEX_BIN")
     if args.qemu:
         image = os.environ.get("HAAS_QEMU_IMAGE")
         if not image:
@@ -57,6 +74,7 @@ def main():
             if shutil.which(executable) is None:
                 parser.error(f"{executable} must be on PATH for --qemu")
 
+    run(["python3", "third_party/codex/fetch.py", "--check"])
     run(["cargo", "fmt", "--all", "--", "--check"])
     run(
         [
@@ -75,13 +93,26 @@ def main():
     run([*PYTHON, "pyright", "sdk/python"])
     run(["bun", "run", "format", "--check"])
     run(["bun", "run", "typecheck"])
-    run(["bun", "run", "test"])
     run(["cargo", "test", "--locked"])
     run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 
     if args.postgres:
         run(["cargo", "test", "--locked", "--test", "database"])
+    if args.opencode:
+        run(
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "--lib",
+                "harness::opencode",
+                "--",
+                "--ignored",
+            ]
+        )
+    if args.codex:
+        run(["cargo", "test", "--locked", "--lib", "harness::codex", "--", "--ignored"])
     if args.qemu:
         run(["cargo", "test", "--locked", "--test", "qemu", "--", "--ignored"])
 

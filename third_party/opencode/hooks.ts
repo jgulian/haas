@@ -26,6 +26,8 @@ export type OverrideOutput = {
     title?: string;
     metadata?: Record<string, unknown>;
   };
+  /** Leave the call running after its step; the record is kept in the part's state metadata. */
+  deferred?: Record<string, unknown>;
 };
 export type PatchedInput = PluginInput & { experimental_toolExecutionOverride?: true };
 export type SessionTool = { id: string; description: string; parameters: Record<string, unknown> };
@@ -33,6 +35,6 @@ export type PatchedHooks = Hooks & {
   "tool.execute.override": (input: OverrideInput, output: OverrideOutput) => Promise<void>;
   "experimental.session.tools": (
     input: { sessionID: string },
-    output: { tools: SessionTool[] },
+    output: { tools: SessionTool[]; builtins?: string[] },
   ) => Promise<void>;
 };

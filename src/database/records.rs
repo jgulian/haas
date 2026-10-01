@@ -50,7 +50,8 @@ pub enum EntryType {
     Response,
     /// Written by the harness, answering nothing.
     Log,
-    /// Written by a rollback: the range of events it deleted, as `{"from", "through"}`.
+    /// Written by a rollback: `{"from"}`, the first event it deleted. It deleted everything from
+    /// there up to itself.
     /// Harnesses skip it, and log readers drop the events it names.
     Rollback,
 }
@@ -82,8 +83,8 @@ impl EntryType {
 pub enum Target {
     Model,
     Workspace,
+    /// A tool call the client answers, including the thread's MCP tools.
     Client,
-    Mcp,
     /// A subagent: a child thread answers it.
     Thread,
 }
@@ -94,7 +95,6 @@ impl Target {
             Self::Model => "model",
             Self::Workspace => "workspace",
             Self::Client => "client",
-            Self::Mcp => "mcp",
             Self::Thread => "thread",
         }
     }
@@ -104,7 +104,6 @@ impl Target {
             "model" => Ok(Self::Model),
             "workspace" => Ok(Self::Workspace),
             "client" => Ok(Self::Client),
-            "mcp" => Ok(Self::Mcp),
             "thread" => Ok(Self::Thread),
             other => bail!("Invalid request target: {other}"),
         }
@@ -122,7 +121,7 @@ impl Target {
 pub struct Consistency {
     /// A model request waits until every earlier workspace result in its thread is durable.
     pub model: bool,
-    /// An MCP or client tool request waits until every earlier workspace result in its thread
+    /// A client tool request waits until every earlier workspace result in its thread
     /// is durable.
     pub external_tool: bool,
     /// A workspace result is delivered only once a checkpoint contains it, so nothing is ever

@@ -39,12 +39,7 @@ class FakeHarness:
     def request_tool(
         self, thread_id: int, name: str, arguments: Any, target: str = "client"
     ) -> int:
-        data = {
-            "type": "tool",
-            "name": name,
-            "arguments": arguments,
-            "executor": target,
-        }
+        data = {"type": target, "name": name, "arguments": arguments}
         return self.write(thread_id, "request", data, target)
 
     def response_to(self, thread_id: int, request_id: int) -> Any:
@@ -73,6 +68,6 @@ class FakeHarness:
             connection.execute(
                 "INSERT INTO thread_log (thread_id, event_id, type, event_data) "
                 "VALUES (?, ?, 'rollback', ?)",
-                (thread_id, marker, json.dumps({"from": first, "through": marker - 1})),
+                (thread_id, marker, json.dumps({"from": first})),
             )
         return marker

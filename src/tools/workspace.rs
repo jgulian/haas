@@ -1,13 +1,16 @@
-//! The two workspace tools every native harness tool maps onto, as a harness sends them and
-//! the workspace answers them. `tests/fixtures/tools.json` pins the JSON. Types only: the
-//! workspace manager runs them. Start at [`WorkspaceRequest`].
+//! What a harness asks of the workspace: its metadata, and the two workspace tools every native
+//! harness tool maps onto. `tests/fixtures/tools.json` pins the JSON. Types only: the workspace
+//! manager answers them. Start at [`WorkspaceRequest`].
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// A request for the workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceRequest {
+    /// The workspace's [`WorkspaceMetadata`]. A harness asks once, before its first turn.
+    Metadata,
     Shell(ShellRequest),
     WriteStdin(WriteStdinRequest),
 }
@@ -50,6 +53,7 @@ pub struct WriteStdinRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceResult {
+    Metadata(WorkspaceMetadata),
     /// The command ran, whatever its exit code.
     Command(CommandResult),
     /// The workspace could not run it, for example because the session is unknown.
@@ -72,4 +76,24 @@ pub struct CommandResult {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timed_out: bool,
     pub wall_time_ms: u64,
+}
+
+/// Where the model's tools act, which model answers, and what time it is, as the harness
+/// describes them to the model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceMetadata {
+    /// The absolute working directory inside the workspace.
+    pub directory: String,
+    /// The root of the Git repository containing `directory`, if there is one.
+    pub git_root: Option<String>,
+    /// The workspace's operating system, such as `linux`.
+    pub platform: String,
+    /// The model that answers the thread's model requests. OpenCode names it to the model and
+    /// chooses its base prompt by it; both harnesses put it in their requests.
+    pub model: String,
+    /// The current time (UTC), as the workspace read it, encoded as milliseconds since the Unix
+    /// epoch. Every date the model sees comes from it, never the host clock.
+    #[serde(with = "chrono::serde::ts_milliseconds")]
+    pub time: DateTime<Utc>,
 }

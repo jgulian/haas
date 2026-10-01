@@ -400,7 +400,7 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
                 (5, EntryType::Rollback, None),
             ]
         );
-        assert_eq!(log[2].data, json!({ "from": 3, "through": 4 }), "{name}");
+        assert_eq!(log[2].data, json!({ "from": 3 }), "{name}");
         assert_eq!(
             lease
                 .commit(speculative, vec![NewEntry::Log(json!("stale"))], false)
@@ -616,13 +616,12 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
                         request(Target::Model, json!({ "call": 1 })),
                         request(Target::Workspace, json!({ "tool": "bash" })),
                         request(Target::Client, json!({ "tool": "open" })),
-                        request(Target::Mcp, json!({ "tool": "search" })),
                     ],
                     true,
                 )
                 .await?,
         );
-        let targets = [Target::Model, Target::Client, Target::Mcp];
+        let targets = [Target::Model, Target::Client];
         assert!(
             database
                 .pending_requests("first", &targets)
@@ -639,11 +638,7 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
                 .iter()
                 .map(|request| (request.request, request.target))
                 .collect::<Vec<_>>(),
-            [
-                (ids[0], Target::Model),
-                (ids[2], Target::Client),
-                (ids[3], Target::Mcp),
-            ],
+            [(ids[0], Target::Model), (ids[2], Target::Client)],
             "{name}"
         );
         assert_eq!(pending[0].workspace_id, workspace);
@@ -660,7 +655,7 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
         append(&database, thread, Some(ids[0]), json!("answer")).await?;
         assert_eq!(
             database.pending_requests("first", &targets).await?.len(),
-            2,
+            1,
             "{name}: an answered request is no longer pending"
         );
 
@@ -674,7 +669,7 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
         );
         assert_eq!(
             database.pending_requests("second", &targets).await?.len(),
-            2
+            1
         );
 
         database.mark_thread_dead(thread).await?;

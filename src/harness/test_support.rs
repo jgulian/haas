@@ -1,0 +1,297 @@
+//! Test-only helpers shared by the harness implementations' tests: a thread log that plays the
+//! harness manager's and database's part, Responses API streams standing in for the client
+//! that answers model requests, and a local stand-in for the workspace's `shell` tool.
+
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Instant,
+};
+
+use serde_json::{Value, json};
+
+use super::contract::{
+    Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration, ToolDefinition,
+};
+use crate::{
+    database::EventId,
+    tools::{CommandResult, WorkspaceMetadata, WorkspaceRequest},
+};
+
+/// Run a `shell` request on this machine to completion, as the workspace would in its VM.
+pub(super) fn run_locally(request: &WorkspaceRequest) -> CommandResult {
+    let WorkspaceRequest::Shell(shell) = request else {
+        panic!("only shell requests run locally: {request:?}");
+    };
+    let start = Instant::now();
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut child = Command::new(&shell.argv[0])
+        .args(&shell.argv[1..])
+        .current_dir(&shell.workdir)
+        .stdin(Stdio::piped())
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(shell.stdin.as_deref().unwrap_or_default().as_bytes())
+        .unwrap();
+    drop(stdin);
+    let mut output = Vec::new();
+    reader.read_to_end(&mut output).unwrap();
+    let status = child.wait().unwrap();
+    CommandResult {
+        output: String::from_utf8_lossy(&output).into_owned(),
+        exit_code: status.code(),
+        session_id: None,
+        timed_out: false,
+        wall_time_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+/// A thread's log. It commits what `advance` returns and assigns row IDs as the database does:
+/// counting up and never reused, even after a rollback. Like the harness manager, it hands
+/// `advance` every row the session has not seen, its own committed entries included.
+#[derive(Default)]
+pub(super) struct TestLog {
+    pub(super) rows: Vec<LogRow>,
+    last: i64,
+    /// The last row the session has seen.
+    seen: i64,
+}
+
+impl TestLog {
+    /// Open a session from this log, as the harness manager does after claiming the thread.
+    pub(super) async fn open<H: Harness>(
+        &mut self,
+        harness: &H,
+        thread: &ThreadConfiguration,
+    ) -> Result<H::Session, ()> {
+        self.seen = self.last;
+        harness.open(thread, &self.rows).await
+    }
+
+    /// Commit a batch and return the IDs of its requests, in order.
+    pub(super) fn commit(&mut self, entries: Vec<LogEntry>) -> Vec<EventId> {
+        let mut requests = Vec::new();
+        if entries.is_empty() {
+            // The database records an empty batch as one log row with null data.
+            let id = self.allocate();
+            self.rows.push(LogRow {
+                id,
+                entry: LogEntry::Log {
+                    event: None,
+                    native: None,
+                },
+            });
+        }
+        for entry in entries {
+            let id = self.allocate();
+            if matches!(entry, LogEntry::Request { .. }) {
+                requests.push(id);
+            }
+            self.rows.push(LogRow { id, entry });
+        }
+        requests
+    }
+
+    /// Record the responses `make` builds, and return the rows to hand to `advance`: every row
+    /// since the session last saw the log.
+    pub(super) fn deliver(&mut self, make: impl Fn() -> Vec<LogEntry>) -> Vec<LogRow> {
+        for entry in make() {
+            let id = self.allocate();
+            self.rows.push(LogRow { id, entry });
+        }
+        let seen = std::mem::replace(&mut self.seen, self.last);
+        self.rows
+            .iter()
+            .filter(|row| row.id.0 > seen)
+            .cloned()
+            .collect()
+    }
+
+    /// Delete `from` and every later row, as a rollback does.
+    pub(super) fn rollback(&mut self, from: EventId) {
+        self.rows.retain(|row| row.id < from);
+    }
+
+    /// The ID the next committed or delivered row gets.
+    pub(super) fn next_id(&self) -> EventId {
+        EventId(self.last + 1)
+    }
+
+    fn allocate(&mut self) -> EventId {
+        self.last += 1;
+        EventId(self.last)
+    }
+}
+
+pub(super) fn requests(entries: &[LogEntry]) -> Vec<&Request> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            LogEntry::Request { request, .. } => Some(request),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(super) fn events(entries: &[LogEntry]) -> Vec<&super::Event> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            LogEntry::Log { event, .. } => event.as_ref(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The tool events among `entries`.
+pub(super) fn tool_events(entries: &[LogEntry]) -> Vec<&super::Event> {
+    events(entries)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                super::Event::ToolStarted { .. } | super::Event::ToolFinished { .. }
+            )
+        })
+        .collect()
+}
+
+pub(super) fn thread() -> ThreadConfiguration {
+    ThreadConfiguration {
+        system_prompt: Some("Answer briefly.".into()),
+        tools: vec![ToolDefinition {
+            name: "echo".into(),
+            description: "Echo the given text.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"],
+            }),
+        }],
+    }
+}
+
+pub(super) fn metadata() -> WorkspaceMetadata {
+    WorkspaceMetadata {
+        directory: "/workspace/project".into(),
+        git_root: Some("/workspace/project".into()),
+        platform: "linux".into(),
+        model: "gpt-5.1-codex".into(),
+        time: "2026-09-30T12:00:00Z".parse().unwrap(),
+    }
+}
+
+pub(super) fn user(text: &str) -> LogEntry {
+    LogEntry::Response {
+        response: Response::UserMessage {
+            text: text.into(),
+            idempotency_key: None,
+        },
+        responds_to: None,
+    }
+}
+
+pub(super) fn interrupt() -> LogEntry {
+    LogEntry::Response {
+        response: Response::Interrupt {
+            idempotency_key: None,
+        },
+        responds_to: None,
+    }
+}
+
+/// A request row the session wrote, with `native` beside it: a call's ID, or `null`.
+pub(super) fn request_row(id: i64, native: Value, request: Request) -> LogRow {
+    LogRow {
+        id: EventId(id),
+        entry: LogEntry::Request { request, native },
+    }
+}
+
+/// A result answering `request`.
+pub(super) fn answer(request: EventId, response: Response) -> LogEntry {
+    LogEntry::Response {
+        response,
+        responds_to: Some(request),
+    }
+}
+
+/// A stream answering with one assistant message.
+pub(super) fn text_result(id: &str, text: &str) -> Response {
+    let item = json!({
+        "type": "message", "id": format!("msg_{id}"), "role": "assistant", "status": "completed",
+        "content": [{ "type": "output_text", "text": text, "annotations": [] }],
+    });
+    stream(
+        id,
+        vec![item.clone()],
+        vec![json!({
+            "type": "response.output_text.delta", "item_id": format!("msg_{id}"),
+            "output_index": 0, "content_index": 0, "delta": text,
+        })],
+    )
+}
+
+/// A stream answering with function calls, given as `(call ID, tool, arguments)`.
+/// A model result made of these output items.
+pub(super) fn items_result(id: &str, items: Vec<Value>) -> Response {
+    stream(id, items, Vec::new())
+}
+
+pub(super) fn call_result(id: &str, calls: &[(&str, &str, Value)]) -> Response {
+    let items = calls
+        .iter()
+        .map(|(call_id, name, arguments)| {
+            json!({
+                "type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
+                "name": name, "arguments": arguments.to_string(), "status": "completed",
+            })
+        })
+        .collect();
+    stream(id, items, Vec::new())
+}
+
+fn stream(id: &str, items: Vec<Value>, deltas: Vec<Value>) -> Response {
+    let mut events = vec![json!({
+        "type": "response.created",
+        "response": { "id": id, "created_at": 0, "model": "test-model" },
+    })];
+    for (index, item) in items.iter().enumerate() {
+        events.push(
+            json!({ "type": "response.output_item.added", "output_index": index, "item": item }),
+        );
+        if index == 0 {
+            events.extend(deltas.iter().cloned());
+        }
+        events.push(
+            json!({ "type": "response.output_item.done", "output_index": index, "item": item }),
+        );
+    }
+    events.push(json!({
+        "type": "response.completed",
+        "response": {
+            "id": id, "created_at": 0, "model": "test-model", "status": "completed",
+            "output": items,
+            "usage": {
+                "input_tokens": 10, "input_tokens_details": { "cached_tokens": 0 },
+                "output_tokens": 5, "output_tokens_details": { "reasoning_tokens": 0 },
+                "total_tokens": 15,
+            },
+        },
+    }));
+    Response::Model { events }
+}
+
+/// The repository root, where `bun run setup` puts OpenCode and its plugin under `.haas`.
+pub(super) fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+pub(super) fn repository_path(relative: &str) -> PathBuf {
+    root().join(relative)
+}

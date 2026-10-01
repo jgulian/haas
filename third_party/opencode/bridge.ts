@@ -8,39 +8,9 @@ export const environmentSchema = s.object({
   platform: s.string().min(1),
   date: s.string().min(1),
 });
-export const resultSchema = s
-  .object({
-    output: s.string(),
-    title: s.string().optional(),
-    metadata: s.record(s.string(), s.unknown()).optional(),
-  })
-  .strict();
-export const metadataSchema = s
-  .object({
-    environment: environmentSchema,
-    tools: s.array(
-      s
-        .object({
-          name: s.string().min(1),
-          description: s.string(),
-          parameters: s.string(),
-        })
-        .strict(),
-    ),
-  })
-  .strict();
-export const executionResultSchema = s.discriminatedUnion("disposition", [
-  s
-    .object({
-      disposition: s.literal("handled"),
-      result: resultSchema,
-    })
-    .strict(),
-  s.object({ disposition: s.literal("passthrough") }).strict(),
-]);
 
 export type Environment = ReturnType<typeof environmentSchema.parse>;
-type EnvironmentBlock = { index: number; text: string };
+type EnvironmentBlock = { index: number; text: string; values: Environment };
 
 const fields = {
   directory: "Working directory",
@@ -65,8 +35,7 @@ export function environmentBlock(system: string[]): EnvironmentBlock | undefined
     if (values.is_git_repo !== "yes" && values.is_git_repo !== "no")
       throw new Error("Invalid OpenCode Git metadata");
     values.is_git_repo = values.is_git_repo === "yes";
-    environmentSchema.parse(values);
-    return { index, text: match[0] };
+    return { index, text: match[0], values: environmentSchema.parse(values) };
   }
 }
 
@@ -87,25 +56,4 @@ export function replaceEnvironment(
     block.text,
     () => `<env>\n${lines.join("\n")}\n</env>`,
   );
-}
-
-/** idleTimeout: false disables Bun's default 5 minute socket idle timeout for this request. */
-export async function post(
-  url: string,
-  body: unknown,
-  signal?: AbortSignal,
-  options: { idleTimeout?: false } = {},
-): Promise<unknown> {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
-    timeout: options.idleTimeout,
-  });
-  if (!response.ok)
-    throw new Error(
-      `Haas service returned HTTP ${response.status}: ${(await response.text()).slice(0, 1000)}`,
-    );
-  return response.status === 204 ? undefined : response.json();
 }
