@@ -1,0 +1,23 @@
+"""Ask one question about a local repository and print the answer.
+
+`Haas.query` uploads the directory as a fresh workspace, runs one turn on a new thread, and
+deletes the workspace afterwards. Needs `HAAS_URL` and `OPENAI_API_KEY`.
+"""
+
+import asyncio
+
+import haas
+
+
+async def main() -> None:
+    async with haas.Haas() as client:
+        result = await client.query(
+            "Why does `make test` fail on a clean checkout?",
+            source=".",
+            model=haas.OpenAIModel("gpt-5"),
+            harness="codex",
+        )
+    print(result.text)
+
+
+asyncio.run(main())
