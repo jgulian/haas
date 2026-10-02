@@ -28,6 +28,7 @@ use crate::{
     },
     service::Shared,
     timing::{POLL_INTERVAL, THREAD_LEASE, THREAD_RENEW_INTERVAL},
+    tools::{WorkspaceRequest, WorkspaceTool},
 };
 
 /// Log rows read per query.
@@ -125,8 +126,11 @@ async fn claim(database: &Database, harnesses: &Harnesses, owner: &str) -> Resul
 /// # Steps
 /// 1. Read the log. Rows through the harness's last entry rebuild the session; later rows are
 ///    new to it.
-/// 2. Advance with the new rows and the rows of the previous commit, and commit the batch.
-/// 3. Wait for new rows, renewing the lease, and go back to 2.
+/// 2. Advance with the new rows and the rows of the previous commit, and commit the batch,
+///    with a checkpoint request ahead of its first model or client request that would wait
+///    for one.
+/// 3. Wait for new rows, renewing the lease, and go back to 2. Checkpoint requests and their
+///    answers are never shown to the harness, so a checkpoint's answer alone isn't new.
 ///
 /// A stale commit, a lost lease or a harness error drops the session; the next claim reopens
 /// it from the log.
@@ -144,13 +148,9 @@ async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database)
         agent: thread.metadata.agent.clone(),
         reasoning_effort: thread.metadata.reasoning_effort.clone(),
     };
-    let rows = read_stored(database, thread.id, EventId(0))
-        .await?
-        .into_iter()
-        .map(log_row)
-        .collect::<Result<Vec<_>>>()?;
-    let mut read_through = rows.last().map_or(EventId(0), |row| row.id);
-    let (history, mut rows): (Vec<_>, Vec<_>) = rows
+    let stored = read_stored(database, thread.id, EventId(0)).await?;
+    let mut read_through = stored.last().map_or(EventId(0), |row| row.event_id);
+    let (history, mut rows): (Vec<_>, Vec<_>) = harness_rows(stored)?
         .into_iter()
         .partition(|row| row.id <= lease.consumed_through());
     let mut unanswered = HashMap::new();
@@ -166,14 +166,29 @@ async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database)
             lease.release().await?;
             bail!("The harness could not advance the session");
         };
-        let batch = entries.iter().map(new_entry).collect::<Result<Vec<_>>>()?;
+        let mut batch = entries.iter().map(new_entry).collect::<Result<Vec<_>>>()?;
+        let checkpoint = checkpoint_position(&lease, &batch).await?;
+        if let Some(index) = checkpoint {
+            let request = Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Checkpoint,
+                checkpoint: false,
+            });
+            let entry = LogEntry::Request {
+                request,
+                native: Value::Null,
+            };
+            batch.insert(index, new_entry(&entry)?);
+        }
         let asks = entries
             .iter()
             .any(|entry| matches!(entry, LogEntry::Request { .. }));
         let idle = unanswered.is_empty() && !asks;
         let committed = match lease.commit(read_through, batch, idle).await? {
-            Commit::Committed { ids, through } => {
+            Commit::Committed { mut ids, through } => {
                 read_through = through;
+                if let Some(index) = checkpoint {
+                    ids.remove(index);
+                }
                 entries
                     .into_iter()
                     .zip(ids)
@@ -194,8 +209,15 @@ async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database)
             return Ok(());
         }
 
-        let Some(new) = wait(database, &lease, read_through).await? else {
-            return Ok(());
+        let new = loop {
+            let Some(stored) = wait(database, &lease, read_through).await? else {
+                return Ok(());
+            };
+            read_through = stored.last().expect("wait returns rows").event_id;
+            let new = harness_rows(stored)?;
+            if !new.is_empty() {
+                break new;
+            }
         };
         if new
             .iter()
@@ -204,27 +226,39 @@ async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database)
             // A rollback took the lease and shortened the log; the next claim reopens it.
             return Ok(());
         }
-        read_through = new.last().map_or(read_through, |row| row.id);
         rows = committed;
         rows.extend(new);
     }
 }
 
-/// Waits for log rows after `after`, renewing the lease meanwhile. Returns `None` once the
-/// lease is lost.
+/// Where a checkpoint request goes in `batch`: ahead of its first model or client request that
+/// would wait for one, if any. Later requests in the batch follow the checkpoint too.
+async fn checkpoint_position(lease: &ThreadLease, batch: &[NewEntry]) -> Result<Option<usize>> {
+    for (index, entry) in batch.iter().enumerate() {
+        if let NewEntry::Request {
+            target: target @ (Target::Model | Target::Client),
+            ..
+        } = entry
+            && lease.waits_for_checkpoint(*target).await?
+        {
+            return Ok(Some(index));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Waits for log rows after `after`, as stored, renewing the lease meanwhile. Returns `None`
+/// once the lease is lost.
 async fn wait(
     database: &Database,
     lease: &ThreadLease,
     after: EventId,
-) -> Result<Option<Vec<LogRow>>> {
+) -> Result<Option<Vec<database::LogRow>>> {
     let thread = lease.thread().id;
     let mut renewed = Instant::now();
     loop {
-        let rows = read_stored(database, thread, after)
-            .await?
-            .into_iter()
-            .map(log_row)
-            .collect::<Result<Vec<_>>>()?;
+        let rows = read_stored(database, thread, after).await?;
         if !rows.is_empty() {
             return Ok(Some(rows));
         }
@@ -273,6 +307,22 @@ fn track(unanswered: &mut HashMap<EventId, Request>, rows: &[LogRow]) {
             _ => {}
         }
     }
+}
+
+/// Stored rows as the harness reads them: all but checkpoint requests and their answers.
+///
+/// # Errors
+/// - A row's `event_data` doesn't fit its type.
+fn harness_rows(stored: Vec<database::LogRow>) -> Result<Vec<LogRow>> {
+    let mut rows = Vec::with_capacity(stored.len());
+    for row in stored {
+        let row = log_row(row)?;
+        if !row.entry.is_checkpoint() {
+            rows.push(row);
+        }
+    }
+
+    Ok(rows)
 }
 
 /// A stored log row as the harness contract reads it.

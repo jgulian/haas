@@ -14,7 +14,7 @@ use std::{
 use anyhow::Result;
 use tokio::time::sleep;
 
-use super::{log_row, read_stored};
+use super::{harness_rows, log_row, read_stored};
 use crate::{
     database::{Database, EventId, NewThread, PendingRequest, Target, ThreadId, ThreadMetadata},
     harness::{
@@ -210,11 +210,7 @@ async fn answer_spawn(
         Fork::None => Vec::new(),
         fork => {
             let stored = read_stored(database, caller, EventId(0)).await?;
-            let history = stored
-                .iter()
-                .cloned()
-                .map(log_row)
-                .collect::<Result<Vec<_>>>()?;
+            let history = harness_rows(stored.clone())?;
             let kept = match parent.harness {
                 HarnessType::OpenCode => OpenCodeHarness::fork(&history, fork),
                 HarnessType::Codex => CodexHarness::fork(&history, fork),

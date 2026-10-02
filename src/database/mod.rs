@@ -31,6 +31,25 @@ const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, checkpoint_pointer
                                  model_consistency, external_tool_consistency, \
                                  workspace_consistency";
 
+/// The workspace results the checkpoint doesn't hold, as `ue` (the workspace event), `uw`
+/// (its workspace) and `ur` (the result row). Callers append `AND` conditions.
+const UNCHECKPOINTED: &str = "FROM workspace_events ue \
+                              JOIN workspaces uw ON uw.id = ue.workspace_id \
+                              JOIN thread_log ur ON ur.thread_id = ue.thread_id \
+                                AND ur.responds_to = ue.request_event_id \
+                              WHERE ue.sequence_index > uw.checkpoint_through";
+
+/// Selects the results in `thread` that a request with `target` waits for: those the checkpoint
+/// doesn't hold, when the workspace's consistency makes model or client requests wait. Both
+/// arguments are SQL expressions.
+fn checkpoint_waits(thread: &str, target: &str) -> String {
+    format!(
+        "SELECT 1 {UNCHECKPOINTED} AND ue.thread_id = {thread} \
+         AND (({target} = 'model' AND uw.model_consistency = 1) \
+           OR ({target} = 'client' AND uw.external_tool_consistency = 1))"
+    )
+}
+
 const THREAD_COLUMNS: &str = "id, parent_thread_id, workspace_id, harness, state, system_prompt, \
                               available_tools, metadata";
 
@@ -350,7 +369,9 @@ impl Database {
     }
 
     /// Requests with one of `targets` and no response on alive threads, ordered by thread and
-    /// event. With a `connection`, only threads of the workspaces it is the responder for.
+    /// event. With a `connection`, only threads of the workspaces it is the responder for. A
+    /// request isn't pending while an earlier result in its thread is one it waits for under
+    /// the workspace's consistency; it becomes pending once a checkpoint holds that result.
     ///
     /// # Assumptions
     /// - `targets` is not empty.
@@ -380,7 +401,9 @@ impl Database {
                AND NOT EXISTS ( \
                    SELECT 1 FROM thread_log r \
                    WHERE r.thread_id = l.thread_id AND r.responds_to = l.event_id) \
-             ORDER BY l.thread_id, l.event_id"
+               AND NOT EXISTS ({waits} AND ur.event_id < l.event_id) \
+             ORDER BY l.thread_id, l.event_id",
+            waits = checkpoint_waits("l.thread_id", "l.target"),
         )));
         if let Some(connection) = connection {
             query = query.bind(connection);

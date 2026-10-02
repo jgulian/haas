@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::Value;
-use sqlx::{Any, Row, Transaction};
+use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 
 use super::{
-    Database, EventId, NewEntry, Target, ThreadRecord, millis, now_millis, records::EntryType,
+    Database, EventId, NewEntry, Target, ThreadRecord, checkpoint_waits, millis, now_millis,
+    records::EntryType,
 };
 
 /// The right to run one thread's harness. Every write checks that the lease is still held: a
@@ -71,6 +72,20 @@ impl ThreadLease {
         .await?;
 
         Ok(renewed.is_some())
+    }
+
+    /// Whether a request with `target` committed now would wait for a checkpoint: an earlier
+    /// result in the thread is one the workspace's consistency makes it wait for.
+    pub async fn waits_for_checkpoint(&self, target: Target) -> Result<bool> {
+        let waits = sqlx::query(AssertSqlSafe(format!(
+            "{} LIMIT 1",
+            checkpoint_waits("$1", &format!("'{}'", target.as_sql()))
+        )))
+        .bind(self.thread.id.0)
+        .fetch_optional(&self.database.pool)
+        .await?;
+
+        Ok(waits.is_some())
     }
 
     /// Commits one harness batch in a single transaction, only if the log is unchanged since

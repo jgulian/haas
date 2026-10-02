@@ -643,8 +643,9 @@ impl Harness for OpenCodeHarness {
                         self.finish(session, call_id, Ok(result)).await?;
                     }
                 }
-                // Neither harness sends a checkpoint request yet.
-                Response::Workspace(WorkspaceResult::Checkpoint) => {}
+                Response::Workspace(WorkspaceResult::Checkpoint) => {
+                    panic!("The harness manager never shows a harness a checkpoint result")
+                }
                 Response::Workspace(WorkspaceResult::Error(error)) => {
                     if let Some(call_id) = &call_id {
                         self.finish(session, call_id, Err(error)).await?;

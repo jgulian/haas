@@ -1,5 +1,6 @@
-use std::time::Duration;
+use std::{collections::VecDeque, sync::Mutex, time::Duration};
 
+use async_trait::async_trait;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -7,7 +8,7 @@ use super::*;
 use crate::{
     database::{Consistency, Keyed, NewThread, ThreadMetadata, WorkspaceId},
     harness::test_support::{metadata, repository_path, text_result},
-    tools::{ToolCall, WorkspaceResult},
+    tools::{CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
 };
 
 fn stored(
@@ -252,4 +253,201 @@ async fn answer_metadata(database: &Database, workspace: WorkspaceId) {
         serde_json::to_value(Response::Workspace(WorkspaceResult::Metadata(metadata()))).unwrap();
     lease.respond(&event, &answer, None, None).await.unwrap();
     lease.release().await.unwrap();
+}
+
+/// A harness that returns one scripted batch per advance and records every row it is shown.
+#[derive(Default)]
+struct Scripted {
+    batches: Mutex<VecDeque<Vec<LogEntry>>>,
+    shown: Mutex<Vec<LogRow>>,
+}
+
+#[async_trait]
+impl Harness for Scripted {
+    type Session = ();
+
+    async fn open(&self, _: &ThreadConfiguration, history: &[LogRow]) -> Result<(), ()> {
+        self.shown.lock().unwrap().extend(history.iter().cloned());
+        Ok(())
+    }
+
+    async fn advance(&self, _: &mut (), rows: Vec<LogRow>) -> Result<Vec<LogEntry>, ()> {
+        self.shown.lock().unwrap().extend(rows);
+        Ok(self.batches.lock().unwrap().pop_front().unwrap_or_default())
+    }
+
+    async fn freeze(&self, _: ()) -> Result<(), ()> {
+        Ok(())
+    }
+
+    fn fork(_: &[LogRow], _: Fork) -> Option<Vec<LogRow>> {
+        None
+    }
+}
+
+/// Polls `lease` until the workspace has a request without a response.
+async fn next_event(lease: &database::WorkspaceLease) -> database::WorkspaceEvent {
+    loop {
+        if let Some(event) = lease.next_event().await.unwrap() {
+            return event;
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+#[tokio::test]
+async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harness() {
+    let directory = TempDir::new().unwrap();
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        directory.path().join("haas.sqlite").display()
+    );
+    let database = Database::open(&url).await.unwrap();
+    let consistency = Consistency {
+        model: true,
+        external_tool: false,
+        workspace: false,
+    };
+    let Keyed::Created(workspace) = database
+        .create_workspace(None, consistency, None)
+        .await
+        .unwrap()
+    else {
+        unreachable!("a new key creates a workspace");
+    };
+    let thread = NewThread {
+        parent_thread_id: None,
+        workspace_id: workspace,
+        harness: HarnessType::OpenCode,
+        system_prompt: None,
+        available_tools: json!([]),
+        metadata: ThreadMetadata {
+            model: "gpt-5".into(),
+            name: None,
+            agent: None,
+            reasoning_effort: None,
+            forked_through: None,
+        },
+    };
+    let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
+        unreachable!("the workspace is alive");
+    };
+    database
+        .append_response(
+            thread,
+            None,
+            &json!({ "type": "user_message", "text": "Run it" }),
+        )
+        .await
+        .unwrap();
+
+    let shell = Request::Workspace(WorkspaceRequest {
+        tool: WorkspaceTool::Shell(ShellRequest {
+            argv: vec!["true".into()],
+            workdir: "/workspace".into(),
+            stdin: None,
+            tty: false,
+            yield_time_ms: None,
+            timeout_ms: None,
+        }),
+        checkpoint: false,
+    });
+    let model = Request::Model { body: json!({}) };
+    let harness = Arc::new(Scripted::default());
+    harness.batches.lock().unwrap().extend([
+        vec![LogEntry::Request {
+            request: shell,
+            native: Value::Null,
+        }],
+        vec![LogEntry::Request {
+            request: model,
+            native: Value::Null,
+        }],
+    ]);
+    let lease = database
+        .claim_thread("test", THREAD_LEASE)
+        .await
+        .unwrap()
+        .expect("the message makes the thread claimable");
+    let driven = {
+        let database = database.clone();
+        let harness = harness.clone();
+        tokio::spawn(async move { drive(&*harness, lease, &database).await })
+    };
+
+    // The shell call is answered without a save, so the model request must wait for one.
+    let workspace_lease = loop {
+        if let Some(lease) = database
+            .claim_workspace("test", THREAD_LEASE)
+            .await
+            .unwrap()
+        {
+            break lease;
+        }
+        sleep(POLL_INTERVAL).await;
+    };
+    let event = next_event(&workspace_lease).await;
+    let ran = Response::Workspace(WorkspaceResult::Command(CommandResult {
+        output: String::new(),
+        exit_code: Some(0),
+        session_id: None,
+        timed_out: false,
+        wall_time_ms: 1,
+    }));
+    workspace_lease
+        .respond(&event, &serde_json::to_value(ran).unwrap(), None, None)
+        .await
+        .unwrap();
+    let checkpoint = next_event(&workspace_lease).await;
+    assert_eq!(
+        checkpoint.data,
+        json!({ "type": "workspace", "tool": "checkpoint", "native": null })
+    );
+    let model = requested(&database, thread, Target::Model).await;
+    assert_eq!(model.event_id.0, checkpoint.request.0 + 1);
+    assert!(
+        database
+            .pending_requests(None, &[Target::Model])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Its answer releases the model request and is nothing new to the harness.
+    let checkpointed = Response::Workspace(WorkspaceResult::Checkpoint);
+    workspace_lease
+        .respond(
+            &checkpoint,
+            &serde_json::to_value(checkpointed).unwrap(),
+            None,
+            Some("saves/1"),
+        )
+        .await
+        .unwrap();
+    let pending = database
+        .pending_requests(None, &[Target::Model])
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].request, model.event_id);
+    let result = serde_json::to_value(text_result("r1", "Done.")).unwrap();
+    database
+        .append_response(thread, Some(model.event_id), &result)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(30), driven)
+        .await
+        .expect("the manager finishes the turn")
+        .unwrap()
+        .unwrap();
+    let shown = harness.shown.lock().unwrap();
+    assert!(!shown.iter().any(|row| row.entry.is_checkpoint()));
+    assert!(shown.iter().any(|row| matches!(
+        row.entry,
+        LogEntry::Response {
+            responds_to: Some(id),
+            ..
+        } if id == model.event_id
+    )));
 }

@@ -230,8 +230,11 @@ impl State {
                 let result = match result {
                     WorkspaceResult::Command(result) => Ok(result),
                     WorkspaceResult::Error(error) => Err(error),
-                    // Metadata and checkpoint results answer their own requests, not calls.
-                    WorkspaceResult::Metadata(_) | WorkspaceResult::Checkpoint => return,
+                    // A metadata result answers its own request, not a call.
+                    WorkspaceResult::Metadata(_) => return,
+                    WorkspaceResult::Checkpoint => {
+                        panic!("The harness manager never shows a harness a checkpoint result")
+                    }
                 };
                 let is_error = result.is_err();
                 let context = self.contexts.get(call_id).unwrap_or(&Value::Null);

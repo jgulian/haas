@@ -13,7 +13,10 @@ use serde_json::Value;
 use super::Event;
 use crate::{
     database::EventId,
-    tools::{AgentRequest, AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult},
+    tools::{
+        AgentRequest, AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult,
+        WorkspaceTool,
+    },
 };
 
 /// Work the harness needs from someone else. Each variant is one answerer, so the variant alone
@@ -120,6 +123,26 @@ pub enum LogEntry {
     },
     /// Records that a rollback deleted every event from `from` up to this row. Harnesses skip it.
     Rollback { from: EventId },
+}
+
+impl LogEntry {
+    /// A checkpoint request or its answer. The harness manager adds these, and no harness sees
+    /// them.
+    pub(super) fn is_checkpoint(&self) -> bool {
+        matches!(
+            self,
+            Self::Request {
+                request: Request::Workspace(WorkspaceRequest {
+                    tool: WorkspaceTool::Checkpoint,
+                    ..
+                }),
+                ..
+            } | Self::Response {
+                response: Response::Workspace(WorkspaceResult::Checkpoint),
+                ..
+            }
+        )
+    }
 }
 
 /// A thread's fixed configuration: what the harness needs to run, and nothing used for routing.

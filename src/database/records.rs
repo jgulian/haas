@@ -115,8 +115,9 @@ impl Target {
 /// every other result is rolled back only because it followed one. Every thread on the workspace,
 /// subagents included, follows it. A subagent request always waits, so it's never rolled back.
 ///
-/// Status: the workspace service enforces `workspace` by checkpointing every request. The
-/// executors that wait for `model` and `external_tool` don't exist yet.
+/// The workspace service enforces `workspace` by checkpointing every request. For `model` and
+/// `external_tool`, the harness manager puts a checkpoint request ahead of a request that would
+/// wait, and the request isn't pending until that checkpoint is answered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Consistency {

@@ -27,6 +27,8 @@ pub enum WorkspaceTool {
     Shell(ShellRequest),
     WriteStdin(WriteStdinRequest),
     /// Nothing but a checkpoint, which this request always takes whatever its `checkpoint` says.
+    /// The harness manager sends it ahead of a request that waits for durability; harnesses
+    /// never see it.
     Checkpoint,
 }
 

@@ -4,9 +4,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use sqlx::{Any, Row, Transaction};
+use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 
-use super::{Database, EventId, ThreadId, WorkspaceEvent, WorkspaceRecord, millis, now_millis};
+use super::{
+    Database, EventId, ThreadId, UNCHECKPOINTED, WorkspaceEvent, WorkspaceRecord, millis,
+    now_millis,
+};
 
 /// The right to run one workspace. Every write checks that the lease is still held, so a
 /// worker whose lease was taken over can't record results or move the checkpoint.
@@ -200,13 +203,10 @@ impl WorkspaceLease {
             return Ok(false);
         }
 
-        let cuts = sqlx::query(
-            "SELECT e.thread_id, MIN(r.event_id) AS cut FROM workspace_events e \
-             JOIN workspaces w ON w.id = e.workspace_id \
-             JOIN thread_log r ON r.thread_id = e.thread_id AND r.responds_to = e.request_event_id \
-             WHERE e.workspace_id = $1 AND e.sequence_index > w.checkpoint_through \
-             GROUP BY e.thread_id",
-        )
+        let cuts = sqlx::query(AssertSqlSafe(format!(
+            "SELECT ue.thread_id, MIN(ur.event_id) AS cut {UNCHECKPOINTED} \
+             AND ue.workspace_id = $1 GROUP BY ue.thread_id"
+        )))
         .bind(self.workspace.id.0)
         .fetch_all(&mut *transaction)
         .await?;
