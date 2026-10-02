@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
+use tracing::instrument;
 
 use self::{
     native::Native,
@@ -118,6 +119,7 @@ impl OpenCodeHarness {
             .await
     }
 
+    #[instrument(skip_all)]
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, ()> {
         let mut request = self
             .client

@@ -10,6 +10,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::instrument;
 use utoipa::{IntoParams, ToSchema};
 
 use super::{
@@ -244,6 +245,7 @@ pub(super) async fn interrupt(
 }
 
 /// Appends a user message or an interrupt, which answers no request.
+#[instrument(skip_all, fields(thread = id.0))]
 async fn append(
     database: &Database,
     id: ThreadId,

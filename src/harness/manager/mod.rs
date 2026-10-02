@@ -15,6 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant as TokioInstant, interval_at, sleep};
+use tracing::instrument;
 
 use self::images::LogImages;
 
@@ -145,6 +146,7 @@ async fn claim(
 ///
 /// # Errors
 /// The database fails while renewing, or the session fails as [`run_session`] describes.
+#[instrument(skip_all, fields(thread = lease.thread().id.0))]
 async fn drive<H: Harness>(
     harness: &H,
     lease: ThreadLease,

@@ -147,6 +147,7 @@ use self::{
     runner::{Runner, quote},
     save::{Save, Saves},
 };
+use tracing::instrument;
 
 use crate::{
     database::{Database, SequenceIndex, WorkspaceEvent, WorkspaceLease, WorkspaceState},
@@ -824,6 +825,7 @@ fn recorded(response: Value) -> WorkspaceResult {
 /// # Errors
 /// - The runner keeps failing over SSH; the VM is then treated as gone.
 /// - The file store fails to take or give a file.
+#[instrument(skip_all)]
 async fn answer(
     vm: &Qemu,
     runner: &mut Runner,

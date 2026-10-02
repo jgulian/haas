@@ -16,6 +16,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::{MissedTickBehavior, interval};
+use tracing::instrument;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -316,6 +317,7 @@ impl Responder {
     }
 
     /// Writes the client's answer to an open request, and tells it whether that worked.
+    #[instrument(skip_all, fields(thread = thread_id.0))]
     async fn answer(
         &mut self,
         thread_id: ThreadId,

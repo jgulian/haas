@@ -21,6 +21,7 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use tracing::instrument;
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>;
 type Threads = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Incoming>>>>;
@@ -94,6 +95,7 @@ impl AppServer {
         Ok(server)
     }
 
+    #[instrument(skip_all)]
     pub(super) async fn call(&self, method: &str, params: Value) -> Result<Value, ()> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();

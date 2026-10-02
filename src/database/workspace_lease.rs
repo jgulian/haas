@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::{Any, AssertSqlSafe, Row, Transaction};
+use tracing::instrument;
 
 use super::{
     Database, EventId, SequenceIndex, ThreadId, UNCHECKPOINTED, WorkspaceEvent, WorkspaceRecord,
@@ -41,6 +42,7 @@ impl WorkspaceLease {
     }
 
     /// Extends the lease. Returns `false` when it's no longer held.
+    #[instrument(level = "debug", skip_all)]
     pub async fn renew(&self, duration: Duration) -> Result<bool> {
         let renewed = sqlx::query(
             "UPDATE workspaces SET lease_expiration = $1 \
@@ -148,6 +150,7 @@ impl WorkspaceLease {
     /// # Errors
     /// - The event's request no longer exists (a rollback deleted it) or already has a
     ///   response; nothing is written.
+    #[instrument(skip_all, fields(thread = event.thread_id.0))]
     pub async fn respond(
         &self,
         event: &WorkspaceEvent,

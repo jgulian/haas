@@ -6,6 +6,7 @@ use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
 use sqlx::{Any, AssertSqlSafe, Row, Transaction};
+use tracing::instrument;
 
 use super::{
     Database, EventId, Issuer, NewEntry, SequenceIndex, Target, ThreadId, ThreadRecord,
@@ -61,6 +62,7 @@ impl ThreadLease {
     }
 
     /// Extends the lease. Returns `false` when it's no longer held.
+    #[instrument(level = "debug", skip_all)]
     pub async fn renew(&self, duration: Duration) -> Result<bool> {
         let renewed = sqlx::query(
             "UPDATE threads SET lease_expiration = $1 \
@@ -96,6 +98,7 @@ impl ThreadLease {
     /// for every workspace request. An empty batch still
     /// writes one `log` row with `null` data, recording that the harness consumed the log.
     /// With `release`, the lease ends in the same transaction.
+    #[instrument(skip_all, ret)]
     pub async fn commit(
         &self,
         read_through: EventId,

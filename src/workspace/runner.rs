@@ -16,6 +16,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::time::sleep;
+use tracing::instrument;
 
 use crate::{
     database::SequenceIndex,
@@ -309,6 +310,7 @@ impl Runner {
 /// # Errors
 /// - Every attempt fails: SSH fails or times out, the runner exits unsuccessfully, or it
 ///   prints something that isn't the expected reply.
+#[instrument(skip_all)]
 async fn call<T: DeserializeOwned>(vm: &Qemu, operation: Value) -> Result<T> {
     let command = format!("python3 -c {} {SESSIONS}", quote(RUNNER));
     let input = operation.to_string();
