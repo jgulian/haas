@@ -1,11 +1,12 @@
 {
   "workspace_requests": [
     {"tool": "metadata"},
-    {"tool": "checkpoint", "through": 12},
+    {"tool": "metadata", "checkpoint": true},
+    {"tool": "checkpoint"},
     {"tool": "shell", "argv": ["bash", "-c", "ls"], "workdir": "/workspace", "timeout_ms": 120000},
     {"tool": "shell", "argv": ["bash", "-lc", "npm test"], "workdir": "/workspace/app", "tty": true, "yield_time_ms": 10000},
     {"tool": "shell", "argv": ["python3", "-c", "import sys; sys.stdout.write(sys.stdin.read())"], "workdir": "/workspace", "stdin": "file contents\n"},
-    {"tool": "write_stdin", "session_id": 3, "chars": "y\n", "yield_time_ms": 250},
+    {"tool": "write_stdin", "session_id": 3, "chars": "y\n", "yield_time_ms": 250, "checkpoint": true},
     {"tool": "write_stdin", "session_id": 3, "yield_time_ms": 5000}
   ],
   "workspace_results": [

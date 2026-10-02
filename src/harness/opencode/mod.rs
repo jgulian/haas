@@ -46,7 +46,10 @@ use super::{
 };
 use crate::{
     timing::OPENCODE_CONNECT_TIMEOUT,
-    tools::{AgentResponse, CommandResult, Fork, ToolCall, WorkspaceRequest, WorkspaceResult},
+    tools::{
+        AgentResponse, CommandResult, Fork, ToolCall, WorkspaceRequest, WorkspaceResult,
+        WorkspaceTool,
+    },
 };
 
 /// The header the plugin sets on model calls, naming the OpenCode session.
@@ -330,7 +333,13 @@ impl OpenCodeHarness {
                 .await?;
         }
         session.requests.retain(|_, (request, _)| {
-            matches!(request, Request::Workspace(WorkspaceRequest::Metadata))
+            matches!(
+                request,
+                Request::Workspace(WorkspaceRequest {
+                    tool: WorkspaceTool::Metadata,
+                    ..
+                })
+            )
         });
         self.flush(session, out, false).await?;
         session.finish_turn(out, TurnOutcome::Interrupted { reason: None });
@@ -434,9 +443,13 @@ impl OpenCodeHarness {
                     answered = true;
                     continue;
                 }
-                Some(Plan::Workspace { request, context }) => {
-                    (Request::Workspace(request), context)
-                }
+                Some(Plan::Workspace { request, context }) => (
+                    Request::Workspace(WorkspaceRequest {
+                        tool: request,
+                        checkpoint: false,
+                    }),
+                    context,
+                ),
                 Some(Plan::Client) => {
                     let call = ToolCall {
                         name: tool.to_owned(),
@@ -652,7 +665,10 @@ impl Harness for OpenCodeHarness {
             continue_loop = true;
         }
         if !session.queued.is_empty() && session.metadata.workspace.is_none() {
-            let metadata = Request::Workspace(WorkspaceRequest::Metadata);
+            let metadata = Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Metadata,
+                checkpoint: false,
+            });
             if !session
                 .requests
                 .values()

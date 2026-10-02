@@ -21,7 +21,7 @@ use crate::{
         contract::{LogEntry, LogRow, Request, Response, ToolResult},
         event::Event,
     },
-    tools::{AgentResponse, WorkspaceRequest, WorkspaceResult},
+    tools::{AgentResponse, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
 };
 
 /// The user message Codex adds to the history when a turn is interrupted (codex-cli 0.159.0).
@@ -413,7 +413,10 @@ impl State {
         self.calls.clear();
         // Open questions outlive the turn; the user may still answer them.
         self.requests.retain(|_, (request, _)| match request {
-            Request::Workspace(WorkspaceRequest::Metadata) => true,
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Metadata,
+                ..
+            }) => true,
             Request::Client(call) => call.name == tools::ASYNC_QUESTION,
             _ => false,
         });

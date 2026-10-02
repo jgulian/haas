@@ -6,7 +6,7 @@ use crate::harness::test_support::{
     text_result, thread, tool_events, user,
 };
 use crate::harness::{Role, contract::LogEntry};
-use crate::tools::{CommandResult, WorkspaceRequest, WorkspaceResult};
+use crate::tools::{CommandResult, WorkspaceRequest, WorkspaceResult, WorkspaceTool};
 
 async fn start() -> OpenCodeHarness {
     OpenCodeHarness::start(OpenCodeHarnessConfig {
@@ -24,7 +24,10 @@ fn kinds(entries: &[LogEntry]) -> Vec<&'static str> {
         .into_iter()
         .map(|request| match request {
             Request::Model { .. } => "model",
-            Request::Workspace(WorkspaceRequest::Metadata) => "metadata",
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Metadata,
+                ..
+            }) => "metadata",
             Request::Workspace(_) => "workspace",
             Request::Agent(_) => "agent",
             Request::Client(_) => "tool",
@@ -313,7 +316,12 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
     });
     let out = harness.advance(&mut session, responses).await.unwrap();
     match requests(&out)[..] {
-        [Request::Workspace(WorkspaceRequest::Shell(shell))] => {
+        [
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Shell(shell),
+                ..
+            }),
+        ] => {
             assert_eq!(shell.argv[4], "echo hi");
             assert_eq!(shell.workdir, "/workspace/project");
             assert_eq!(shell.timeout_ms, Some(120_100));

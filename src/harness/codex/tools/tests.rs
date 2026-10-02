@@ -41,7 +41,7 @@ fn exec_command_runs_the_shell_in_the_workspace() {
     else {
         panic!("exec_command is a workspace call");
     };
-    let WorkspaceRequest::Shell(shell) = request else {
+    let WorkspaceTool::Shell(shell) = request else {
         panic!("exec_command runs a shell");
     };
     assert_eq!(shell.argv, ["/bin/bash", "-lc", "ls"]);
@@ -55,7 +55,7 @@ fn exec_command_runs_the_shell_in_the_workspace() {
     let Plan::Workspace { request, .. } = planned("exec_command", login, &Agents::default()) else {
         panic!("exec_command is a workspace call");
     };
-    let WorkspaceRequest::Shell(shell) = request else {
+    let WorkspaceTool::Shell(shell) = request else {
         panic!("exec_command runs a shell");
     };
     assert_eq!(shell.argv, ["/bin/zsh", "-c", "ls"]);
@@ -86,7 +86,7 @@ fn exec_command_refuses_escalation_under_the_never_policy() {
 fn write_stdin_clamps_its_wait_like_codex() {
     let wait = |arguments: Value| match planned("write_stdin", arguments, &Agents::default()) {
         Plan::Workspace {
-            request: WorkspaceRequest::WriteStdin(request),
+            request: WorkspaceTool::WriteStdin(request),
             ..
         } => request.yield_time_ms,
         _ => panic!("write_stdin is a workspace call"),

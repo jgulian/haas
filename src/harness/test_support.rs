@@ -16,12 +16,12 @@ use super::contract::{
 };
 use crate::{
     database::EventId,
-    tools::{CommandResult, WorkspaceMetadata, WorkspaceRequest},
+    tools::{CommandResult, WorkspaceMetadata, WorkspaceTool},
 };
 
 /// Run a `shell` request on this machine to completion, as the workspace would in its VM.
-pub(super) fn run_locally(request: &WorkspaceRequest) -> CommandResult {
-    let WorkspaceRequest::Shell(shell) = request else {
+pub(super) fn run_locally(request: &WorkspaceTool) -> CommandResult {
+    let WorkspaceTool::Shell(shell) = request else {
         panic!("only shell requests run locally: {request:?}");
     };
     let start = Instant::now();

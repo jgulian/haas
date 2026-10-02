@@ -15,7 +15,7 @@ use crate::{
         contract::{LogEntry, LogRow, Request, Response},
         event::Event,
     },
-    tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult},
+    tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
 };
 
 /// A session's state, read back from its log.
@@ -55,7 +55,13 @@ impl Restored {
                             // An interrupted turn abandons whatever it still waited for.
                             restored.in_turn = false;
                             restored.requests.retain(|_, (request, _)| {
-                                matches!(request, Request::Workspace(WorkspaceRequest::Metadata))
+                                matches!(
+                                    request,
+                                    Request::Workspace(WorkspaceRequest {
+                                        tool: WorkspaceTool::Metadata,
+                                        ..
+                                    })
+                                )
                             });
                             restored.requested.clear();
                         }

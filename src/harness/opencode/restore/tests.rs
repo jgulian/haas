@@ -8,7 +8,7 @@ use crate::{
         contract::{Request, ToolResult},
         test_support::{answer, request_row},
     },
-    tools::{ToolCall, WorkspaceRequest},
+    tools::{ToolCall, WorkspaceRequest, WorkspaceTool},
 };
 
 fn row(id: i64, entry: LogEntry) -> LogRow {
@@ -105,7 +105,10 @@ fn a_finished_turn_abandons_its_requests_but_not_metadata() {
         request_row(
             1,
             Value::Null,
-            Request::Workspace(WorkspaceRequest::Metadata),
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Metadata,
+                checkpoint: false,
+            }),
         ),
         turn_row(2, Event::TurnStarted),
         native_row(

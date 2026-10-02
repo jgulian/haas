@@ -473,23 +473,42 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
     };
     let mut socket = server.subscribe(&[workspace]).await?;
 
-    // A rollback deletes the request.
+    // A rollback of the speculative workspace answer it followed deletes the request.
     send("one").await?;
-    let rolled_back = harness_writes(&server.database, ThreadId(thread), vec![tool()]).await?[0];
-    assert_eq!(socket.next_json().await?["request_id"], rolled_back.0);
+    harness_writes(
+        &server.database,
+        ThreadId(thread),
+        vec![request(
+            Target::Workspace,
+            json!({ "type": "workspace", "tool": "metadata" }),
+        )],
+    )
+    .await?;
     let lease = server
         .database
         .claim_workspace("workspace", Duration::from_secs(30))
         .await?
         .unwrap();
-    assert!(lease.rollback(&[(ThreadId(thread), rolled_back)]).await?);
+    let event = lease.next_event().await?.unwrap();
+    let speculative = lease
+        .respond(
+            &event,
+            &json!({ "type": "workspace", "error": "none" }),
+            None,
+            None,
+        )
+        .await?
+        .unwrap();
+    let rolled_back = harness_writes(&server.database, ThreadId(thread), vec![tool()]).await?[0];
+    assert_eq!(socket.next_json().await?["request_id"], rolled_back.0);
+    assert!(lease.rollback().await?);
     assert_eq!(
         socket.next_json().await?,
         json!({ "type": "withdrawn", "thread_id": thread, "request_id": rolled_back.0 })
     );
     let marker = server.log(thread, rolled_back.0, 0).await?;
     assert_eq!(marker["rows"][0]["type"], "rollback");
-    assert_eq!(marker["rows"][0]["data"], json!({ "from": rolled_back.0 }));
+    assert_eq!(marker["rows"][0]["data"], json!({ "from": speculative.0 }));
 
     // An interrupt closes the turn's open requests at once, before the harness sees it.
     send("two").await?;

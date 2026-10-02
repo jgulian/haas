@@ -392,7 +392,7 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
 
         // Rolling back from the speculative result deletes it and everything after it, and leaves
         // a marker naming what it deleted.
-        assert!(workspace.rollback(&[(thread, speculative)]).await?);
+        assert!(workspace.rollback().await?);
         let log = database.read_log(thread, EventId(0), 100).await?;
         assert_eq!(
             kinds(&log),
@@ -872,7 +872,7 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
             .respond(&event, &json!("first"), None, None)
             .await?
             .unwrap();
-        assert!(workspace.rollback(&[(thread, speculative)]).await?);
+        assert!(workspace.rollback().await?);
 
         // The marker isn't a harness entry, so the model result is still new work.
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
@@ -886,6 +886,111 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
                 (model.0, EntryType::Response, Some(ids[0].0)),
                 (speculative.0 + 1, EntryType::Rollback, None),
             ]
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, first) = thread(&database).await?;
+        let Some(Keyed::Created(second)) = database
+            .create_thread(&new_thread(workspace, None), None)
+            .await?
+        else {
+            panic!("a thread on a live workspace is created");
+        };
+        let mut requests = Vec::new();
+        for (thread, tool) in [(first, "first"), (second, "second")] {
+            let message = append(&database, thread, None, json!("hi")).await?;
+            let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+            requests.extend(committed(
+                lease
+                    .commit(
+                        message,
+                        vec![request(Target::Workspace, json!({ "tool": tool }))],
+                        true,
+                    )
+                    .await?,
+            ));
+        }
+
+        // The first thread's answer is checkpointed; the second's isn't, nor is the first
+        // thread's next one.
+        let lease = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let event = lease.next_event().await?.unwrap();
+        let durable = lease
+            .respond(&event, &json!("durable"), None, Some("saves/1"))
+            .await?
+            .unwrap();
+        let event = lease.next_event().await?.unwrap();
+        let speculative = lease
+            .respond(&event, &json!("speculative"), None, None)
+            .await?
+            .unwrap();
+        let harness = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert_eq!(harness.thread().id, first, "{name}");
+        let third = committed(
+            harness
+                .commit(
+                    durable,
+                    vec![request(Target::Workspace, json!({ "tool": "third" }))],
+                    false,
+                )
+                .await?,
+        );
+        let event = lease.next_event().await?.unwrap();
+        let later = lease
+            .respond(&event, &json!("later"), None, None)
+            .await?
+            .unwrap();
+
+        // Each thread loses its answers past the checkpoint, and their requests run again in
+        // their original order.
+        assert!(lease.rollback().await?);
+        assert_eq!(
+            kinds(&database.read_log(first, EventId(0), 100).await?),
+            [
+                (1, EntryType::Response, None),
+                (2, EntryType::Request, None),
+                (durable.0, EntryType::Response, Some(2)),
+                (third[0].0, EntryType::Request, None),
+                (later.0 + 1, EntryType::Rollback, None),
+            ],
+            "{name}"
+        );
+        assert_eq!(
+            kinds(&database.read_log(second, EventId(0), 100).await?),
+            [
+                (1, EntryType::Response, None),
+                (2, EntryType::Request, None),
+                (speculative.0 + 1, EntryType::Rollback, None),
+            ],
+            "{name}"
+        );
+        let event = lease.next_event().await?.unwrap();
+        assert_eq!((event.thread_id, event.request), (second, requests[1]));
+        lease
+            .respond(&event, &json!("again"), None, None)
+            .await?
+            .unwrap();
+        let event = lease.next_event().await?.unwrap();
+        assert_eq!((event.thread_id, event.request), (first, third[0]));
+        lease
+            .respond(&event, &json!("again"), None, None)
+            .await?
+            .unwrap();
+
+        // A checkpoint taken without an answer holds every answered request.
+        assert!(lease.set_checkpoint("saves/2").await?);
+        let before = database.read_log(first, EventId(0), 100).await?;
+        assert!(lease.rollback().await?);
+        assert_eq!(
+            database.read_log(first, EventId(0), 100).await?,
+            before,
+            "{name}: nothing is past the checkpoint"
         );
     }
 

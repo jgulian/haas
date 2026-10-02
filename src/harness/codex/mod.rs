@@ -46,7 +46,9 @@ use super::{
     event::Event,
     gateway::{Gateway, ModelCalls},
 };
-use crate::tools::{AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult};
+use crate::tools::{
+    AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult, WorkspaceTool,
+};
 
 /// The header Codex sets on model calls, naming its thread.
 const THREAD_HEADER: &str = "thread-id";
@@ -350,7 +352,13 @@ impl CodexSession {
                     call.output = Some(output);
                     continue;
                 }
-                Plan::Workspace { request, context } => (Request::Workspace(request), context),
+                Plan::Workspace { request, context } => (
+                    Request::Workspace(WorkspaceRequest {
+                        tool: request,
+                        checkpoint: false,
+                    }),
+                    context,
+                ),
                 Plan::Agent { request, context } => (Request::Agent(request), context),
                 Plan::Question => {
                     // Answered at once; the user's answer arrives later as a message.
@@ -552,7 +560,10 @@ impl Harness for CodexHarness {
                 break;
             }
             if state.metadata.workspace.is_none() {
-                let metadata = Request::Workspace(WorkspaceRequest::Metadata);
+                let metadata = Request::Workspace(WorkspaceRequest {
+                    tool: WorkspaceTool::Metadata,
+                    checkpoint: false,
+                });
                 if !state
                     .requests
                     .values()

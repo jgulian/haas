@@ -1,6 +1,6 @@
 //! The workspace service: claims workspaces, builds or restores each one's VM, runs its
-//! workspace requests in order, saving the VM to the file store after every tool call, and
-//! takes a final save once it's deleted. It meets the other units only through the database
+//! workspace requests in order, saving the VM to the file store after every request that asks
+//! for a checkpoint, and takes a final save once it's deleted. It meets the other units only through the database
 //! and the file store, and drives the QEMU backend directly. Start at [`run`]; [`save`]
 //! names a save's objects and [`runner`] executes tools inside the guest.
 
@@ -27,7 +27,7 @@ use crate::{
     harness::contract::{Request, Response},
     service::Shared,
     timing::{GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
-    tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult},
+    tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
     vm::{
         GUEST_WORKSPACE,
         qemu::{Accelerator, CheckpointKind, Image, Qemu, SshConfig},
@@ -134,7 +134,8 @@ struct Holder<'a> {
 
 impl Holder<'_> {
     /// Builds or restores the workspace's VM, then runs its requests until it dies. A VM it
-    /// starts is left in `vm` for the caller to stop.
+    /// starts is left in `vm` for the caller to stop. A restore first rolls back every answer
+    /// the save doesn't hold, since the VM no longer has its effects.
     ///
     /// # Assumptions
     /// - A ready workspace has a `checkpoint_pointer`: `mark_ready` sets both together, and
@@ -178,6 +179,9 @@ impl Holder<'_> {
                     .as_deref()
                     .expect("A ready workspace has a save");
                 let save = self.fetch(pointer).await?;
+                if !self.lease.rollback().await? {
+                    return Ok(End::LeaseLost);
+                }
                 let restored = self.restore(&save, vm).await?;
 
                 (restored, save.sessions.clone(), save)
@@ -200,15 +204,19 @@ impl Holder<'_> {
                 continue;
             };
             let request = parse(&event)?;
-            let tool = matches!(
-                request,
-                WorkspaceRequest::Shell(_) | WorkspaceRequest::WriteStdin(_)
-            );
+            let checkpoint = request.checkpoint
+                || request.tool == WorkspaceTool::Checkpoint
+                || workspace.consistency.workspace;
             let platform = latest.vm.platform();
-            let result = answer(&vm, &mut runner, platform, event.sequence_index, request).await?;
-            // A tool call's answer commits with the save holding its effects, so the latest
-            // save always covers every answered request.
-            let save = if tool {
+            let result = answer(
+                &vm,
+                &mut runner,
+                platform,
+                event.sequence_index,
+                request.tool,
+            )
+            .await?;
+            let save = if checkpoint {
                 Some(
                     self.save(&vm, &runner, Some(&latest), CheckpointKind::Persist)
                         .await?,
@@ -481,10 +489,6 @@ fn parse(event: &WorkspaceEvent) -> Result<WorkspaceRequest> {
 /// Runs the workspace request at `sequence_index` and returns its answer. A request the
 /// workspace can't carry out is answered with an error.
 ///
-/// A checkpoint is answered at once: requests run in order and every tool call's answer
-/// commits with a save holding its effects, so the latest save already covers every earlier
-/// request.
-///
 /// # Errors
 /// - The runner keeps failing over SSH; the VM is then treated as gone.
 async fn answer(
@@ -492,26 +496,18 @@ async fn answer(
     runner: &mut Runner,
     platform: &str,
     sequence_index: i64,
-    request: WorkspaceRequest,
+    tool: WorkspaceTool,
 ) -> Result<WorkspaceResult> {
-    Ok(match request {
-        WorkspaceRequest::Shell(shell) => runner.shell(vm, sequence_index as u64, &shell).await?,
-        WorkspaceRequest::WriteStdin(write) => {
-            runner.write_stdin(vm, sequence_index, &write).await?
-        }
-        WorkspaceRequest::Metadata => WorkspaceResult::Metadata(WorkspaceMetadata {
+    Ok(match tool {
+        WorkspaceTool::Shell(shell) => runner.shell(vm, sequence_index as u64, &shell).await?,
+        WorkspaceTool::WriteStdin(write) => runner.write_stdin(vm, sequence_index, &write).await?,
+        WorkspaceTool::Checkpoint => WorkspaceResult::Checkpoint,
+        WorkspaceTool::Metadata => WorkspaceResult::Metadata(WorkspaceMetadata {
             directory: GUEST_WORKSPACE.into(),
             git_root: Runner::git_root(vm, GUEST_WORKSPACE).await?,
             platform: platform.into(),
             time: SystemTime::now().into(),
         }),
-        WorkspaceRequest::Checkpoint { through } if through < sequence_index => {
-            WorkspaceResult::Checkpoint
-        }
-        WorkspaceRequest::Checkpoint { through } => WorkspaceResult::Error(format!(
-            "A checkpoint can only cover earlier requests, but {through} isn't before \
-             {sequence_index}"
-        )),
     })
 }
 

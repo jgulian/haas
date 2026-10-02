@@ -84,7 +84,7 @@ impl WorkspaceLease {
 
     /// Records an event's response in its thread's log, optional implementation details on
     /// the event and, with `checkpoint`, points the workspace at the save that holds the
-    /// event's effects, all in one transaction. Returns the response's event ID, or `None`
+    /// effects of the event and every earlier one, all in one transaction. Returns the response's event ID, or `None`
     /// when the lease is no longer held, in which case nothing is written.
     ///
     /// # Errors
@@ -103,11 +103,15 @@ impl WorkspaceLease {
         }
 
         if let Some(pointer) = checkpoint {
-            sqlx::query("UPDATE workspaces SET checkpoint_pointer = $1 WHERE id = $2")
-                .bind(pointer)
-                .bind(self.workspace.id.0)
-                .execute(&mut *transaction)
-                .await?;
+            sqlx::query(
+                "UPDATE workspaces SET checkpoint_pointer = $1, checkpoint_through = $2 \
+                 WHERE id = $3",
+            )
+            .bind(pointer)
+            .bind(event.sequence_index)
+            .bind(self.workspace.id.0)
+            .execute(&mut *transaction)
+            .await?;
         }
 
         let allocated = sqlx::query(
@@ -145,8 +149,8 @@ impl WorkspaceLease {
         Ok(Some(EventId(event_id)))
     }
 
-    /// Marks a requested workspace ready with its first save. A workspace deleted meanwhile
-    /// stays dead but still points at the save. Returns `false` when the lease is no longer
+    /// Marks a requested workspace ready with its first save, which holds no request. A
+    /// workspace deleted meanwhile stays dead but still points at the save. Returns `false` when the lease is no longer
     /// held, in which case nothing changes.
     pub async fn mark_ready(&self, checkpoint: &str) -> Result<bool> {
         let updated = sqlx::query(
@@ -163,11 +167,15 @@ impl WorkspaceLease {
         Ok(updated.is_some())
     }
 
-    /// Points the workspace at a newly published checkpoint; this is the checkpoint's commit.
-    /// Returns `false` when the lease is no longer held.
+    /// Points the workspace at a newly published checkpoint holding every answered request;
+    /// this is the checkpoint's commit. Returns `false` when the lease is no longer held.
     pub async fn set_checkpoint(&self, pointer: &str) -> Result<bool> {
         let updated = sqlx::query(
-            "UPDATE workspaces SET checkpoint_pointer = $1 \
+            "UPDATE workspaces SET checkpoint_pointer = $1, checkpoint_through = COALESCE(( \
+                 SELECT MAX(e.sequence_index) FROM workspace_events e \
+                 JOIN thread_log r \
+                   ON r.thread_id = e.thread_id AND r.responds_to = e.request_event_id \
+                 WHERE e.workspace_id = $2), 0) \
              WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL RETURNING id",
         )
         .bind(pointer)
@@ -179,18 +187,32 @@ impl WorkspaceLease {
         Ok(updated.is_some())
     }
 
-    /// Rolls back speculative work in one transaction. For each `(thread, from)`, deletes `from`
-    /// and every later event of the thread, with the workspace events of deleted requests,
-    /// appends a `rollback` row naming the deleted range so log readers can drop it, and
-    /// takes the thread's lease away so its current worker can't write anymore. Returns
+    /// Rolls back every answer the checkpoint doesn't hold, in one transaction, so the
+    /// workspace's requests run again from the checkpoint. In each thread with such an
+    /// answer, deletes the first one and every later event of the thread, with the workspace
+    /// events of deleted requests, appends a `rollback` row naming the deleted range so log
+    /// readers can drop it, and takes the thread's lease away so its current worker can't
+    /// write anymore. The answered requests themselves are kept and queued again. Returns
     /// `false` when this lease is no longer held, in which case nothing changes.
-    pub async fn rollback(&self, cuts: &[(ThreadId, EventId)]) -> Result<bool> {
+    pub async fn rollback(&self) -> Result<bool> {
         let mut transaction = self.database.pool.begin().await?;
         if !self.fence(&mut transaction).await? {
             return Ok(false);
         }
 
-        for (thread, from) in cuts {
+        let cuts = sqlx::query(
+            "SELECT e.thread_id, MIN(r.event_id) AS cut FROM workspace_events e \
+             JOIN workspaces w ON w.id = e.workspace_id \
+             JOIN thread_log r ON r.thread_id = e.thread_id AND r.responds_to = e.request_event_id \
+             WHERE e.workspace_id = $1 AND e.sequence_index > w.checkpoint_through \
+             GROUP BY e.thread_id",
+        )
+        .bind(self.workspace.id.0)
+        .fetch_all(&mut *transaction)
+        .await?;
+        for cut in cuts {
+            let thread = ThreadId(cut.try_get("thread_id")?);
+            let from = EventId(cut.try_get("cut")?);
             sqlx::query("DELETE FROM thread_log WHERE thread_id = $1 AND event_id >= $2")
                 .bind(thread.0)
                 .bind(from.0)

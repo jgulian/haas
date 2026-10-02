@@ -7,6 +7,9 @@ CREATE TABLE IF NOT EXISTS workspaces (
     state TEXT NOT NULL CHECK (state IN ('requested', 'ready', 'dead')),
     artifact_pointer TEXT,
     checkpoint_pointer TEXT,
+    -- The last sequence index whose request the checkpoint holds the effects of. Answers
+    -- after it are speculative.
+    checkpoint_through BIGINT NOT NULL DEFAULT 0,
     -- because sqlx's Any driver can't read SQLite's BOOLEAN.
     model_consistency BIGINT NOT NULL CHECK (model_consistency IN (0, 1)),
     external_tool_consistency BIGINT NOT NULL CHECK (external_tool_consistency IN (0, 1)),

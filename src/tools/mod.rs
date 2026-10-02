@@ -14,5 +14,5 @@ pub use agents::{
 pub use client::ToolCall;
 pub use workspace::{
     CommandResult, ShellRequest, WorkspaceMetadata, WorkspaceRequest, WorkspaceResult,
-    WriteStdinRequest,
+    WorkspaceTool, WriteStdinRequest,
 };

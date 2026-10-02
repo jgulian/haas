@@ -1,23 +1,33 @@
-//! What a harness asks of the workspace: its metadata, the two workspace tools every native
-//! harness tool maps onto, and checkpoints. `tests/fixtures/tools.json` pins the JSON. Types only:
-//! the workspace service answers them. Start at [`WorkspaceRequest`].
+//! What a harness asks of the workspace: its metadata, one of the two workspace tools every
+//! native harness tool maps onto, or only a checkpoint, each optionally checkpointed. `tests/fixtures/tools.json` pins
+//! the JSON. Types only: the workspace service answers them. Start at [`WorkspaceRequest`].
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// A request for the workspace.
+/// A request for the workspace: what to do, and whether its answer must be durable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRequest {
+    #[serde(flatten)]
+    pub tool: WorkspaceTool,
+    /// Commit a save holding this request's effects, and every earlier request's, in the same
+    /// transaction as its answer. An answer without one is speculative: if the workspace is
+    /// restored from an earlier save, the answer and everything its thread did after it are
+    /// rolled back, and the request runs again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checkpoint: bool,
+}
+
+/// What a [`WorkspaceRequest`] asks the workspace to do.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WorkspaceRequest {
+pub enum WorkspaceTool {
     /// The workspace's [`WorkspaceMetadata`]. A harness asks once, before its first turn.
     Metadata,
     Shell(ShellRequest),
     WriteStdin(WriteStdinRequest),
-    /// Checkpoint the workspace through at least the workspace request at sequence index
-    /// `through`.
-    Checkpoint {
-        through: i64,
-    },
+    /// Nothing but a checkpoint, which this request always takes whatever its `checkpoint` says.
+    Checkpoint,
 }
 
 /// Run a command in the workspace. Without `yield_time_ms` it runs to completion; with it, the
@@ -63,7 +73,8 @@ pub enum WorkspaceResult {
     Command(CommandResult),
     /// The workspace could not run it, for example because the session is unknown.
     Error(String),
-    /// The workspace was checkpointed.
+    /// The answer to [`WorkspaceTool::Checkpoint`]: the save holding every earlier request is
+    /// committed.
     Checkpoint,
 }
 

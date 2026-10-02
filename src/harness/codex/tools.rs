@@ -17,7 +17,7 @@ use crate::{
     database::ThreadId,
     tools::{
         AgentInput, AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus,
-        CommandResult, Fork, ShellRequest, WorkspaceRequest, WriteStdinRequest,
+        CommandResult, Fork, ShellRequest, WorkspaceTool, WriteStdinRequest,
     },
 };
 
@@ -109,7 +109,7 @@ pub(super) enum Plan {
     /// Answered at once with this output.
     Done(String),
     Workspace {
-        request: WorkspaceRequest,
+        request: WorkspaceTool,
         context: Value,
     },
     Agent {
@@ -269,7 +269,7 @@ fn apply_patch(arguments: &str, place: &Place) -> Plan {
         .and_then(|arguments| arguments["input"].as_str().map(str::to_owned))
         .unwrap_or_else(|| arguments.to_owned());
     Plan::Workspace {
-        request: WorkspaceRequest::Shell(ShellRequest {
+        request: WorkspaceTool::Shell(ShellRequest {
             argv: ["python3", "-c", APPLY_PATCH].map(str::to_owned).to_vec(),
             workdir: place.directory.to_owned(),
             stdin: Some(json!({ "patch": patch, "cwd": place.directory }).to_string()),
@@ -423,7 +423,7 @@ fn exec_command(arguments: &str, place: &Place) -> Result<Plan, String> {
         .yield_time_ms
         .clamp(MIN_YIELD_TIME_MS, MAX_YIELD_TIME_MS);
     Ok(Plan::Workspace {
-        request: WorkspaceRequest::Shell(ShellRequest {
+        request: WorkspaceTool::Shell(ShellRequest {
             argv: vec![shell, flag.into(), args.cmd],
             workdir,
             stdin: None,
@@ -465,7 +465,7 @@ fn write_stdin(arguments: &str, place: &Place) -> Result<Plan, String> {
         ));
     };
     Ok(Plan::Workspace {
-        request: WorkspaceRequest::WriteStdin(WriteStdinRequest {
+        request: WorkspaceTool::WriteStdin(WriteStdinRequest {
             session_id,
             chars: args.chars,
             yield_time_ms,

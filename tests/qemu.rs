@@ -12,7 +12,10 @@ use haas::{
     },
     network::{LocalNetworkManager, NetworkManager, NetworkSession},
     service::Shared,
-    tools::{CommandResult, ShellRequest, WorkspaceRequest, WorkspaceResult, WriteStdinRequest},
+    tools::{
+        CommandResult, ShellRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool,
+        WriteStdinRequest,
+    },
     vm::qemu::{Accelerator, Manifest, OfflineFile, Qemu, SshConfig},
     workspace::{self, WorkspaceArgs},
 };
@@ -571,25 +574,29 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     };
 
     let (workspace, thread) = control.block_on(workspace_thread(database))?;
-    let shell = WorkspaceRequest::Shell(ShellRequest {
-        argv: vec![
-            "sh".into(),
-            "-c".into(),
-            "echo saved > /workspace/value; echo started; cat".into(),
-        ],
-        workdir: "/workspace".into(),
-        stdin: None,
-        tty: false,
-        yield_time_ms: Some(2000),
-        timeout_ms: None,
-    });
+    let shell = WorkspaceRequest {
+        tool: WorkspaceTool::Shell(ShellRequest {
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                "echo saved > /workspace/value; echo started; cat".into(),
+            ],
+            workdir: "/workspace".into(),
+            stdin: None,
+            tty: false,
+            yield_time_ms: Some(2000),
+            timeout_ms: None,
+        }),
+        checkpoint: true,
+    };
     let message = control.block_on(database.append_response(thread, None, &json!("hi")))?;
     let haas::database::Append::Appended(message) = message else {
         anyhow::bail!("The thread takes a message");
     };
     let started = control.block_on(harness_request(database, message, &shell))?;
 
-    // The first holder builds the VM, runs the command and commits its answer with a save.
+    // The first holder builds the VM, runs the command and, as it asked, commits its answer
+    // with a save.
     let first = service("host-one")?;
     let (answered, result) = control.block_on(answer(database, thread, started))?;
     let output = command(result)?;
@@ -609,11 +616,14 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     // A crash: the holder and its VM vanish without a word, and another host restores the
     // latest save once the lease expires.
     first.shutdown_background();
-    let write = WorkspaceRequest::WriteStdin(WriteStdinRequest {
-        session_id: started.0 as u64,
-        chars: "hello\n".into(),
-        yield_time_ms: 2000,
-    });
+    let write = WorkspaceRequest {
+        tool: WorkspaceTool::WriteStdin(WriteStdinRequest {
+            session_id: started.0 as u64,
+            chars: "hello\n".into(),
+            yield_time_ms: 2000,
+        }),
+        checkpoint: true,
+    };
     let written = control.block_on(harness_request(database, answered, &write))?;
     let second = service("host-two")?;
     let (_, result) = control.block_on(answer(database, thread, written))?;
@@ -676,7 +686,7 @@ async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, T
     let consistency = Consistency {
         model: false,
         external_tool: false,
-        workspace: true,
+        workspace: false,
     };
     let Keyed::Created(workspace) = database.create_workspace(None, consistency, None).await?
     else {

@@ -8,7 +8,7 @@ mod tests;
 
 use serde_json::{Value, json};
 
-use crate::tools::{CommandResult, ShellRequest, WorkspaceRequest};
+use crate::tools::{CommandResult, ShellRequest, WorkspaceTool};
 
 /// OpenCode's `bash` default timeout, in milliseconds.
 const DEFAULT_TIMEOUT_MS: u64 = 2 * 60 * 1000;
@@ -76,7 +76,7 @@ pub(super) enum Plan {
     Done(CallOutcome),
     /// One workspace call; `context` is what formatting needs besides its result.
     Workspace {
-        request: WorkspaceRequest,
+        request: WorkspaceTool,
         context: Value,
     },
     /// The native call goes to the client, whose answer is the call's output.
@@ -131,7 +131,7 @@ fn files(tool: &str, input: &Value, place: &Place) -> Plan {
         "loaded": place.loaded,
     });
     Plan::Workspace {
-        request: WorkspaceRequest::Shell(ShellRequest {
+        request: WorkspaceTool::Shell(ShellRequest {
             argv: ["python3", "-c", FILES].map(str::to_owned).to_vec(),
             workdir: place.directory.to_owned(),
             stdin: Some(request.to_string()),
@@ -180,7 +180,7 @@ fn bash(call_id: &str, input: &Value, place: &Place) -> Plan {
     };
     let file = format!("{TRUNCATION_DIR}/tool_{call_id}");
     Plan::Workspace {
-        request: WorkspaceRequest::Shell(ShellRequest {
+        request: WorkspaceTool::Shell(ShellRequest {
             argv: [
                 "bash",
                 "-c",
@@ -443,7 +443,7 @@ fn shell<const N: usize>(argv: [&str; N], place: &Place, context: Value) -> Plan
     let mut command = vec!["bash".to_owned(), "-c".to_owned()];
     command.extend(argv.map(str::to_owned));
     Plan::Workspace {
-        request: WorkspaceRequest::Shell(ShellRequest {
+        request: WorkspaceTool::Shell(ShellRequest {
             argv: command,
             workdir: place.directory.to_owned(),
             stdin: None,

@@ -30,7 +30,10 @@ fn kinds(entries: &[LogEntry]) -> Vec<&'static str> {
         .into_iter()
         .map(|request| match request {
             Request::Model { .. } => "model",
-            Request::Workspace(WorkspaceRequest::Metadata) => "metadata",
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Metadata,
+                ..
+            }) => "metadata",
             Request::Workspace(_) => "workspace",
             Request::Agent(_) => "agent",
             Request::Client(_) => "tool",
@@ -305,8 +308,14 @@ async fn real_codex_answers_native_tools_through_haas() {
     let out = harness.advance(&mut session, responses).await.unwrap();
     match requests(&out)[..] {
         [
-            Request::Workspace(WorkspaceRequest::Shell(exec)),
-            Request::Workspace(WorkspaceRequest::Shell(apply)),
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Shell(exec),
+                ..
+            }),
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Shell(apply),
+                ..
+            }),
             Request::Agent(AgentRequest::Spawn(spawn)),
         ] => {
             assert_eq!(
