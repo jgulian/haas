@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::harness::{ContentKind, Event, Role, TokenUsage, TurnOutcome};
+use crate::harness::{ContentKind, Event, TurnOutcome};
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -42,8 +42,8 @@ impl Native {
 /// The parts of a session the harness needs, projected from its durable events.
 #[derive(Default)]
 pub(super) struct View {
+    /// The assistant messages applied so far.
     messages: HashSet<String>,
-    finished: HashSet<String>,
     last_assistant: Option<Value>,
     tools: HashMap<String, Value>,
     /// Tool call IDs in the order they first appeared.
@@ -101,77 +101,39 @@ impl View {
         events
     }
 
-    /// The projection of an event that isn't a tool part.
+    /// The projection of an event that isn't a tool part: the assistant's content, once each part
+    /// is complete.
     fn project(&mut self, event: &Value) -> Option<Event> {
         let data = &event["data"];
         match event_type(event) {
             "message.updated" => {
                 let info = &data["info"];
-                let id = info["id"].as_str()?.to_owned();
-                let role = match info["role"].as_str()? {
-                    "user" => Role::User,
-                    "assistant" => Role::Assistant,
-                    _ => return None,
-                };
-                if role == Role::Assistant {
+                if info["role"] == "assistant" {
+                    self.messages.insert(info["id"].as_str()?.to_owned());
                     self.last_assistant = Some(info.clone());
-                }
-                if self.messages.insert(id.clone()) {
-                    return Some(Event::MessageStarted {
-                        message_id: id,
-                        role,
-                    });
-                }
-                if role == Role::Assistant
-                    && !info["time"]["completed"].is_null()
-                    && self.finished.insert(id.clone())
-                {
-                    return Some(Event::MessageFinished {
-                        message_id: id,
-                        reason: info["finish"].as_str().map(str::to_owned),
-                    });
                 }
                 None
             }
             "message.part.updated" => {
                 let part = &data["part"];
-                let message_id = part["messageID"].as_str()?.to_owned();
-                match part["type"].as_str()? {
-                    kind @ ("text" | "reasoning") => Some(Event::ContentUpdated {
-                        message_id,
-                        part_id: part["id"].as_str()?.to_owned(),
-                        kind: if kind == "text" {
-                            ContentKind::Text
-                        } else {
-                            ContentKind::Reasoning
-                        },
-                        text: part["text"].as_str()?.to_owned(),
-                    }),
-                    // One OpenCode step is one assistant message.
-                    "step-start" => Some(Event::StepStarted {
-                        step_id: message_id.clone(),
-                        message_id,
-                    }),
-                    "step-finish" => {
-                        let tokens = &part["tokens"];
-                        let usage = tokens["input"].as_u64().zip(tokens["output"].as_u64()).map(
-                            |(input, output)| TokenUsage {
-                                input,
-                                output,
-                                reasoning: tokens["reasoning"].as_u64(),
-                                cache_read: tokens["cache"]["read"].as_u64(),
-                                cache_write: tokens["cache"]["write"].as_u64(),
-                            },
-                        );
-                        Some(Event::StepFinished {
-                            step_id: message_id.clone(),
-                            message_id,
-                            reason: part["reason"].as_str().map(str::to_owned),
-                            usage,
-                        })
-                    }
-                    _ => None,
+                let kind = match part["type"].as_str()? {
+                    "text" => ContentKind::Text,
+                    "reasoning" => ContentKind::Reasoning,
+                    _ => return None,
+                };
+                let message_id = part["messageID"].as_str()?;
+                // OpenCode writes a streamed part when it starts and again, with `time.end`, when
+                // it finishes; a part it writes whole has no `time`.
+                let complete = part["time"].is_null() || !part["time"]["end"].is_null();
+                if !complete || !self.messages.contains(message_id) {
+                    return None;
                 }
+                Some(Event::Content {
+                    message_id: message_id.to_owned(),
+                    part_id: part["id"].as_str()?.to_owned(),
+                    kind,
+                    text: part["text"].as_str()?.to_owned(),
+                })
             }
             _ => None,
         }

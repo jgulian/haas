@@ -194,7 +194,7 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
     let finished = events(&out);
     assert!(finished.iter().any(|event| matches!(
         event,
-        Event::ContentUpdated { text, .. } if text == "Done."
+        Event::Content { text, .. } if text == "Done."
     )));
     assert!(matches!(
         finished.last(),

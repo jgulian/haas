@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Event",
+  "description": "Harness-neutral events of a thread's log, authored by HaaS or decoded from the harness.",
+  "oneOf": [
+    {
+      "title": "TurnStarted",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "turn_started"
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "title": "TurnFinished",
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/TurnOutcome"
+        },
+        "type": {
+          "type": "string",
+          "const": "turn_finished"
+        }
+      },
+      "required": [
+        "type",
+        "outcome"
+      ]
+    },
+    {
+      "title": "Content",
+      "description": "Text or reasoning the model wrote: one part of its message, whole, once the part is\ncomplete. Each part has one.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ContentKind"
+        },
+        "message_id": {
+          "type": "string"
+        },
+        "part_id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "content"
+        }
+      },
+      "required": [
+        "type",
+        "message_id",
+        "part_id",
+        "kind",
+        "text"
+      ]
+    },
+    {
+      "title": "ToolStarted",
+      "description": "The model called a tool, named and with arguments as the harness shows them natively.",
+      "type": "object",
+      "properties": {
+        "arguments": true,
+        "call_id": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "tool_started"
+        }
+      },
+      "required": [
+        "type",
+        "call_id",
+        "tool",
+        "arguments"
+      ]
+    },
+    {
+      "title": "ToolFinished",
+      "description": "A tool call's output, exactly as the model sees it. `is_error` marks a call that failed or\nwas aborted.",
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "is_error": {
+          "type": "boolean"
+        },
+        "output": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "tool_finished"
+        }
+      },
+      "required": [
+        "type",
+        "call_id",
+        "output",
+        "is_error"
+      ]
+    }
+  ],
+  "$defs": {
+    "ContentKind": {
+      "type": "string",
+      "enum": [
+        "text",
+        "reasoning"
+      ]
+    },
+    "TurnOutcome": {
+      "oneOf": [
+        {
+          "title": "Completed",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "completed"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "title": "Interrupted",
+          "type": "object",
+          "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "interrupted"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "title": "Failed",
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "failed"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ]
+        }
+      ]
+    }
+  }
+}

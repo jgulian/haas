@@ -16,7 +16,7 @@ pub(crate) mod opencode;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use event::{ContentKind, Event, Role, TokenUsage, TurnOutcome};
+pub use event::{ContentKind, Event, TurnOutcome};
 
 /// What a session tells the model about where and as what it runs: the thread-level fields,
 /// fixed when the session opens, and the workspace's answer to its metadata request once it

@@ -40,7 +40,7 @@ fn input(id: i64, response: Response) -> LogRow {
 fn text(id: i64, text: &str) -> LogRow {
     event(
         id,
-        Event::ContentUpdated {
+        Event::Content {
             message_id: "m".into(),
             part_id: format!("p{id}"),
             kind: ContentKind::Text,

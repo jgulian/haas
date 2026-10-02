@@ -1,6 +1,12 @@
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from pydantic import TypeAdapter
+
+from .events import Event
+
+EVENTS = TypeAdapter(Event)
+
 
 class HaasError(Exception):
     """A request the API refused, or an API that couldn't be reached."""
@@ -49,10 +55,11 @@ class LogRow:
     data: Any
 
     @property
-    def event(self) -> dict[str, Any] | None:
-        """The harness event a log row carries, such as a turn_finished event."""
-        if self.type == "log" and isinstance(self.data, dict):
-            return self.data.get("event")
+    def event(self) -> Event | None:
+        """The harness event a log row carries, such as `TurnFinished`. A log row whose harness
+        output had no harness-neutral meaning carries none."""
+        if self.type == "log" and self.data["event"] is not None:
+            return EVENTS.validate_python(self.data["event"])
         return None
 
     @property

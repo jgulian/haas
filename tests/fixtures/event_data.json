@@ -16,6 +16,8 @@
     {"event": {"type": "turn_finished", "outcome": {"type": "completed"}}, "native": null},
     {"event": null, "native": {"part": 3}},
     {"event": {"type": "tool_started", "call_id": "call_1", "tool": "apply_patch", "arguments": "*** Begin Patch"}, "native": null},
-    {"event": {"type": "tool_finished", "call_id": "call_1", "output": "Done!", "is_error": false}, "native": null}
+    {"event": {"type": "tool_finished", "call_id": "call_1", "output": "Done!", "is_error": false}, "native": null},
+    {"event": {"type": "content", "message_id": "msg_1", "part_id": "part_1", "kind": "text", "text": "Fixed."}, "native": null},
+    {"event": {"type": "turn_finished", "outcome": {"type": "failed", "message": "The model stopped responding"}}, "native": null}
   ]
 }

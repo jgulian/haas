@@ -35,31 +35,31 @@ fn tool(seq: u64, call_id: &str, state: Value) -> Value {
 }
 
 #[test]
-fn durable_events_project_to_harness_events() {
+fn only_complete_assistant_parts_project_to_content() {
     let mut view = View::default();
     let user = message(0, "msg_u", "user", json!({ "created": 1 }), json!({}));
-    assert_eq!(
-        view.apply(&user),
-        [Event::MessageStarted {
-            message_id: "msg_u".into(),
-            role: Role::User
-        }]
+    assert_eq!(view.apply(&user), []);
+    let prompt = part(
+        1,
+        json!({ "id": "prt_u", "messageID": "msg_u", "type": "text", "text": "Hello" }),
     );
-    let created = message(1, "msg_a", "assistant", json!({ "created": 2 }), json!({}));
-    assert!(matches!(
-        view.apply(&created)[..],
-        [Event::MessageStarted {
-            role: Role::Assistant,
-            ..
-        }]
-    ));
+    assert_eq!(view.apply(&prompt), []);
+    let created = message(2, "msg_a", "assistant", json!({ "created": 2 }), json!({}));
+    assert_eq!(view.apply(&created), []);
+    let started = part(
+        3,
+        json!({ "id": "prt_t", "messageID": "msg_a", "type": "text", "text": "",
+                "time": { "start": 2 } }),
+    );
+    assert_eq!(view.apply(&started), []);
     let text = part(
-        2,
-        json!({ "id": "prt_t", "messageID": "msg_a", "type": "text", "text": "Hi" }),
+        4,
+        json!({ "id": "prt_t", "messageID": "msg_a", "type": "text", "text": "Hi",
+                "time": { "start": 2, "end": 3 } }),
     );
     assert_eq!(
         view.apply(&text),
-        [Event::ContentUpdated {
+        [Event::Content {
             message_id: "msg_a".into(),
             part_id: "prt_t".into(),
             kind: ContentKind::Text,
@@ -67,49 +67,18 @@ fn durable_events_project_to_harness_events() {
         }]
     );
     let step = part(
-        3,
-        json!({ "id": "prt_s", "messageID": "msg_a", "type": "step-start" }),
-    );
-    assert!(
-        matches!(&view.apply(&step)[..], [Event::StepStarted { step_id, .. }] if step_id == "msg_a")
-    );
-    let finish = part(
-        4,
-        json!({ "id": "prt_f", "messageID": "msg_a", "type": "step-finish", "reason": "stop",
-                "tokens": { "input": 3, "output": 2, "reasoning": 1, "cache": { "read": 0, "write": 0 } } }),
-    );
-    assert_eq!(
-        view.apply(&finish),
-        [Event::StepFinished {
-            message_id: "msg_a".into(),
-            step_id: "msg_a".into(),
-            reason: Some("stop".into()),
-            usage: Some(TokenUsage {
-                input: 3,
-                output: 2,
-                reasoning: Some(1),
-                cache_read: Some(0),
-                cache_write: Some(0)
-            })
-        }]
-    );
-    let completed = message(
         5,
+        json!({ "id": "prt_f", "messageID": "msg_a", "type": "step-finish", "reason": "stop" }),
+    );
+    assert_eq!(view.apply(&step), []);
+    let completed = message(
+        6,
         "msg_a",
         "assistant",
         json!({ "created": 2, "completed": 3 }),
         json!({ "finish": "stop" }),
     );
-    assert_eq!(
-        view.apply(&completed),
-        [Event::MessageFinished {
-            message_id: "msg_a".into(),
-            reason: Some("stop".into())
-        }]
-    );
-    // A later snapshot of a finished message is not a second finish.
     assert_eq!(view.apply(&completed), []);
-    assert_eq!(view.apply(&event(6, "session.updated.1", json!({}))), []);
     assert_eq!(view.outcome(), TurnOutcome::Completed);
 }
 

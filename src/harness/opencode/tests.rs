@@ -1,11 +1,13 @@
+use std::collections::HashSet;
+
 use serde_json::json;
 
 use super::*;
+use crate::harness::contract::LogEntry;
 use crate::harness::test_support::{
     TestLog, answer, call_result, events, interrupt, metadata, repository_path, requests,
     text_result, thread, tool_events, user,
 };
-use crate::harness::{Role, contract::LogEntry};
 use crate::tools::{CommandResult, WorkspaceRequest, WorkspaceResult, WorkspaceTool};
 
 async fn start() -> OpenCodeHarness {
@@ -175,7 +177,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
     let finished = events(&out);
     assert!(finished.iter().any(|event| matches!(
         event,
-        Event::ContentUpdated { text, .. } if text == "Done."
+        Event::Content { text, .. } if text == "Done."
     )));
     assert!(matches!(
         finished.last(),
@@ -516,24 +518,17 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
     log.commit(out);
     harness.freeze(session).await.unwrap();
 
-    let assistant_messages = log
-        .rows
-        .iter()
-        .filter(|row| {
-            matches!(
-                &row.entry,
-                LogEntry::Log {
-                    event: Some(Event::MessageStarted {
-                        role: Role::Assistant,
-                        ..
-                    }),
-                    ..
-                }
-            )
-        })
-        .count();
-    // One per step: the task call, the echo calls and the answer. No step is logged twice.
-    assert_eq!(assistant_messages, 3);
+    // No step is logged twice: each tool call and content part appears once.
+    let mut seen = HashSet::new();
+    for row in &log.rows {
+        if let LogEntry::Log {
+            event: Some(Event::ToolStarted { call_id: id, .. } | Event::Content { part_id: id, .. }),
+            ..
+        } = &row.entry
+        {
+            assert!(seen.insert(id.clone()), "{id} was logged twice");
+        }
+    }
 }
 
 #[tokio::test]

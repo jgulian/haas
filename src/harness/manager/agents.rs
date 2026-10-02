@@ -365,7 +365,7 @@ fn status(log: &[LogRow]) -> AgentStatus {
                         open = false;
                         outcome = Some(finished.clone());
                     }
-                    Some(Event::ContentUpdated {
+                    Some(Event::Content {
                         kind: ContentKind::Text,
                         text,
                         ..

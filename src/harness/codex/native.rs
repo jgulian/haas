@@ -98,7 +98,7 @@ impl Native {
             }
             _ => return None,
         };
-        Some(Event::ContentUpdated {
+        Some(Event::Content {
             message_id: id.clone(),
             part_id: id,
             kind,
