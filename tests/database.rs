@@ -996,3 +996,83 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
 
     Ok(())
 }
+
+#[tokio::test]
+async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let Keyed::Created(workspace) = database
+            .create_workspace(None, Consistency::default(), None)
+            .await?
+        else {
+            panic!("a workspace without a key is always created");
+        };
+        let Some(Keyed::Created(thread)) = database
+            .create_thread(&new_thread(workspace, None), None)
+            .await?
+        else {
+            panic!("a thread on a live workspace is created");
+        };
+        let message = append(&database, thread, None, json!("hi")).await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        committed(
+            lease
+                .commit(
+                    message,
+                    vec![request(Target::Workspace, json!({ "tool": "first" }))],
+                    true,
+                )
+                .await?,
+        );
+
+        // With no consistency asked for, a speculative result holds back only subagent requests.
+        let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let event = workspace.next_event().await?.unwrap();
+        let speculative = workspace
+            .respond(&event, &json!("first"), None, None)
+            .await?
+            .unwrap();
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert!(lease.waits_for_checkpoint(Target::Thread).await?, "{name}");
+        assert!(!lease.waits_for_checkpoint(Target::Model).await?, "{name}");
+        let asked = committed(
+            lease
+                .commit(
+                    speculative,
+                    vec![
+                        request(Target::Workspace, json!({ "tool": "checkpoint" })),
+                        request(Target::Thread, json!({ "agent": "list" })),
+                        request(Target::Model, json!({ "call": 1 })),
+                    ],
+                    false,
+                )
+                .await?,
+        );
+        let pending = |target| {
+            let database = database.clone();
+            async move {
+                Ok::<_, anyhow::Error>(
+                    database
+                        .pending_requests(None, &[target])
+                        .await?
+                        .into_iter()
+                        .map(|pending| pending.request)
+                        .collect::<Vec<_>>(),
+                )
+            }
+        };
+        assert!(pending(Target::Thread).await?.is_empty(), "{name}");
+        assert_eq!(pending(Target::Model).await?, [asked[2]], "{name}");
+
+        // The checkpoint releases it.
+        let event = workspace.next_event().await?.unwrap();
+        assert_eq!(event.request, asked[0], "{name}");
+        workspace
+            .respond(&event, &json!("checkpoint"), None, Some("saves/1"))
+            .await?
+            .unwrap();
+        assert_eq!(pending(Target::Thread).await?, [asked[1]], "{name}");
+        assert!(!lease.waits_for_checkpoint(Target::Thread).await?, "{name}");
+    }
+
+    Ok(())
+}

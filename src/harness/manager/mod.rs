@@ -127,8 +127,8 @@ async fn claim(database: &Database, harnesses: &Harnesses, owner: &str) -> Resul
 /// 1. Read the log. Rows through the harness's last entry rebuild the session; later rows are
 ///    new to it.
 /// 2. Advance with the new rows and the rows of the previous commit, and commit the batch,
-///    with a checkpoint request ahead of its first model or client request that would wait
-///    for one.
+///    with a checkpoint request ahead of its first model, client or subagent request that
+///    would wait for one.
 /// 3. Wait for new rows, renewing the lease, and go back to 2. Checkpoint requests and their
 ///    answers are never shown to the harness, so a checkpoint's answer alone isn't new.
 ///
@@ -231,12 +231,12 @@ async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database)
     }
 }
 
-/// Where a checkpoint request goes in `batch`: ahead of its first model or client request that
-/// would wait for one, if any. Later requests in the batch follow the checkpoint too.
+/// Where a checkpoint request goes in `batch`: ahead of its first model, client or subagent
+/// request that would wait for one, if any. Later requests in the batch follow the checkpoint too.
 async fn checkpoint_position(lease: &ThreadLease, batch: &[NewEntry]) -> Result<Option<usize>> {
     for (index, entry) in batch.iter().enumerate() {
         if let NewEntry::Request {
-            target: target @ (Target::Model | Target::Client),
+            target: target @ (Target::Model | Target::Client | Target::Thread),
             ..
         } = entry
             && lease.waits_for_checkpoint(*target).await?

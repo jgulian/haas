@@ -75,7 +75,8 @@ impl ThreadLease {
     }
 
     /// Whether a request with `target` committed now would wait for a checkpoint: an earlier
-    /// result in the thread is one the workspace's consistency makes it wait for.
+    /// result in the thread is one the workspace's consistency, or for a subagent request
+    /// always, makes it wait for.
     pub async fn waits_for_checkpoint(&self, target: Target) -> Result<bool> {
         let waits = sqlx::query(AssertSqlSafe(format!(
             "{} LIMIT 1",

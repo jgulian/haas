@@ -40,13 +40,15 @@ const UNCHECKPOINTED: &str = "FROM workspace_events ue \
                               WHERE ue.sequence_index > uw.checkpoint_through";
 
 /// Selects the results in `thread` that a request with `target` waits for: those the checkpoint
-/// doesn't hold, when the workspace's consistency makes model or client requests wait. Both
+/// doesn't hold, when the workspace's consistency makes model or client requests wait, and
+/// always for a subagent request, whose effects on other threads a rollback can't undo. Both
 /// arguments are SQL expressions.
 fn checkpoint_waits(thread: &str, target: &str) -> String {
     format!(
         "SELECT 1 {UNCHECKPOINTED} AND ue.thread_id = {thread} \
          AND (({target} = 'model' AND uw.model_consistency = 1) \
-           OR ({target} = 'client' AND uw.external_tool_consistency = 1))"
+           OR ({target} = 'client' AND uw.external_tool_consistency = 1) \
+           OR {target} = 'thread')"
     )
 }
 
@@ -371,7 +373,8 @@ impl Database {
     /// Requests with one of `targets` and no response on alive threads, ordered by thread and
     /// event. With a `connection`, only threads of the workspaces it is the responder for. A
     /// request isn't pending while an earlier result in its thread is one it waits for under
-    /// the workspace's consistency; it becomes pending once a checkpoint holds that result.
+    /// the workspace's consistency, or, for a subagent request, always; it becomes pending once a
+    /// checkpoint holds that result.
     ///
     /// # Assumptions
     /// - `targets` is not empty.
