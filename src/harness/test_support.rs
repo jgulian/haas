@@ -174,6 +174,7 @@ pub(super) fn thread() -> ThreadConfiguration {
             }),
         }],
         model: "gpt-5.1-codex".into(),
+        name: None,
         agent: None,
         reasoning_effort: None,
     }

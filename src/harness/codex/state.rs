@@ -1,17 +1,19 @@
 //! A Codex session's state between threads: the model-visible history, the calls of the last
-//! model result and the requests still open, all rebuilt from the log by [`State::read`]. Uses
-//! `native` for the log's markers and `tools` to format answers.
+//! model result, the requests still open and the code-mode cells, all rebuilt from the log by
+//! [`State::read`]. Uses `native` for the log's markers, `tools` to format answers and
+//! `code_mode` for cells.
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    native::Native,
+    code_mode::{Cells, Record, output_text},
+    native::{Awaiting, Native},
     tools::{self, AgentStep, Agents},
 };
 use crate::{
@@ -42,7 +44,7 @@ pub(super) struct State {
     pub(super) calls: Vec<Call>,
     /// Each request read back from the log, with its `native`, that has no result yet and was
     /// not abandoned when its turn ended.
-    pub(super) requests: HashMap<EventId, (Request, Value)>,
+    pub(super) requests: HashMap<EventId, (Request, Option<Awaiting>)>,
     pub(super) queued: Vec<String>,
     /// Items for the history before the next model request, such as subagent notifications.
     pub(super) inbox: Vec<Value>,
@@ -50,6 +52,7 @@ pub(super) struct State {
     pub(super) agents: Agents,
     /// What formatting each translated call's answer needs, by call ID.
     pub(super) contexts: HashMap<String, Value>,
+    pub(super) cells: Cells,
     /// `ToolFinished` events for answers not logged yet. `read` drops them: the log has them.
     ended: Vec<Event>,
 }
@@ -57,16 +60,24 @@ pub(super) struct State {
 pub(super) struct Call {
     pub(super) id: String,
     pub(super) name: String,
+    /// The tool's namespace, such as `clock`.
+    pub(super) namespace: Option<String>,
     /// A custom (freeform) tool call, such as `apply_patch`, rather than a function call.
-    custom: bool,
+    pub(super) custom: bool,
     /// The function call's JSON arguments, or the custom call's input, as the model sent them.
     pub(super) arguments: String,
-    pub(super) output: Option<String>,
+    /// The call's output: text, or an `exec` or `wait` observation's content items.
+    pub(super) output: Option<Value>,
     /// When the call was requested, in milliseconds since the Unix epoch.
     pub(super) requested_at: u64,
 }
 
 impl Call {
+    /// The name the harness plans the call by (see [`tools::qualified`]).
+    pub(super) fn tool(&self) -> String {
+        tools::qualified(self.namespace.as_deref(), &self.name)
+    }
+
     /// The call as the model made it: function arguments as JSON, or a custom call's input.
     pub(super) fn started(&self) -> Event {
         let parsed = if self.custom {
@@ -77,16 +88,18 @@ impl Call {
         let arguments = parsed.unwrap_or_else(|| Value::String(self.arguments.clone()));
         Event::ToolStarted {
             call_id: self.id.clone(),
-            tool: self.name.clone(),
+            tool: self.tool(),
             arguments,
         }
     }
 }
 
 impl State {
-    /// Rebuild a session's state from its log.
-    pub(super) fn read(history: &[LogRow]) -> Result<Self, ()> {
+    /// Rebuild a session's state from its log. `name` is the name the thread's parent gave it,
+    /// which names a multi-agent v2 child's agent path.
+    pub(super) async fn read(history: &[LogRow], name: Option<&str>) -> Result<Self, ()> {
         let mut state = Self::default();
+        state.agents.set_path(name);
         let mut initial_context = 0;
         for row in history {
             match &row.entry {
@@ -123,6 +136,16 @@ impl State {
                         Native::Aborted { items } => state.history.extend(items),
                         Native::Queue { messages } => state.queued = messages,
                         Native::Item(_) => {}
+                        Native::Cell(record) => {
+                            match &record {
+                                Record::Observed {
+                                    call_id, output, ..
+                                } => state.set_output(call_id, output.clone()),
+                                Record::Notified { item } => state.inbox.push(item.clone()),
+                                _ => {}
+                            }
+                            state.cells.read(record);
+                        }
                     }
                 }
                 LogEntry::Request { request, native } => {
@@ -136,7 +159,7 @@ impl State {
                     }
                     state
                         .requests
-                        .insert(row.id, (request.clone(), native.clone()));
+                        .insert(row.id, (request.clone(), Awaiting::read(native)));
                 }
                 // The deleted rows are already gone from the history.
                 LogEntry::Rollback { .. } => {}
@@ -171,6 +194,13 @@ impl State {
             }
         }
         state.ended.clear();
+        let open: HashSet<String> = state
+            .calls
+            .iter()
+            .filter(|call| call.output.is_none())
+            .map(|call| call.id.clone())
+            .collect();
+        state.cells.replay(&open).await?;
         Ok(state)
     }
 
@@ -204,11 +234,16 @@ impl State {
     }
 
     /// The answer to a translated call, or a user's reply to open questions. `request` is the
-    /// answered request with its `native`, which for a call is the call ID.
-    pub(super) fn respond(&mut self, (request, native): (Request, Value), response: Response) {
-        let Some(call_id) = native.as_str() else {
+    /// answered request with whoever waits on it.
+    pub(super) fn respond(
+        &mut self,
+        (request, awaiting): (Request, Option<Awaiting>),
+        response: Response,
+    ) {
+        let Some(Awaiting::Call(call_id)) = awaiting else {
             return;
         };
+        let call_id = call_id.as_str();
         let question =
             matches!(&request, Request::Client(call) if call.name == tools::ASYNC_QUESTION);
         match response {
@@ -249,10 +284,13 @@ impl State {
     /// request when it needs one, as `send_input` with `interrupt` does.
     pub(super) fn agent_answer(
         &mut self,
-        target: Option<(Request, Value)>,
+        target: Option<(Request, Option<Awaiting>)>,
         response: AgentResponse,
     ) -> Option<(String, AgentStep)> {
-        let call_id = target.and_then(|(_, native)| native.as_str().map(str::to_owned));
+        let call_id = match target {
+            Some((_, Some(Awaiting::Call(call_id)))) => Some(call_id),
+            _ => None,
+        };
         let Some(call_id) = call_id else {
             if let AgentResponse::Notify(state) = &response
                 && let Some(notice) = self.agents.notice(state)
@@ -299,11 +337,12 @@ impl State {
         ]
     }
 
+    /// The name a call is planned by (see [`Call::tool`]).
     fn call_name(&self, call_id: &str) -> Option<String> {
         self.calls
             .iter()
             .find(|call| call.id == call_id)
-            .map(|call| call.name.clone())
+            .map(Call::tool)
     }
 
     /// The pending request's result arrived: it and its output become history.
@@ -320,6 +359,7 @@ impl State {
                 Some(Call {
                     id: item["call_id"].as_str()?.to_owned(),
                     name: item["name"].as_str()?.to_owned(),
+                    namespace: item["namespace"].as_str().map(str::to_owned),
                     custom,
                     arguments: arguments.to_owned(),
                     output: None,
@@ -332,13 +372,26 @@ impl State {
         self.history = history;
     }
 
-    fn answer(&mut self, call_id: &str, output: String, is_error: bool) {
-        if let Some(call) = self.calls.iter_mut().find(|call| call.id == call_id) {
+    /// Answer a call that has no output yet. A later answer, such as a `wait_agent` result after
+    /// new input already ended the wait, is dropped.
+    pub(super) fn answer(&mut self, call_id: &str, output: String, is_error: bool) {
+        if let Some(call) = self
+            .calls
+            .iter_mut()
+            .find(|call| call.id == call_id && call.output.is_none())
+        {
             self.ended.push(Event::ToolFinished {
                 call_id: call_id.to_owned(),
                 output: output.clone(),
                 is_error,
             });
+            call.output = Some(Value::String(output));
+        }
+    }
+
+    /// Set a call's output whose log row already holds its `ToolFinished` event.
+    pub(super) fn set_output(&mut self, call_id: &str, output: Value) {
+        if let Some(call) = self.calls.iter_mut().find(|call| call.id == call_id) {
             call.output = Some(output);
         }
     }
@@ -362,7 +415,7 @@ impl State {
             .map(|call| {
                 let output = call.output.clone().unwrap_or_else(|| {
                     let elapsed = now.saturating_sub(call.requested_at) as f64 / 1000.0;
-                    format!("aborted by user after {elapsed:.1}s")
+                    Value::String(format!("aborted by user after {elapsed:.1}s"))
                 });
                 let kind = if call.custom {
                     "custom_tool_call_output"
@@ -391,7 +444,7 @@ impl State {
             if call.output.is_none() {
                 self.ended.push(Event::ToolFinished {
                     call_id: call.id.clone(),
-                    output: item["output"].as_str().unwrap_or_default().to_owned(),
+                    output: output_text(&item["output"]),
                     is_error: true,
                 });
             }
@@ -414,15 +467,18 @@ impl State {
             self.history = pending;
         }
         self.calls.clear();
-        // Open questions outlive the turn; the user may still answer them.
-        self.requests.retain(|_, (request, _)| match request {
-            Request::Workspace(WorkspaceRequest {
-                tool: WorkspaceTool::Metadata,
-                ..
-            }) => true,
-            Request::Client(call) => call.name == tools::ASYNC_QUESTION,
-            _ => false,
-        });
+        // Open questions outlive the turn; the user may still answer them. So do a running
+        // cell's nested calls, whose `native` names the cell.
+        self.requests
+            .retain(|_, (request, awaiting)| match request {
+                _ if matches!(awaiting, Some(Awaiting::Nested { .. })) => true,
+                Request::Workspace(WorkspaceRequest {
+                    tool: WorkspaceTool::Metadata,
+                    ..
+                }) => true,
+                Request::Client(call) => call.name == tools::ASYNC_QUESTION,
+                _ => false,
+            });
     }
 }
 

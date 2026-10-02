@@ -3,12 +3,12 @@
 use std::time::Duration;
 
 use anyhow::Result;
+use chrono::Utc;
 use serde_json::Value;
 use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 
 use super::{
-    Database, EventId, NewEntry, Target, ThreadRecord, checkpoint_waits, millis, now_millis,
-    records::EntryType,
+    Database, EventId, NewEntry, Target, ThreadRecord, checkpoint_waits, millis, records::EntryType,
 };
 
 /// The right to run one thread's harness. Every write checks that the lease is still held: a
@@ -65,7 +65,7 @@ impl ThreadLease {
             "UPDATE threads SET lease_expiration = $1 \
              WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL RETURNING id",
         )
-        .bind(now_millis() + millis(duration))
+        .bind(Utc::now().timestamp_millis() + millis(duration))
         .bind(self.thread.id.0)
         .bind(self.token)
         .fetch_optional(&self.database.pool)
@@ -178,7 +178,7 @@ impl ThreadLease {
     }
 
     /// Ends the lease without writing anything else. Does nothing if it's no longer held.
-    pub async fn release(self) -> Result<()> {
+    pub async fn release(&self) -> Result<()> {
         sqlx::query(
             "UPDATE threads SET lease_owner = NULL, lease_expiration = NULL \
              WHERE id = $1 AND lease_token = $2",

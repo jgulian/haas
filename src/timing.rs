@@ -1,8 +1,11 @@
 //! Every timing the units choose for themselves: how often they poll the database, how long
-//! leases last, and how long they wait on clients, harness processes and workspace VMs. Timings that copy an
-//! upstream harness's own limits stay with that harness's tools. Imports nothing from the crate.
+//! leases last, how long they wait on clients, harness processes and workspace VMs, and the
+//! wall clock the harnesses and their manager share. Timings that copy an upstream harness's own
+//! limits stay with that harness's tools. Imports nothing from the crate.
 
 use std::time::Duration;
+
+use chrono::Utc;
 
 /// How often every unit re-reads the database: long polls, websockets, the harness manager and
 /// the agent answerer. Nothing notifies them, so this bounds how late they see a change.
@@ -14,6 +17,10 @@ pub(crate) const THREAD_LEASE: Duration = Duration::from_secs(30);
 
 /// How often a harness manager renews a thread lease while its session waits.
 pub(crate) const THREAD_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long one step of a Codex `exec` script may run before its cell is stopped, so a runaway
+/// script cannot hold its session forever.
+pub(crate) const CODE_MODE_STEP_BUDGET: Duration = Duration::from_secs(10);
 
 /// How long a workspace service's claim on a workspace lasts without renewal. A service that
 /// dies holding a workspace releases it this long after its last renewal.
@@ -46,5 +53,14 @@ pub(crate) const OPENCODE_START_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a connection to OpenCode's server may take to open.
 pub(crate) const OPENCODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The current time in Unix milliseconds: what harnesses log as event times and wake times, and
+/// what the harness manager compares wake times with.
+pub(crate) fn unix_millis() -> u64 {
+    u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default()
+}
+
 /// How long one Codex app-server call may take to answer.
 pub(crate) const CODEX_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long Codex may take to list the tools `exec` offers through a throwaway thread.
+pub(crate) const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(60);

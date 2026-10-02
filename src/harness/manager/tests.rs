@@ -1,4 +1,9 @@
-use std::{collections::VecDeque, sync::Mutex, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -7,7 +12,10 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     database::{Consistency, Keyed, NewThread, ThreadMetadata, WorkspaceId},
-    harness::test_support::{metadata, repository_path, text_result},
+    harness::{
+        contract::ToolResult,
+        test_support::{items_result, metadata, repository_path, root, text_result},
+    },
     tools::{CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
 };
 
@@ -113,6 +121,78 @@ fn a_request_stays_unanswered_until_its_response() {
     assert_eq!(unanswered.keys().collect::<Vec<_>>(), [&EventId(3)]);
     track(&mut unanswered, &[answer(5, 3)]);
     assert!(unanswered.is_empty());
+}
+
+#[tokio::test]
+async fn slow_harness_work_keeps_its_lease() {
+    let directory = TempDir::new().unwrap();
+    let (database, _, thread) = codex_thread(directory.path()).await;
+    // Renewals come far more often than the lease lapses, so a busy test run cannot lose it.
+    let lease_time = Duration::from_secs(3);
+    let lease = database
+        .claim_thread("test", lease_time)
+        .await
+        .unwrap()
+        .expect("the message makes the thread claimable");
+    // Another manager tries to take the thread all along.
+    let rival = {
+        let database = database.clone();
+        tokio::spawn(async move {
+            loop {
+                // Only a claim that succeeds ends the rival; a busy database is no claim.
+                if let Ok(Some(_)) = database.claim_thread("rival", lease_time).await {
+                    return;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    tokio::select! {
+        _ = sleep(lease_time * 2 + Duration::from_secs(1)) => {}
+        lost = keep_alive(&lease, Duration::from_millis(250), lease_time) => {
+            lost.unwrap();
+            panic!("the lease was lost while renewed");
+        }
+    }
+    assert!(!rival.is_finished(), "the lease outlived its own duration");
+    rival.abort();
+    let last = database.read_log(thread, EventId(0), 1000).await.unwrap();
+    let read_through = last.last().unwrap().event_id;
+    assert!(matches!(
+        lease.commit(read_through, Vec::new(), true).await.unwrap(),
+        Commit::Committed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn work_stops_once_its_lease_is_lost() {
+    let directory = TempDir::new().unwrap();
+    let (database, _, _) = codex_thread(directory.path()).await;
+    let lease_time = Duration::from_secs(1);
+    let lease = database
+        .claim_thread("test", lease_time)
+        .await
+        .unwrap()
+        .expect("the message makes the thread claimable");
+    // Renewals come too late: another manager claims the expired thread first.
+    let rival = {
+        let database = database.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Ok(Some(_)) = database.claim_thread("rival", THREAD_LEASE).await {
+                    return;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    let started = Instant::now();
+    tokio::select! {
+        _ = sleep(Duration::from_secs(30)) => panic!("the lost lease went unnoticed"),
+        lost = keep_alive(&lease, lease_time * 3, lease_time) => lost.unwrap(),
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(rival.is_finished());
 }
 
 /// The first unanswered request with `target`, polling until one appears.
@@ -271,9 +351,12 @@ impl Harness for Scripted {
         Ok(())
     }
 
-    async fn advance(&self, _: &mut (), rows: Vec<LogRow>) -> Result<Vec<LogEntry>, ()> {
+    async fn advance(&self, _: &mut (), rows: Vec<LogRow>) -> Result<Advanced, ()> {
         self.shown.lock().unwrap().extend(rows);
-        Ok(self.batches.lock().unwrap().pop_front().unwrap_or_default())
+        Ok(Advanced {
+            entries: self.batches.lock().unwrap().pop_front().unwrap_or_default(),
+            wake_at: None,
+        })
     }
 
     async fn freeze(&self, _: ()) -> Result<(), ()> {
@@ -450,4 +533,440 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
             ..
         } if id == model.event_id
     )));
+}
+
+/// A database file in `directory` with one Codex thread, which may call the thread tool `echo`,
+/// and a first user message.
+async fn codex_thread(directory: &Path) -> (Database, WorkspaceId, ThreadId) {
+    let database = Database::open(&sqlite_url(directory)).await.unwrap();
+    let Keyed::Created(workspace) = database
+        .create_workspace(None, Consistency::default(), None)
+        .await
+        .unwrap()
+    else {
+        unreachable!("a new key creates a workspace");
+    };
+    let echo = ToolDefinition {
+        name: "echo".into(),
+        description: "Echo the given text.".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"],
+        }),
+    };
+    let thread = NewThread {
+        parent_thread_id: None,
+        workspace_id: workspace,
+        harness: HarnessType::Codex,
+        system_prompt: None,
+        available_tools: json!([echo]),
+        metadata: ThreadMetadata {
+            model: "gpt-5.6-sol".into(),
+            name: None,
+            agent: None,
+            reasoning_effort: None,
+            forked_through: None,
+        },
+    };
+    let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
+        unreachable!("the workspace is alive");
+    };
+    database
+        .append_response(
+            thread,
+            None,
+            &json!({ "type": "user_message", "text": "Echo twice" }),
+        )
+        .await
+        .unwrap();
+    (database, workspace, thread)
+}
+
+fn sqlite_url(directory: &Path) -> String {
+    format!(
+        "sqlite:{}?mode=rwc",
+        directory.join("haas.sqlite").display()
+    )
+}
+
+async fn codex_harness() -> CodexHarness {
+    CodexHarness::start(CodexHarnessConfig {
+        binary: std::env::var_os("HAAS_CODEX_BIN").map(PathBuf::from),
+        root: root().to_owned(),
+    })
+    .await
+    .expect("Codex starts")
+}
+
+/// Drive the thread as the harness manager's claim loop does: claim it whenever it has work
+/// and its last lease has expired, and drive it until it is released or its commit is stale.
+fn manage(harness: CodexHarness, database: &Database) -> tokio::task::JoinHandle<()> {
+    let database = database.clone();
+    tokio::spawn(async move {
+        loop {
+            match database.claim_thread("test", THREAD_LEASE).await.unwrap() {
+                Some(lease) => drive(&harness, lease, &database).await.unwrap(),
+                None => sleep(POLL_INTERVAL).await,
+            }
+        }
+    })
+}
+
+/// Wait until the thread's turn has finished.
+async fn turn_finished(database: &Database, thread: ThreadId) {
+    loop {
+        let rows = database.read_log(thread, EventId(0), 1000).await.unwrap();
+        if rows
+            .iter()
+            .any(|row| row.data["event"]["type"] == "turn_finished")
+        {
+            return;
+        }
+        sleep(POLL_INTERVAL).await;
+    }
+}
+
+async fn respond(
+    database: &Database,
+    thread: ThreadId,
+    request: &database::LogRow,
+    response: Response,
+) {
+    let response = serde_json::to_value(response).unwrap();
+    database
+        .append_response(thread, Some(request.event_id), &response)
+        .await
+        .unwrap();
+}
+
+/// A thread's whole log, row by row, as the database stores it.
+async fn stored_log(database: &Database, thread: ThreadId) -> Vec<Value> {
+    read_stored(database, thread, EventId(0))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.event_id.0,
+                "type": format!("{:?}", row.entry_type),
+                "target": row.target.map(|target| format!("{target:?}")),
+                "responds_to": row.responds_to.map(|id| id.0),
+                "data": row.data,
+            })
+        })
+        .collect()
+}
+
+/// Every JSON path where `left` and `right` differ.
+fn differences(left: &Value, right: &Value, path: &str, found: &mut Vec<String>) {
+    match (left, right) {
+        (Value::Object(left), Value::Object(right)) => {
+            let keys: std::collections::BTreeSet<&String> =
+                left.keys().chain(right.keys()).collect();
+            for key in keys {
+                let (Some(left), Some(right)) = (left.get(key), right.get(key)) else {
+                    found.push(format!("{path}.{key}"));
+                    continue;
+                };
+                differences(left, right, &format!("{path}.{key}"), found);
+            }
+        }
+        (Value::Array(left), Value::Array(right)) if left.len() == right.len() => {
+            for (index, (left, right)) in left.iter().zip(right).enumerate() {
+                differences(left, right, &format!("{path}[{index}]"), found);
+            }
+        }
+        _ if left != right => found.push(format!("{path}: {left} != {right}")),
+        _ => {}
+    }
+}
+
+/// Clear, in the rows after `fork`, the fields each run of a fork produces for itself:
+/// - a cell step's `at`, when that run's manager delivered the input;
+/// - the `Wall time` of an `exec` output, measured from the cell's start to that delivery;
+/// - a model request's `client_metadata`, `prompt_cache_key` and input item `id`s, which each
+///   Codex app-server generates for its own threads.
+fn strip_per_run_fields(log: &mut [Value], fork: EventId) {
+    for row in log
+        .iter_mut()
+        .filter(|row| row["id"].as_i64() > Some(fork.0))
+    {
+        let data = &mut row["data"];
+        if data["native"]["kind"] == "cell"
+            && let Some(record) = data["native"]["value"].as_object_mut()
+        {
+            record.remove("at");
+        }
+        if let Some(body) = data.get_mut("body").and_then(Value::as_object_mut) {
+            body.remove("client_metadata");
+            body.remove("prompt_cache_key");
+            for item in body
+                .get_mut("input")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(item) = item.as_object_mut() {
+                    item.remove("id");
+                }
+            }
+        }
+        strip_wall_time(data);
+    }
+}
+
+/// Replace the seconds in every `exec` output header's `Wall time … seconds` line.
+fn strip_wall_time(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            if let Some(start) = text.find("\nWall time ")
+                && let Some(length) = text[start..].find(" seconds\n")
+            {
+                text.replace_range(start..start + length, "\nWall time <stripped>");
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_wall_time),
+        Value::Object(fields) => fields.values_mut().for_each(strip_wall_time),
+        _ => {}
+    }
+}
+
+/// Finish the turn from a forked database: answer the script's second call and the model's
+/// final request the same way every copy is answered, then return the thread's log.
+async fn finish_fork(directory: &Path, thread: ThreadId) -> Vec<Value> {
+    let database = Database::open(&sqlite_url(directory)).await.unwrap();
+    let manager = manage(codex_harness().await, &database);
+    let second = requested(&database, thread, Target::Client).await;
+    respond(
+        &database,
+        thread,
+        &second,
+        Response::Client(ToolResult::Output("one and two".into())),
+    )
+    .await;
+    let model = requested(&database, thread, Target::Model).await;
+    respond(
+        &database,
+        thread,
+        &model,
+        text_result("r2", "Echoed twice."),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(120), turn_finished(&database, thread))
+        .await
+        .expect("the manager finishes the turn");
+    // A released thread has nothing to claim; let the manager settle before reading the log.
+    sleep(THREAD_RENEW_INTERVAL).await;
+    manager.abort();
+    let _ = manager.await;
+    stored_log(&database, thread).await
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+async fn real_codex_forks_of_a_suspended_exec_cell_finish_identically() {
+    let original = TempDir::new().unwrap();
+    let (database, workspace, thread) = codex_thread(original.path()).await;
+    let manager = manage(codex_harness().await, &database);
+    answer_metadata(&database, workspace).await;
+
+    // The model runs a script that calls the thread's tool twice, the second call depending on
+    // the first.
+    let model = requested(&database, thread, Target::Model).await;
+    let script = "const first = await tools.echo({ text: 'one' });\n\
+                  const second = await tools.echo({ text: `${first} and two` });\n\
+                  text(`${first} | ${second}`);";
+    let exec = json!({
+        "type": "custom_tool_call", "id": "ctc_1", "call_id": "call_exec", "name": "exec",
+        "input": script, "status": "completed",
+    });
+    respond(&database, thread, &model, items_result("r1", vec![exec])).await;
+    let first = requested(&database, thread, Target::Client).await;
+    assert_eq!(first.data["arguments"], json!({ "text": "one" }));
+    respond(
+        &database,
+        thread,
+        &first,
+        Response::Client(ToolResult::Output("one".into())),
+    )
+    .await;
+
+    // The cell is suspended on its second call: stop the manager and copy the database twice.
+    let second = loop {
+        let open = requested(&database, thread, Target::Client).await;
+        if open.event_id != first.event_id {
+            break open;
+        }
+    };
+    assert_eq!(second.data["arguments"], json!({ "text": "one and two" }));
+    manager.abort();
+    let _ = manager.await;
+    drop(database);
+    let forks = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+    for fork in &forks {
+        for name in ["haas.sqlite", "haas.sqlite-wal"] {
+            let from = original.path().join(name);
+            if from.exists() {
+                std::fs::copy(&from, fork.path().join(name)).unwrap();
+            }
+        }
+    }
+
+    // Two independent managers, each with its own copy and its own Codex, finish the turn.
+    let (left, right) = tokio::join!(
+        finish_fork(forks[0].path(), thread),
+        finish_fork(forks[1].path(), thread)
+    );
+    let (mut left, mut right) = (left, right);
+    let combined = left.iter().any(|row| {
+        row["data"]["native"]["value"]["record"] == "observed"
+            && row["data"]["native"]["value"]["output"][1]["text"] == "one | one and two"
+    });
+    assert!(combined, "the script combined both results");
+    strip_per_run_fields(&mut left, second.event_id);
+    strip_per_run_fields(&mut right, second.event_id);
+    let mut found = Vec::new();
+    differences(&json!(left), &json!(right), "log", &mut found);
+    assert!(found.is_empty(), "the forks differ:\n{}", found.join("\n"));
+    assert!(
+        left.iter()
+            .any(|row| row["data"]["event"]["type"] == "turn_finished")
+    );
+}
+
+/// Drive every thread with work as the harness manager's claim loop does: each claimed thread
+/// runs as its own task.
+fn manage_all(harness: Arc<CodexHarness>, database: &Database) -> tokio::task::JoinHandle<()> {
+    let database = database.clone();
+    tokio::spawn(async move {
+        loop {
+            match database.claim_thread("test", THREAD_LEASE).await.unwrap() {
+                Some(lease) => {
+                    let harness = Arc::clone(&harness);
+                    let database = database.clone();
+                    tokio::spawn(async move { drive(&*harness, lease, &database).await.unwrap() });
+                }
+                None => sleep(POLL_INTERVAL).await,
+            }
+        }
+    })
+}
+
+/// A model result's item calling the multi-agent v2 tool `name`.
+fn collaboration_call(call_id: &str, name: &str, arguments: Value) -> Value {
+    json!({
+        "type": "function_call", "id": format!("fc_{call_id}"), "call_id": call_id,
+        "name": name, "namespace": "collaboration", "arguments": arguments.to_string(),
+        "status": "completed",
+    })
+}
+
+/// The output the model request `body` gives call `call_id`.
+fn call_output<'a>(body: &'a Value, call_id: &str) -> &'a Value {
+    &body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+        .unwrap_or_else(|| panic!("no output for {call_id} in {body}"))["output"]
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+async fn real_codex_v2_agents_spawn_wait_and_list_through_the_answerer() {
+    let directory = TempDir::new().unwrap();
+    let (database, workspace, parent) = codex_thread(directory.path()).await;
+    let manager = manage_all(Arc::new(codex_harness().await), &database);
+    let answerer = tokio::spawn(super::agents::run(database.clone()));
+    let workspace_service = {
+        let database = database.clone();
+        tokio::spawn(async move {
+            loop {
+                answer_metadata(&database, workspace).await;
+            }
+        })
+    };
+    let within = |seconds| Duration::from_secs(seconds);
+    let model = |thread| {
+        let database = database.clone();
+        async move {
+            tokio::time::timeout(within(120), requested(&database, thread, Target::Model))
+                .await
+                .expect("the thread asks its model")
+        }
+    };
+
+    let first = model(parent).await;
+    let spawn = collaboration_call(
+        "call_spawn",
+        "spawn_agent",
+        json!({ "task_name": "helper", "message": "Say done", "fork_turns": "none" }),
+    );
+    respond(&database, parent, &first, items_result("r1", vec![spawn])).await;
+    let child = tokio::time::timeout(within(60), async {
+        loop {
+            if let Some(child) = database.children(Some(parent), false).await.unwrap().pop() {
+                return child;
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+    })
+    .await
+    .expect("the answerer spawns the child");
+    assert_eq!(child.metadata.name.as_deref(), Some("/root/helper"));
+
+    // The parent waits before the child answers, so the wait sees the child finish.
+    let second = model(parent).await;
+    let wait = collaboration_call("call_wait", "wait_agent", json!({}));
+    respond(&database, parent, &second, items_result("r2", vec![wait])).await;
+    tokio::time::timeout(within(60), requested(&database, parent, Target::Thread))
+        .await
+        .expect("the parent asks to wait");
+    let child_model = model(child.id).await;
+    respond(
+        &database,
+        child.id,
+        &child_model,
+        text_result("c1", "child done"),
+    )
+    .await;
+
+    let third = model(parent).await;
+    assert_eq!(
+        call_output(&third.data["body"], "call_wait"),
+        r#"{"message":"Wait completed.","timed_out":false}"#
+    );
+    let list = collaboration_call("call_list", "list_agents", json!({}));
+    respond(&database, parent, &third, items_result("r3", vec![list])).await;
+
+    let fourth = model(parent).await;
+    let body = &fourth.data["body"];
+    assert_eq!(
+        call_output(body, "call_spawn"),
+        r#"{"task_name":"/root/helper"}"#
+    );
+    assert_eq!(
+        call_output(body, "call_list"),
+        r#"{"agents":[{"agent_name":"/root/helper","agent_status":{"completed":"child done"}}]}"#
+    );
+    let mailbox = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "agent_message")
+        .unwrap_or_else(|| panic!("no mailbox message in {body}"));
+    assert_eq!(mailbox["author"], "/root/helper");
+    assert_eq!(mailbox["recipient"], "/root");
+    assert_eq!(
+        mailbox["content"][0]["text"],
+        "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/helper\nPayload:\nchild done"
+    );
+    respond(&database, parent, &fourth, text_result("r4", "Done.")).await;
+    tokio::time::timeout(within(60), turn_finished(&database, parent))
+        .await
+        .expect("the parent's turn finishes");
+    manager.abort();
+    answerer.abort();
+    workspace_service.abort();
 }

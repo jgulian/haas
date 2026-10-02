@@ -1,5 +1,6 @@
 //! What the Codex harness stores in a log row's `native`: markers that let the log rebuild a
-//! session, and Codex's completed items with the content events they project to.
+//! session, code-mode cell records, and Codex's completed items with the content events they
+//! project to.
 
 #[cfg(test)]
 mod tests;
@@ -7,6 +8,7 @@ mod tests;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::code_mode::Record;
 use crate::harness::{ContentKind, contract::LogEntry, event::Event};
 
 #[derive(Serialize, Deserialize)]
@@ -31,6 +33,30 @@ pub(super) enum Native {
     Queue { messages: Vec<String> },
     /// A completed Codex thread item, kept for inspection only.
     Item(Value),
+    /// Code mode: a cell's input, or what the harness did with what a cell did.
+    Cell(Record),
+}
+
+/// What the harness stores in a request row's `native`: whose answer the response is. Other
+/// requests, such as model calls, have `null`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Awaiting {
+    /// A call of the last model result, by its call ID.
+    Call(String),
+    /// A call an `exec` script made: its cell, and the script's ID for the call.
+    Nested { cell: u64, tool: String },
+}
+
+impl Awaiting {
+    /// Who waits on a request, from the `native` the harness wrote beside it.
+    pub(super) fn read(native: &Value) -> Option<Self> {
+        Self::deserialize(native).ok()
+    }
+
+    pub(super) fn native(&self) -> Value {
+        serde_json::to_value(self).expect("request natives serialize")
+    }
 }
 
 impl Native {

@@ -1,23 +1,40 @@
 //! Codex's native tools as HaaS runs them (codex-cli 0.159.0): `exec_command`, `write_stdin` and
 //! `apply_patch` become one workspace call each, the multi-agent v1 tools become agent requests,
-//! and `request_user_input_async` becomes a client tool call. Each result is formatted into Codex's
-//! exact output. Used by the Codex harness; start at [`plan`].
+//! `request_user_input_async` becomes a client tool call, and `clock` is answered here. Each result
+//! is formatted into Codex's exact output: model text for a direct call, or the JSON a script's
+//! promise resolves with for a call `exec` makes. Used by the Codex harness and `code_mode`; start
+//! at [`plan`] and [`plan_nested`].
+//!
+//! # Deviations
+//! Each is a stable error from [`unsupported`] or the v2 target check, returned as the call's
+//! result where native Codex would act:
+//! - A multi-agent v2 `spawn_agent` with a numeric `fork_turns`: HaaS forks all of a thread's
+//!   history or none of it.
+//! - A v2 target outside the caller's own children (its parent, a sibling, a grandchild).
+//! - v2 `list_agents` lists only the caller's children, where Codex lists the whole agent tree,
+//!   root included.
+//! - A tool the model was never offered.
 
 #[cfg(test)]
 mod tests;
 
+use chrono::{DateTime, Utc};
+use codex_code_mode_protocol::CodeModeToolKind;
+use codex_protocol::{AgentPath, openai_models::ReasoningEffort};
+use codex_utils_output_truncation::{TruncationPolicy, truncate_text};
 use codex_utils_string::{
     approx_bytes_for_tokens, approx_token_count, approx_tokens_from_byte_count,
     truncate_middle_chars, truncate_middle_with_token_budget,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::code_mode::NestedTool;
 use crate::{
     database::ThreadId,
     tools::{
         AgentInput, AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus,
-        CommandResult, Fork, ShellRequest, WorkspaceTool, WriteStdinRequest,
+        CommandResult, Fork, ShellRequest, ToolCall, WorkspaceTool, WriteStdinRequest,
     },
 };
 
@@ -39,6 +56,14 @@ const MAX_WAIT_TIMEOUT_MS: i64 = 3_600_000;
 const ESCALATION_REJECTED: &str = "approval policy is Never; reject command — you cannot ask for \
      escalated permissions if the approval policy is Never";
 const DEFAULT_MODE: &str = "request_user_input is unavailable in Default mode";
+/// Codex's `clock.sleep` limit.
+const MAX_SLEEP_DURATION_MS: u64 = 12 * 60 * 60 * 1000;
+/// The namespace of Codex's multi-agent v1 tools, which the harness names without it.
+const MULTI_AGENT_V1: &str = "multi_agent_v1";
+/// Codex's v2 completion message limits (`session_prefix.rs`): the error's token budget, which
+/// leaves room for the envelope within 1,000 tokens, and what the parent may do next.
+const COMPLETION_ERROR_MAX_TOKENS: usize = 1_000 - 100;
+const COMPLETION_ERROR_NEXT_ACTION: &str = "This agent's turn failed. If you still need this agent, use the available collaboration tools to give it another task.";
 /// Codex's `apply_patch`, ported to Python so the whole patch applies in one workspace call.
 const APPLY_PATCH: &str = include_str!("apply_patch.py");
 
@@ -121,6 +146,34 @@ pub(super) enum Plan {
     Question,
     /// One of the thread's own tools.
     Thread,
+    /// Codex's `clock.sleep`: the call stays open until `duration_ms` pass or new input arrives.
+    Sleep { duration_ms: u64 },
+}
+
+/// How HaaS answers a call a script makes through `exec`.
+pub(super) enum NestedPlan {
+    /// The JSON text the call's promise resolves with, at once.
+    Done(String),
+    Workspace {
+        request: WorkspaceTool,
+        context: Value,
+    },
+    /// One of the thread's own tools.
+    Thread(ToolCall),
+}
+
+/// Codex's `UnifiedExecCodeModeResult`, in its field order.
+#[derive(Serialize)]
+struct ExecCodeModeResult<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chunk_id: Option<&'a str>,
+    wall_time_seconds: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<u64>,
+    original_token_count: usize,
+    output: String,
 }
 
 /// What an agent response means for its call.
@@ -145,6 +198,8 @@ pub(super) struct Place<'a> {
 #[derive(Default)]
 pub(super) struct Agents {
     agents: Vec<Agent>,
+    /// The session's own multi-agent v2 path; `None` is Codex's root.
+    path: Option<AgentPath>,
 }
 
 struct Agent {
@@ -152,9 +207,86 @@ struct Agent {
     nickname: String,
     /// Codex notifies the parent of the first final status after a spawn or a resume.
     watching: bool,
+    /// The canonical path of a child spawned with the multi-agent v2 tools.
+    path: Option<AgentPath>,
+    /// A v2 child working on a task the session gave it, which `wait_agent` waits for.
+    active: bool,
+}
+
+/// How a v2 `wait_agent` ended, which picks Codex's message.
+pub(super) enum WaitOutcome {
+    /// A child's mailbox message arrived.
+    Activity,
+    /// New input arrived for the turn.
+    Steered,
+    TimedOut,
+}
+
+/// Codex's `SpawnAgentResult` with its default `hide_spawn_agent_metadata`.
+#[derive(Serialize)]
+struct SpawnAgentResult<'a> {
+    task_name: &'a str,
+}
+
+/// Codex's `ListedAgent`.
+#[derive(Serialize)]
+struct ListedAgent {
+    agent_name: String,
+    agent_status: Value,
+}
+
+/// Codex's `WaitAgentResult`.
+#[derive(Serialize)]
+struct WaitAgentResult {
+    message: String,
+    timed_out: bool,
 }
 
 impl Agents {
+    /// Name the session as its parent named it: a v2 child's name is its agent path. Any other
+    /// session is Codex's root.
+    pub(super) fn set_path(&mut self, name: Option<&str>) {
+        self.path = name.and_then(|name| AgentPath::try_from(name).ok());
+    }
+
+    fn own_path(&self) -> AgentPath {
+        self.path.clone().unwrap_or_else(AgentPath::root)
+    }
+
+    /// The child a v2 `target` names, relative to this session or canonical.
+    ///
+    /// # Errors
+    /// Codex's error for a target that isn't a valid path or names no live agent, or HaaS's for
+    /// an agent that isn't one of this session's children.
+    fn resolve(&self, target: &str) -> Result<ThreadId, String> {
+        let own = self.own_path();
+        let path = own.resolve(target)?;
+        if let Some(agent) = self
+            .agents
+            .iter()
+            .find(|agent| agent.path.as_ref() == Some(&path))
+        {
+            return Ok(agent.thread);
+        }
+        let parent = path.as_str().rsplit_once('/').map(|(parent, _)| parent);
+        if parent == Some(own.as_str()) {
+            return Err(format!("live agent path `{path}` not found"));
+        }
+        Err(format!(
+            "agent `{path}` is not a child of `{own}`; HaaS lets an agent address only its own \
+             children"
+        ))
+    }
+
+    /// The v2 children working on a task.
+    fn active(&self) -> Vec<ThreadId> {
+        self.agents
+            .iter()
+            .filter(|agent| agent.active)
+            .map(|agent| agent.thread)
+            .collect()
+    }
+
     fn find(&self, target: &str) -> Result<ThreadId, String> {
         let id: i64 = target
             .parse()
@@ -186,7 +318,24 @@ impl Agents {
                 thread: *thread,
                 nickname: str_field(context, "nickname").to_owned(),
                 watching: true,
+                path: None,
+                active: false,
             }),
+            ("collaboration.spawn_agent", AgentResponse::Spawned { thread }) => {
+                self.agents.push(Agent {
+                    thread: *thread,
+                    nickname: String::new(),
+                    watching: false,
+                    path: AgentPath::try_from(str_field(context, "path")).ok(),
+                    active: true,
+                });
+            }
+            ("collaboration.followup_task", AgentResponse::Interacted { .. }) => {
+                let thread = context["thread"].as_i64().map(ThreadId);
+                if let Some(agent) = self.agents.iter_mut().find(|a| Some(a.thread) == thread) {
+                    agent.active = true;
+                }
+            }
             ("resume_agent", AgentResponse::Interacted { .. }) => {
                 let thread = context["thread"].as_i64().map(ThreadId);
                 if let Some(agent) = self.agents.iter_mut().find(|a| Some(a.thread) == thread) {
@@ -197,9 +346,20 @@ impl Agents {
         }
     }
 
-    /// The user message Codex injects when a watched child reaches a final status, which
-    /// happens once per spawn or resume.
+    /// What Codex adds to the history when a child's turn ends: for a v2 child, the mailbox
+    /// message its final status sends (`format_inter_agent_completion_message`); for a v1 child,
+    /// the user message for its first final status after a spawn or a resume.
     pub(super) fn notice(&mut self, state: &AgentState) -> Option<Value> {
+        let own = self.own_path();
+        if let Some(agent) = self
+            .agents
+            .iter_mut()
+            .find(|agent| agent.thread == state.thread && agent.path.is_some())
+        {
+            agent.active = state.status == AgentStatus::Running;
+            let child = agent.path.clone()?;
+            return completion_message(&own, &child, &state.status);
+        }
         if matches!(
             state.status,
             AgentStatus::Running | AgentStatus::Interrupted
@@ -219,8 +379,23 @@ impl Agents {
     }
 }
 
-/// How HaaS runs the native call `name`. `arguments` is the function call's JSON arguments, or a
-/// custom tool call's input; `thread_tool` says the thread defines a tool of that name.
+/// The name the harness plans a call by: the tool's name, prefixed by its namespace as in
+/// `clock.sleep`. Multi-agent v1 tools keep their bare names.
+pub(super) fn qualified(namespace: Option<&str>, name: &str) -> String {
+    match namespace {
+        Some(namespace) if namespace != MULTI_AGENT_V1 => format!("{namespace}.{name}"),
+        _ => name.to_owned(),
+    }
+}
+
+/// The stable answer to a native tool HaaS does not run.
+pub(super) fn unsupported(name: &str) -> String {
+    format!("{name} is not supported by HaaS")
+}
+
+/// How HaaS runs the native call `name` (see [`qualified`]). `arguments` is the function call's
+/// JSON arguments, or a custom tool call's input; `thread_tool` says the thread defines a tool of
+/// that name.
 pub(super) fn plan(
     name: &str,
     arguments: &str,
@@ -239,10 +414,147 @@ pub(super) fn plan(
         "wait_agent" => wait_agent(arguments, agents),
         "close_agent" => close_agent(arguments, agents),
         "resume_agent" => resume_agent(arguments, agents),
+        "clock.sleep" => sleep(arguments),
+        "collaboration.spawn_agent" => spawn_agent_v2(arguments, agents),
+        "collaboration.send_message" => message_v2(arguments, agents, false),
+        "collaboration.followup_task" => message_v2(arguments, agents, true),
+        "collaboration.interrupt_agent" => interrupt_agent_v2(arguments, agents),
+        "collaboration.list_agents" => list_agents_v2(arguments, agents),
+        "collaboration.wait_agent" => wait_agent_v2(arguments, agents),
         _ if thread_tool => Ok(Plan::Thread),
-        _ => Ok(Plan::Done(format!("{name} is not supported yet"))),
+        _ => Ok(Plan::Done(unsupported(name))),
     };
     planned.unwrap_or_else(Plan::Done)
+}
+
+/// How HaaS runs a call a script made through `exec`. `input` is the script's argument; `now` is
+/// the step's time in Unix milliseconds.
+///
+/// # Errors
+/// Returns the error text the script's promise rejects with: invalid arguments, as Codex reports
+/// them, or a tool HaaS does not run.
+pub(super) fn plan_nested(
+    tool: &NestedTool,
+    input: Option<&Value>,
+    place: &Place,
+    thread_tool: bool,
+    now: u64,
+) -> Result<NestedPlan, String> {
+    let name = qualified(tool.namespace.as_deref(), &tool.tool);
+    let arguments = match tool.kind {
+        CodeModeToolKind::Function => match input {
+            None => "{}".to_owned(),
+            Some(Value::Object(map)) => Value::Object(map.clone()).to_string(),
+            Some(_) => return Err(format!("tool `{name}` expects a JSON object for arguments")),
+        },
+        CodeModeToolKind::Freeform => match input {
+            Some(Value::String(input)) => input.clone(),
+            _ => return Err(format!("tool `{name}` expects a string input")),
+        },
+    };
+    let plan = match name.as_str() {
+        "exec_command" => exec_command(&arguments, place)?,
+        "write_stdin" => write_stdin(&arguments, place)?,
+        "apply_patch" => apply_patch(&arguments, place),
+        "clock.curr_time" => {
+            let time = DateTime::<Utc>::from_timestamp_millis(now as i64)
+                .unwrap_or_default()
+                .format("%Y-%m-%d %H:%M:%S UTC");
+            return Ok(NestedPlan::Done(
+                json!({ "current_time": time.to_string() }).to_string(),
+            ));
+        }
+        _ if thread_tool => {
+            return Ok(NestedPlan::Thread(ToolCall {
+                name: tool.tool.clone(),
+                arguments: serde_json::from_str(&arguments).unwrap_or(Value::Null),
+            }));
+        }
+        _ => return Err(unsupported(&name)),
+    };
+    match plan {
+        Plan::Workspace { request, context } => Ok(NestedPlan::Workspace { request, context }),
+        Plan::Done(output) => Err(output),
+        _ => Err(unsupported(&name)),
+    }
+}
+
+/// The JSON text a script's workspace call resolves with.
+///
+/// # Errors
+/// Returns the error text the script's promise rejects with.
+pub(super) fn finish_nested_workspace(
+    name: &str,
+    context: &Value,
+    result: Result<CommandResult, String>,
+) -> Result<String, String> {
+    let result = result.map_err(|error| format!("{name} failed: {error}"))?;
+    if name == "apply_patch" {
+        let answer = serde_json::from_str::<Value>(&result.output)
+            .map_err(|_| format!("apply_patch failed: {}", result.output))?;
+        if let Some(error) = answer["error"].as_str() {
+            return Err(error.to_owned());
+        }
+        return Ok(Value::String(patch_output(context, &result)).to_string());
+    }
+    let (text, omitted, total) = collect_output(result.output.as_bytes());
+    let original_token_count = approx_tokens_from_byte_count(total) as usize;
+    let output = match context["max_output_tokens"].as_u64() {
+        Some(tokens) => truncated_output(
+            &text,
+            Truncation::Tokens(tokens as usize),
+            omitted,
+            original_token_count,
+        ),
+        None => text,
+    };
+    let chunk_id = str_field(context, "chunk_id");
+    let result = ExecCodeModeResult {
+        chunk_id: (!chunk_id.is_empty()).then_some(chunk_id),
+        wall_time_seconds: result.wall_time_ms as f64 / 1000.0,
+        exit_code: result.exit_code,
+        session_id: result.session_id,
+        original_token_count,
+        output,
+    };
+    Ok(serde_json::to_string(&result).expect("exec results serialize"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SleepArgs {
+    duration_ms: u64,
+}
+
+fn sleep(arguments: &str) -> Result<Plan, String> {
+    let args: SleepArgs = parse(arguments)?;
+    if !(1..=MAX_SLEEP_DURATION_MS).contains(&args.duration_ms) {
+        return Err(format!(
+            "duration_ms must be between 1 and {MAX_SLEEP_DURATION_MS}"
+        ));
+    }
+    Ok(Plan::Sleep {
+        duration_ms: args.duration_ms,
+    })
+}
+
+/// When an open `clock.sleep` call requested at `at` ends, if its arguments are valid.
+pub(super) fn sleep_deadline(arguments: &str, at: u64) -> Option<u64> {
+    match sleep(arguments) {
+        Ok(Plan::Sleep { duration_ms }) => Some(at.saturating_add(duration_ms)),
+        _ => None,
+    }
+}
+
+/// Codex's `clock.sleep` output after sleeping from `at` to `now`.
+pub(super) fn sleep_output(at: u64, now: u64, interrupted: bool) -> String {
+    let message = if interrupted {
+        "Sleep interrupted by new input."
+    } else {
+        "Sleep completed."
+    };
+    let seconds = now.saturating_sub(at) as f64 / 1000.0;
+    format!("Wall time: {seconds:.4} seconds\n{message}")
 }
 
 /// The output of a workspace call's native tool.
@@ -339,6 +651,30 @@ pub(super) fn finish_agent(name: &str, context: &Value, response: AgentResponse)
         ("resume_agent", AgentResponse::Interacted { previous, .. }) => {
             json!({ "status": status(&previous) })
         }
+        ("collaboration.spawn_agent", AgentResponse::Spawned { .. }) => {
+            let result = SpawnAgentResult {
+                task_name: str_field(context, "path"),
+            };
+            return AgentStep::Output(serde_json::to_string(&result).expect("results serialize"));
+        }
+        (
+            "collaboration.send_message" | "collaboration.followup_task",
+            AgentResponse::Interacted { .. },
+        ) => return AgentStep::Output(String::new()),
+        ("collaboration.interrupt_agent", AgentResponse::Interacted { previous, .. }) => {
+            json!({ "previous_status": status(&previous) })
+        }
+        ("collaboration.list_agents", AgentResponse::Listed { agents }) => {
+            return AgentStep::Output(listed(context, agents));
+        }
+        ("collaboration.wait_agent", AgentResponse::Waited { timed_out, .. }) => {
+            let outcome = if timed_out {
+                WaitOutcome::TimedOut
+            } else {
+                WaitOutcome::Activity
+            };
+            return AgentStep::Output(wait_result(context, outcome));
+        }
         (name, response) => {
             return AgentStep::Output(format!(
                 "{name} received an unexpected answer: {response:?}"
@@ -346,6 +682,264 @@ pub(super) fn finish_agent(name: &str, context: &Value, response: AgentResponse)
         }
     };
     AgentStep::Output(output.to_string())
+}
+
+/// Codex's mailbox message for a v2 child's final status, as the parent's history holds it
+/// (`InterAgentCommunication::to_model_input_item`); none while the child still works.
+fn completion_message(
+    parent: &AgentPath,
+    child: &AgentPath,
+    status: &AgentStatus,
+) -> Option<Value> {
+    let payload = match status {
+        AgentStatus::Completed(Some(message)) => message.clone(),
+        AgentStatus::Completed(None) => String::new(),
+        AgentStatus::Errored(error) => {
+            let error = truncate_text(error, TruncationPolicy::Tokens(COMPLETION_ERROR_MAX_TOKENS));
+            format!("Agent errored: {error}\n\n{COMPLETION_ERROR_NEXT_ACTION}")
+        }
+        AgentStatus::Closed => "Agent shut down.".to_owned(),
+        AgentStatus::Running | AgentStatus::Interrupted => return None,
+    };
+    let text = format!(
+        "Message Type: FINAL_ANSWER\nTask name: {parent}\nSender: {child}\nPayload:\n{payload}"
+    );
+    Some(json!({
+        "type": "agent_message",
+        "author": child.as_str(),
+        "recipient": parent.as_str(),
+        "content": [{ "type": "input_text", "text": text }],
+    }))
+}
+
+/// Codex's `list_agents` output from the caller's children: each named by its agent path, or
+/// its thread ID without one, sorted by path, and kept when under the planned prefix.
+fn listed(context: &Value, agents: Vec<AgentState>) -> String {
+    let prefix = context["prefix"]
+        .as_str()
+        .and_then(|prefix| AgentPath::try_from(prefix).ok());
+    let mut agents: Vec<(Option<AgentPath>, AgentState)> = agents
+        .into_iter()
+        .map(|state| {
+            let path = state
+                .name
+                .as_deref()
+                .and_then(|name| AgentPath::try_from(name).ok());
+            (path, state)
+        })
+        .filter(|(path, _)| {
+            prefix.as_ref().is_none_or(|prefix| {
+                prefix.is_root()
+                    || path.as_ref().is_some_and(|path| {
+                        path == prefix
+                            || path
+                                .as_str()
+                                .strip_prefix(prefix.as_str())
+                                .is_some_and(|suffix| suffix.starts_with('/'))
+                    })
+            })
+        })
+        .collect();
+    agents.sort_by(|(left, left_state), (right, right_state)| {
+        let name = |path: &Option<AgentPath>| path.as_ref().map(|path| path.to_string());
+        name(left)
+            .unwrap_or_default()
+            .cmp(&name(right).unwrap_or_default())
+            .then_with(|| {
+                left_state
+                    .thread
+                    .0
+                    .to_string()
+                    .cmp(&right_state.thread.0.to_string())
+            })
+    });
+    let agents: Vec<ListedAgent> = agents
+        .into_iter()
+        .map(|(path, state)| ListedAgent {
+            agent_name: path.map_or_else(|| state.thread.0.to_string(), |path| path.to_string()),
+            agent_status: status(&state.status),
+        })
+        .collect();
+    json!({ "agents": agents }).to_string()
+}
+
+/// Codex's `wait_agent` output, with the note when the requested timeout was raised to the
+/// minimum.
+pub(super) fn wait_result(context: &Value, outcome: WaitOutcome) -> String {
+    let message = match outcome {
+        WaitOutcome::Activity => "Wait completed.",
+        WaitOutcome::Steered => "Wait interrupted by new input.",
+        WaitOutcome::TimedOut => "Wait timed out.",
+    };
+    let timeout = context["timeout_ms"].as_i64().unwrap_or_default();
+    let message = match context["requested_ms"].as_i64() {
+        Some(requested) if requested < timeout => format!(
+            "{message}\n\nRequested timeout of {requested}ms was clamped to the minimum of {timeout}ms."
+        ),
+        _ => message.to_owned(),
+    };
+    let result = WaitAgentResult {
+        message,
+        timed_out: matches!(outcome, WaitOutcome::TimedOut),
+    };
+    serde_json::to_string(&result).expect("results serialize")
+}
+
+/// Codex's `message_content`.
+fn message_content(message: String) -> Result<String, String> {
+    if message.trim().is_empty() {
+        return Err("Empty message can't be sent to an agent".into());
+    }
+    Ok(message)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpawnAgentV2Args {
+    message: String,
+    task_name: String,
+    agent_type: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
+    fork_turns: Option<String>,
+    fork_context: Option<bool>,
+}
+
+fn spawn_agent_v2(arguments: &str, agents: &Agents) -> Result<Plan, String> {
+    let args: SpawnAgentV2Args = parse(arguments)?;
+    if args.fork_context.is_some() {
+        return Err("fork_context is not supported in MultiAgentV2; use fork_turns instead".into());
+    }
+    let fork_turns = args
+        .fork_turns
+        .as_deref()
+        .map(str::trim)
+        .filter(|fork_turns| !fork_turns.is_empty())
+        .unwrap_or("all");
+    let fork = if fork_turns.eq_ignore_ascii_case("none") {
+        Fork::None
+    } else if fork_turns.eq_ignore_ascii_case("all") {
+        Fork::All
+    } else {
+        let invalid = "fork_turns must be `none`, `all`, or a positive integer string";
+        let turns = fork_turns
+            .parse::<usize>()
+            .map_err(|_| invalid.to_owned())?;
+        if turns == 0 {
+            return Err(invalid.into());
+        }
+        return Err(unsupported(
+            "collaboration.spawn_agent with a fork_turns count",
+        ));
+    };
+    let prompt = message_content(args.message)?;
+    let agent_type = args
+        .agent_type
+        .map(|role| role.trim().to_owned())
+        .filter(|role| !role.is_empty());
+    let path = agents.own_path().join(&args.task_name)?;
+    if agents
+        .agents
+        .iter()
+        .any(|agent| agent.path.as_ref() == Some(&path))
+    {
+        return Err(format!("agent path `{path}` already exists"));
+    }
+    Ok(Plan::Agent {
+        request: AgentRequest::Spawn(AgentSpawn {
+            prompt,
+            name: Some(path.to_string()),
+            agent_type,
+            fork,
+            model: args.model,
+            reasoning_effort: args
+                .reasoning_effort
+                .map(|effort| effort.as_str().to_owned()),
+        }),
+        context: json!({ "path": path.as_str() }),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageV2Args {
+    target: String,
+    message: String,
+}
+
+/// `send_message`, or `followup_task` when `start_turn`.
+fn message_v2(arguments: &str, agents: &Agents, start_turn: bool) -> Result<Plan, String> {
+    let args: MessageV2Args = parse(arguments)?;
+    let text = message_content(args.message)?;
+    let thread = agents.resolve(&args.target)?;
+    Ok(Plan::Agent {
+        request: AgentRequest::Interact {
+            thread,
+            input: AgentInput::Message { text, start_turn },
+        },
+        context: json!({ "thread": thread.0 }),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InterruptAgentV2Args {
+    target: String,
+}
+
+fn interrupt_agent_v2(arguments: &str, agents: &Agents) -> Result<Plan, String> {
+    let args: InterruptAgentV2Args = parse(arguments)?;
+    let thread = agents.resolve(&args.target)?;
+    Ok(Plan::Agent {
+        request: AgentRequest::Interact {
+            thread,
+            input: AgentInput::Interrupt,
+        },
+        context: json!({}),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListAgentsV2Args {
+    path_prefix: Option<String>,
+}
+
+fn list_agents_v2(arguments: &str, agents: &Agents) -> Result<Plan, String> {
+    let args: ListAgentsV2Args = parse(arguments)?;
+    let prefix = args
+        .path_prefix
+        .as_deref()
+        .map(|prefix| agents.own_path().resolve(prefix))
+        .transpose()?;
+    Ok(Plan::Agent {
+        request: AgentRequest::List,
+        context: json!({ "prefix": prefix.map(|prefix| prefix.to_string()) }),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitAgentV2Args {
+    timeout_ms: Option<i64>,
+}
+
+fn wait_agent_v2(arguments: &str, agents: &Agents) -> Result<Plan, String> {
+    let args: WaitAgentV2Args = parse(arguments)?;
+    let timeout_ms = match args.timeout_ms {
+        Some(ms) if ms > MAX_WAIT_TIMEOUT_MS => {
+            return Err(format!("timeout_ms must be at most {MAX_WAIT_TIMEOUT_MS}"));
+        }
+        Some(ms) => ms.max(MIN_WAIT_TIMEOUT_MS),
+        None => DEFAULT_WAIT_TIMEOUT_MS,
+    };
+    Ok(Plan::Agent {
+        request: AgentRequest::Wait {
+            threads: agents.active(),
+            timeout_ms: Some(timeout_ms as u64),
+        },
+        context: json!({ "requested_ms": args.timeout_ms, "timeout_ms": timeout_ms }),
+    })
 }
 
 /// A user message item as Codex records it.
@@ -488,21 +1082,7 @@ fn exec_context(max_output_tokens: Option<usize>, place: &Place) -> Value {
 /// Codex's `ExecCommandToolOutput::response_text` for a command's output.
 fn exec_output(context: &Value, result: &CommandResult) -> String {
     let truncation = Truncation::from_policy(&context["truncation_policy"]);
-    let bytes = result.output.as_bytes();
-    let total = bytes.len();
-    let (collected, omitted) = if total > OUTPUT_MAX_BYTES {
-        let head = OUTPUT_MAX_BYTES / 2;
-        let omitted = total - OUTPUT_MAX_BYTES;
-        let mut collected = bytes[..head].to_vec();
-        collected.push(b'\n');
-        collected.extend(omission_marker(omitted).as_bytes());
-        collected.push(b'\n');
-        collected.extend(&bytes[total - (OUTPUT_MAX_BYTES - head)..]);
-        (collected, Some(omitted))
-    } else {
-        (bytes.to_vec(), None)
-    };
-    let text = String::from_utf8_lossy(&collected).into_owned();
+    let (text, omitted, total) = collect_output(result.output.as_bytes());
     let original_token_count = approx_tokens_from_byte_count(total) as usize;
 
     let mut sections = Vec::new();
@@ -550,6 +1130,29 @@ fn exec_output(context: &Value, result: &CommandResult) -> String {
         output = truncated(policy);
     }
     format!("{header}\n{output}")
+}
+
+/// The output Codex keeps of a command's `bytes`: at most [`OUTPUT_MAX_BYTES`], with a marker for
+/// the omitted middle. Returns the text, the omitted byte count and the original size.
+fn collect_output(bytes: &[u8]) -> (String, Option<usize>, usize) {
+    let total = bytes.len();
+    let (collected, omitted) = if total > OUTPUT_MAX_BYTES {
+        let head = OUTPUT_MAX_BYTES / 2;
+        let omitted = total - OUTPUT_MAX_BYTES;
+        let mut collected = bytes[..head].to_vec();
+        collected.push(b'\n');
+        collected.extend(omission_marker(omitted).as_bytes());
+        collected.push(b'\n');
+        collected.extend(&bytes[total - (OUTPUT_MAX_BYTES - head)..]);
+        (collected, Some(omitted))
+    } else {
+        (bytes.to_vec(), None)
+    };
+    (
+        String::from_utf8_lossy(&collected).into_owned(),
+        omitted,
+        total,
+    )
 }
 
 fn truncated_output(

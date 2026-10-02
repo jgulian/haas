@@ -7,7 +7,9 @@ mod records;
 mod thread_lease;
 mod workspace_lease;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+
+use chrono::Utc;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -461,7 +463,7 @@ impl Database {
         owner: &str,
         duration: Duration,
     ) -> Result<Option<ThreadLease>> {
-        let now = now_millis();
+        let now = Utc::now().timestamp_millis();
         let row = sqlx::query(AssertSqlSafe(format!(
             "UPDATE threads SET lease_owner = $1, lease_expiration = $2, lease_token = lease_token + 1 \
              WHERE id = ( \
@@ -512,7 +514,7 @@ impl Database {
         owner: &str,
         duration: Duration,
     ) -> Result<Option<WorkspaceLease>> {
-        let now = now_millis();
+        let now = Utc::now().timestamp_millis();
         let row = sqlx::query(AssertSqlSafe(format!(
             "UPDATE workspaces SET lease_owner = $1, lease_expiration = $2, \
                  lease_token = lease_token + 1 \
@@ -599,13 +601,6 @@ async fn append(
     .context("Append the response")?;
 
     Ok(Append::Appended(EventId(event_id)))
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is after 1970")
-        .as_millis() as i64
 }
 
 fn millis(duration: Duration) -> i64 {

@@ -25,7 +25,7 @@ async fn only_the_pinned_codex_release_starts() {
             .is_err()
     );
     let result = CodexHarness::start(CodexHarnessConfig {
-        binary: fake("older", "0.158.0"),
+        binary: Some(fake("older", "0.158.0")),
         root: root().to_owned(),
     })
     .await;
@@ -33,33 +33,21 @@ async fn only_the_pinned_codex_release_starts() {
 }
 
 #[test]
-fn every_catalog_model_uses_classic_tools() {
-    let native = Upstream::load(root())
-        .expect("bun run setup fetched Codex's files")
-        .catalog;
-    let classic = classic_catalog(&native);
-    let slugs = |catalog: &Value| -> Vec<String> {
-        catalog["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|model| model["slug"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    assert_eq!(slugs(&classic), slugs(&native));
-    let natives = native["models"].as_array().unwrap();
-    for (model, native) in classic["models"].as_array().unwrap().iter().zip(natives) {
-        assert!(model["tool_mode"].is_null(), "{}", model["slug"]);
-        assert_eq!(model["use_responses_lite"], false);
-        assert_eq!(model["supports_search_tool"], false);
-        assert!(model["multi_agent_version"].is_null());
-        // Only the internal clock tools are taken away.
-        let mut tools = native["experimental_supported_tools"].clone();
-        tools.as_array_mut().unwrap().retain(|tool| tool != "clock");
-        assert_eq!(model["experimental_supported_tools"], tools);
-        assert_eq!(
-            model["apply_patch_tool_type"],
-            native["apply_patch_tool_type"]
-        );
-    }
+fn the_app_server_lists_exec_tools_through_the_code_mode_host() {
+    let args = app_server_args(
+        "http://127.0.0.1:1/v1",
+        Path::new("/catalog.json"),
+        "http://127.0.0.1:2",
+    );
+    let position = args
+        .iter()
+        .position(|arg| arg == "--code-mode-host")
+        .expect("the host flag is set");
+    assert_eq!(args[position + 1], "http://127.0.0.1:2");
+    let disabled: Vec<&OsString> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--disable")
+        .map(|pair| &pair[1])
+        .collect();
+    assert_eq!(disabled, ["view_image", "goals"]);
 }

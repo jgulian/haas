@@ -22,10 +22,7 @@ mod session;
 mod tests;
 mod tools;
 
-use std::{
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::PathBuf;
 
 use async_trait::async_trait;
 use reqwest::{Client, Method, StatusCode};
@@ -40,12 +37,14 @@ use self::{
 };
 use super::{
     Metadata, TurnOutcome,
-    contract::{Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration, ToolResult},
+    contract::{
+        Advanced, Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration, ToolResult,
+    },
     event::Event,
     gateway::{Gateway, ModelCall},
 };
 use crate::{
-    timing::OPENCODE_CONNECT_TIMEOUT,
+    timing::{OPENCODE_CONNECT_TIMEOUT, unix_millis},
     tools::{
         AgentResponse, CommandResult, Fork, ToolCall, WorkspaceRequest, WorkspaceResult,
         WorkspaceTool,
@@ -253,7 +252,7 @@ impl OpenCodeHarness {
         };
         let mut part = part.clone();
         let state = &part["state"];
-        let time = json!({ "start": state["time"]["start"], "end": now() });
+        let time = json!({ "start": state["time"]["start"], "end": unix_millis() });
         part["state"] = match outcome {
             CallOutcome::Completed {
                 output,
@@ -569,7 +568,7 @@ impl Harness for OpenCodeHarness {
         &self,
         session: &mut Self::Session,
         rows: Vec<LogRow>,
-    ) -> Result<Vec<LogEntry>, ()> {
+    ) -> Result<Advanced, ()> {
         let mut out = Vec::new();
         let waiting_on_calls = session.waiting_on_calls();
         let queued_before = session.queued.clone();
@@ -701,7 +700,11 @@ impl Harness for OpenCodeHarness {
                 ),
             });
         }
-        Ok(out)
+        // OpenCode runs nothing on a timer of its own.
+        Ok(Advanced {
+            entries: out,
+            wake_at: None,
+        })
     }
 
     async fn freeze(&self, mut session: Self::Session) -> Result<(), ()> {
@@ -721,11 +724,4 @@ impl Harness for OpenCodeHarness {
             Fork::All | Fork::Turns(_) => None,
         }
     }
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or_default()
 }

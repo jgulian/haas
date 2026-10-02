@@ -94,8 +94,8 @@ fn first_step() -> Vec<LogRow> {
     ]
 }
 
-#[test]
-fn the_log_rebuilds_history_without_initial_context() {
+#[tokio::test]
+async fn the_log_rebuilds_history_without_initial_context() {
     let mut history = first_step();
     history.extend(tool_rows(5, "c1"));
     history.extend(tool_rows(7, "c2"));
@@ -106,7 +106,7 @@ fn the_log_rebuilds_history_without_initial_context() {
             Response::Client(ToolResult::Error("failed".into())),
         ),
     ));
-    let state = State::read(&history).unwrap();
+    let state = State::read(&history, None).await.unwrap();
 
     let result = call_result(
         "r1",
@@ -155,11 +155,11 @@ fn the_log_rebuilds_history_without_initial_context() {
         .iter()
         .map(|(id, (_, native))| (*id, native.clone()))
         .collect();
-    assert_eq!(open, [(EventId(8), json!("c2"))]);
+    assert_eq!(open, [(EventId(8), Some(Awaiting::Call("c2".into())))]);
 }
 
-#[test]
-fn an_interrupt_writes_codex_aborted_outputs_and_survives_a_reopen() {
+#[tokio::test]
+async fn an_interrupt_writes_codex_aborted_outputs_and_survives_a_reopen() {
     let mut history = first_step();
     history.extend(tool_rows(5, "c1"));
     history.extend(tool_rows(7, "c2"));
@@ -170,7 +170,7 @@ fn an_interrupt_writes_codex_aborted_outputs_and_survives_a_reopen() {
             Response::Client(ToolResult::Output("done".into())),
         ),
     ));
-    let mut state = State::read(&history).unwrap();
+    let mut state = State::read(&history, None).await.unwrap();
     let items = state.abort(3_400);
     let outputs: Vec<&Value> = items.iter().map(|item| &item["output"]).collect();
     assert_eq!(outputs[..2], ["done", "aborted by user after 2.4s"]);
@@ -182,13 +182,13 @@ fn an_interrupt_writes_codex_aborted_outputs_and_survives_a_reopen() {
         outcome: TurnOutcome::Interrupted { reason: None },
     };
     history.push(row(10, Native::Aborted { items }.into_log(Some(finished))));
-    let reopened = State::read(&history).unwrap();
+    let reopened = State::read(&history, None).await.unwrap();
     assert_eq!(reopened.history, state.history);
     assert!(!reopened.in_turn && reopened.requests.is_empty());
 }
 
-#[test]
-fn an_interrupt_during_a_model_call_keeps_its_input() {
+#[tokio::test]
+async fn an_interrupt_during_a_model_call_keeps_its_input() {
     let history = [
         turn_row(1, Event::TurnStarted),
         native_row(2, Native::Model { initial_context: 1 }),
@@ -200,15 +200,15 @@ fn an_interrupt_during_a_model_call_keeps_its_input() {
             ],
         ),
     ];
-    let mut state = State::read(&history).unwrap();
+    let mut state = State::read(&history, None).await.unwrap();
     let items = state.abort(0);
     assert_eq!(items.len(), 1);
     assert_eq!(state.history, [message("user", "hi"), items[0].clone()]);
     assert!(state.pending.is_none() && state.requests.is_empty());
 }
 
-#[test]
-fn an_unanswered_model_request_is_pending() {
+#[tokio::test]
+async fn an_unanswered_model_request_is_pending() {
     let history = [
         native_row(1, Native::Model { initial_context: 1 }),
         model_row(
@@ -225,14 +225,14 @@ fn an_unanswered_model_request_is_pending() {
             },
         ),
     ];
-    let state = State::read(&history).unwrap();
+    let state = State::read(&history, None).await.unwrap();
     assert_eq!(state.pending, Some(vec![message("user", "hi")]));
     assert!(state.waiting_on_model());
     assert_eq!(state.queued, ["later"]);
 }
 
-#[test]
-fn empty_batch_and_rollback_rows_leave_no_trace_in_the_rebuilt_session() {
+#[tokio::test]
+async fn empty_batch_and_rollback_rows_leave_no_trace_in_the_rebuilt_session() {
     let empty = |id| {
         row(
             id,
@@ -247,10 +247,10 @@ fn empty_batch_and_rollback_rows_leave_no_trace_in_the_rebuilt_session() {
     history.push(empty(11));
     history.push(row(12, LogEntry::Rollback { from: EventId(13) }));
     history.extend(tool_rows(5, "c1"));
-    let with_empty = State::read(&history).unwrap();
+    let with_empty = State::read(&history, None).await.unwrap();
     let mut history = first_step();
     history.extend(tool_rows(5, "c1"));
-    let without = State::read(&history).unwrap();
+    let without = State::read(&history, None).await.unwrap();
     assert_eq!(with_empty.history, without.history);
     assert_eq!(with_empty.calls.len(), without.calls.len());
     assert_eq!(with_empty.requests, without.requests);

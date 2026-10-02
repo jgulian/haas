@@ -354,14 +354,150 @@ fn a_child_notifies_its_parent_once_per_spawn_or_resume() {
 
 #[test]
 fn unsupported_tools_fail_with_a_stable_error() {
-    for name in ["exec", "wait", "clock__curr_time", "followup_task"] {
+    for name in ["create_goal", "get_goal", "update_goal", "view_image"] {
         assert_eq!(
             done(planned(name, json!({}), &Agents::default())),
-            format!("{name} is not supported yet")
+            format!("{name} is not supported by HaaS")
         );
     }
     let thread_tool = plan("echo", "{}", &PLACE, &Agents::default(), true);
     assert!(matches!(thread_tool, Plan::Thread));
+}
+
+#[test]
+fn namespaces_keep_tools_of_the_same_name_apart() {
+    assert_eq!(qualified(None, "spawn_agent"), "spawn_agent");
+    assert_eq!(
+        qualified(Some("multi_agent_v1"), "spawn_agent"),
+        "spawn_agent"
+    );
+    assert_eq!(
+        qualified(Some("collaboration"), "spawn_agent"),
+        "collaboration.spawn_agent"
+    );
+}
+
+#[test]
+fn sleep_ends_at_its_duration_as_codex_reports_it() {
+    let Plan::Sleep { duration_ms } = planned(
+        "clock.sleep",
+        json!({ "duration_ms": 1500 }),
+        &Agents::default(),
+    ) else {
+        panic!("a valid sleep waits");
+    };
+    assert_eq!(duration_ms, 1500);
+    assert_eq!(sleep_deadline(r#"{"duration_ms":1500}"#, 1000), Some(2500));
+    assert_eq!(
+        done(planned(
+            "clock.sleep",
+            json!({ "duration_ms": 0 }),
+            &Agents::default()
+        )),
+        "duration_ms must be between 1 and 43200000"
+    );
+    assert_eq!(
+        sleep_output(1000, 2500, false),
+        "Wall time: 1.5000 seconds\nSleep completed."
+    );
+    assert_eq!(
+        sleep_output(1000, 1200, true),
+        "Wall time: 0.2000 seconds\nSleep interrupted by new input."
+    );
+}
+
+fn nested(name: &str, namespace: Option<&str>, kind: CodeModeToolKind) -> NestedTool {
+    NestedTool {
+        name: name.into(),
+        tool: name.into(),
+        namespace: namespace.map(str::to_owned),
+        global_name: name.into(),
+        description: String::new(),
+        kind,
+    }
+}
+
+#[test]
+fn nested_calls_take_script_arguments_and_reject_bad_ones() {
+    let exec = nested("exec_command", None, CodeModeToolKind::Function);
+    let Ok(NestedPlan::Workspace { request, context }) =
+        plan_nested(&exec, Some(&json!({ "cmd": "ls" })), &PLACE, false, 0)
+    else {
+        panic!("exec_command is a workspace call");
+    };
+    assert!(matches!(request, WorkspaceTool::Shell(_)));
+    assert!(context["max_output_tokens"].is_null());
+    assert_eq!(
+        plan_nested(&exec, Some(&json!("ls")), &PLACE, false, 0).err(),
+        Some("tool `exec_command` expects a JSON object for arguments".to_owned())
+    );
+    assert_eq!(
+        plan_nested(&exec, None, &PLACE, false, 0).err(),
+        Some(
+            "failed to parse function arguments: missing field `cmd` at line 1 column 2".to_owned()
+        )
+    );
+    let patch = nested("apply_patch", None, CodeModeToolKind::Freeform);
+    assert_eq!(
+        plan_nested(&patch, Some(&json!({})), &PLACE, false, 0).err(),
+        Some("tool `apply_patch` expects a string input".to_owned())
+    );
+    let goal = nested("create_goal", None, CodeModeToolKind::Function);
+    assert_eq!(
+        plan_nested(&goal, None, &PLACE, false, 0).err(),
+        Some("create_goal is not supported by HaaS".to_owned())
+    );
+    let thread = nested("echo", None, CodeModeToolKind::Function);
+    let Ok(NestedPlan::Thread(call)) =
+        plan_nested(&thread, Some(&json!({ "text": "hi" })), &PLACE, true, 0)
+    else {
+        panic!("a thread tool goes to the client");
+    };
+    assert_eq!(call.arguments, json!({ "text": "hi" }));
+}
+
+#[test]
+fn the_clock_reads_the_step_time() {
+    let clock = nested("curr_time", Some("clock"), CodeModeToolKind::Function);
+    let Ok(NestedPlan::Done(json)) = plan_nested(&clock, None, &PLACE, false, 1_700_000_000_000)
+    else {
+        panic!("the clock answers at once");
+    };
+    assert_eq!(json, r#"{"current_time":"2023-11-14 22:13:20 UTC"}"#);
+}
+
+#[test]
+fn nested_command_results_are_codex_code_mode_json() {
+    let context = json!({ "chunk_id": "abc123", "max_output_tokens": null });
+    assert_eq!(
+        finish_nested_workspace("exec_command", &context, Ok(command("hi\n", Some(0), None))),
+        Ok(r#"{"chunk_id":"abc123","wall_time_seconds":1.234,"exit_code":0,"original_token_count":1,"output":"hi\n"}"#.to_owned())
+    );
+    let running =
+        finish_nested_workspace("write_stdin", &json!({}), Ok(command("", None, Some(7))));
+    assert_eq!(
+        running,
+        Ok(
+            r#"{"wall_time_seconds":1.234,"session_id":7,"original_token_count":0,"output":""}"#
+                .to_owned()
+        )
+    );
+    let limited = json!({ "max_output_tokens": 1 });
+    let long = "word ".repeat(200);
+    let truncated =
+        finish_nested_workspace("exec_command", &limited, Ok(command(&long, Some(0), None)))
+            .unwrap();
+    let truncated: Value = serde_json::from_str(&truncated).unwrap();
+    assert!(
+        truncated["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("Warning: truncated output")
+    );
+    assert_eq!(
+        finish_nested_workspace("exec_command", &context, Err("gone".into())),
+        Err("exec_command failed: gone".to_owned())
+    );
 }
 
 /// Apply `patch` in `dir` the way the harness does, as a custom tool call's input.
@@ -464,5 +600,390 @@ fn apply_patch_matches_lines_as_loosely_as_codex() {
     assert_eq!(
         fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "fn main() {\n    let s = \"hello\";\n}\n"
+    );
+}
+
+fn spawned(agents: &mut Agents, task_name: &str, thread: i64) {
+    let Plan::Agent { context, .. } = planned(
+        "collaboration.spawn_agent",
+        json!({ "task_name": task_name, "message": "Go" }),
+        agents,
+    ) else {
+        panic!("a v2 spawn is an agent request");
+    };
+    agents.record(
+        "collaboration.spawn_agent",
+        &context,
+        &AgentResponse::Spawned {
+            thread: ThreadId(thread),
+        },
+    );
+}
+
+#[test]
+fn v2_spawn_names_the_child_by_its_canonical_path() {
+    let agents = Agents::default();
+    let arguments = json!({
+        "task_name": "explorer", "message": "Look around", "agent_type": " worker ",
+        "model": "gpt-5.6-sol", "reasoning_effort": "high",
+    });
+    let Plan::Agent { request, context } = planned("collaboration.spawn_agent", arguments, &agents)
+    else {
+        panic!("a v2 spawn is an agent request");
+    };
+    assert_eq!(
+        request,
+        AgentRequest::Spawn(AgentSpawn {
+            prompt: "Look around".into(),
+            name: Some("/root/explorer".into()),
+            agent_type: Some("worker".into()),
+            fork: Fork::All,
+            model: Some("gpt-5.6-sol".into()),
+            reasoning_effort: Some("high".into()),
+        })
+    );
+    let answer = AgentResponse::Spawned {
+        thread: ThreadId(12),
+    };
+    let AgentStep::Output(output) = finish_agent("collaboration.spawn_agent", &context, answer)
+    else {
+        panic!("a spawn answers at once");
+    };
+    assert_eq!(output, r#"{"task_name":"/root/explorer"}"#);
+
+    let none = json!({ "task_name": "solo", "message": "Go", "fork_turns": "None" });
+    let Plan::Agent {
+        request: AgentRequest::Spawn(spawn),
+        ..
+    } = planned("collaboration.spawn_agent", none, &agents)
+    else {
+        panic!("a v2 spawn is an agent request");
+    };
+    assert_eq!(spawn.fork, Fork::None);
+
+    // A child's own children extend its path.
+    let mut child = Agents::default();
+    child.set_path(Some("/root/explorer"));
+    let Plan::Agent { context, .. } = planned(
+        "collaboration.spawn_agent",
+        json!({ "task_name": "deeper", "message": "Go" }),
+        &child,
+    ) else {
+        panic!("a v2 spawn is an agent request");
+    };
+    assert_eq!(context["path"], "/root/explorer/deeper");
+}
+
+#[test]
+fn v2_spawn_rejects_what_codex_and_haas_reject() {
+    let mut agents = Agents::default();
+    spawned(&mut agents, "explorer", 12);
+    let rejected =
+        |arguments: Value| done(planned("collaboration.spawn_agent", arguments, &agents));
+    assert_eq!(
+        rejected(json!({ "task_name": "a", "message": "Go", "fork_context": true })),
+        "fork_context is not supported in MultiAgentV2; use fork_turns instead"
+    );
+    assert_eq!(
+        rejected(json!({ "task_name": "a", "message": "Go", "fork_turns": "0" })),
+        "fork_turns must be `none`, `all`, or a positive integer string"
+    );
+    assert_eq!(
+        rejected(json!({ "task_name": "a", "message": "Go", "fork_turns": "3" })),
+        "collaboration.spawn_agent with a fork_turns count is not supported by HaaS"
+    );
+    assert_eq!(
+        rejected(json!({ "task_name": "a", "message": "  " })),
+        "Empty message can't be sent to an agent"
+    );
+    assert_eq!(
+        rejected(json!({ "task_name": "Bad", "message": "Go" })),
+        "agent_name must use only lowercase letters, digits, and underscores"
+    );
+    assert_eq!(
+        rejected(json!({ "task_name": "root", "message": "Go" })),
+        "agent_name `root` is reserved"
+    );
+    assert_eq!(
+        rejected(json!({ "task_name": "explorer", "message": "Go" })),
+        "agent path `/root/explorer` already exists"
+    );
+    assert!(
+        rejected(json!({ "task_name": "a", "message": "Go", "extra": 1 }))
+            .starts_with("failed to parse function arguments: unknown field `extra`")
+    );
+}
+
+#[test]
+fn v2_messages_reach_children_by_relative_or_canonical_path() {
+    let mut agents = Agents::default();
+    spawned(&mut agents, "explorer", 12);
+    for (name, start_turn) in [
+        ("collaboration.send_message", false),
+        ("collaboration.followup_task", true),
+    ] {
+        for target in ["explorer", "/root/explorer"] {
+            let Plan::Agent { request, context } = planned(
+                name,
+                json!({ "target": target, "message": "More" }),
+                &agents,
+            ) else {
+                panic!("a v2 message is an agent request");
+            };
+            assert_eq!(
+                request,
+                AgentRequest::Interact {
+                    thread: ThreadId(12),
+                    input: AgentInput::Message {
+                        text: "More".into(),
+                        start_turn,
+                    },
+                }
+            );
+            let answer = AgentResponse::Interacted {
+                previous: AgentStatus::Running,
+                message: Some(EventId(5)),
+            };
+            let AgentStep::Output(output) = finish_agent(name, &context, answer) else {
+                panic!("a message answers at once");
+            };
+            assert_eq!(output, "");
+        }
+    }
+    let Plan::Agent { request, context } = planned(
+        "collaboration.interrupt_agent",
+        json!({ "target": "explorer" }),
+        &agents,
+    ) else {
+        panic!("a v2 interrupt is an agent request");
+    };
+    assert_eq!(
+        request,
+        AgentRequest::Interact {
+            thread: ThreadId(12),
+            input: AgentInput::Interrupt,
+        }
+    );
+    let answer = AgentResponse::Interacted {
+        previous: AgentStatus::Completed(Some("done".into())),
+        message: None,
+    };
+    let AgentStep::Output(output) = finish_agent("collaboration.interrupt_agent", &context, answer)
+    else {
+        panic!("an interrupt answers at once");
+    };
+    assert_eq!(output, r#"{"previous_status":{"completed":"done"}}"#);
+}
+
+#[test]
+fn v2_targets_outside_the_callers_children_fail_clearly() {
+    let mut agents = Agents::default();
+    spawned(&mut agents, "explorer", 12);
+    let message = |target: &str| {
+        done(planned(
+            "collaboration.send_message",
+            json!({ "target": target, "message": "Hi" }),
+            &agents,
+        ))
+    };
+    assert_eq!(message("ghost"), "live agent path `/root/ghost` not found");
+    assert_eq!(
+        message("/root"),
+        "agent `/root` is not a child of `/root`; HaaS lets an agent address only its own children"
+    );
+    assert_eq!(
+        message("explorer/grandchild"),
+        "agent `/root/explorer/grandchild` is not a child of `/root`; HaaS lets an agent address \
+         only its own children"
+    );
+    assert_eq!(
+        message("Bad!"),
+        "agent_name must use only lowercase letters, digits, and underscores"
+    );
+    assert_eq!(
+        done(planned(
+            "collaboration.send_message",
+            json!({ "target": "explorer", "message": "" }),
+            &agents,
+        )),
+        "Empty message can't be sent to an agent"
+    );
+
+    let mut child = Agents::default();
+    child.set_path(Some("/root/explorer"));
+    assert_eq!(
+        done(planned(
+            "collaboration.interrupt_agent",
+            json!({ "target": "/root/sibling" }),
+            &child,
+        )),
+        "agent `/root/sibling` is not a child of `/root/explorer`; HaaS lets an agent address \
+         only its own children"
+    );
+}
+
+#[test]
+fn v2_list_names_children_by_path_under_the_prefix() {
+    let agents = Agents::default();
+    let state = |thread: i64, name: Option<&str>, status: AgentStatus| AgentState {
+        thread: ThreadId(thread),
+        name: name.map(str::to_owned),
+        status,
+    };
+    let listed = || AgentResponse::Listed {
+        agents: vec![
+            state(14, Some("/root/writer"), AgentStatus::Running),
+            state(12, Some("/root/explorer"), AgentStatus::Closed),
+            state(13, Some("Ada"), AgentStatus::Interrupted),
+            state(
+                15,
+                Some("/root/explorer/deeper"),
+                AgentStatus::Completed(None),
+            ),
+        ],
+    };
+    let Plan::Agent { request, context } = planned("collaboration.list_agents", json!({}), &agents)
+    else {
+        panic!("a v2 list is an agent request");
+    };
+    assert_eq!(request, AgentRequest::List);
+    let AgentStep::Output(all) = finish_agent("collaboration.list_agents", &context, listed())
+    else {
+        panic!("a list answers at once");
+    };
+    assert_eq!(
+        all,
+        json!({ "agents": [
+            { "agent_name": "13", "agent_status": "interrupted" },
+            { "agent_name": "/root/explorer", "agent_status": "shutdown" },
+            { "agent_name": "/root/explorer/deeper", "agent_status": { "completed": null } },
+            { "agent_name": "/root/writer", "agent_status": "running" },
+        ] })
+        .to_string()
+    );
+    let Plan::Agent { context, .. } = planned(
+        "collaboration.list_agents",
+        json!({ "path_prefix": "explorer" }),
+        &agents,
+    ) else {
+        panic!("a v2 list is an agent request");
+    };
+    let AgentStep::Output(under) = finish_agent("collaboration.list_agents", &context, listed())
+    else {
+        panic!("a list answers at once");
+    };
+    let names: Vec<String> = serde_json::from_str::<Value>(&under).unwrap()["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| agent["agent_name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["/root/explorer", "/root/explorer/deeper"]);
+}
+
+#[test]
+fn v2_wait_clamps_its_timeout_and_waits_for_active_children() {
+    let mut agents = Agents::default();
+    spawned(&mut agents, "explorer", 12);
+    spawned(&mut agents, "writer", 13);
+    // A child whose turn ended is no longer waited for.
+    agents.notice(&AgentState {
+        thread: ThreadId(13),
+        name: Some("/root/writer".into()),
+        status: AgentStatus::Completed(None),
+    });
+    let wait = |arguments: Value| planned("collaboration.wait_agent", arguments, &agents);
+    let Plan::Agent { request, context } = wait(json!({})) else {
+        panic!("a v2 wait is an agent request");
+    };
+    assert_eq!(
+        request,
+        AgentRequest::Wait {
+            threads: vec![ThreadId(12)],
+            timeout_ms: Some(30_000),
+        }
+    );
+    assert_eq!(
+        wait_result(&context, WaitOutcome::Activity),
+        r#"{"message":"Wait completed.","timed_out":false}"#
+    );
+    let Plan::Agent { request, context } = wait(json!({ "timeout_ms": 5_000 })) else {
+        panic!("a v2 wait is an agent request");
+    };
+    assert!(matches!(
+        request,
+        AgentRequest::Wait {
+            timeout_ms: Some(10_000),
+            ..
+        }
+    ));
+    let timed_out = AgentResponse::Waited {
+        updates: Vec::new(),
+        timed_out: true,
+    };
+    let AgentStep::Output(output) = finish_agent("collaboration.wait_agent", &context, timed_out)
+    else {
+        panic!("a wait answers at once");
+    };
+    assert_eq!(
+        output,
+        json!({
+            "message": "Wait timed out.\n\nRequested timeout of 5000ms was clamped to the minimum of 10000ms.",
+            "timed_out": true,
+        })
+        .to_string()
+    );
+    assert_eq!(
+        wait_result(&context, WaitOutcome::Steered),
+        json!({
+            "message": "Wait interrupted by new input.\n\nRequested timeout of 5000ms was clamped to the minimum of 10000ms.",
+            "timed_out": false,
+        })
+        .to_string()
+    );
+    assert_eq!(
+        done(wait(json!({ "timeout_ms": 3_600_001 }))),
+        "timeout_ms must be at most 3600000"
+    );
+}
+
+#[test]
+fn v2_children_report_to_the_parents_mailbox() {
+    let mut agents = Agents::default();
+    spawned(&mut agents, "explorer", 12);
+    let notice = |agents: &mut Agents, status: AgentStatus| {
+        agents.notice(&AgentState {
+            thread: ThreadId(12),
+            name: Some("/root/explorer".into()),
+            status,
+        })
+    };
+    assert_eq!(notice(&mut agents, AgentStatus::Running), None);
+    assert_eq!(
+        notice(
+            &mut agents,
+            AgentStatus::Completed(Some("Found it.".into()))
+        ),
+        Some(json!({
+            "type": "agent_message", "author": "/root/explorer", "recipient": "/root",
+            "content": [{
+                "type": "input_text",
+                "text": "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/explorer\nPayload:\nFound it.",
+            }],
+        }))
+    );
+    let errored = notice(&mut agents, AgentStatus::Errored("boom".into())).unwrap();
+    assert_eq!(
+        errored["content"][0]["text"],
+        "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/explorer\nPayload:\n\
+         Agent errored: boom\n\nThis agent's turn failed. If you still need this agent, use the \
+         available collaboration tools to give it another task."
+    );
+    let closed = notice(&mut agents, AgentStatus::Closed).unwrap();
+    assert!(
+        closed["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("Payload:\nAgent shut down.")
     );
 }

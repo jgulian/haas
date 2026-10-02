@@ -3,13 +3,11 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 
-use super::{
-    Database, EventId, ThreadId, UNCHECKPOINTED, WorkspaceEvent, WorkspaceRecord, millis,
-    now_millis,
-};
+use super::{Database, EventId, ThreadId, UNCHECKPOINTED, WorkspaceEvent, WorkspaceRecord, millis};
 
 /// The right to run one workspace. Every write checks that the lease is still held, so a
 /// worker whose lease was taken over can't record results or move the checkpoint.
@@ -44,7 +42,7 @@ impl WorkspaceLease {
             "UPDATE workspaces SET lease_expiration = $1 \
              WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL RETURNING id",
         )
-        .bind(now_millis() + millis(duration))
+        .bind(Utc::now().timestamp_millis() + millis(duration))
         .bind(self.workspace.id.0)
         .bind(self.token)
         .fetch_optional(&self.database.pool)

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use self::state::Call;
 use super::*;
 use crate::database::{EventId, ThreadId};
 use crate::harness::contract::ToolResult;
@@ -16,9 +17,7 @@ use crate::tools::{
 
 async fn start() -> CodexHarness {
     CodexHarness::start(CodexHarnessConfig {
-        binary: std::env::var_os("HAAS_CODEX_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| "codex".into()),
+        binary: std::env::var_os("HAAS_CODEX_BIN").map(PathBuf::from),
         root: root().to_owned(),
     })
     .await
@@ -68,7 +67,7 @@ fn transcript(body: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires the codex CLI (tested with codex-cli 0.159.0); set HAAS_CODEX_BIN to choose one"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_freezes_during_model_and_tool_calls() {
     let harness = start().await;
     let thread = thread();
@@ -76,7 +75,11 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
     let mut session = log.open(&harness, &thread).await.unwrap();
 
     let responses = log.deliver(|| vec![user("Echo hello")]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     assert_eq!(kinds(&out), ["metadata"]);
     let ids = log.commit(out);
 
@@ -86,7 +89,11 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
             Response::Workspace(WorkspaceResult::Metadata(metadata())),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let body = model_body(&out);
     let tools: Vec<&str> = body["tools"]
         .as_array()
@@ -95,7 +102,7 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     // A model outside Codex's catalog gets its fallback tools, without `apply_patch`, then the
-    // thread's own.
+    // thread's own; `view_image` and the goal tools are never offered (`release`).
     assert_eq!(
         tools,
         [
@@ -137,7 +144,11 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
             call_result("r1", &[("call_1", "echo", json!({ "text": "hello" }))]),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     match requests(&out)[..] {
         [Request::Client(ToolCall { name, arguments })] => {
             assert_eq!(name, "echo");
@@ -157,7 +168,11 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
             Response::Client(ToolResult::Output("hello".into())),
         )]
     });
-    let out = other.advance(&mut session, responses).await.unwrap();
+    let out = other
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let second = transcript(model_body(&out));
     assert_eq!(second[..3], first[..3]);
     assert_eq!(
@@ -170,7 +185,11 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
     let ids = log.commit(out);
 
     let responses = log.deliver(|| vec![answer(ids[0], text_result("r2", "Done."))]);
-    let out = other.advance(&mut session, responses).await.unwrap();
+    let out = other
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
     let finished = events(&out);
     assert!(finished.iter().any(|event| matches!(
@@ -187,7 +206,11 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
 
     // The next turn needs no metadata and sees the whole conversation once.
     let responses = log.deliver(|| vec![user("Again")]);
-    let out = other.advance(&mut session, responses).await.unwrap();
+    let out = other
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     assert!(matches!(events(&out).first(), Some(Event::TurnStarted)));
     let third = transcript(model_body(&out));
     assert_eq!(third[..5], second[..]);
@@ -200,7 +223,7 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
 }
 
 #[tokio::test]
-#[ignore = "requires the codex CLI (tested with codex-cli 0.159.0); set HAAS_CODEX_BIN to choose one"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_reopens_after_a_rollback() {
     let harness = start().await;
     let thread = thread();
@@ -208,7 +231,11 @@ async fn real_codex_reopens_after_a_rollback() {
     let mut session = log.open(&harness, &thread).await.unwrap();
 
     let responses = log.deliver(|| vec![user("Echo hello")]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let ids = log.commit(out);
     let responses = log.deliver(|| {
         vec![answer(
@@ -216,7 +243,11 @@ async fn real_codex_reopens_after_a_rollback() {
             Response::Workspace(WorkspaceResult::Metadata(metadata())),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let ids = log.commit(out);
     let responses = log.deliver(|| {
         vec![answer(
@@ -224,7 +255,11 @@ async fn real_codex_reopens_after_a_rollback() {
             call_result("r1", &[("call_1", "echo", json!({ "text": "hello" }))]),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let tool = log.commit(out)[0];
 
     // The session moves on from a speculative result before the rollback.
@@ -235,7 +270,11 @@ async fn real_codex_reopens_after_a_rollback() {
             Response::Client(ToolResult::Output("speculative".into())),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let before = transcript(model_body(&out));
     assert_eq!(before.last().unwrap(), r#"output "speculative""#);
     log.commit(out);
@@ -251,7 +290,11 @@ async fn real_codex_reopens_after_a_rollback() {
             Response::Client(ToolResult::Output("replacement".into())),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let body = model_body(&out);
     let after = transcript(body);
     assert_eq!(after[..after.len() - 1], before[..before.len() - 1]);
@@ -260,7 +303,11 @@ async fn real_codex_reopens_after_a_rollback() {
     let ids = log.commit(out);
 
     let responses = log.deliver(|| vec![answer(ids[0], text_result("r2", "Done."))]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     assert!(matches!(
         events(&out).last(),
         Some(Event::TurnFinished {
@@ -272,7 +319,7 @@ async fn real_codex_reopens_after_a_rollback() {
 }
 
 #[tokio::test]
-#[ignore = "requires the codex CLI (tested with codex-cli 0.159.0); set HAAS_CODEX_BIN to choose one"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_answers_native_tools_through_haas() {
     let harness = start().await;
     let thread = ThreadConfiguration {
@@ -282,7 +329,11 @@ async fn real_codex_answers_native_tools_through_haas() {
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Work")]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let ids = log.commit(out);
     let responses = log.deliver(|| {
         vec![answer(
@@ -290,7 +341,11 @@ async fn real_codex_answers_native_tools_through_haas() {
             Response::Workspace(WorkspaceResult::Metadata(metadata())),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let ids = log.commit(out);
 
     let marker = std::env::temp_dir().join(format!("haas-codex-{}", uuid::Uuid::new_v4()));
@@ -305,7 +360,11 @@ async fn real_codex_answers_native_tools_through_haas() {
         ],
     );
     let responses = log.deliver(|| vec![answer(ids[0], result.clone())]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     match requests(&out)[..] {
         [
             Request::Workspace(WorkspaceRequest {
@@ -386,7 +445,11 @@ async fn real_codex_answers_native_tools_through_haas() {
             ),
         ]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let finished = tool_events(&out);
     let body = model_body(&out);
     let input = body["input"].as_array().unwrap();
@@ -442,7 +505,11 @@ async fn real_codex_answers_native_tools_through_haas() {
     let ids = log.commit(out);
 
     let responses = log.deliver(|| vec![answer(ids[0], text_result("r2", "Started."))]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     assert!(matches!(
         events(&out).last(),
         Some(Event::TurnFinished {
@@ -462,7 +529,11 @@ async fn real_codex_answers_native_tools_through_haas() {
         responds_to: None,
     };
     let responses = log.deliver(|| vec![notice(), notice(), user("Next")]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let texts = transcript(model_body(&out));
     let notification = "user: <subagent_notification>\n{\"agent_path\":\"12\",\"status\":{\"completed\":\"Found.\"}}\n</subagent_notification>";
     assert_eq!(
@@ -476,14 +547,18 @@ async fn real_codex_answers_native_tools_through_haas() {
 }
 
 #[tokio::test]
-#[ignore = "requires the codex CLI (tested with codex-cli 0.159.0); set HAAS_CODEX_BIN to choose one"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
     let harness = start().await;
     let thread = thread();
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Delegate and echo")]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let ids = log.commit(out);
     let responses = log.deliver(|| {
         vec![answer(
@@ -491,7 +566,11 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
             Response::Workspace(WorkspaceResult::Metadata(metadata())),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let ids = log.commit(out);
 
     let responses = log.deliver(|| {
@@ -506,7 +585,11 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
             ),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     assert_eq!(kinds(&out), ["tool", "tool"]);
     let ids = log.commit(out);
 
@@ -518,7 +601,11 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
             answer(ids[0], Response::Client(ToolResult::Output("a".into()))),
         ]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let body = transcript(model_body(&out));
     assert_eq!(body[body.len() - 2..], [r#"output "a""#, r#"output "b""#]);
     log.commit(out);
@@ -526,7 +613,11 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
     // An interrupt during the model call ends the turn as Codex does: the model sees what it was
     // sent, then Codex's `<turn_aborted>` message.
     let responses = log.deliver(|| vec![interrupt()]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     assert!(requests(&out).is_empty());
     assert!(matches!(
         events(&out).last(),
@@ -539,7 +630,11 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
 
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Again")]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let again = transcript(model_body(&out));
     assert_eq!(again[..again.len() - 2], body[..]);
     assert!(
@@ -559,7 +654,11 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
                 })],
             })]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     assert!(
         matches!(
             events(&out).last(),
@@ -575,8 +674,8 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
 }
 
 #[tokio::test]
-#[ignore = "requires the codex CLI (tested with codex-cli 0.159.0); set HAAS_CODEX_BIN to choose one"]
-async fn real_codex_offers_classic_tools_to_a_catalog_model() {
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+async fn real_codex_offers_native_code_mode_tools_to_a_catalog_model() {
     let harness = start().await;
     let thread = ThreadConfiguration {
         model: "gpt-6-sol".into(),
@@ -585,7 +684,11 @@ async fn real_codex_offers_classic_tools_to_a_catalog_model() {
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Hi")]);
-    let out = harness.advance(&mut session, responses).await.unwrap();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let ids = log.commit(out);
     let responses = log.deliver(|| {
         vec![answer(
@@ -593,50 +696,59 @@ async fn real_codex_offers_classic_tools_to_a_catalog_model() {
             Response::Workspace(WorkspaceResult::Metadata(metadata())),
         )]
     });
-    let out = harness.advance(&mut session, responses).await.unwrap();
-    let body = model_body(&out);
-    // Code mode would put one JavaScript `exec` tool in an `additional_tools` input item.
-    assert!(
-        body["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| item["type"] != "additional_tools"),
-        "{body}"
-    );
-    let tools: Vec<String> = body["tools"]
-        .as_array()
+    let out = harness
+        .advance(&mut session, responses)
+        .await
         .unwrap()
-        .iter()
-        .map(|tool| match &tool["tools"] {
-            Value::Array(nested) => nested
-                .iter()
-                .map(|inner| {
-                    format!(
-                        "{}.{}",
-                        tool["name"].as_str().unwrap(),
-                        inner["name"].as_str().unwrap()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(","),
-            _ => tool["name"].as_str().unwrap_or("?").to_owned(),
-        })
-        .collect();
-    // Codex's native classic tools, then the thread's own.
+        .entries;
+    let body = model_body(&out);
+    // Code mode puts its tools in an `additional_tools` input item.
+    let namespaces = body["input"][0]["tools"]
+        .as_array()
+        .expect("additional tools");
+    let mut offered = Vec::new();
+    let mut nested = Vec::new();
+    for namespace in namespaces {
+        for tool in namespace["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            offered.push(format!("{}.{name}", namespace["name"].as_str().unwrap()));
+            if name == "exec" {
+                let description = tool["description"].as_str().unwrap();
+                nested = description
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("### `")?.split('`').next())
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+    }
     assert_eq!(
-        tools,
+        offered,
         [
-            "exec_command",
-            "write_stdin",
-            "request_user_input",
-            "request_user_input_async",
-            "apply_patch",
-            "multi_agent_v1.close_agent,multi_agent_v1.resume_agent,multi_agent_v1.send_input,\
-             multi_agent_v1.spawn_agent,multi_agent_v1.wait_agent",
-            "echo",
+            "functions.exec",
+            "functions.wait",
+            "functions.request_user_input",
+            "functions.request_user_input_async",
+            "clock.sleep",
+            "collaboration.followup_task",
+            "collaboration.interrupt_agent",
+            "collaboration.list_agents",
+            "collaboration.send_message",
+            "collaboration.spawn_agent",
+            "collaboration.wait_agent",
         ],
         "{body}"
+    );
+    // The thread's own tools are called from scripts, as Codex offers them.
+    assert_eq!(
+        nested,
+        [
+            "apply_patch",
+            "echo",
+            "exec_command",
+            "write_stdin",
+            "clock__curr_time",
+        ]
     );
     harness.freeze(session).await.unwrap();
 }
@@ -693,4 +805,186 @@ fn a_full_fork_copies_through_the_last_finished_turn_without_abandoned_requests(
     assert_eq!(ids, [1, 2, 4, 5, 6]);
     assert_eq!(CodexHarness::fork(&history, Fork::None), Some(Vec::new()));
     assert_eq!(CodexHarness::fork(&history, Fork::Turns(1)), None);
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+async fn real_codex_runs_exec_scripts_and_resumes_them_from_the_log() {
+    let harness = start().await;
+    let thread = ThreadConfiguration {
+        model: "gpt-5.6-sol".into(),
+        ..thread()
+    };
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Run a script")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let ids = log.commit(out);
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Metadata(metadata())),
+        )]
+    });
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    // A code-mode model gets Codex's native code-mode tools.
+    let offered: Vec<&str> = model_body(&out)["input"][0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|namespace| namespace["tools"].as_array().into_iter().flatten())
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(
+        offered.contains(&"exec") && offered.contains(&"wait"),
+        "{offered:?}"
+    );
+    let ids = log.commit(out);
+
+    let script = "text(ALL_TOOLS.map((tool) => tool.name).join(','));\n\
+                  const result = await tools.exec_command({ cmd: 'echo hi' });\n\
+                  text(result.output);";
+    let exec = json!({
+        "type": "custom_tool_call", "id": "ctc_1", "call_id": "call_exec", "name": "exec",
+        "input": script, "status": "completed",
+    });
+    let responses = log.deliver(|| vec![answer(ids[0], items_result("r1", vec![exec.clone()]))]);
+    let advanced = harness.advance(&mut session, responses).await.unwrap();
+    // The cell's launch is committed first and runs in the next advance, due at once.
+    assert_eq!(advanced.wake_at, Some(0));
+    log.commit(advanced.entries);
+    let out = harness
+        .advance(&mut session, log.deliver(Vec::new))
+        .await
+        .unwrap()
+        .entries;
+    match requests(&out)[..] {
+        [
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Shell(shell),
+                ..
+            }),
+        ] => {
+            assert_eq!(shell.argv, ["/bin/bash", "-lc", "echo hi"]);
+        }
+        _ => panic!("expected the script's command, got {:?}", kinds(&out)),
+    }
+    let ids = log.commit(out);
+    harness.freeze(session).await.unwrap();
+
+    // Another app-server resumes the running script from the log alone.
+    let other = start().await;
+    let mut session = log.open(&other, &thread).await.unwrap();
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Command(CommandResult {
+                output: "hi\n".into(),
+                exit_code: Some(0),
+                session_id: None,
+                timed_out: false,
+                wall_time_ms: 5,
+            })),
+        )]
+    });
+    let advanced = other.advance(&mut session, responses).await.unwrap();
+    assert_eq!(advanced.wake_at, Some(0));
+    log.commit(advanced.entries);
+    let out = other
+        .advance(&mut session, log.deliver(Vec::new))
+        .await
+        .unwrap()
+        .entries;
+    let body = model_body(&out);
+    let output = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "custom_tool_call_output")
+        .expect("the exec output is in the next request");
+    let texts: Vec<&str> = output["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts[0].starts_with("Script completed\nWall time "),
+        "{texts:?}"
+    );
+    let names: Vec<&str> = texts[1].split(',').collect();
+    for name in ["apply_patch", "echo", "exec_command", "write_stdin"] {
+        assert!(names.contains(&name), "{names:?}");
+    }
+    assert_eq!(texts[2], "hi\n");
+    log.commit(out);
+    other.freeze(session).await.unwrap();
+}
+
+#[test]
+fn new_input_ends_a_v2_wait_and_its_late_answer_is_dropped() {
+    let mut session = CodexSession {
+        tools: Vec::new(),
+        thread_tools: HashSet::new(),
+        system_prompt: None,
+        state: State::default(),
+        live: None,
+        redrive: None,
+    };
+    session.state.in_turn = true;
+    session.state.calls.push(Call {
+        id: "call_wait".into(),
+        name: "wait_agent".into(),
+        namespace: Some("collaboration".into()),
+        custom: false,
+        arguments: json!({ "timeout_ms": 5_000 }).to_string(),
+        output: None,
+        requested_at: 0,
+    });
+    session.state.contexts.insert(
+        "call_wait".into(),
+        json!({ "requested_ms": 5_000, "timeout_ms": 10_000 }),
+    );
+    let mut out = Vec::new();
+    session.interrupt_waits(&mut out);
+    let steered = json!({
+        "message": "Wait interrupted by new input.\n\nRequested timeout of 5000ms was clamped to the minimum of 10000ms.",
+        "timed_out": false,
+    })
+    .to_string();
+    assert_eq!(
+        session.state.calls[0].output,
+        Some(Value::String(steered.clone()))
+    );
+    assert!(matches!(
+        &out[..],
+        [LogEntry::Log {
+            event: Some(Event::ToolFinished { .. }),
+            ..
+        }]
+    ));
+
+    // The wait's own answer, arriving later, changes nothing.
+    let wait = Request::Agent(AgentRequest::Wait {
+        threads: Vec::new(),
+        timeout_ms: Some(10_000),
+    });
+    let late = AgentResponse::Waited {
+        updates: Vec::new(),
+        timed_out: true,
+    };
+    let next = session
+        .state
+        .agent_answer(Some((wait, Some(Awaiting::Call("call_wait".into())))), late);
+    assert!(next.is_none());
+    assert_eq!(session.state.calls[0].output, Some(Value::String(steered)));
+    assert!(session.state.log_ended().is_empty());
 }

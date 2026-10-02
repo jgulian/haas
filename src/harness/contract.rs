@@ -153,12 +153,27 @@ pub struct ThreadConfiguration {
     /// The model that answers the thread's model requests. OpenCode names it to the model and
     /// chooses its base prompt by it; both harnesses put it in their requests.
     pub model: String,
+    /// The name the thread's parent gave it. A child spawned with Codex's multi-agent v2 tools
+    /// is named by its agent path, which its own children's paths extend; OpenCode ignores it.
+    pub name: Option<String>,
     /// OpenCode's agent profile, such as `explore`, sent with each message. Codex's app-server
     /// has no parameter for one, so Codex ignores it.
     pub agent: Option<String>,
     /// Codex's reasoning effort, sent as `effort` with each turn. OpenCode has no field for it,
     /// so OpenCode ignores it.
     pub reasoning_effort: Option<String>,
+}
+
+/// What one [`Harness::advance`] produced.
+#[derive(Debug)]
+pub struct Advanced {
+    /// New log entries, in order, for the harness manager to commit.
+    pub entries: Vec<LogEntry>,
+    /// When the session must advance again even if no row arrives, in Unix milliseconds: work
+    /// that waits on time rather than on a request, such as a script's timer. A session with
+    /// one is not idle. The harness manager calls `advance` with no new rows once it is due, so
+    /// timing is only as exact as its polling, and a lost lease delays it to the next claim.
+    pub wake_at: Option<u64>,
 }
 
 /// A harness implementation. The harness manager holds a [`Harness::Session`] for as long as it
@@ -178,16 +193,13 @@ pub trait Harness {
 
     /// Read the log rows added since the session last saw the log, and run until the session
     /// needs something from outside. The session is waiting if any request it wrote is
-    /// unanswered, and idle otherwise.
+    /// unanswered or it returned a wake time, and idle otherwise.
     ///
     /// `rows` are in log order and include the entries the previous `advance` returned, now
     /// committed with their IDs. The harness manager drops a session after a stale commit, a
     /// rollback or any error, so `rows` never hold a rollback.
-    async fn advance(
-        &self,
-        session: &mut Self::Session,
-        rows: Vec<LogRow>,
-    ) -> Result<Vec<LogEntry>, ()>;
+    async fn advance(&self, session: &mut Self::Session, rows: Vec<LogRow>)
+    -> Result<Advanced, ()>;
 
     /// Release the running session. The log is enough to open it again on any harness manager.
     async fn freeze(&self, session: Self::Session) -> Result<(), ()>;

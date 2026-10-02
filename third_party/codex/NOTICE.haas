@@ -1,0 +1,32 @@
+HaaS code derived from OpenAI Codex
+===================================
+
+Parts of HaaS are adapted from OpenAI Codex (https://github.com/openai/codex) at the tag
+rust-v0.159.0, which is licensed under the Apache License, Version 2.0. The license is in
+`LICENSE` beside this file, and Codex's own notice, kept unchanged, is in `NOTICE`.
+
+Modified files
+--------------
+
+- `src/harness/codex/code_mode/engine.rs` adapts the code-mode JavaScript runtime from
+  `codex-rs/code-mode-runtime/src/runtime/` (`mod.rs`, `globals.rs`, `callbacks.rs`,
+  `timers.rs`, `module_loader.rs`, `value.rs`) and `codex-rs/code-mode-runtime/src/v8_init.rs`.
+  HaaS changed it: the runtime is stepped one logged input at a time instead of running its own
+  event loop, timers are effects the harness fires instead of tokio sleeps, steps have a time
+  budget and a heap limit, the WAV duration check on audio output is removed, and V8 runs
+  without its JIT and background threads.
+
+Files that reproduce Codex's text and formats
+---------------------------------------------
+
+These files are HaaS's own code, but they reproduce Codex's tool output formats, error
+messages and prompt text so that models see what they would see from Codex itself:
+
+- `src/harness/codex/code_mode.rs`: the `exec` and `wait` output format
+  (`codex-rs/core/src/tools/code_mode/`).
+- `src/harness/codex/tools.rs`: the native and multi-agent tools' argument errors and outputs
+  (`codex-rs/core/src/tools/handlers/`, `codex-rs/core/src/session_prefix.rs`).
+- `src/harness/codex/probe.rs`: a host for Codex's `codex.code_mode.v1` protocol, through the
+  `codex-code-mode-protocol` crate.
+
+`src/harness/codex/code_mode/engine/prelude.js` is HaaS's own code and not derived from Codex.

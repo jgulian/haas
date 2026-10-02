@@ -7,12 +7,12 @@ mod agents;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::time::{Instant as TokioInstant, interval_at, sleep};
 
 use crate::{
     database::{
@@ -22,12 +22,13 @@ use crate::{
         Event, HarnessType,
         codex::{CodexHarness, CodexHarnessConfig},
         contract::{
-            Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration, ToolDefinition,
+            Advanced, Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration,
+            ToolDefinition,
         },
         opencode::{OpenCodeHarness, OpenCodeHarnessConfig},
     },
     service::Shared,
-    timing::{POLL_INTERVAL, THREAD_LEASE, THREAD_RENEW_INTERVAL},
+    timing::{POLL_INTERVAL, THREAD_LEASE, THREAD_RENEW_INTERVAL, unix_millis},
     tools::{WorkspaceRequest, WorkspaceTool},
 };
 
@@ -50,9 +51,10 @@ pub struct HarnessManagerArgs {
     /// The output limit, in tokens, OpenCode assumes for every model.
     #[arg(long, env = "HAAS_HARNESS_OUTPUT_LIMIT")]
     harness_output_limit: u64,
-    /// The Codex CLI, codex-cli 0.159.0.
+    /// A codex-cli to run instead of the pinned build `bun run setup` fetches into
+    /// `.haas/codex/bin/codex` under the Codex root; it must be the same pinned version.
     #[arg(long, env = "HAAS_HARNESS_CODEX_BIN")]
-    harness_codex_bin: PathBuf,
+    harness_codex_bin: Option<PathBuf>,
     /// Where `bun run setup` ran: Codex's fetched files are under its `.haas/codex`.
     #[arg(long, env = "HAAS_HARNESS_CODEX_ROOT")]
     harness_codex_root: PathBuf,
@@ -119,6 +121,20 @@ async fn claim(database: &Database, harnesses: &Harnesses, owner: &str) -> Resul
     }
 }
 
+/// Runs one claimed thread's session while renewing its lease. Once a renewal finds the lease
+/// lost, the session is dropped wherever it is, as another manager may hold the thread by then;
+/// the next claim reopens it from the log.
+///
+/// # Errors
+/// The database fails while renewing, or the session fails as [`run_session`] describes.
+async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database) -> Result<()> {
+    tokio::select! {
+        biased;
+        ran = run_session(harness, &lease, database) => ran,
+        lost = keep_alive(&lease, THREAD_RENEW_INTERVAL, THREAD_LEASE) => lost,
+    }
+}
+
 /// Runs one claimed thread: opens its session from the log, then advances it with every new
 /// row and commits what it returns, until nothing it asked for is unanswered. Then it freezes
 /// the session and releases the thread in the same commit.
@@ -129,8 +145,8 @@ async fn claim(database: &Database, harnesses: &Harnesses, owner: &str) -> Resul
 /// 2. Advance with the new rows and the rows of the previous commit, and commit the batch,
 ///    with a checkpoint request ahead of its first model, client or subagent request that
 ///    would wait for one.
-/// 3. Wait for new rows, renewing the lease, and go back to 2. Checkpoint requests and their
-///    answers are never shown to the harness, so a checkpoint's answer alone isn't new.
+/// 3. Wait for new rows or the session's wake time, and go back to 2. Checkpoint requests and
+///    their answers are never shown to the harness, so a checkpoint's answer alone isn't new.
 ///
 /// A stale commit, a lost lease or a harness error drops the session; the next claim reopens
 /// it from the log.
@@ -138,13 +154,18 @@ async fn claim(database: &Database, harnesses: &Harnesses, owner: &str) -> Resul
 /// # Errors
 /// - The database fails, or the log holds a row the harness contract can't read.
 /// - The harness fails to open or advance the session.
-async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database) -> Result<()> {
+async fn run_session<H: Harness>(
+    harness: &H,
+    lease: &ThreadLease,
+    database: &Database,
+) -> Result<()> {
     let thread = lease.thread().clone();
     let configuration = ThreadConfiguration {
         system_prompt: thread.system_prompt.clone(),
         tools: Vec::<ToolDefinition>::deserialize(&thread.available_tools)
             .context("Read the thread's tools")?,
         model: thread.metadata.model.clone(),
+        name: thread.metadata.name.clone(),
         agent: thread.metadata.agent.clone(),
         reasoning_effort: thread.metadata.reasoning_effort.clone(),
     };
@@ -162,12 +183,12 @@ async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database)
 
     loop {
         track(&mut unanswered, &rows);
-        let Ok(entries) = harness.advance(&mut session, rows).await else {
+        let Ok(Advanced { entries, wake_at }) = harness.advance(&mut session, rows).await else {
             lease.release().await?;
             bail!("The harness could not advance the session");
         };
         let mut batch = entries.iter().map(new_entry).collect::<Result<Vec<_>>>()?;
-        let checkpoint = checkpoint_position(&lease, &batch).await?;
+        let checkpoint = checkpoint_position(lease, &batch).await?;
         if let Some(index) = checkpoint {
             let request = Request::Workspace(WorkspaceRequest {
                 tool: WorkspaceTool::Checkpoint,
@@ -182,7 +203,7 @@ async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database)
         let asks = entries
             .iter()
             .any(|entry| matches!(entry, LogEntry::Request { .. }));
-        let idle = unanswered.is_empty() && !asks;
+        let idle = unanswered.is_empty() && !asks && wake_at.is_none();
         let committed = match lease.commit(read_through, batch, idle).await? {
             Commit::Committed { mut ids, through } => {
                 read_through = through;
@@ -210,10 +231,12 @@ async fn drive<H: Harness>(harness: &H, lease: ThreadLease, database: &Database)
         }
 
         let new = loop {
-            let Some(stored) = wait(database, &lease, read_through).await? else {
-                return Ok(());
+            let stored = wait(database, thread.id, read_through, wake_at).await?;
+            let Some(last) = stored.last() else {
+                // Nothing new: the session's wake time passed.
+                break Vec::new();
             };
-            read_through = stored.last().expect("wait returns rows").event_id;
+            read_through = last.event_id;
             let new = harness_rows(stored)?;
             if !new.is_empty() {
                 break new;
@@ -248,25 +271,32 @@ async fn checkpoint_position(lease: &ThreadLease, batch: &[NewEntry]) -> Result<
     Ok(None)
 }
 
-/// Waits for log rows after `after`, as stored, renewing the lease meanwhile. Returns `None`
-/// once the lease is lost.
+/// Renews `lease` for `duration` every `interval`, and returns once a renewal finds it lost.
+///
+/// # Errors
+/// The database fails while renewing.
+async fn keep_alive(lease: &ThreadLease, interval: Duration, duration: Duration) -> Result<()> {
+    let mut renewals = interval_at(TokioInstant::now() + interval, interval);
+    loop {
+        renewals.tick().await;
+        if !lease.renew(duration).await? {
+            return Ok(());
+        }
+    }
+}
+
+/// Waits for log rows after `after`, as stored, or until `wake_at` (Unix milliseconds) passes
+/// with none.
 async fn wait(
     database: &Database,
-    lease: &ThreadLease,
+    thread: ThreadId,
     after: EventId,
-) -> Result<Option<Vec<database::LogRow>>> {
-    let thread = lease.thread().id;
-    let mut renewed = Instant::now();
+    wake_at: Option<u64>,
+) -> Result<Vec<database::LogRow>> {
     loop {
         let rows = read_stored(database, thread, after).await?;
-        if !rows.is_empty() {
-            return Ok(Some(rows));
-        }
-        if renewed.elapsed() >= THREAD_RENEW_INTERVAL {
-            if !lease.renew(THREAD_LEASE).await? {
-                return Ok(None);
-            }
-            renewed = Instant::now();
+        if !rows.is_empty() || wake_at.is_some_and(|wake_at| wake_at <= unix_millis()) {
+            return Ok(rows);
         }
         sleep(POLL_INTERVAL).await;
     }

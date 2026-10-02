@@ -1,26 +1,38 @@
 //! The Codex release the harness is pinned to (`third_party/codex/release.json`): the version
-//! check, Codex's own files fetched by setup, the classic-mode catalog, and the app-server's
-//! settings.
+//! check, Codex's own files and the codex-cli build fetched by setup, and the app-server's
+//! settings. Codex's catalog is used as it ships, so each model gets its native tool mode:
+//! classic tools, or code mode.
+//!
+//! # Deviations
+//! Tools HaaS can't serve are not offered, so models see fewer tools than native Codex gives
+//! them; [`DISABLED_FEATURES`] and the `web_search` setting in [`app_server_args`] list each
+//! one and why.
 
 #[cfg(test)]
 mod tests;
 
-use std::{ffi::OsString, path::Path};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::process::Command;
 
 /// The Codex release the harness is built and tested against; its one authoritative copy is
 /// `third_party/codex/release.json`.
 const RELEASE: &str = include_str!("../../../third_party/codex/release.json");
 
-/// Codex features the harness turns off (checked against codex-cli 0.159.0).
+/// Codex features the harness turns off, so their tools are never offered (checked against
+/// codex-cli 0.159.0). Each is a recorded deviation from native Codex.
 const DISABLED_FEATURES: &[&str] = &[
-    // `view_image` shows the model an image file. Not supported: images in tool results are not
-    // part of the workspace tools.
+    // `view_image` shows the model an image file from the machine running Codex. Not offered:
+    // HaaS has no workspace request that reads a file's bytes, and Codex resizes and encodes
+    // the image before the model sees it.
     "view_image",
     // `get_goal`, `create_goal` and `update_goal` track a goal and its token budget. Not
-    // supported yet: their state lives outside the model-visible history our restore rebuilds.
+    // offered: Codex keeps that state in its own thread, outside the history HaaS rebuilds for
+    // each model request, and drives turns from it.
     "goals",
 ];
 
@@ -29,6 +41,14 @@ const DISABLED_FEATURES: &[&str] = &[
 pub(super) struct Upstream {
     pub(super) catalog: Value,
     pub(super) agent_names: Vec<String>,
+}
+
+/// The codex-cli build setup fetched for this platform (`third_party/codex/fetch.py`), under the
+/// directory `release.json` names, relative to `root`, where setup ran.
+pub(super) fn binary(root: &Path) -> PathBuf {
+    let release: Value = serde_json::from_str(RELEASE).expect("the Codex release manifest is JSON");
+    root.join(release["directory"].as_str().unwrap_or_default())
+        .join(release["binary"]["path"].as_str().unwrap_or_default())
 }
 
 impl Upstream {
@@ -87,39 +107,14 @@ pub(super) async fn check_version(binary: &Path) -> Result<(), ()> {
     Ok(())
 }
 
-/// Codex's catalog with every model set to classic tools, as Codex itself gives `gpt-5.5`.
-/// Natively, the other catalog models run in code mode: one JavaScript `exec` tool whose script
-/// calls `exec_command`, `apply_patch` and the rest inside Codex, which the harness does not
-/// support yet. Classic mode offers the same tools as separate calls instead.
-pub(super) fn classic_catalog(catalog: &Value) -> Value {
-    let mut catalog = catalog.clone();
-    for model in catalog["models"].as_array_mut().into_iter().flatten() {
-        // Classic function tools, sent in `tools` rather than an `additional_tools` input item.
-        model["tool_mode"] = Value::Null;
-        model["use_responses_lite"] = json!(false);
-        // `tool_search` lets the model load deferred tools by name, answered inside Codex. Off,
-        // so every tool is listed.
-        model["supports_search_tool"] = json!(false);
-        // Classic mode uses the multi-agent v1 tools, which follow the `multi_agent` feature, as
-        // for `gpt-5.5`; the catalog's v2 belongs with code mode.
-        model["multi_agent_version"] = Value::Null;
-        // `clock.sleep` and `clock.curr_time` are internal tools, not supported yet. The catalog's
-        // `send_user_message_async` (`request_user_input_async`) stays.
-        let tools = model["experimental_supported_tools"].take();
-        model["experimental_supported_tools"] = tools
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|tool| *tool != "clock")
-            .cloned()
-            .collect();
-    }
-    catalog
-}
-
 /// The app-server's command-line settings: model calls go to the gateway at `gateway`, with the
-/// catalog at `catalog`, and every Codex behavior the harness does not support is off.
-pub(super) fn app_server_args(gateway: &str, catalog: &Path) -> Vec<OsString> {
+/// catalog at `catalog`, code mode reaches the code-mode host at `code_mode_host`, and every
+/// Codex behavior the harness does not support is off.
+pub(super) fn app_server_args(
+    gateway: &str,
+    catalog: &Path,
+    code_mode_host: &str,
+) -> Vec<OsString> {
     let provider = format!(
         "model_providers.haas={{name=\"haas\", base_url=\"{}\", wire_api=\"responses\", \
          request_max_retries=0, stream_max_retries=0, stream_idle_timeout_ms=86400000}}",
@@ -157,6 +152,8 @@ pub(super) fn app_server_args(gateway: &str, catalog: &Path) -> Vec<OsString> {
     for feature in DISABLED_FEATURES {
         args.extend(["--disable".into(), (*feature).into()]);
     }
+    // Scripts never run in Codex: the host only lists the tools `exec` offers (`probe`).
+    args.extend(["--code-mode-host".into(), code_mode_host.into()]);
     args
 }
 

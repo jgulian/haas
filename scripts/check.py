@@ -2,6 +2,7 @@
 """Run formatting, type checks, and fast tests; opt into external runtimes explicitly."""
 
 import argparse
+import json
 import os
 import shlex
 import shutil
@@ -20,6 +21,12 @@ PYTHON_SOURCES = [
     "src/harness/opencode/files.py",
     "src/workspace/runner.py",
 ]
+
+
+def codex_binary() -> Path:
+    """The codex-cli build third_party/codex/fetch.py installs, as release.json places it."""
+    release = json.loads((ROOT / "third_party/codex/release.json").read_text())
+    return ROOT / release["directory"] / release["binary"]["path"]
 
 
 def run(command):
@@ -42,7 +49,10 @@ def main():
     parser.add_argument(
         "--codex",
         action="store_true",
-        help="Also run the real Codex harness tests (requires codex on PATH or HAAS_CODEX_BIN)",
+        help=(
+            "Also run the real Codex harness tests (requires the pinned codex-cli that bun run "
+            "setup fetches, or HAAS_CODEX_BIN)"
+        ),
     )
     parser.add_argument(
         "--qemu",
@@ -60,8 +70,10 @@ def main():
         )
     if args.opencode and not os.access(ROOT / ".haas/bin/opencode", os.X_OK):
         parser.error("OpenCode is missing; run bun run setup first")
-    if args.codex and not (os.environ.get("HAAS_CODEX_BIN") or shutil.which("codex")):
-        parser.error("Codex is missing; install it or set HAAS_CODEX_BIN")
+    if args.codex and not (
+        os.environ.get("HAAS_CODEX_BIN") or codex_binary().is_file()
+    ):
+        parser.error(f"Codex is missing; run bun run setup to fetch {codex_binary()}")
     if args.qemu:
         image = os.environ.get("HAAS_QEMU_IMAGE")
         if not image:
