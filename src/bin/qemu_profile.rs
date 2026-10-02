@@ -16,10 +16,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use haas::vm::{
-    CheckpointSlot, SlotFiles, Vm, VmDirectory,
-    qemu::{Accelerator, Image, Qemu, SshConfig},
-};
+use haas::vm::qemu::{Accelerator, Image, Manifest, Qemu, SshConfig};
 use serde::Serialize;
 use serde_json::{Value, json};
 use spans::SpanTimings;
@@ -265,7 +262,6 @@ impl TrialRecord {
         ensure!(status.success(), "Create empty workspace archive");
 
         let image = Image::in_directory(&options.image);
-        let vm_directory = VmDirectory::new(directory);
         let timer = Instant::now();
         let vm = Qemu::builder(image.disk)
             .memory_mib(2048)
@@ -276,7 +272,7 @@ impl TrialRecord {
                 ..Default::default()
             })
             .accelerator(options.accelerator)
-            .spawn(&archive, &vm_directory, None)
+            .spawn(&archive, directory, 1, None)
             .await?;
         self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
 
@@ -307,6 +303,7 @@ impl TrialRecord {
         self.before = Some(before.clone());
 
         let mut generation = 0;
+        let mut last = None;
         for _ in 0..options.persists {
             let output = vm.exec(CHURN).await?;
             ensure!(
@@ -315,14 +312,15 @@ impl TrialRecord {
                 output.stderr
             );
             generation += 1;
-            let record = persist(&vm, &vm_directory, generation, spans).await?;
+            let (record, manifest) = persist(&vm, directory, generation, spans).await?;
             self.persists.push(record);
+            last = Some(manifest);
         }
-        if generation > 0 {
-            let chains = chains(&vm_directory.slot(slot(generation))).await?;
+        if let Some(manifest) = &last {
+            let chains = chains(manifest)?;
             self.chain_length_after_persists = Some(chains["os"].as_array().map_or(0, Vec::len));
         }
-        self.disks_after_persists = Some(directory_size(&vm_directory.path().join("disks")).await?);
+        self.disks_after_persists = Some(directory_size(&directory.join("disks")).await?);
 
         let timer = Instant::now();
         let flushed = vm.exec("sync").await?;
@@ -330,29 +328,28 @@ impl TrialRecord {
         self.guest_flush_seconds = Some(timer.elapsed().as_secs_f64());
 
         generation += 1;
-        let checkpoint = vm_directory.slot(slot(generation));
-        remove_slot(&checkpoint).await?;
+        let memory = memory_path(directory, generation).await?;
         let timer = Instant::now();
         spans.clear();
-        let hibernated = vm.hibernate(slot(generation), generation).await;
+        let hibernated = vm.hibernate(&memory).await;
         self.guest_sync_seconds = spans.seconds("guest_sync");
         self.fsfreeze_seconds = spans.seconds("fsfreeze");
         self.freeze_to_stop_seconds = spans.seconds("stop");
         self.migrate_seconds = spans.seconds("migrate");
         self.flatten_seconds = spans.seconds("flatten");
         self.publish_seconds = spans.seconds("publish");
-        hibernated?;
+        let hibernated = hibernated?;
         vm.kill().await?;
         self.hibernate_seconds = Some(timer.elapsed().as_secs_f64());
-        self.hibernated_slot = Some(slot_size(&vm_directory, &checkpoint).await?);
-        self.memory = Some(file_size(&checkpoint.memory()).await?);
+        self.hibernated_slot = Some(save_size(directory, &memory, &hibernated).await?);
+        self.memory = Some(file_size(&memory).await?);
 
-        let runtime = vm_directory.runtime();
-        tokio::fs::rename(runtime.path(), directory.join("initial-runtime")).await?;
+        let runtime = directory.join("runtime");
+        tokio::fs::rename(&runtime, directory.join("initial-runtime")).await?;
 
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(&vm_directory, slot(generation), None).await;
+        let restored = Qemu::restore(hibernated, directory, &memory, 2, None).await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
@@ -372,12 +369,16 @@ impl TrialRecord {
 
         configure(&restored, options).await?;
         generation += 1;
-        persist(&restored, &vm_directory, generation, spans).await?;
+        let (_, persisted) = persist(&restored, directory, generation, spans).await?;
         restored.kill().await?;
-        tokio::fs::rename(runtime.path(), directory.join("restored-runtime")).await?;
+        tokio::fs::rename(&runtime, directory.join("restored-runtime")).await?;
 
         let timer = Instant::now();
-        let recovered = Qemu::restore(&vm_directory, slot(generation), None).await?;
+        let memory = directory
+            .join("saves")
+            .join(generation.to_string())
+            .join("memory.bin");
+        let recovered = Qemu::restore(persisted, directory, &memory, 3, None).await?;
         self.recover_seconds = Some(timer.elapsed().as_secs_f64());
         recovered.wait_until_ready().await?;
         self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());
@@ -392,36 +393,27 @@ impl TrialRecord {
 
 const CHURN: &str = "dd if=/dev/urandom of=/workspace/churn bs=1M count=8 status=none && dd if=/dev/urandom of=/home/haas/churn bs=1M count=8 status=none";
 
-/// Alternates slots like the workspace manager: generation 1 goes to slot one.
-fn slot(generation: u64) -> CheckpointSlot {
-    if generation % 2 == 1 {
-        CheckpointSlot::One
-    } else {
-        CheckpointSlot::Two
-    }
-}
+/// A new directory for one save's memory image, under `saves/<generation>`.
+async fn memory_path(directory: &Path, generation: u64) -> Result<PathBuf> {
+    let save = directory.join("saves").join(generation.to_string());
+    tokio::fs::create_dir_all(&save).await?;
 
-async fn remove_slot(slot: &SlotFiles) -> Result<()> {
-    match tokio::fs::remove_dir_all(slot.path()).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => Ok(result?),
-    }
+    Ok(save.join("memory.bin"))
 }
 
 async fn persist(
     vm: &Qemu,
-    directory: &VmDirectory,
+    directory: &Path,
     generation: u64,
     spans: &SpanTimings,
-) -> Result<PersistRecord> {
-    let checkpoint = directory.slot(slot(generation));
-    remove_slot(&checkpoint).await?;
+) -> Result<(PersistRecord, Manifest)> {
+    let memory = memory_path(directory, generation).await?;
     spans.clear();
     let timer = Instant::now();
-    vm.persist(slot(generation), generation).await?;
+    let manifest = vm.persist(&memory).await?;
     let seconds = timer.elapsed().as_secs_f64();
 
-    let chains = chains(&checkpoint).await?;
+    let chains = chains(&manifest)?;
     let mut frozen_disk_allocated_bytes = 0;
     for disk in ["os", "workspace"] {
         let top = chains[disk]
@@ -429,12 +421,12 @@ async fn persist(
             .and_then(|chain| chain.last())
             .and_then(Value::as_str)
             .context("manifest disk chain")?;
-        frozen_disk_allocated_bytes += file_size(&directory.path().join("disks").join(top))
+        frozen_disk_allocated_bytes += file_size(&directory.join("disks").join(top))
             .await?
             .allocated_bytes;
     }
 
-    Ok(PersistRecord {
+    let record = PersistRecord {
         seconds,
         overlays_seconds: spans.seconds("overlays"),
         pause_seconds: spans.seconds("pause"),
@@ -443,9 +435,11 @@ async fn persist(
         migrate_seconds: spans.seconds("migrate"),
         cont_seconds: spans.seconds("cont"),
         publish_seconds: spans.seconds("publish"),
-        memory_bytes: file_size(&checkpoint.memory()).await?.allocated_bytes,
+        memory_bytes: file_size(&memory).await?.allocated_bytes,
         frozen_disk_allocated_bytes,
-    })
+    };
+
+    Ok((record, manifest))
 }
 
 async fn configure(vm: &Qemu, options: &Options) -> Result<Value> {
@@ -456,23 +450,17 @@ async fn configure(vm: &Qemu, options: &Options) -> Result<Value> {
     .await?
 }
 
-async fn chains(slot: &SlotFiles) -> Result<Value> {
-    let manifest: Value = serde_json::from_slice(&tokio::fs::read(slot.manifest()).await?)?;
-
-    Ok(manifest["disks"].clone())
+fn chains(manifest: &Manifest) -> Result<Value> {
+    Ok(serde_json::to_value(manifest)?["disks"].clone())
 }
 
-/// The slot's memory and the disk files its manifest references.
-async fn slot_size(directory: &VmDirectory, slot: &SlotFiles) -> Result<FileSize> {
-    let chains = chains(slot).await?;
-    let mut total = file_size(&slot.memory()).await?;
-    for disk in ["os", "workspace"] {
-        for name in chains[disk].as_array().context("manifest disk chain")? {
-            let name = name.as_str().context("manifest disk name")?;
-            let size = file_size(&directory.path().join("disks").join(name)).await?;
-            total.logical_bytes += size.logical_bytes;
-            total.allocated_bytes += size.allocated_bytes;
-        }
+/// The save's memory and the disk files its manifest references, as earlier runs measured.
+async fn save_size(directory: &Path, memory: &Path, manifest: &Manifest) -> Result<FileSize> {
+    let mut total = file_size(memory).await?;
+    for file in manifest.files().filter(|file| file.starts_with("disks/")) {
+        let size = file_size(&directory.join(file)).await?;
+        total.logical_bytes += size.logical_bytes;
+        total.allocated_bytes += size.allocated_bytes;
     }
 
     Ok(total)

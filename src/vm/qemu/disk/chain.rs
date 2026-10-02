@@ -7,10 +7,11 @@ use super::{
     qemu_img,
 };
 
-/// Creates an empty qcow2 overlay numbered `number` on each chain and returns the extended chains.
+/// Creates an empty qcow2 overlay named with `token` and `number` on each chain and returns the
+/// extended chains.
 ///
 /// # Assumptions
-/// - No disk file numbered `number` exists yet.
+/// - No disk file named with `token` and `number` exists yet.
 ///
 /// # Errors
 /// - `qemu-img` fails or times out.
@@ -18,24 +19,27 @@ use super::{
 pub(crate) async fn overlays(
     disks: &DiskFiles,
     chains: &DiskChains,
+    token: i64,
     number: u64,
 ) -> Result<DiskChains> {
     let (os, workspace) = tokio::try_join!(
-        overlay(disks, &chains.os, DiskFiles::os(number)),
+        overlay(disks, &chains.os, DiskFiles::os(token, number)),
         overlay(
             disks,
             &chains.workspace,
-            DiskFiles::workspace_overlay(number)
+            DiskFiles::workspace_overlay(token, number)
         ),
     )?;
 
     Ok(DiskChains { os, workspace })
 }
 
-/// Flattens each chain into one file (sparse raw workspace, qcow2 OS), keeping chains already flat.
+/// Flattens each chain into one file (sparse raw workspace, qcow2 OS) named with `token` and
+/// `number`, keeping chains already flat.
 ///
 /// # Assumptions
-/// - No disk file numbered `number` exists yet, and no running QEMU writes these chains.
+/// - No disk file named with `token` and `number` exists yet, and no running QEMU writes these
+///   chains.
 ///
 /// # Errors
 /// - `qemu-img` fails or times out.
@@ -43,11 +47,16 @@ pub(crate) async fn overlays(
 pub(crate) async fn flatten(
     disks: &DiskFiles,
     chains: &DiskChains,
+    token: i64,
     number: u64,
 ) -> Result<DiskChains> {
     let (os, workspace) = tokio::try_join!(
-        flat(disks, &chains.os, DiskFiles::os(number)),
-        flat(disks, &chains.workspace, DiskFiles::flat_workspace(number)),
+        flat(disks, &chains.os, DiskFiles::os(token, number)),
+        flat(
+            disks,
+            &chains.workspace,
+            DiskFiles::flat_workspace(token, number)
+        ),
     )?;
 
     Ok(DiskChains { os, workspace })

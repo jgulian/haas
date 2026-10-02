@@ -1,15 +1,17 @@
-//! The QEMU backend: one `qemu-system-x86_64` child per VM, with A/B checkpoint slots.
+//! The QEMU backend: one `qemu-system-x86_64` child per VM, saved as a memory image plus
+//! immutable disk files.
 //!
-//! A VM is spawned by [`QemuBuilder::spawn`], captured into slots with `persist`
-//! (keeps running) or `hibernate` (leaves it stopped for `kill`), and started again
-//! from a slot with `restore`.
+//! A VM is spawned by [`QemuBuilder::spawn`], saved with [`Qemu::persist`] (keeps running on
+//! new overlays) or [`Qemu::hibernate`] (leaves it stopped for `kill`), and started again
+//! from a save's [`Manifest`] with [`Qemu::restore`]. Callers decide where a save's files
+//! go; the workspace service uploads them to the file store.
 //!
 //! Start with [`lifecycle::Machine`], which orchestrates everything else:
-//! - [`checkpoint`]: slot manifests, durable commit, and QMP disk and memory capture.
+//! - [`checkpoint`]: save manifests, syncing a save's files, and QMP disk and memory capture.
 //! - [`process`]: the child process and its command line.
 //! - [`control`]: QMP, guest agent and SSH clients for a running VM.
 //! - [`disk`]: host disk files, from `qemu-img` chains to the ext4 workspace disk.
-//! - [`layout`]: where QEMU's files live inside a [`VmDirectory`].
+//! - [`layout`]: where QEMU's files live inside a VM directory.
 //! - [`image`]: preparing the Alpine guest image.
 //! - [`host`] and [`config`]: shared helpers, timeouts and configuration.
 //!
@@ -18,12 +20,13 @@
 //!
 //! # Assumptions
 //! - Only this process reads or writes a VM directory, and its files are never corrupted.
-//!   A crash can leave partial files in a slot, but never a partial manifest.
+//!   A crash can leave partial files behind, but a manifest is only returned once every file
+//!   it lists is complete and synced, and those files are never modified afterwards.
 //!
 //! # Properties
-//! - Restoring a checkpoint brings back exactly the guest files and running processes it
-//!   captured, even after the source VM dies, and a slot restores repeatedly unchanged.
-//!   ([`tests/qemu.rs::real_checkpoint_lifecycle`](https://github.com/jgulian/haas/blob/main/tests/qemu.rs))
+//! - Restoring a save brings back exactly the guest files and running processes it captured,
+//!   even on another host after the source VM dies.
+//!   ([`tests/qemu.rs::real_workspace_saves_restores_and_hibernates_through_the_file_store`](https://github.com/jgulian/haas/blob/main/tests/qemu.rs))
 mod builder;
 mod checkpoint;
 mod config;
@@ -36,28 +39,24 @@ mod lifecycle;
 mod process;
 
 use anyhow::Result;
-use async_trait::async_trait;
 use std::{path::Path, sync::Arc, time::Duration};
 use tracing::instrument;
 
-use crate::{
-    network::NetworkAttachment,
-    vm::{CheckpointSlot, CommandOutput, ImageMetadata, SlotFiles, Vm, VmDirectory},
-};
+use crate::{network::NetworkAttachment, vm::CommandOutput};
 
 pub use builder::QemuBuilder;
+pub use checkpoint::{CheckpointKind, Manifest};
 pub use config::{Accelerator, SshConfig};
-use disk::QemuOfflineDisk;
+pub use disk::{OfflineDisk, OfflineFile};
 pub use image::{Image, alpine};
-use layout::Slot;
 use lifecycle::Machine;
 
 /// A cloneable handle to one running VM.
 ///
-/// Owns the VM independently of the caller's stack: checkpoint operations run on a
-/// spawned task, so cancelling the caller detaches rather than interrupting a capture.
-/// Dropping the last handle kills a still-running child as a fallback; call `kill` to
-/// await and reap termination.
+/// Owns the VM independently of the caller's stack: save operations run on a spawned task,
+/// so cancelling the caller detaches rather than interrupting a capture. Dropping the last
+/// handle kills a still-running child as a fallback; call `kill` to await and reap
+/// termination.
 #[derive(Clone)]
 pub struct Qemu {
     machine: Arc<Machine>,
@@ -77,71 +76,70 @@ impl Qemu {
             machine: Arc::new(machine),
         }
     }
-}
 
-#[async_trait]
-impl Vm for Qemu {
-    type Config = QemuBuilder;
-    type OfflineDisk = QemuOfflineDisk;
-
-    /// The guest resumes even if checkpoint creation fails, and cancellation detaches.
-    async fn persist(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
+    /// Takes a crash-consistent save and keeps running. Writes the memory image to the new
+    /// file `memory` and returns the manifest naming the save's files in the VM directory.
+    /// The guest resumes even if the save fails, and cancellation detaches.
+    ///
+    /// # Errors
+    /// - QMP, migration, `qemu-img` or file system failures; `memory` may hold a partial image.
+    pub async fn persist(&self, memory: &Path) -> Result<Manifest> {
         let machine = self.machine.clone();
+        let memory = memory.to_path_buf();
 
-        tokio::spawn(async move { machine.persist(slot, generation).await }).await?
+        tokio::spawn(async move { machine.persist(&memory).await }).await?
     }
 
-    /// Leaves the guest stopped and frozen; failure resumes and thaws it, and cancellation detaches.
-    async fn hibernate(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
+    /// Takes a flat-disk save as `persist` does, then leaves the guest stopped and frozen for
+    /// `kill`. Failure resumes and thaws it, and cancellation detaches.
+    ///
+    /// # Errors
+    /// - Guest, QMP, migration, `qemu-img` or file system failures; `memory` may hold a
+    ///   partial image.
+    pub async fn hibernate(&self, memory: &Path) -> Result<Manifest> {
         let machine = self.machine.clone();
+        let memory = memory.to_path_buf();
 
-        tokio::spawn(async move { machine.hibernate(slot, generation).await }).await?
+        tokio::spawn(async move { machine.hibernate(&memory).await }).await?
     }
 
-    /// Starts a new runtime writing to new overlays on the slot's disks.
+    /// Starts a new runtime from a save, writing to new overlays on its disks. Disk files it
+    /// creates are named with `token`, so VMs with different tokens can share `directory`.
     ///
     /// # Assumptions
-    /// - `attachment` is `Some` exactly when the checkpointed VM was spawned with one.
+    /// - `directory` holds every file `manifest` lists, `memory` is the save's memory image,
+    ///   and no VM still runs in `directory`.
+    /// - `attachment` is `Some` exactly when the saved VM was spawned with one.
+    ///
+    /// # Errors
+    /// - File system, `qemu-img`, launch or migration failures, or a hibernated guest that
+    ///   does not thaw. A partly started runtime is left behind; the next restore replaces it.
     #[instrument(name = "restore", skip_all)]
-    async fn restore(
-        directory: &VmDirectory,
-        slot: CheckpointSlot,
+    pub async fn restore(
+        manifest: Manifest,
+        directory: &Path,
+        memory: &Path,
+        token: i64,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
         Ok(Self::new(
-            Machine::restore(directory, slot, attachment).await?,
+            Machine::restore(manifest, directory, memory, token, attachment).await?,
         ))
     }
 
-    async fn verify_slot_files(slot: &SlotFiles) -> Result<()> {
-        Slot::from_files(slot).verify_disks().await
-    }
-
-    async fn remove_unreferenced_files(directory: &VmDirectory) -> Result<()> {
-        layout::remove_unreferenced_disks(directory, None).await
-    }
-
-    async fn open_offline_disk(slot: &SlotFiles) -> Result<Self::OfflineDisk> {
-        QemuOfflineDisk::open(slot).await
-    }
-
-    async fn spawn(
-        config: Self::Config,
-        archive: &Path,
-        directory: &VmDirectory,
-    ) -> Result<(Self, ImageMetadata)> {
-        let image = ImageMetadata::read(config.disk_path()).await?;
-        let vm = config.spawn(archive, directory, None).await?;
-
-        Ok((vm, image))
-    }
-
-    /// Wait for guest SSH without changing guest configuration.
-    async fn wait_until_ready(&self) -> Result<()> {
+    /// Waits for guest SSH without changing guest configuration.
+    ///
+    /// # Errors
+    /// - QEMU exits, or resuming a stopped guest fails.
+    pub async fn wait_until_ready(&self) -> Result<()> {
         self.machine.wait_until_ready().await
     }
 
-    async fn exec_with_input(
+    /// Runs `command` in the guest over SSH with `input` on its stdin.
+    ///
+    /// # Errors
+    /// - SSH fails or the command exceeds `duration`; a non-zero exit is not an error.
+    pub async fn exec_with_input(
         &self,
         command: &str,
         input: &[u8],
@@ -150,7 +148,11 @@ impl Vm for Qemu {
         self.machine.exec_with_input(command, input, duration).await
     }
 
-    async fn kill(self) -> Result<()> {
+    pub async fn exec(&self, command: &str) -> Result<CommandOutput> {
+        self.exec_with_input(command, &[], None).await
+    }
+
+    pub async fn kill(self) -> Result<()> {
         self.machine.kill().await
     }
 }

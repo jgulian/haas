@@ -250,6 +250,6 @@ async fn answer_metadata(database: &Database, workspace: WorkspaceId) {
     };
     let answer =
         serde_json::to_value(Response::Workspace(WorkspaceResult::Metadata(metadata()))).unwrap();
-    lease.respond(&event, &answer, None).await.unwrap();
+    lease.respond(&event, &answer, None, None).await.unwrap();
     lease.release().await.unwrap();
 }

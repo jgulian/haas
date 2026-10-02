@@ -1,31 +1,29 @@
-//! Where QEMU's files live inside a [`VmDirectory`], and in the guest image directory.
+//! Where QEMU's files live inside a VM directory, and in the guest image directory.
 //!
 //! ```text
 //! <image dir>/                      prepared by qemu-image, shared by every VM
-//!   base.qcow2                      IMAGE_DISK: OS disk the first OS chain position is flattened from
+//!   base.qcow2                      IMAGE_DISK: OS disk the first OS chain position is copied from
 //!   seed.img                        IMAGE_SEED: cloud-init seed
 //!   id_ed25519                      IMAGE_IDENTITY: SSH private key
 //!   metadata.json                   IMAGE_METADATA: platform
 //!
-//! <state dir>/workspaces/<id>/      VmDirectory
-//!   workspace.tar.gz                the workspace's uploaded archive (owned by workspaces)
+//! <VM directory>/                   chosen by the caller; successive VMs of one workspace may
+//!                                   share it, since every disk file they create carries a token
 //!   image/                          ImageFiles: per-VM constants, written once at spawn
 //!     seed.img
-//!     identity                      copy of the image's SSH key
-//!   runtime/                        Runtime: the live VM's logs and host keys, never a checkpoint
+//!     id_ed25519                    copy of the image's SSH key
+//!   runtime/                        Runtime: the live VM's logs and host keys, never saved
 //!     qemu.log
 //!     serial.log
 //!     known_hosts
-//!   disks/                          DiskFiles: chain positions of both disks, shared by the live
-//!                                   VM and the slots; a file no slot or live VM uses is removed
-//!     os-<n>.qcow2                  OS disk: a flat image, or an overlay on the previous position
-//!     workspace-<n>.raw             flat sparse ext4 workspace disk, labelled WORKSPACE_LABEL
-//!     workspace-<n>.qcow2           workspace overlay on the previous position
-//!   alt_one/                        Slot: checkpoint slot; the database names the current one
-//!     memory.bin                    saved RAM and device state
-//!     memory.done                   marker written when the RAM stream finishes
-//!     manifest.json                 SlotHeader plus QEMU config and version
-//!   alt_two/                        Slot: same shape as alt_one
+//!   disks/                          DiskFiles: chain positions of both disks; persist and
+//!                                   hibernate remove every file the live chains don't name
+//!     os-<token>-<n>.qcow2          OS disk: a flat image, or an overlay on the previous position
+//!     workspace-<token>-<n>.raw     flat sparse ext4 workspace disk, labelled WORKSPACE_LABEL
+//!     workspace-<token>-<n>.qcow2   workspace overlay on the previous position
+//!
+//! <memory path>                     chosen by the caller of persist or hibernate: saved RAM and
+//!                                   device state, beside a `.done` marker while it is written
 //!
 //! /tmp/haas-qmp-XXXXXX/             per QEMU process, removed with it
 //!   qmp.sock
@@ -34,6 +32,9 @@
 //! inside the guest:
 //!   GUEST_WORKSPACE (/workspace)    the workspace disk, mounted by label
 //! ```
+//!
+//! A save is the memory image plus the files its manifest lists: the chain positions and image
+//! files, named by their paths relative to the VM directory.
 #[cfg(test)]
 mod tests;
 
@@ -43,10 +44,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-
-use crate::vm::{CheckpointHeader, CheckpointSlot, SlotFiles, VmDirectory};
 
 pub(super) const WORKSPACE_LABEL: &str = "workspace";
 
@@ -61,6 +60,10 @@ pub(super) const OS_DISK: &str = "os";
 
 pub(super) const WORKSPACE_DISK: &str = "workspace";
 
+const IMAGE_DIRECTORY: &str = "image";
+
+const DISK_DIRECTORY: &str = "disks";
+
 /// Each disk's chain of file names in `disks/`, base first; the last one is the top.
 ///
 /// # Assumptions
@@ -72,17 +75,14 @@ pub(super) struct DiskChains {
 }
 
 impl DiskChains {
-    fn files(&self) -> impl Iterator<Item = &String> {
+    pub(super) fn files(&self) -> impl Iterator<Item = &String> {
         self.os.iter().chain(&self.workspace)
     }
-}
 
-/// The part of a slot's manifest that identifies its checkpoint and the disk files it holds.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct SlotHeader {
-    #[serde(flatten)]
-    pub(super) checkpoint: CheckpointHeader,
-    pub(super) disks: DiskChains,
+    /// Each chain file's path relative to the VM directory.
+    pub(super) fn relative(&self) -> impl Iterator<Item = String> {
+        self.files().map(|name| format!("{DISK_DIRECTORY}/{name}"))
+    }
 }
 
 /// The live VM's logs and host keys inside `runtime/`.
@@ -91,10 +91,14 @@ pub(super) struct Runtime {
 }
 
 impl Runtime {
-    pub(super) fn of(directory: &VmDirectory) -> Self {
+    pub(super) fn of(directory: &Path) -> Self {
         Self {
-            path: directory.runtime().path().to_path_buf(),
+            path: directory.join("runtime"),
         }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
     }
 
     pub(super) fn qemu_log(&self) -> PathBuf {
@@ -110,15 +114,15 @@ impl Runtime {
     }
 }
 
-/// Per-VM constants written once at spawn and shared by every checkpoint.
+/// Per-VM constants written once at spawn and part of every save.
 pub(super) struct ImageFiles {
     path: PathBuf,
 }
 
 impl ImageFiles {
-    pub(super) fn of(directory: &VmDirectory) -> Self {
+    pub(super) fn of(directory: &Path) -> Self {
         Self {
-            path: directory.path().join("image"),
+            path: directory.join(IMAGE_DIRECTORY),
         }
     }
 
@@ -131,20 +135,37 @@ impl ImageFiles {
     }
 
     pub(super) fn identity(&self) -> PathBuf {
-        self.path.join("identity")
+        self.path.join(IMAGE_IDENTITY)
+    }
+
+    /// Every image file's path relative to the VM directory, sorted.
+    ///
+    /// # Errors
+    /// - The directory can't be listed.
+    pub(super) async fn relative(&self) -> Result<Vec<String>> {
+        let mut entries = tokio::fs::read_dir(&self.path).await?;
+        let mut names = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            let name = name.to_str().context("Image file names are UTF-8")?;
+            names.push(format!("{IMAGE_DIRECTORY}/{name}"));
+        }
+        names.sort();
+
+        Ok(names)
     }
 }
 
-/// Chain positions of the OS and workspace disks, named `<disk>-<number>.<format>`.
+/// Chain positions of the OS and workspace disks, named `<disk>-<token>-<number>.<format>`.
 #[derive(Clone, Debug)]
 pub(super) struct DiskFiles {
     path: PathBuf,
 }
 
 impl DiskFiles {
-    pub(super) fn of(directory: &VmDirectory) -> Self {
+    pub(super) fn of(directory: &Path) -> Self {
         Self {
-            path: directory.path().join("disks"),
+            path: directory.join(DISK_DIRECTORY),
         }
     }
 
@@ -157,16 +178,16 @@ impl DiskFiles {
     }
 
     /// An OS disk position, flat or overlay; both are qcow2.
-    pub(super) fn os(number: u64) -> String {
-        format!("{OS_DISK}-{number}.qcow2")
+    pub(super) fn os(token: i64, number: u64) -> String {
+        format!("{OS_DISK}-{token}-{number}.qcow2")
     }
 
-    pub(super) fn flat_workspace(number: u64) -> String {
-        format!("{WORKSPACE_DISK}-{number}.raw")
+    pub(super) fn flat_workspace(token: i64, number: u64) -> String {
+        format!("{WORKSPACE_DISK}-{token}-{number}.raw")
     }
 
-    pub(super) fn workspace_overlay(number: u64) -> String {
-        format!("{WORKSPACE_DISK}-{number}.qcow2")
+    pub(super) fn workspace_overlay(token: i64, number: u64) -> String {
+        format!("{WORKSPACE_DISK}-{token}-{number}.qcow2")
     }
 
     /// A number above every existing position's, so new files never collide with old ones.
@@ -177,77 +198,13 @@ impl DiskFiles {
             let number = entry
                 .file_name()
                 .to_str()
-                .and_then(|name| name.split_once('-'))
-                .and_then(|(_, rest)| rest.split_once('.'))
-                .and_then(|(number, _)| number.parse().ok());
+                .and_then(|name| name.rsplit_once('.'))
+                .and_then(|(stem, _)| stem.rsplit_once('-'))
+                .and_then(|(_, number)| number.parse().ok());
             highest = highest.max(number.unwrap_or(0));
         }
 
         Ok(highest + 1)
-    }
-}
-
-/// QEMU's view of one checkpoint slot; its disks are chain positions in `disks/`.
-pub(super) struct Slot {
-    files: SlotFiles,
-    disks: DiskFiles,
-}
-
-impl Slot {
-    pub(super) fn of(directory: &VmDirectory, slot: CheckpointSlot) -> Self {
-        Self::from_files(&directory.slot(slot))
-    }
-
-    pub(super) fn from_files(files: &SlotFiles) -> Self {
-        Self {
-            files: files.clone(),
-            disks: DiskFiles::of(files.directory()),
-        }
-    }
-
-    pub(super) fn path(&self) -> &Path {
-        self.files.path()
-    }
-
-    pub(super) fn disks(&self) -> &DiskFiles {
-        &self.disks
-    }
-
-    pub(super) fn memory(&self) -> PathBuf {
-        self.files.memory()
-    }
-
-    pub(super) fn memory_done(&self) -> PathBuf {
-        self.files.path().join("memory.done")
-    }
-
-    pub(super) fn manifest(&self) -> PathBuf {
-        self.files.manifest()
-    }
-
-    pub(super) async fn header(&self) -> Result<SlotHeader> {
-        let manifest = self.manifest();
-        let bytes = tokio::fs::read(&manifest)
-            .await
-            .with_context(|| format!("Read checkpoint manifest {}", manifest.display()))?;
-
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("Parse checkpoint manifest {}", manifest.display()))
-    }
-
-    /// Fails unless every disk file the slot's manifest names exists.
-    pub(super) async fn verify_disks(&self) -> Result<()> {
-        let header = self.header().await?;
-        for file in header.disks.files().map(|name| self.disks.file(name)) {
-            ensure!(
-                tokio::fs::try_exists(&file).await?,
-                "Checkpoint {} is missing {}",
-                self.path().display(),
-                file.display()
-            );
-        }
-
-        Ok(())
     }
 }
 
@@ -260,28 +217,12 @@ pub(super) fn disk_format(name: &str) -> &'static str {
     }
 }
 
-/// Deletes every disk file that neither slot's manifest nor the `live` chains name.
-///
-/// # Assumptions
-/// - `live` names the chains a running VM writes to, or no VM is running.
+/// Deletes every disk file the `live` chains don't name.
 ///
 /// # Errors
-/// - A slot's manifest cannot be read or parsed; nothing is deleted.
 /// - File system errors while listing or removing files.
-pub(super) async fn remove_unreferenced_disks(
-    directory: &VmDirectory,
-    live: Option<&DiskChains>,
-) -> Result<()> {
-    let mut referenced: HashSet<String> = live
-        .map(|live| live.files().cloned().collect())
-        .unwrap_or_default();
-    for slot in [CheckpointSlot::One, CheckpointSlot::Two] {
-        let slot = Slot::of(directory, slot);
-        if tokio::fs::try_exists(slot.manifest()).await? {
-            referenced.extend(slot.header().await?.disks.files().cloned());
-        }
-    }
-
+pub(super) async fn remove_unreferenced_disks(directory: &Path, live: &DiskChains) -> Result<()> {
+    let referenced: HashSet<&str> = live.files().map(String::as_str).collect();
     let disks = DiskFiles::of(directory);
     let mut entries = match tokio::fs::read_dir(disks.path()).await {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),

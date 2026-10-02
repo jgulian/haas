@@ -11,13 +11,14 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::{
+    timing::{RUNNER_ATTEMPTS, RUNNER_CALL_LIMIT, RUNNER_RETRY_DELAY, RUNNER_WAIT_SLICE},
     tools::{CommandResult, ShellRequest, WorkspaceResult, WriteStdinRequest},
-    vm::{Vm, qemu::Qemu},
+    vm::qemu::Qemu,
 };
 
 const RUNNER: &str = include_str!("runner.py");
@@ -25,18 +26,11 @@ const RUNNER: &str = include_str!("runner.py");
 /// Where sessions live in the guest. `/run` is tmpfs, so they are part of guest memory.
 const SESSIONS: &str = "/run/haas/sessions";
 
-/// The longest a single `wait` call waits for a command to exit.
-const SLICE: Duration = Duration::from_secs(5);
-/// The SSH limit for one runner call: a slice plus connection setup.
-const CALL_LIMIT: Duration = Duration::from_secs(30);
-/// Runner calls made before a failure counts as the VM being gone.
-const ATTEMPTS: u32 = 3;
-const RETRY_DELAY: Duration = Duration::from_secs(1);
-
 /// The guest's live command sessions. A session is named by the sequence index of the
 /// `shell` request that started it, so restarting that request finds it instead of running
-/// the command twice.
-#[derive(Default)]
+/// the command twice. It is saved with the VM, whose memory holds the sessions themselves.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
 pub(super) struct Runner {
     /// Each live session's output already returned, in bytes.
     offsets: HashMap<u64, u64>,
@@ -112,6 +106,14 @@ impl Runner {
             .await
     }
 
+    /// The nearest directory at or above `directory` in the guest that holds `.git`.
+    ///
+    /// # Errors
+    /// - The runner keeps failing over SSH.
+    pub(super) async fn git_root(vm: &Qemu, directory: &str) -> Result<Option<String>> {
+        call(vm, json!({ "op": "git_root", "directory": directory })).await
+    }
+
     /// Waits until the command exits or `yield_ms` after `started` passes, then returns the
     /// output it produced since the last call. An exited command's session is removed.
     async fn collect(
@@ -123,10 +125,10 @@ impl Runner {
     ) -> Result<WorkspaceResult> {
         let deadline = yield_ms.map(|ms| started + Duration::from_millis(ms));
         loop {
-            let slice = deadline.map_or(SLICE, |deadline| {
+            let slice = deadline.map_or(RUNNER_WAIT_SLICE, |deadline| {
                 deadline
                     .saturating_duration_since(Instant::now())
-                    .min(SLICE)
+                    .min(RUNNER_WAIT_SLICE)
             });
             let exited: bool = call(
                 vm,
@@ -172,7 +174,7 @@ async fn call<T: DeserializeOwned>(vm: &Qemu, operation: Value) -> Result<T> {
     loop {
         let replied = async {
             let output = vm
-                .exec_with_input(&command, input.as_bytes(), Some(CALL_LIMIT))
+                .exec_with_input(&command, input.as_bytes(), Some(RUNNER_CALL_LIMIT))
                 .await?;
             ensure!(
                 output.success(),
@@ -185,10 +187,10 @@ async fn call<T: DeserializeOwned>(vm: &Qemu, operation: Value) -> Result<T> {
         }
         .await;
         match replied {
-            Err(error) if attempt < ATTEMPTS => {
+            Err(error) if attempt < RUNNER_ATTEMPTS => {
                 tracing::warn!("Runner call {attempt} failed: {error:#}");
                 attempt += 1;
-                sleep(RETRY_DELAY).await;
+                sleep(RUNNER_RETRY_DELAY).await;
             }
             replied => return replied,
         }

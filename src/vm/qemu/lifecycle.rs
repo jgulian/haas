@@ -1,25 +1,25 @@
-//! Launch, restore, checkpoint capture and guest pause state of one running VM.
+//! Launch, restore, save capture and guest pause state of one running VM.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     sync::{Mutex, MutexGuard},
     time::{sleep, timeout},
 };
 use tracing::{Instrument, info_span, instrument};
 
-use crate::{
-    network::NetworkAttachment,
-    vm::{CheckpointHeader, CheckpointKind, CheckpointSlot, CommandOutput, VmDirectory},
-};
+use crate::{network::NetworkAttachment, vm::CommandOutput};
 
 use super::{
-    checkpoint::{self, Manifest},
+    checkpoint::{self, CheckpointKind, Manifest},
     config::Config,
     control::{GuestAgent, Qmp, Ssh, qmp_request},
     disk,
     host::{QMP_PROBE_TIMEOUT, QMP_STARTUP_TIMEOUT, poll},
-    layout::{self, DiskChains, DiskFiles, Runtime, Slot, SlotHeader},
+    layout::{self, DiskChains, DiskFiles, ImageFiles, Runtime},
     process::Process,
 };
 
@@ -38,7 +38,10 @@ pub(super) struct Machine {
     ssh: Ssh,
     config: Config,
     version: Value,
-    directory: VmDirectory,
+    directory: PathBuf,
+    /// Part of the name of every disk file this VM creates.
+    token: i64,
+    platform: String,
 }
 
 impl Machine {
@@ -55,9 +58,11 @@ impl Machine {
     /// - The running QEMU's version differs from `restore_version`.
     pub(super) async fn launch(
         config: Config,
-        directory: VmDirectory,
+        directory: PathBuf,
         disks: DiskChains,
         restore_version: Option<&Value>,
+        token: i64,
+        platform: String,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
         let config = config.resolve().await?;
@@ -93,15 +98,18 @@ impl Machine {
             config,
             version,
             directory,
+            token,
+            platform,
         })
     }
 
-    /// Starts a new runtime from a slot, resuming the guest where it was captured.
+    /// Starts a new runtime from a save, resuming the guest where it was captured.
     ///
     /// # Assumptions
-    /// - The slot holds a complete checkpoint written by this backend.
-    /// - The previous runtime directory was removed.
-    /// - `attachment` is `Some` exactly when the checkpointed VM was spawned with one.
+    /// - `directory` holds every file `manifest` lists, `memory` is the save's memory image,
+    ///   and no VM runs in `directory`.
+    /// - No disk file in `directory` is named with `token` yet.
+    /// - `attachment` is `Some` exactly when the saved VM was spawned with one.
     ///
     /// # Errors
     /// - File system and `qemu-img` failures while preparing overlays.
@@ -109,29 +117,31 @@ impl Machine {
     ///   does not thaw after a hibernation. A partly started runtime is left for cleanup.
     ///
     /// # Steps
-    /// 1. Create fresh overlays on the slot's disk chains.
+    /// 1. Create fresh overlays on the save's disk chains.
     /// 2. Launch QEMU paused for incoming migration and stream the saved memory in.
-    /// 3. Thaw guest filesystems if the slot is a hibernation.
+    /// 3. Thaw guest filesystems if the save is a hibernation.
     pub(super) async fn restore(
-        directory: &VmDirectory,
-        slot: CheckpointSlot,
+        mut manifest: Manifest,
+        directory: &Path,
+        memory: &Path,
+        token: i64,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
-        let directory = VmDirectory::new(tokio::fs::canonicalize(directory.path()).await?);
-        let slot = Slot::of(&directory, slot);
-        let (manifest, disks) = checkpoint::unpack(&directory, &slot).await?;
-        let kind = manifest.header.checkpoint.kind;
+        let directory = tokio::fs::canonicalize(directory).await?;
+        let disks = checkpoint::unpack(&mut manifest, &directory, token).await?;
         let machine = Self::launch(
             manifest.config,
             directory,
             disks,
             Some(&manifest.qemu_version),
+            token,
+            manifest.platform,
             attachment,
         )
         .await?;
-        checkpoint::load(&machine.qmp, &slot).await?;
+        checkpoint::load(&machine.qmp, memory).await?;
 
-        if kind == CheckpointKind::Hibernate {
+        if manifest.kind == CheckpointKind::Hibernate {
             machine
                 .guest_agent
                 .thaw()
@@ -146,31 +156,31 @@ impl Machine {
         self.qmp.socket()
     }
 
-    /// Writes a crash-consistent checkpoint, pausing only while disks and RAM are captured.
+    /// Takes a crash-consistent save, pausing only while disks and RAM are captured, and
+    /// keeps running on new overlays.
     ///
     /// # Assumptions
-    /// - `slot` does not exist.
+    /// - `memory` does not exist and its directory does.
     ///
     /// # Errors
     /// - QMP, migration, `qemu-img` or file system failures. The guest is always resumed;
-    ///   a resume failure is attached. The slot may hold partial files but no manifest,
-    ///   so it is never restorable.
+    ///   a resume failure is attached. `memory` may hold a partial image.
     ///
     /// # Steps
     /// 1. Remove unreferenced disk files and prepare new overlays on the current chains.
-    /// 2. Stop CPUs, switch both drives to the overlays, stream RAM into the slot, resume.
-    /// 3. Sync the frozen chains and memory, then write the manifest last.
-    #[instrument(name = "persist", skip(self))]
-    pub(super) async fn persist(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
+    /// 2. Stop CPUs, switch both drives to the overlays, stream RAM into `memory`, resume.
+    /// 3. Sync the frozen chains and memory.
+    #[instrument(name = "persist", skip_all)]
+    pub(super) async fn persist(&self, memory: &Path) -> Result<Manifest> {
         let mut process = self.running().await?;
         let directory = &self.directory;
-        layout::remove_unreferenced_disks(directory, Some(&process.disks))
+        layout::remove_unreferenced_disks(directory, &process.disks)
             .await
             .context("Remove unreferenced disk files")?;
-        let slot = self.empty_slot(slot).await?;
         let disks = DiskFiles::of(directory);
         let frozen = process.disks.clone();
-        let overlays = disk::overlays(&disks, &frozen, disks.next_number().await?).await?;
+        let overlays =
+            disk::overlays(&disks, &frozen, self.token, disks.next_number().await?).await?;
 
         let (saved, resumed) = async {
             process.stopped = true;
@@ -182,7 +192,7 @@ impl Machine {
                 checkpoint::snapshot(&self.qmp, &disks, &overlays).await?;
                 process.disks = overlays;
 
-                checkpoint::save_memory(&self.qmp, &slot).await
+                checkpoint::save_memory(&self.qmp, memory).await
             }
             .await;
             let resumed = self.cont(&mut process).await;
@@ -193,37 +203,32 @@ impl Machine {
         .await;
         finish(saved, resumed)?;
 
-        checkpoint::commit(
-            &self.manifest(CheckpointKind::Persist, generation, frozen),
-            directory,
-            &slot,
-        )
-        .await
+        checkpoint::sync(directory, &frozen, memory).await?;
+        self.manifest(CheckpointKind::Persist, frozen).await
     }
 
-    /// Writes a flat-disk checkpoint and leaves the guest stopped and frozen for `kill`.
+    /// Takes a flat-disk save and leaves the guest stopped and frozen for `kill`.
     ///
     /// # Assumptions
-    /// - `slot` does not exist.
+    /// - `memory` does not exist and its directory does.
     /// - The guest agent is running; the image starts it before SSH becomes ready.
     ///
     /// # Errors
     /// - Guest `sync`, guest agent, QMP, migration, `qemu-img` or file system failures.
-    ///   The guest is resumed and thawed; a resume failure is attached. The slot may hold
-    ///   partial files but no manifest, so it is never restorable.
+    ///   The guest is resumed and thawed; a resume failure is attached. `memory` may hold a
+    ///   partial image.
     ///
     /// # Steps
     /// 1. Sync the guest, freeze its filesystems and stop CPUs.
-    /// 2. Stream RAM into the slot and flatten both disk chains.
-    /// 3. Sync everything, then write the manifest last.
-    #[instrument(name = "hibernate", skip(self))]
-    pub(super) async fn hibernate(&self, slot: CheckpointSlot, generation: u64) -> Result<()> {
+    /// 2. Stream RAM into `memory` and flatten both disk chains.
+    /// 3. Sync the flat disks and memory.
+    #[instrument(name = "hibernate", skip_all)]
+    pub(super) async fn hibernate(&self, memory: &Path) -> Result<Manifest> {
         let mut process = self.running().await?;
         let directory = &self.directory;
-        layout::remove_unreferenced_disks(directory, Some(&process.disks))
+        layout::remove_unreferenced_disks(directory, &process.disks)
             .await
             .context("Remove unreferenced disk files")?;
-        let slot = self.empty_slot(slot).await?;
         let synced = self
             .ssh
             .exec_with_input("sync", &[], None)
@@ -241,24 +246,26 @@ impl Machine {
                 .execute("stop", json!({}))
                 .instrument(info_span!("stop"))
                 .await?;
-            checkpoint::save_memory(&self.qmp, &slot).await?;
+            checkpoint::save_memory(&self.qmp, memory).await?;
             let disks = DiskFiles::of(directory);
-            let flat = disk::flatten(&disks, &process.disks, disks.next_number().await?).await?;
-
-            checkpoint::commit(
-                &self.manifest(CheckpointKind::Hibernate, generation, flat),
-                directory,
-                &slot,
+            let flat = disk::flatten(
+                &disks,
+                &process.disks,
+                self.token,
+                disks.next_number().await?,
             )
-            .await
+            .await?;
+            checkpoint::sync(directory, &flat, memory).await?;
+
+            self.manifest(CheckpointKind::Hibernate, flat).await
         }
         .await;
         if saved.is_err() {
             let resumed = self.resume(&mut process).await;
-            finish(saved, resumed)?;
+            return finish(saved, resumed);
         }
 
-        Ok(())
+        saved
     }
 
     /// Polls guest SSH once a second until it answers.
@@ -296,27 +303,18 @@ impl Machine {
         self.process.lock().await.terminate().await
     }
 
-    async fn empty_slot(&self, slot: CheckpointSlot) -> Result<Slot> {
-        let slot = Slot::of(&self.directory, slot);
-        tokio::fs::create_dir(slot.path())
-            .await
-            .with_context(|| format!("Create empty checkpoint slot {}", slot.path().display()))?;
-
-        Ok(slot)
-    }
-
-    fn manifest(&self, kind: CheckpointKind, generation: u64, disks: DiskChains) -> Manifest {
+    async fn manifest(&self, kind: CheckpointKind, disks: DiskChains) -> Result<Manifest> {
         let mut config = self.config.clone();
         config.ssh.identity_file = None;
 
-        Manifest {
-            header: SlotHeader {
-                checkpoint: CheckpointHeader { kind, generation },
-                disks,
-            },
+        Ok(Manifest {
+            kind,
+            disks,
+            image: ImageFiles::of(&self.directory).relative().await?,
             config,
             qemu_version: self.version.clone(),
-        }
+            platform: self.platform.clone(),
+        })
     }
 
     /// Locks the guest, resuming one a hibernation left stopped for a caller that went away.
@@ -379,12 +377,14 @@ async fn wait_for_qmp(process: &mut Process, log: &Path) -> Result<Value> {
 }
 
 /// Returns the capture's error, or else the resume's, attaching a resume failure to a capture one.
-fn finish(saved: Result<()>, resumed: Result<()>) -> Result<()> {
+fn finish<T>(saved: Result<T>, resumed: Result<()>) -> Result<T> {
     match (saved, resumed) {
         (Err(error), Err(resume)) => Err(error.context(format!(
             "failed to resume source after checkpoint attempt: {resume:#}"
         ))),
         (Err(error), Ok(())) => Err(error),
-        (Ok(()), resumed) => resumed.context("failed to resume source after checkpoint"),
+        (Ok(saved), resumed) => resumed
+            .context("failed to resume source after checkpoint")
+            .map(|()| saved),
     }
 }

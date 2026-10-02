@@ -12,10 +12,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use tokio::process::Child;
 
-use crate::{
-    network::{NetworkAttachment, socket::SocketAdapter},
-    vm::VmDirectory,
-};
+use crate::network::{NetworkAttachment, socket::SocketAdapter};
 
 use super::{config::Config, layout::DiskChains};
 
@@ -47,7 +44,7 @@ impl Process {
     ///   start, or QEMU cannot be spawned.
     pub(super) fn spawn(
         config: &Config,
-        directory: &VmDirectory,
+        directory: &Path,
         disks: DiskChains,
         incoming: bool,
         attachment: Option<NetworkAttachment>,

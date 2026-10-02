@@ -30,6 +30,11 @@ impl WorkspaceLease {
         &self.workspace
     }
 
+    /// Unique to this claim: no other claim of the workspace had or will have it.
+    pub(crate) fn token(&self) -> i64 {
+        self.token
+    }
+
     /// Extends the lease. Returns `false` when it's no longer held.
     pub async fn renew(&self, duration: Duration) -> Result<bool> {
         let renewed = sqlx::query(
@@ -77,22 +82,32 @@ impl WorkspaceLease {
         .transpose()
     }
 
-    /// Records an event's response in its thread's log, and optional implementation details
-    /// on the event. Returns the response's event ID, or `None` when the lease is no longer
-    /// held, in which case nothing is written.
+    /// Records an event's response in its thread's log, optional implementation details on
+    /// the event and, with `checkpoint`, points the workspace at the save that holds the
+    /// event's effects, all in one transaction. Returns the response's event ID, or `None`
+    /// when the lease is no longer held, in which case nothing is written.
     ///
     /// # Errors
     /// - The event's request no longer exists (a rollback deleted it) or already has a
-    ///   response.
+    ///   response; nothing is written.
     pub async fn respond(
         &self,
         event: &WorkspaceEvent,
         data: &Value,
         metadata: Option<&Value>,
+        checkpoint: Option<&str>,
     ) -> Result<Option<EventId>> {
         let mut transaction = self.database.pool.begin().await?;
         if !self.fence(&mut transaction).await? {
             return Ok(None);
+        }
+
+        if let Some(pointer) = checkpoint {
+            sqlx::query("UPDATE workspaces SET checkpoint_pointer = $1 WHERE id = $2")
+                .bind(pointer)
+                .bind(self.workspace.id.0)
+                .execute(&mut *transaction)
+                .await?;
         }
 
         let allocated = sqlx::query(
@@ -130,12 +145,16 @@ impl WorkspaceLease {
         Ok(Some(EventId(event_id)))
     }
 
-    /// Marks a requested workspace ready. Returns `false` when the lease is no longer held.
-    pub async fn mark_ready(&self) -> Result<bool> {
+    /// Marks a requested workspace ready with its first save. A workspace deleted meanwhile
+    /// stays dead but still points at the save. Returns `false` when the lease is no longer
+    /// held, in which case nothing changes.
+    pub async fn mark_ready(&self, checkpoint: &str) -> Result<bool> {
         let updated = sqlx::query(
-            "UPDATE workspaces SET state = 'ready' \
-             WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL RETURNING id",
+            "UPDATE workspaces SET checkpoint_pointer = $1, \
+                 state = CASE WHEN state = 'requested' THEN 'ready' ELSE state END \
+             WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL RETURNING id",
         )
+        .bind(checkpoint)
         .bind(self.workspace.id.0)
         .bind(self.token)
         .fetch_optional(&self.database.pool)

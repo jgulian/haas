@@ -1,21 +1,34 @@
 use bytes::Bytes;
+use clap::Parser;
 use haas::{
-    network::{LocalNetworkManager, NetworkManager, NetworkSession},
-    vm::{
-        CheckpointSlot, Vm, VmDirectory,
-        qemu::{Accelerator, Qemu, SshConfig},
+    database::{
+        Commit, Consistency, Database, EventId, Keyed, NewEntry, NewThread, Target, ThreadId,
+        ThreadMetadata, WorkspaceId,
     },
+    file_store::{FileStore, LocalFileStore, ObjectKey},
+    harness::{
+        HarnessType,
+        contract::{Request, Response},
+    },
+    network::{LocalNetworkManager, NetworkManager, NetworkSession},
+    service::Shared,
+    tools::{CommandResult, ShellRequest, WorkspaceRequest, WorkspaceResult, WriteStdinRequest},
+    vm::qemu::{Accelerator, Manifest, OfflineFile, Qemu, SshConfig},
+    workspace::{self, WorkspaceArgs},
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UdpSocket, UnixStream},
+    runtime::Runtime,
 };
 
 #[tokio::test]
@@ -25,7 +38,8 @@ async fn rejects_invalid_configuration_before_launch() {
             .memory_mib(0)
             .spawn(
                 "/unused-archive.tar.gz",
-                &VmDirectory::new("/unused-invalid-vm"),
+                Path::new("/unused-invalid-vm"),
+                1,
                 None
             )
             .await
@@ -36,159 +50,32 @@ async fn rejects_invalid_configuration_before_launch() {
 #[tokio::test]
 async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let directory = VmDirectory::new(root.path());
-    let runtime = directory.runtime();
-    std::fs::create_dir(runtime.path())?;
-    std::fs::write(runtime.path().join("keep"), b"retained")?;
+    let runtime = root.path().join("runtime");
+    std::fs::create_dir(&runtime)?;
+    std::fs::write(runtime.join("keep"), b"retained")?;
     let builder = Qemu::builder(root.path().join("base.qcow2"));
 
     // Directory validation happens before invoking qemu-img or starting QEMU.
     assert!(
         builder
             .clone()
-            .spawn("/unused-archive.tar.gz", &directory, None)
+            .spawn("/unused-archive.tar.gz", root.path(), 1, None)
             .await
             .is_err()
     );
-    assert_eq!(std::fs::read(runtime.path().join("keep"))?, b"retained");
+    assert_eq!(std::fs::read(runtime.join("keep"))?, b"retained");
     assert!(
         builder
             .spawn(
                 "/unused-archive.tar.gz",
-                &VmDirectory::new(root.path().join("missing")),
+                &root.path().join("missing"),
+                1,
                 None
             )
             .await
             .is_err()
     );
     assert!(!root.path().join("missing").exists());
-
-    Ok(())
-}
-
-/// Run explicitly with HAAS_QEMU_IMAGE set to the qemu-image output directory.
-#[tokio::test]
-#[ignore = "requires QEMU, prepared Alpine image, and several minutes"]
-async fn real_checkpoint_lifecycle() -> anyhow::Result<()> {
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let root = tempfile::tempdir()?;
-    let archive = empty_archive(root.path())?;
-    let original = vm_directory(root.path(), "original")?;
-
-    let vm = Qemu::builder(image.join("base.qcow2"))
-        .seed(image.join("seed.img"))
-        .ssh(SshConfig {
-            identity_file: Some(image.join("id_ed25519")),
-            ..Default::default()
-        })
-        .accelerator(accelerator())
-        .spawn(&archive, &original, None)
-        .await?;
-    vm.wait_until_ready().await?;
-
-    let init = vm.exec("echo before > /home/haas/checkpoint-value; nohup sleep 99999 >/tmp/sleeper.log 2>&1 </dev/null & echo $! > /home/haas/sleeper-pid").await?;
-    assert!(init.success(), "{}", init.stderr);
-    let distribution = vm.exec("cat /etc/os-release").await?;
-    if distribution.stdout.contains("ID=alpine") {
-        let root = vm.exec("doas -n id -u").await?;
-        assert!(root.success(), "{}", root.stderr);
-        assert_eq!(root.stdout.trim(), "0");
-    }
-
-    eprintln!("persisting");
-    vm.persist(CheckpointSlot::One, 1).await?;
-    assert!(
-        vm.exec("echo after > /home/haas/checkpoint-value")
-            .await?
-            .success()
-    );
-    // Occupied slots must be rejected without disturbing the source.
-    assert!(vm.persist(CheckpointSlot::One, 2).await.is_err());
-    vm.persist(CheckpointSlot::Two, 2).await?;
-    let (os, workspace) = chains(&original, CheckpointSlot::Two)?;
-    assert_eq!((os.len(), workspace.len()), (2, 2));
-
-    eprintln!("recovering a copy of the persist checkpoint while the original keeps running");
-    let clone = vm_directory(root.path(), "clone")?;
-    host(
-        Command::new("cp")
-            .args(["-a", "--sparse=always"])
-            .arg(original.path().join("image"))
-            .arg(original.path().join("disks"))
-            .arg(original.slot(CheckpointSlot::One).path())
-            .arg(clone.path()),
-    )?;
-    let restored = Qemu::restore(&clone, CheckpointSlot::One, None).await?;
-    restored.wait_until_ready().await?;
-
-    let check = restored
-        .exec("cat /home/haas/checkpoint-value; kill -0 $(cat /home/haas/sleeper-pid)")
-        .await?;
-    assert!(check.success(), "{}", check.stderr);
-    assert_eq!(check.stdout.trim(), "before");
-    assert_eq!(
-        vm.exec("cat /home/haas/checkpoint-value")
-            .await?
-            .stdout
-            .trim(),
-        "after"
-    );
-    // A hibernation into an occupied slot leaves the source running.
-    assert!(restored.hibernate(CheckpointSlot::One, 2).await.is_err());
-    assert!(
-        restored
-            .exec("echo hibernated > /home/haas/checkpoint-value")
-            .await?
-            .success()
-    );
-    eprintln!("hibernating restored instance");
-    restored.hibernate(CheckpointSlot::Two, 2).await?;
-    let (os, workspace) = chains(&clone, CheckpointSlot::Two)?;
-    assert_eq!((os.len(), workspace.len()), (1, 1));
-    assert_eq!(workspace[0].extension().unwrap(), "raw");
-    // Guest operations resume CPUs a hibernation left stopped for a caller that went away.
-    assert!(restored.exec("true").await?.success());
-    restored.kill().await?;
-
-    // Restoring writes to a new overlay, so the same checkpoint restores repeatedly.
-    for _ in 0..2 {
-        std::fs::remove_dir_all(clone.runtime().path())?;
-        let resumed = Qemu::restore(&clone, CheckpointSlot::Two, None).await?;
-        resumed.wait_until_ready().await?;
-        assert_eq!(
-            resumed
-                .exec("cat /home/haas/checkpoint-value")
-                .await?
-                .stdout
-                .trim(),
-            "hibernated"
-        );
-        assert!(
-            resumed
-                .exec("kill -0 $(cat /home/haas/sleeper-pid) && echo changed > /home/haas/checkpoint-value")
-                .await?
-                .success()
-        );
-        resumed.kill().await?;
-    }
-    assert_eq!(chains(&clone, CheckpointSlot::Two)?, (os, workspace));
-
-    eprintln!("recovering the original after it dies while running");
-    assert!(
-        vm.exec("echo lost > /home/haas/checkpoint-value && sync")
-            .await?
-            .success()
-    );
-    vm.kill().await?;
-    std::fs::remove_dir_all(original.runtime().path())?;
-    let recovered = Qemu::restore(&original, CheckpointSlot::Two, None).await?;
-    recovered.wait_until_ready().await?;
-    let check = recovered
-        .exec("cat /home/haas/checkpoint-value; kill -0 $(cat /home/haas/sleeper-pid)")
-        .await?;
-    assert!(check.success(), "{}", check.stderr);
-    assert_eq!(check.stdout.trim(), "after");
-    recovered.kill().await?;
 
     Ok(())
 }
@@ -255,7 +142,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, Some(manager.attach(id).await?))
+        .spawn(&archive, &directory, 1, Some(manager.attach(id).await?))
         .await?;
     vm.wait_until_ready().await?;
     let boot = tokio::time::timeout(Duration::from_secs(120), vm.exec(
@@ -267,15 +154,17 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         boot.stderr
     );
     exchange_arp(&vm, &mut session).await?;
-    vm.persist(CheckpointSlot::One, 1).await?;
+    vm.persist(&root.path().join("persisted.bin")).await?;
     exchange_arp(&vm, &mut session).await?;
 
-    vm.hibernate(CheckpointSlot::Two, 2).await?;
+    let memory = root.path().join("hibernated.bin");
+    let manifest = vm.hibernate(&memory).await?;
     vm.kill().await?;
-    std::fs::remove_dir_all(directory.runtime().path())?;
     let restored = Qemu::restore(
+        manifest,
         &directory,
-        CheckpointSlot::Two,
+        &memory,
+        2,
         Some(manager.attach(id).await?),
     )
     .await?;
@@ -335,6 +224,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         .spawn(
             &archive,
             &vm_directory(root.path(), "vm")?,
+            1,
             Some(manager.attach(id).await?),
         )
         .await?;
@@ -423,15 +313,7 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let long_name = "runtime-directory-padding-".to_string() + &"x".repeat(100);
     let directory = vm_directory(root.path(), &long_name)?;
-    assert!(
-        directory
-            .runtime()
-            .path()
-            .join("qmp.sock")
-            .as_os_str()
-            .len()
-            > 108
-    );
+    assert!(directory.join("runtime/qmp.sock").as_os_str().len() > 108);
 
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
@@ -442,11 +324,11 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, None)
+        .spawn(&archive, &directory, 1, None)
         .await?;
     vm.wait_until_ready().await?;
     assert!(vm.exec("true").await?.success());
-    vm.persist(CheckpointSlot::One, 1).await?;
+    vm.persist(&root.path().join("memory.bin")).await?;
     vm.kill().await?;
 
     Ok(())
@@ -467,7 +349,7 @@ async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &vm_directory(root.path(), "vm")?, None)
+        .spawn(&archive, &vm_directory(root.path(), "vm")?, 1, None)
         .await?;
     vm.wait_until_ready().await?;
     let output = tokio::time::timeout(Duration::from_secs(120), vm.exec(
@@ -500,6 +382,13 @@ async fn qmp(vm: &Qemu, command: &str, arguments: Value) -> anyhow::Result<Value
     }
 }
 
+/// The workspace service's flags, parsed as the `haas` binary parses them.
+#[derive(Parser)]
+struct Flags {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+}
+
 fn accelerator() -> Accelerator {
     match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
         Ok("kvm") => Accelerator::Kvm,
@@ -507,27 +396,24 @@ fn accelerator() -> Accelerator {
     }
 }
 
-/// The OS and workspace disk chains a slot's manifest names, base first.
-fn chains(
-    directory: &VmDirectory,
-    slot: CheckpointSlot,
-) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    let manifest: Value = serde_json::from_slice(&std::fs::read(directory.slot(slot).manifest())?)?;
+/// The OS and workspace disk chains a manifest names, base first.
+fn chains(directory: &Path, manifest: &Manifest) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let manifest = serde_json::to_value(manifest)?;
     let chain = |disk: &str| -> Vec<PathBuf> {
         manifest["disks"][disk]
             .as_array()
             .unwrap()
             .iter()
-            .map(|name| directory.path().join("disks").join(name.as_str().unwrap()))
+            .map(|name| directory.join("disks").join(name.as_str().unwrap()))
             .collect()
     };
 
     Ok((chain("os"), chain("workspace")))
 }
 
-fn vm_directory(root: &Path, name: &str) -> anyhow::Result<VmDirectory> {
-    let directory = VmDirectory::new(root.join(name));
-    std::fs::create_dir(directory.path())?;
+fn vm_directory(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let directory = root.join(name);
+    std::fs::create_dir(&directory)?;
 
     Ok(directory)
 }
@@ -571,16 +457,14 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
             ..Default::default()
         })
         .accelerator(accelerator())
-        .spawn(&archive, &directory, None)
+        .spawn(&archive, &directory, 1, None)
         .await?;
     vm.wait_until_ready().await?;
 
     // Multifd needs a multi-channel transport, so the exec: migration fails after the freeze.
     let multifd = |state| json!({ "capabilities": [{ "capability": "multifd", "state": state }] });
     qmp(&vm, "migrate-set-capabilities", multifd(true)).await?;
-    let failed = directory.slot(CheckpointSlot::One);
-    assert!(vm.hibernate(CheckpointSlot::One, 1).await.is_err());
-    assert!(!failed.manifest().exists());
+    assert!(vm.hibernate(&root.path().join("failed.bin")).await.is_err());
     qmp(&vm, "migrate-set-capabilities", multifd(false)).await?;
     let thawed = vm
         .exec_with_input(
@@ -596,10 +480,17 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .exec("echo offline-value > /home/haas/offline-value && echo workspace-value > /workspace/value")
         .await?;
     assert!(written.success(), "{}", written.stderr);
-    vm.hibernate(CheckpointSlot::Two, 1).await?;
+    let manifest = vm.hibernate(&root.path().join("memory.bin")).await?;
     vm.kill().await?;
-    let (os, workspace) = chains(&directory, CheckpointSlot::Two)?;
+    let (os, workspace) = chains(&directory, &manifest)?;
     assert_eq!((os.len(), workspace.len()), (1, 1));
+    assert_eq!(
+        manifest
+            .offline_disk(&directory)
+            .read_file(Path::new("/value"))
+            .await?,
+        OfflineFile::Regular(b"workspace-value\n".to_vec())
+    );
 
     // The Alpine cloud image puts its ext4 root on the whole disk, without a partition table.
     let raw = root.path().join("disk.raw");
@@ -639,4 +530,262 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     assert_eq!(contents, "workspace-value\n");
 
     Ok(())
+}
+
+/// Runs the workspace service on a real VM: a build and its first tool call's save, a crash
+/// and a restore on another host from the file store alone, with the command session the
+/// crashed holder started still running, then death's final hibernation.
+#[test]
+#[ignore = "requires QEMU, HAAS_QEMU_IMAGE, e2fsprogs and several minutes"]
+fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyhow::Result<()> {
+    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let root = tempfile::tempdir()?;
+    let control = Runtime::new()?;
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        root.path().join("haas.sqlite").display()
+    );
+    let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
+    let shared = Shared {
+        database: control.block_on(Database::open(&url))?,
+        file_store: store.clone(),
+    };
+    let database = &shared.database;
+    let service = |host: &str| -> anyhow::Result<Runtime> {
+        let runtime = Runtime::new()?;
+        runtime.spawn(workspace::run(
+            shared.clone(),
+            Flags::try_parse_from([
+                "workspace".into(),
+                "--workspace-image".into(),
+                image.clone().into_os_string(),
+                "--workspace-root".into(),
+                root.path().join(host).into_os_string(),
+                "--workspace-accelerator".into(),
+                accelerator().to_string().into(),
+            ])?
+            .workspace,
+        ));
+
+        Ok(runtime)
+    };
+
+    let (workspace, thread) = control.block_on(workspace_thread(database))?;
+    let shell = WorkspaceRequest::Shell(ShellRequest {
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            "echo saved > /workspace/value; echo started; cat".into(),
+        ],
+        workdir: "/workspace".into(),
+        stdin: None,
+        tty: false,
+        yield_time_ms: Some(2000),
+        timeout_ms: None,
+    });
+    let message = control.block_on(database.append_response(thread, None, &json!("hi")))?;
+    let haas::database::Append::Appended(message) = message else {
+        anyhow::bail!("The thread takes a message");
+    };
+    let started = control.block_on(harness_request(database, message, &shell))?;
+
+    // The first holder builds the VM, runs the command and commits its answer with a save.
+    let first = service("host-one")?;
+    let (answered, result) = control.block_on(answer(database, thread, started))?;
+    let output = command(result)?;
+    assert_eq!(output.output, "started\n");
+    assert_eq!(output.session_id, Some(started.0 as u64));
+    let pointer = control
+        .block_on(database.workspace(workspace))?
+        .unwrap()
+        .checkpoint_pointer
+        .unwrap();
+    assert_eq!(
+        control.block_on(objects(store.as_ref(), workspace))?,
+        control.block_on(save_objects(store.as_ref(), workspace, &pointer))?,
+        "only the latest save is stored"
+    );
+
+    // A crash: the holder and its VM vanish without a word, and another host restores the
+    // latest save once the lease expires.
+    first.shutdown_background();
+    let write = WorkspaceRequest::WriteStdin(WriteStdinRequest {
+        session_id: started.0 as u64,
+        chars: "hello\n".into(),
+        yield_time_ms: 2000,
+    });
+    let written = control.block_on(harness_request(database, answered, &write))?;
+    let second = service("host-two")?;
+    let (_, result) = control.block_on(answer(database, thread, written))?;
+    let output = command(result)?;
+    assert_eq!(
+        output.output, "hello\n",
+        "the restored session continues after the output already returned"
+    );
+    let restored = pointer.rsplit('/').nth(1).unwrap();
+    assert!(
+        !root
+            .path()
+            .join(format!("host-two/{}/saves/{restored}", workspace.0))
+            .exists(),
+        "the replaced save's memory image is removed from the host"
+    );
+
+    // Death takes a final hibernation, keeps only it and releases the workspace.
+    control.block_on(database.mark_workspace_dead(workspace))?;
+    let host = root.path().join(format!("host-two/{}", workspace.0));
+    control.block_on(async {
+        tokio::time::timeout(Duration::from_secs(600), async {
+            while host.exists() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+    })?;
+    second.shutdown_background();
+    let pointer = control
+        .block_on(database.workspace(workspace))?
+        .unwrap()
+        .checkpoint_pointer
+        .unwrap();
+    assert_eq!(
+        control.block_on(objects(store.as_ref(), workspace))?,
+        control.block_on(save_objects(store.as_ref(), workspace, &pointer))?,
+    );
+    let save: Value = serde_json::from_slice(
+        &control.block_on(store.get_bytes(&ObjectKey::new(pointer.as_str())?))?,
+    )?;
+    let manifest: Manifest = serde_json::from_value(save["vm"].clone())?;
+    let local = root.path().join("offline");
+    for file in manifest.files().filter(|file| file.starts_with("disks/")) {
+        std::fs::create_dir_all(local.join("disks"))?;
+        control.block_on(store.get_file(
+            &ObjectKey::new(format!("workspaces/{}/{file}", workspace.0))?,
+            &local.join(&file),
+        ))?;
+    }
+    assert_eq!(
+        control.block_on(manifest.offline_disk(&local).read_file(Path::new("/value")))?,
+        OfflineFile::Regular(b"saved\n".to_vec())
+    );
+
+    Ok(())
+}
+
+async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, ThreadId)> {
+    let consistency = Consistency {
+        model: false,
+        external_tool: false,
+        workspace: true,
+    };
+    let Keyed::Created(workspace) = database.create_workspace(None, consistency, None).await?
+    else {
+        anyhow::bail!("A workspace without a key is always created");
+    };
+    let thread = NewThread {
+        parent_thread_id: None,
+        workspace_id: workspace,
+        harness: HarnessType::OpenCode,
+        system_prompt: None,
+        available_tools: json!([]),
+        metadata: ThreadMetadata {
+            model: "gpt-5".into(),
+            name: None,
+            agent: None,
+            reasoning_effort: None,
+            forked_through: None,
+        },
+    };
+    let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await? else {
+        anyhow::bail!("A thread on a live workspace is created");
+    };
+
+    Ok((workspace, thread))
+}
+
+/// Commits a workspace request as the harness would, after the log entry `after`.
+async fn harness_request(
+    database: &Database,
+    after: EventId,
+    request: &WorkspaceRequest,
+) -> anyhow::Result<EventId> {
+    let lease = database
+        .claim_thread("harness", Duration::from_secs(30))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("The thread has work"))?;
+    let data = serde_json::to_value(Request::Workspace(request.clone()))?;
+    let entry = NewEntry::Request {
+        target: Target::Workspace,
+        data,
+    };
+    let Commit::Committed { ids, .. } = lease.commit(after, vec![entry], true).await? else {
+        anyhow::bail!("The harness commit failed");
+    };
+
+    Ok(ids[0])
+}
+
+/// Waits for the workspace's answer to `request`.
+async fn answer(
+    database: &Database,
+    thread: ThreadId,
+    request: EventId,
+) -> anyhow::Result<(EventId, WorkspaceResult)> {
+    tokio::time::timeout(Duration::from_secs(900), async {
+        loop {
+            let log = database.read_log(thread, request, 100).await?;
+            if let Some(row) = log.iter().find(|row| row.responds_to == Some(request)) {
+                let Response::Workspace(result) = serde_json::from_value(row.data.clone())? else {
+                    anyhow::bail!("Not a workspace answer: {}", row.data);
+                };
+                return Ok((row.event_id, result));
+            }
+
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await?
+}
+
+fn command(result: WorkspaceResult) -> anyhow::Result<CommandResult> {
+    match result {
+        WorkspaceResult::Command(output) => Ok(output),
+        other => anyhow::bail!("Expected command output, got {other:?}"),
+    }
+}
+
+/// Every object stored under the workspace's prefix.
+async fn objects(
+    store: &dyn FileStore,
+    workspace: WorkspaceId,
+) -> anyhow::Result<BTreeSet<String>> {
+    let prefix = ObjectKey::new(format!("workspaces/{}", workspace.0))?;
+
+    Ok(store
+        .list(&prefix)
+        .await?
+        .into_iter()
+        .map(|key| key.as_str().to_string())
+        .collect())
+}
+
+/// The objects of the save `pointer` names: its manifest, memory image and listed files.
+async fn save_objects(
+    store: &dyn FileStore,
+    workspace: WorkspaceId,
+    pointer: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    let save: Value = serde_json::from_slice(&store.get_bytes(&ObjectKey::new(pointer)?).await?)?;
+    let manifest: Manifest = serde_json::from_value(save["vm"].clone())?;
+    let directory = pointer
+        .strip_suffix("/manifest.json")
+        .ok_or_else(|| anyhow::anyhow!("A pointer names a manifest"))?;
+    let mut objects: BTreeSet<String> = manifest
+        .files()
+        .map(|file| format!("workspaces/{}/{file}", workspace.0))
+        .collect();
+    objects.insert(pointer.to_string());
+    objects.insert(format!("{directory}/memory.bin"));
+
+    Ok(objects)
 }

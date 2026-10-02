@@ -1,6 +1,7 @@
 """Runs one operation on a guest command session and prints its reply as JSON.
 
 Invoked as `python3 -c <this script> <sessions directory>` with the operation's JSON on stdin.
+The `git_root` operation names no session and only reads the filesystem.
 Every command runs under a detached supervisor that owns its stdin, merges its output into
 `<sessions>/<id>/output` and writes `exit` when it ends. Each operation returns quickly and is
 safe to repeat, so the caller can retry one whose SSH connection failed. Standard library
@@ -25,8 +26,11 @@ POLL_SECONDS = 0.01
 
 def main():
     operation = json.load(sys.stdin)
-    directory = os.path.join(sys.argv[1], str(operation["session"]))
     kind = operation["op"]
+    if kind == "git_root":
+        json.dump(git_root(operation["directory"]), sys.stdout)
+        return
+    directory = os.path.join(sys.argv[1], str(operation["session"]))
     if kind == "start":
         reply = start(directory, operation["request"])
     elif kind == "write":
@@ -39,6 +43,18 @@ def main():
         shutil.rmtree(directory, ignore_errors=True)
         reply = None
     json.dump(reply, sys.stdout)
+
+
+def git_root(directory):
+    """Returns the nearest directory at or above `directory` holding `.git`, or None."""
+    current = os.path.abspath(directory)
+    while True:
+        if os.path.exists(os.path.join(current, ".git")):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
 
 
 def start(directory, request):

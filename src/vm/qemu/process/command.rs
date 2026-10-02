@@ -6,10 +6,7 @@ use anyhow::{Context, Result};
 use std::{fs::File, path::Path, process::Stdio};
 use tokio::process::Command;
 
-use crate::{
-    network::{NetworkAttachment, socket::SocketAdapter},
-    vm::VmDirectory,
-};
+use crate::network::{NetworkAttachment, socket::SocketAdapter};
 
 use super::{
     super::{
@@ -27,14 +24,13 @@ use super::{
 /// - Paths are not UTF-8, the QEMU log cannot be created, or the adapter fails to start.
 pub(super) fn build(
     config: &Config,
-    directory: &VmDirectory,
+    directory: &Path,
     disks: &DiskChains,
     qmp_socket: &Path,
     guest_agent_socket: &Path,
     attachment: Option<NetworkAttachment>,
     incoming: bool,
 ) -> Result<(Command, Option<SocketAdapter>)> {
-    let runtime = directory.runtime();
     let logs = Runtime::of(directory);
     let seed = ImageFiles::of(directory).seed();
     let files = DiskFiles::of(directory);
@@ -47,7 +43,7 @@ pub(super) fn build(
     };
     let mut cmd = Command::new("qemu-system-x86_64");
 
-    cmd.current_dir(runtime.path())
+    cmd.current_dir(logs.path())
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

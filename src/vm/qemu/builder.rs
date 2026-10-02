@@ -8,7 +8,7 @@ use std::{
 use crate::{
     network::NetworkAttachment,
     vm::{
-        VmDirectory,
+        ImageMetadata,
         fs::{copy_sync, sync_file},
     },
 };
@@ -17,11 +17,11 @@ use super::{
     Accelerator, Qemu, SshConfig,
     config::Config,
     disk,
-    layout::{DiskChains, DiskFiles, ImageFiles},
+    layout::{DiskChains, DiskFiles, ImageFiles, Runtime},
     lifecycle::Machine,
 };
 
-/// Configuration for a first spawn from a base image, and the `Vm::Config` of [`Qemu`].
+/// Configuration for a first spawn from a base image.
 #[derive(Clone, Debug)]
 pub struct QemuBuilder {
     config: Config,
@@ -44,10 +44,6 @@ impl QemuBuilder {
             disk: disk.as_ref().into(),
             seed: None,
         }
-    }
-
-    pub(crate) fn disk_path(&self) -> &Path {
-        &self.disk
     }
 
     pub fn memory_mib(mut self, value: u32) -> Self {
@@ -80,13 +76,15 @@ impl QemuBuilder {
         self
     }
 
-    /// Creates the VM's disks, image files and runtime, then launches it.
+    /// Creates the VM's disks, named with `token`, its image files and runtime, then launches
+    /// it.
     ///
     /// # Assumptions
     /// - `directory` contains no runtime, disks or image files yet.
     ///
     /// # Errors
-    /// - `directory` does not exist; the disk, archive, seed or identity cannot be read.
+    /// - `directory` does not exist; the disk, its metadata, archive, seed or identity cannot
+    ///   be read.
     /// - `qemu-img`, `tar`, `mkfs.ext4` or `debugfs` fail, or file system errors.
     /// - Launch errors, as for `restore`.
     ///
@@ -97,20 +95,20 @@ impl QemuBuilder {
     pub async fn spawn(
         mut self,
         archive: impl AsRef<Path>,
-        directory: &VmDirectory,
+        directory: &Path,
+        token: i64,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Qemu> {
-        let directory = VmDirectory::new(
-            tokio::fs::canonicalize(directory.path())
-                .await
-                .context("VM directory must exist")?,
-        );
-        tokio::fs::create_dir(directory.runtime().path()).await?;
+        let directory = tokio::fs::canonicalize(directory)
+            .await
+            .context("VM directory must exist")?;
+        let metadata = ImageMetadata::read(&self.disk).await?;
+        tokio::fs::create_dir(Runtime::of(&directory).path()).await?;
         let disks = DiskFiles::of(&directory);
         tokio::fs::create_dir(disks.path()).await?;
         let chains = DiskChains {
-            os: vec![DiskFiles::os(1)],
-            workspace: vec![DiskFiles::flat_workspace(1)],
+            os: vec![DiskFiles::os(token, 1)],
+            workspace: vec![DiskFiles::flat_workspace(token, 1)],
         };
 
         disk::convert(
@@ -134,10 +132,19 @@ impl QemuBuilder {
             self.config.ssh.identity_file = Some(image.identity());
         }
         sync_file(image.path()).await?;
-        sync_file(directory.path()).await?;
+        sync_file(&directory).await?;
 
         Ok(Qemu::new(
-            Machine::launch(self.config, directory, chains, None, attachment).await?,
+            Machine::launch(
+                self.config,
+                directory,
+                chains,
+                None,
+                token,
+                metadata.platform,
+                attachment,
+            )
+            .await?,
         ))
     }
 }

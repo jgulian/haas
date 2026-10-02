@@ -1,43 +1,38 @@
-//! The workspace service: claims workspaces, builds each one's VM, runs its workspace requests
-//! in order, and cleans it up once it's deleted. It meets the other units only through the
-//! database and the file store, and drives the QEMU backend directly. Start at [`run`];
-//! [`runner`] executes tools inside the guest.
+//! The workspace service: claims workspaces, builds or restores each one's VM, runs its
+//! workspace requests in order, saving the VM to the file store after every tool call, and
+//! takes a final save once it's deleted. It meets the other units only through the database
+//! and the file store, and drives the QEMU backend directly. Start at [`run`]; [`save`]
+//! names a save's objects and [`runner`] executes tools inside the guest.
 
 mod runner;
+mod save;
 
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use tokio::{process::Command, time::sleep};
 use uuid::Uuid;
 
-use self::runner::Runner;
+use self::{runner::Runner, save::Save};
 
 use crate::{
-    database::{WorkspaceEvent, WorkspaceLease, WorkspaceRecord, WorkspaceState},
+    database::{WorkspaceEvent, WorkspaceLease, WorkspaceState},
     file_store::ObjectKey,
     harness::contract::{Request, Response},
     service::Shared,
-    tools::{WorkspaceRequest, WorkspaceResult},
+    timing::{GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
+    tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult},
     vm::{
-        Vm, VmDirectory,
-        qemu::{Accelerator, Image, Qemu, SshConfig},
+        GUEST_WORKSPACE,
+        qemu::{Accelerator, CheckpointKind, Image, Qemu, SshConfig},
     },
 };
-
-/// How long a claim lasts without renewal. A service that dies holding a workspace releases it
-/// this long after its last renewal.
-const LEASE: Duration = Duration::from_secs(30);
-/// How often a held lease is renewed.
-const RENEW_INTERVAL: Duration = Duration::from_secs(10);
-/// How often the service looks for claimable workspaces, new requests and deletions. Nothing
-/// notifies it, so this bounds how late it sees a change.
-const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The workspace service's flags. They carry a `workspace-` prefix so every unit's flags fit in
 /// one command.
@@ -45,24 +40,27 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub struct WorkspaceArgs {
     /// The prepared guest image directory that `qemu-image` writes.
     #[arg(long, env = "HAAS_WORKSPACE_IMAGE")]
-    pub workspace_image: PathBuf,
-    /// Where running VMs keep their disks and runtime files on this host.
+    workspace_image: PathBuf,
+    /// Where workspaces keep their VMs' files on this host, one directory per workspace
+    /// mirroring its objects in the file store.
     #[arg(long, env = "HAAS_WORKSPACE_ROOT")]
-    pub workspace_root: PathBuf,
+    workspace_root: PathBuf,
+    /// How QEMU runs guests: `kvm`, or `tcg` where KVM isn't available.
     #[arg(long, env = "HAAS_WORKSPACE_ACCELERATOR", value_enum, default_value_t = Accelerator::Kvm)]
-    pub workspace_accelerator: Accelerator,
+    workspace_accelerator: Accelerator,
 }
 
 /// How a held workspace's lifecycle ended, when nothing failed.
 enum End {
-    /// The workspace was deleted: stop it and release it.
+    /// The workspace was deleted and its final save committed: stop it and release it.
     Dead,
     /// Another holder may own it now: stop and write nothing more.
     LeaseLost,
 }
 
 /// Claims workspaces with work as they appear and serves each one on its own task. A task that
-/// fails logs the failure, stops its VM and lets its lease expire.
+/// fails logs the failure, stops its VM and lets its lease expire, so the next holder
+/// restores the latest save.
 ///
 /// # Errors
 /// - The work root can't be created, or the database fails while claiming.
@@ -73,7 +71,11 @@ pub async fn run(shared: Shared, args: WorkspaceArgs) -> Result<()> {
     let args = Arc::new(args);
     let owner = format!("workspace-service-{}", Uuid::new_v4());
     loop {
-        let Some(lease) = shared.database.claim_workspace(&owner, LEASE).await? else {
+        let Some(lease) = shared
+            .database
+            .claim_workspace(&owner, WORKSPACE_LEASE)
+            .await?
+        else {
             sleep(POLL_INTERVAL).await;
             continue;
         };
@@ -89,118 +91,361 @@ pub async fn run(shared: Shared, args: WorkspaceArgs) -> Result<()> {
 }
 
 /// Holds one claimed workspace until it dies, its lease is lost, or something fails, renewing
-/// the lease throughout. Whatever ends it, the VM is stopped and its host directory removed;
-/// a dead workspace's lease is then released, keeping its latest save.
+/// the lease throughout. Whatever ends it, the VM is stopped. A dead workspace's host
+/// directory is then removed and its lease released; otherwise the directory keeps the
+/// latest save's files for a later restore on this host.
 async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> Result<()> {
-    let directory =
-        args.workspace_root
-            .join(format!("{}-{}", lease.workspace().id.0, Uuid::new_v4()));
+    let mut holder = Holder {
+        shared,
+        lease: &lease,
+        directory: args.workspace_root.join(lease.workspace().id.0.to_string()),
+        generation: 0,
+    };
     let mut vm = None;
     let ended = tokio::select! {
-        ended = lifecycle(shared, args, &lease, &directory, &mut vm) => ended,
+        ended = holder.lifecycle(args, &mut vm) => ended,
         lost = keep_renewed(&lease) => lost,
     };
-    if let Err(error) = stop(vm, &directory).await {
+    if let Some(vm) = vm
+        && let Err(error) = vm.kill().await
+    {
         tracing::error!("Workspace {}: {error:#}", lease.workspace().id.0);
     }
 
     match ended? {
-        End::Dead => lease.release().await,
+        End::Dead => {
+            let removed = remove_directory(&holder.directory).await;
+            lease.release().await?;
+
+            removed
+        }
         End::LeaseLost => Ok(()),
     }
 }
 
-/// Builds the workspace if it's new, then runs its requests until it dies. A VM it starts is
-/// left in `vm` for the caller to stop.
-///
-/// # Errors
-/// - A ready workspace: restoring from a save isn't implemented yet.
-/// - The archive can't be downloaded, the VM fails to start, or a request fails to run.
-async fn lifecycle(
-    shared: &Shared,
-    args: &WorkspaceArgs,
-    lease: &WorkspaceLease,
-    directory: &Path,
-    vm: &mut Option<Qemu>,
-) -> Result<End> {
-    let workspace = lease.workspace();
-    let vm = match workspace.state {
-        WorkspaceState::Dead => return Ok(End::Dead),
-        WorkspaceState::Ready => bail!("Restoring a ready workspace from its save isn't supported"),
-        WorkspaceState::Requested => {
-            let built = build(shared, args, workspace, directory, vm).await?;
-            if !lease.mark_ready().await? {
-                return Ok(End::LeaseLost);
-            }
-            built
-        }
-    };
-
-    let mut runner = Runner::default();
-    loop {
-        let current = shared
-            .database
-            .workspace(workspace.id)
-            .await?
-            .context("The workspace row is gone")?;
-        if current.state == WorkspaceState::Dead {
-            return Ok(End::Dead);
-        }
-
-        let Some(event) = lease.next_event().await? else {
-            sleep(POLL_INTERVAL).await;
-            continue;
-        };
-        let result = answer(vm, &mut runner, &event).await?;
-        let response = serde_json::to_value(Response::Workspace(result))?;
-        if lease.respond(&event, &response, None).await?.is_none() {
-            return Ok(End::LeaseLost);
-        }
-    }
+/// One claimed workspace: the lease, the host directory mirroring its objects, and how many
+/// saves this claim has taken.
+struct Holder<'a> {
+    shared: &'a Shared,
+    lease: &'a WorkspaceLease,
+    directory: PathBuf,
+    generation: u64,
 }
 
-/// Downloads the workspace's archive and starts its VM, waiting until the runner can use it.
-///
-/// # Errors
-/// - The archive can't be downloaded or created, QEMU fails to start, or the guest never
-///   answers SSH.
-async fn build<'a>(
-    shared: &Shared,
-    args: &WorkspaceArgs,
-    workspace: &WorkspaceRecord,
-    directory: &Path,
-    vm: &'a mut Option<Qemu>,
-) -> Result<&'a Qemu> {
-    let machine = directory.join("vm");
-    tokio::fs::create_dir_all(&machine).await?;
-    let archive = directory.join("archive.tar.gz");
-    match &workspace.artifact_pointer {
-        Some(pointer) => {
-            shared
-                .file_store
-                .get_file(&ObjectKey::new(pointer.as_str())?, &archive)
+impl Holder<'_> {
+    /// Builds or restores the workspace's VM, then runs its requests until it dies. A VM it
+    /// starts is left in `vm` for the caller to stop.
+    ///
+    /// # Assumptions
+    /// - A ready workspace has a `checkpoint_pointer`: `mark_ready` sets both together, and
+    ///   nothing clears it.
+    /// - The workspace's row is never deleted.
+    ///
+    /// # Errors
+    /// - The archive or a save can't be downloaded, the VM fails to start or save, a request
+    ///   fails to run, or the database or file store fails.
+    async fn lifecycle(&mut self, args: &WorkspaceArgs, vm: &mut Option<Qemu>) -> Result<End> {
+        let workspace = self.lease.workspace();
+        let (vm, mut runner, mut latest) = match workspace.state {
+            WorkspaceState::Dead => {
+                let latest = match &workspace.checkpoint_pointer {
+                    Some(pointer) => Some(self.fetch(pointer).await?),
+                    None => None,
+                };
+                self.delete_unreferenced(latest.as_ref()).await?;
+
+                return Ok(End::Dead);
+            }
+            WorkspaceState::Requested => {
+                let built = self.build(args, vm).await?;
+                let runner = Runner::default();
+                let save = self
+                    .save(&built, &runner, None, CheckpointKind::Persist)
+                    .await?;
+                if !self
+                    .lease
+                    .mark_ready(self.key(&save.manifest())?.as_str())
+                    .await?
+                {
+                    return Ok(End::LeaseLost);
+                }
+
+                (built, runner, save)
+            }
+            WorkspaceState::Ready => {
+                let pointer = workspace
+                    .checkpoint_pointer
+                    .as_deref()
+                    .expect("A ready workspace has a save");
+                let save = self.fetch(pointer).await?;
+                let restored = self.restore(&save, vm).await?;
+
+                (restored, save.sessions.clone(), save)
+            }
+        };
+
+        loop {
+            let current = self
+                .shared
+                .database
+                .workspace(workspace.id)
                 .await?
+                .expect("The workspace row is never deleted");
+            if current.state == WorkspaceState::Dead {
+                return self.die(&vm, &runner, &latest).await;
+            }
+
+            let Some(event) = self.lease.next_event().await? else {
+                sleep(POLL_INTERVAL).await;
+                continue;
+            };
+            let request = parse(&event)?;
+            let tool = matches!(
+                request,
+                WorkspaceRequest::Shell(_) | WorkspaceRequest::WriteStdin(_)
+            );
+            let platform = latest.vm.platform();
+            let result = answer(&vm, &mut runner, platform, event.sequence_index, request).await?;
+            // A tool call's answer commits with the save holding its effects, so the latest
+            // save always covers every answered request.
+            let save = if tool {
+                Some(
+                    self.save(&vm, &runner, Some(&latest), CheckpointKind::Persist)
+                        .await?,
+                )
+            } else {
+                None
+            };
+
+            let response = serde_json::to_value(Response::Workspace(result))?;
+            let pointer = save
+                .as_ref()
+                .map(|save| self.key(&save.manifest()))
+                .transpose()?;
+            let responded = self
+                .lease
+                .respond(
+                    &event,
+                    &response,
+                    None,
+                    pointer.as_ref().map(ObjectKey::as_str),
+                )
+                .await?;
+            if responded.is_none() {
+                return Ok(End::LeaseLost);
+            }
+            if let Some(save) = save {
+                self.delete_replaced(&latest, &save).await?;
+                latest = save;
+            }
         }
-        None => empty_archive(&archive).await?,
     }
 
-    let image = Image::in_directory(&args.workspace_image);
-    let config = Qemu::builder(&image.disk)
-        .seed(&image.seed)
-        .ssh(SshConfig {
-            identity_file: Some(image.identity_file),
-            ..SshConfig::default()
-        })
-        .accelerator(args.workspace_accelerator);
-    let (started, _) = Qemu::spawn(config, &archive, &VmDirectory::new(machine)).await?;
-    let vm = &*vm.insert(started);
-    vm.wait_until_ready().await?;
-    // Cloud-init can still be installing packages when SSH first accepts connections.
-    while !vm.exec("command -v python3").await?.success() {
-        sleep(Duration::from_secs(1)).await;
+    /// Downloads the workspace's archive into a fresh host directory and starts its VM,
+    /// waiting until the runner can use it.
+    ///
+    /// # Errors
+    /// - The archive can't be downloaded or created, QEMU fails to start, or the guest never
+    ///   answers SSH.
+    async fn build(&self, args: &WorkspaceArgs, vm: &mut Option<Qemu>) -> Result<Qemu> {
+        // Whatever an earlier holder left here belongs to no save.
+        remove_directory(&self.directory).await?;
+        tokio::fs::create_dir_all(&self.directory).await?;
+        let archive = self.directory.join("archive.tar.gz");
+        match &self.lease.workspace().artifact_pointer {
+            Some(pointer) => {
+                self.shared
+                    .file_store
+                    .get_file(&ObjectKey::new(pointer.as_str())?, &archive)
+                    .await?
+            }
+            None => empty_archive(&archive).await?,
+        }
+
+        let image = Image::in_directory(&args.workspace_image);
+        let started = Qemu::builder(&image.disk)
+            .seed(&image.seed)
+            .ssh(SshConfig {
+                identity_file: Some(image.identity_file),
+                ..SshConfig::default()
+            })
+            .accelerator(args.workspace_accelerator)
+            .spawn(&archive, &self.directory, self.lease.token(), None)
+            .await?;
+        let started = vm.insert(started).clone();
+        tokio::fs::remove_file(&archive).await?;
+        started.wait_until_ready().await?;
+        // Cloud-init can still be installing packages when SSH first accepts connections.
+        while !started.exec("command -v python3").await?.success() {
+            sleep(GUEST_SETUP_POLL_INTERVAL).await;
+        }
+
+        Ok(started)
     }
 
-    Ok(vm)
+    /// Starts the VM from `save`, downloading only the files the host directory lacks.
+    ///
+    /// # Errors
+    /// - A download fails, or the VM fails to restore or answer SSH.
+    async fn restore(&self, save: &Save, vm: &mut Option<Qemu>) -> Result<Qemu> {
+        for file in save.files() {
+            let local = self.local(&file);
+            if tokio::fs::try_exists(&local).await? {
+                continue;
+            }
+
+            let parent = local
+                .parent()
+                .context("A save's files sit in directories")?;
+            tokio::fs::create_dir_all(parent).await?;
+            self.shared
+                .file_store
+                .get_file(&self.key(&file)?, &local)
+                .await?;
+        }
+
+        let restored = Qemu::restore(
+            save.vm.clone(),
+            &self.directory,
+            &self.local(&save.memory()),
+            self.lease.token(),
+            None,
+        )
+        .await?;
+        let restored = vm.insert(restored).clone();
+        restored.wait_until_ready().await?;
+
+        Ok(restored)
+    }
+
+    /// Takes the final save of a deleted workspace, a hibernation, points the workspace at
+    /// it and deletes every other object of the workspace. The VM is left stopped.
+    ///
+    /// # Errors
+    /// - The hibernation, an upload, the database or a deletion fails.
+    async fn die(&mut self, vm: &Qemu, runner: &Runner, latest: &Save) -> Result<End> {
+        let save = self
+            .save(vm, runner, Some(latest), CheckpointKind::Hibernate)
+            .await?;
+        if !self
+            .lease
+            .set_checkpoint(self.key(&save.manifest())?.as_str())
+            .await?
+        {
+            return Ok(End::LeaseLost);
+        }
+        self.delete_unreferenced(Some(&save)).await?;
+
+        Ok(End::Dead)
+    }
+
+    /// Saves the VM with the runner's sessions and uploads what `previous` didn't already
+    /// store. A `Persist` save leaves the VM running; a `Hibernate` one leaves it stopped. The
+    /// save isn't committed until the database points at it.
+    ///
+    /// # Errors
+    /// - The VM fails to save or the file store fails; uploaded objects are then garbage.
+    async fn save(
+        &mut self,
+        vm: &Qemu,
+        runner: &Runner,
+        previous: Option<&Save>,
+        kind: CheckpointKind,
+    ) -> Result<Save> {
+        let directory = self.next_save().await?;
+        let memory = self.local(&Save::memory_in(&directory));
+        let manifest = match kind {
+            CheckpointKind::Persist => vm.persist(&memory).await?,
+            CheckpointKind::Hibernate => vm.hibernate(&memory).await?,
+        };
+        let save = Save {
+            directory,
+            vm: manifest,
+            sessions: runner.clone(),
+        };
+        self.upload(&save, previous).await?;
+
+        Ok(save)
+    }
+
+    /// Creates the host directory for this claim's next save and returns its path.
+    async fn next_save(&mut self) -> Result<String> {
+        self.generation += 1;
+        let directory = Save::directory(self.lease.token(), self.generation);
+        tokio::fs::create_dir_all(self.local(&directory)).await?;
+
+        Ok(directory)
+    }
+
+    /// Uploads `save`'s files that `previous` didn't already store, then its manifest.
+    ///
+    /// # Errors
+    /// - The file store fails; the save isn't committed, so its uploads are only garbage.
+    async fn upload(&self, save: &Save, previous: Option<&Save>) -> Result<()> {
+        let store = &self.shared.file_store;
+        for file in save.uploads(previous) {
+            store
+                .put_file(&self.key(&file)?, &self.local(&file))
+                .await?;
+        }
+
+        store
+            .put_bytes(
+                &self.key(&save.manifest())?,
+                Bytes::from(serde_json::to_vec(save)?),
+            )
+            .await
+    }
+
+    /// Deletes the objects of `previous` that the newly committed `latest` doesn't use, and
+    /// its memory image on this host. Disk files the VM no longer uses are removed by its
+    /// next save.
+    async fn delete_replaced(&self, previous: &Save, latest: &Save) -> Result<()> {
+        for object in latest.replaces(previous) {
+            self.shared.file_store.delete(&self.key(&object)?).await?;
+        }
+
+        remove_directory(&self.local(&previous.directory)).await
+    }
+
+    /// Deletes every object of the workspace the `latest` save doesn't use, including any an
+    /// earlier holder uploaded but never committed.
+    async fn delete_unreferenced(&self, latest: Option<&Save>) -> Result<()> {
+        let prefix = self.prefix();
+        let listed = self
+            .shared
+            .file_store
+            .list(&ObjectKey::new(prefix.as_str())?)
+            .await?;
+        for key in Save::unreferenced(latest, &prefix, &listed) {
+            self.shared.file_store.delete(key).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Reads the save `pointer` names.
+    async fn fetch(&self, pointer: &str) -> Result<Save> {
+        let bytes = self
+            .shared
+            .file_store
+            .get_bytes(&ObjectKey::new(pointer)?)
+            .await?;
+
+        serde_json::from_slice(&bytes).context("Read the workspace's save manifest")
+    }
+
+    fn prefix(&self) -> String {
+        format!("workspaces/{}", self.lease.workspace().id.0)
+    }
+
+    fn key(&self, relative: &str) -> Result<ObjectKey> {
+        ObjectKey::new(format!("{}/{relative}", self.prefix()))
+    }
+
+    fn local(&self, relative: &str) -> PathBuf {
+        self.directory.join(relative)
+    }
 }
 
 async fn empty_archive(path: &Path) -> Result<()> {
@@ -218,40 +463,55 @@ async fn empty_archive(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runs one workspace request and returns its answer. A request the workspace can't carry out
-/// is answered with an error.
+/// Reads a workspace request from its event.
 ///
 /// # Errors
-/// - The row isn't a workspace request, or the runner keeps failing over SSH; the VM is then
-///   treated as gone.
-async fn answer(vm: &Qemu, runner: &mut Runner, event: &WorkspaceEvent) -> Result<WorkspaceResult> {
-    let mut data = event.data.clone();
-    // The harness's own `native` key sits beside the request's fields.
-    if let Some(fields) = data.as_object_mut() {
-        fields.remove("native");
-    }
-    let Request::Workspace(request) = serde_json::from_value(data)? else {
+/// - The row isn't a workspace request.
+fn parse(event: &WorkspaceEvent) -> Result<WorkspaceRequest> {
+    let (Request::Workspace(request), _) = Request::from_stored(event.data.clone())? else {
         bail!(
             "Workspace event {} isn't a workspace request",
             event.sequence_index
         );
     };
 
+    Ok(request)
+}
+
+/// Runs the workspace request at `sequence_index` and returns its answer. A request the
+/// workspace can't carry out is answered with an error.
+///
+/// A checkpoint is answered at once: requests run in order and every tool call's answer
+/// commits with a save holding its effects, so the latest save already covers every earlier
+/// request.
+///
+/// # Errors
+/// - The runner keeps failing over SSH; the VM is then treated as gone.
+async fn answer(
+    vm: &Qemu,
+    runner: &mut Runner,
+    platform: &str,
+    sequence_index: i64,
+    request: WorkspaceRequest,
+) -> Result<WorkspaceResult> {
     Ok(match request {
-        WorkspaceRequest::Shell(shell) => {
-            runner
-                .shell(vm, event.sequence_index as u64, &shell)
-                .await?
-        }
+        WorkspaceRequest::Shell(shell) => runner.shell(vm, sequence_index as u64, &shell).await?,
         WorkspaceRequest::WriteStdin(write) => {
-            runner.write_stdin(vm, event.sequence_index, &write).await?
+            runner.write_stdin(vm, sequence_index, &write).await?
         }
-        WorkspaceRequest::Metadata => WorkspaceResult::Error(
-            "Workspace metadata needs the thread's model, which isn't recorded yet".into(),
-        ),
-        WorkspaceRequest::Checkpoint { .. } => {
-            WorkspaceResult::Error("Checkpoints aren't supported yet".into())
+        WorkspaceRequest::Metadata => WorkspaceResult::Metadata(WorkspaceMetadata {
+            directory: GUEST_WORKSPACE.into(),
+            git_root: Runner::git_root(vm, GUEST_WORKSPACE).await?,
+            platform: platform.into(),
+            time: SystemTime::now().into(),
+        }),
+        WorkspaceRequest::Checkpoint { through } if through < sequence_index => {
+            WorkspaceResult::Checkpoint
         }
+        WorkspaceRequest::Checkpoint { through } => WorkspaceResult::Error(format!(
+            "A checkpoint can only cover earlier requests, but {through} isn't before \
+             {sequence_index}"
+        )),
     })
 }
 
@@ -261,28 +521,16 @@ async fn answer(vm: &Qemu, runner: &mut Runner, event: &WorkspaceEvent) -> Resul
 /// - The database fails.
 async fn keep_renewed(lease: &WorkspaceLease) -> Result<End> {
     loop {
-        sleep(RENEW_INTERVAL).await;
-        if !lease.renew(LEASE).await? {
+        sleep(WORKSPACE_RENEW_INTERVAL).await;
+        if !lease.renew(WORKSPACE_LEASE).await? {
             return Ok(End::LeaseLost);
         }
     }
 }
 
-/// Stops the VM, if one started, and removes the workspace's host directory.
-///
-/// # Errors
-/// - Killing the VM fails; the directory is still removed.
-/// - Removing the directory fails; its error is returned instead of a kill failure.
-async fn stop(vm: Option<Qemu>, directory: &Path) -> Result<()> {
-    let killed = match vm {
-        Some(vm) => vm.kill().await,
-        None => Ok(()),
-    };
-
-    match tokio::fs::remove_dir_all(directory).await {
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        removed => removed.context("Remove the workspace directory")?,
+async fn remove_directory(path: &Path) -> Result<()> {
+    match tokio::fs::remove_dir_all(path).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        removed => removed.with_context(|| format!("Remove {}", path.display())),
     }
-
-    killed
 }

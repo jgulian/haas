@@ -1,8 +1,10 @@
-//! Checkpoint slots: their manifest, durable commit and unpacking for restore.
+//! Saves: their manifest, making their files durable, and preparing a restore from one.
 //!
-//! A slot is valid exactly when its manifest exists; everything else in it is written
-//! and synced first, and the manifest is renamed into place whole.
+//! A save is the memory image plus the files its [`Manifest`] lists. Each file is complete
+//! and synced before persist or hibernate returns the manifest, and is never modified again.
 mod migration;
+
+use std::{fs::Permissions, io::ErrorKind, os::unix::fs::PermissionsExt, path::Path};
 
 use anyhow::{Context, Result};
 use futures_util::future::try_join_all;
@@ -13,79 +15,116 @@ use tracing::instrument;
 use super::{
     super::fs::sync_file,
     config::Config,
-    disk::overlays,
-    layout::{DiskChains, DiskFiles, ImageFiles, Slot, SlotHeader},
+    disk::{OfflineDisk, overlays},
+    layout::{DiskChains, DiskFiles, ImageFiles, Runtime},
 };
-use crate::vm::VmDirectory;
 
 pub(super) use migration::{load, save_memory, snapshot};
 
-/// Everything needed to restart a VM from a slot, stored as the slot's `manifest.json`.
-#[derive(Serialize, Deserialize)]
-pub(super) struct Manifest {
-    #[serde(flatten)]
-    pub(super) header: SlotHeader,
+/// How a save was taken: `Persist` keeps the VM running and its disks crash-consistent;
+/// `Hibernate` stops it with flat disks and frozen filesystems, which a restore thaws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointKind {
+    Persist,
+    Hibernate,
+}
+
+/// Everything besides its files needed to restart a VM from a save: both disk chains, the
+/// image files, the QEMU configuration and version, and the guest platform.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Manifest {
+    pub(super) kind: CheckpointKind,
+    pub(super) disks: DiskChains,
+    /// Image files as paths relative to the VM directory.
+    pub(super) image: Vec<String>,
     pub(super) config: Config,
     pub(super) qemu_version: Value,
+    pub(super) platform: String,
 }
 
-/// Makes the checkpoint's disk chains, RAM and manifest durable, writing the manifest last.
+impl Manifest {
+    /// Every file of the save besides its memory image, as `/`-separated paths relative to the
+    /// VM directory.
+    pub fn files(&self) -> impl Iterator<Item = String> + '_ {
+        self.disks.relative().chain(self.image.iter().cloned())
+    }
+
+    /// The guest platform from the image's metadata.
+    pub fn platform(&self) -> &str {
+        &self.platform
+    }
+
+    /// Opens the save's workspace disk in `directory` for reading without starting QEMU.
+    ///
+    /// # Assumptions
+    /// - The save is a hibernation, which flattens the workspace chain into one raw disk, and
+    ///   `directory` holds its files.
+    pub fn offline_disk(&self, directory: &Path) -> OfflineDisk {
+        let [raw] = self.disks.workspace.as_slice() else {
+            unreachable!("hibernation flattens the workspace chain into one raw disk");
+        };
+
+        OfflineDisk::new(DiskFiles::of(directory).file(raw))
+    }
+}
+
+/// Makes a save's disk chains and memory image durable.
 ///
 /// # Assumptions
-/// - The slot's memory and every file in `manifest.header.disks` are fully written.
+/// - The memory image and every file in `disks` are fully written.
 ///
 /// # Errors
-/// - File system errors while syncing, writing or renaming.
+/// - File system errors while syncing.
 #[instrument(name = "publish", skip_all)]
-pub(super) async fn commit(
-    manifest: &Manifest,
-    directory: &VmDirectory,
-    slot: &Slot,
-) -> Result<()> {
-    let disks = slot.disks();
-    let chains = &manifest.header.disks;
-    let files = chains
-        .os
-        .iter()
-        .chain(&chains.workspace)
-        .map(|name| disks.file(name))
-        .chain([slot.memory()]);
-    try_join_all(files.map(sync_file)).await?;
-    sync_file(disks.path()).await?;
+pub(super) async fn sync(directory: &Path, disks: &DiskChains, memory: &Path) -> Result<()> {
+    let files = DiskFiles::of(directory);
+    let paths = disks
+        .files()
+        .map(|name| files.file(name))
+        .chain([memory.to_path_buf()]);
+    try_join_all(paths.map(sync_file)).await?;
+    sync_file(files.path()).await?;
 
-    // A crash mid-write must never leave a truncated file under the manifest's name.
-    let partial = slot.path().join("manifest.json.partial");
-    tokio::fs::write(&partial, serde_json::to_vec_pretty(manifest)?).await?;
-    sync_file(&partial).await?;
-    tokio::fs::rename(&partial, slot.manifest()).await?;
-    sync_file(slot.path()).await?;
-
-    sync_file(directory.path()).await
+    sync_file(
+        memory
+            .parent()
+            .context("A memory image needs a directory")?,
+    )
+    .await
 }
 
-/// Prepares a new runtime writing to fresh overlays on the slot's disks; the slot stays unchanged.
+/// Prepares a new runtime in `directory` writing to fresh overlays, named with `token`, on
+/// the save's disks, which stay unchanged. A runtime a stopped VM left behind is replaced.
 ///
 /// # Assumptions
-/// - The slot holds a complete checkpoint written by this backend, and no runtime exists.
+/// - `directory` holds every file `manifest` lists, and no VM runs in it.
 ///
 /// # Errors
 /// - File system or `qemu-img` failures.
 #[instrument(skip_all)]
-pub(super) async fn unpack(directory: &VmDirectory, slot: &Slot) -> Result<(Manifest, DiskChains)> {
-    let mut manifest: Manifest = serde_json::from_slice(
-        &tokio::fs::read(slot.manifest())
-            .await
-            .context("Read checkpoint manifest")?,
-    )?;
-    tokio::fs::create_dir(directory.runtime().path()).await?;
+pub(super) async fn unpack(
+    manifest: &mut Manifest,
+    directory: &Path,
+    token: i64,
+) -> Result<DiskChains> {
+    let runtime = Runtime::of(directory);
+    match tokio::fs::remove_dir_all(runtime.path()).await {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        removed => removed.context("Remove the previous runtime")?,
+    }
+    tokio::fs::create_dir(runtime.path()).await?;
+
     let disks = DiskFiles::of(directory);
     let number = disks.next_number().await?;
-    let chains = overlays(&disks, &manifest.header.disks, number).await?;
+    let chains = overlays(&disks, &manifest.disks, token, number).await?;
 
+    // A downloaded copy of the key may not keep the permissions SSH insists on.
     let identity = ImageFiles::of(directory).identity();
     if tokio::fs::try_exists(&identity).await? {
+        tokio::fs::set_permissions(&identity, Permissions::from_mode(0o600)).await?;
         manifest.config.ssh.identity_file = Some(identity);
     }
 
-    Ok((manifest, chains))
+    Ok(chains)
 }

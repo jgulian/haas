@@ -246,23 +246,18 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
                 &event,
                 &json!({ "output": "hello" }),
                 Some(&json!({ "ms": 5 })),
+                Some("workspaces/1/saves/1-2/manifest.json"),
             )
             .await?
             .unwrap();
         assert_eq!(response, EventId(5));
         assert!(workspace_lease.next_event().await?.is_none(), "{name}");
-        assert!(workspace_lease.mark_ready().await?);
-        assert!(
-            workspace_lease
-                .set_checkpoint("workspaces/1/checkpoints/1")
-                .await?
-        );
         workspace_lease.release().await?;
         let record = database.workspace(workspace).await?.unwrap();
-        assert_eq!(record.state, WorkspaceState::Ready);
         assert_eq!(
             record.checkpoint_pointer.as_deref(),
-            Some("workspaces/1/checkpoints/1")
+            Some("workspaces/1/saves/1-2/manifest.json"),
+            "{name}: the response commits with its save"
         );
 
         // The result is a response after the harness's last entry, so the thread has work again.
@@ -379,7 +374,7 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
         let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
         let event = workspace.next_event().await?.unwrap();
         let speculative = workspace
-            .respond(&event, &json!("speculative"), None)
+            .respond(&event, &json!("speculative"), None, None)
             .await?
             .unwrap();
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
@@ -427,7 +422,7 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
         let event = workspace.next_event().await?.unwrap();
         assert_eq!(event.request, first[0]);
         let replacement = workspace
-            .respond(&event, &json!("replacement"), None)
+            .respond(&event, &json!("replacement"), None, None)
             .await?
             .unwrap();
         assert_eq!(replacement, EventId(6), "{name}");
@@ -637,6 +632,92 @@ async fn a_dead_workspace_kills_its_threads_and_takes_no_new_ones() -> Result<()
 }
 
 #[tokio::test]
+async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, thread) = thread(&database).await?;
+        let message = append(&database, thread, None, json!("hi")).await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        committed(
+            lease
+                .commit(
+                    message,
+                    vec![request(Target::Workspace, json!({ "tool": "first" }))],
+                    true,
+                )
+                .await?,
+        );
+
+        let first = database
+            .claim_workspace("first", Duration::from_millis(1))
+            .await?
+            .unwrap();
+        assert!(first.mark_ready("saves/1").await?);
+        let event = first.next_event().await?.unwrap();
+        let answered = first
+            .respond(&event, &json!("ran"), None, Some("saves/2"))
+            .await?
+            .unwrap();
+        assert!(
+            first
+                .respond(&event, &json!("again"), None, Some("saves/3"))
+                .await
+                .is_err(),
+            "{name}: one response per request"
+        );
+        let record = database.workspace(workspace).await?.unwrap();
+        assert_eq!(record.state, WorkspaceState::Ready, "{name}");
+        assert_eq!(
+            record.checkpoint_pointer.as_deref(),
+            Some("saves/2"),
+            "{name}: a failed response moves no pointer"
+        );
+
+        // Once a newer holder claims the workspace, the first can't answer or save.
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        committed(
+            lease
+                .commit(
+                    answered,
+                    vec![request(Target::Workspace, json!({ "tool": "second" }))],
+                    false,
+                )
+                .await?,
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = database.claim_workspace("second", LEASE).await?.unwrap();
+        let event = second.next_event().await?.unwrap();
+        assert_eq!(
+            first
+                .respond(&event, &json!("stale"), None, Some("stale"))
+                .await?,
+            None,
+            "{name}"
+        );
+        assert!(!first.mark_ready("stale").await?);
+        assert!(!first.set_checkpoint("stale").await?);
+        assert_eq!(
+            database
+                .workspace(workspace)
+                .await?
+                .unwrap()
+                .checkpoint_pointer
+                .as_deref(),
+            Some("saves/2"),
+            "{name}"
+        );
+
+        // A workspace deleted while it was built stays dead, keeping its first save.
+        database.mark_workspace_dead(workspace).await?;
+        assert!(second.mark_ready("saves/4").await?);
+        let record = database.workspace(workspace).await?.unwrap();
+        assert_eq!(record.state, WorkspaceState::Dead, "{name}");
+        assert_eq!(record.checkpoint_pointer.as_deref(), Some("saves/4"));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Result<()> {
     for TestDatabase { database, name, .. } in databases().await? {
         let (workspace, _) = thread(&database).await?;
@@ -644,7 +725,7 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
             .claim_workspace("crashed", Duration::from_millis(1))
             .await?
             .unwrap();
-        assert!(lease.set_checkpoint("workspaces/1/saves/1").await?);
+        assert!(lease.mark_ready("workspaces/1/saves/1").await?);
         database.mark_workspace_dead(workspace).await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -788,7 +869,7 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
         let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
         let event = workspace.next_event().await?.unwrap();
         let speculative = workspace
-            .respond(&event, &json!("first"), None)
+            .respond(&event, &json!("first"), None, None)
             .await?
             .unwrap();
         assert!(workspace.rollback(&[(thread, speculative)]).await?);

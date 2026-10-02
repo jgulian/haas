@@ -195,3 +195,29 @@ async fn a_command_that_cannot_start_exits_127() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn the_git_root_is_the_nearest_directory_holding_git_or_none() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let sessions = root.path().join("sessions");
+    let outside = root.path().join("outside/nested");
+    let repository = root.path().join("repository");
+    let nested = repository.join("src/deep");
+    std::fs::create_dir_all(&outside)?;
+    std::fs::create_dir_all(&nested)?;
+    std::fs::create_dir(repository.join(".git"))?;
+
+    let found = |directory: &Path| json!({ "op": "git_root", "directory": directory });
+    assert_eq!(
+        call(&sessions, found(&nested)).await?,
+        json!(repository.to_str().unwrap())
+    );
+    assert_eq!(
+        call(&sessions, found(&repository)).await?,
+        json!(repository.to_str().unwrap())
+    );
+    assert_eq!(call(&sessions, found(&outside)).await?, Value::Null);
+    assert!(!sessions.exists(), "the lookup creates no sessions");
+
+    Ok(())
+}

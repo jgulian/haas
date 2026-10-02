@@ -1,0 +1,133 @@
+use serde_json::{Value, json};
+
+use super::*;
+
+fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
+    let vm = json!({
+        "kind": "persist",
+        "disks": { "os": os, "workspace": workspace },
+        "image": ["image/id_ed25519", "image/seed.img"],
+        "config": {
+            "memory_mib": 512,
+            "cpus": 1,
+            "ssh": { "user": "haas", "identity_file": null },
+            "accelerator": "tcg",
+            "machine": "q35",
+            "cpu": "qemu64",
+        },
+        "qemu_version": {},
+        "platform": "alpine",
+    });
+
+    Save {
+        directory: Save::directory(token, generation),
+        vm: serde_json::from_value(vm).unwrap(),
+        sessions: Runner::default(),
+    }
+}
+
+fn keys(keys: &[&str]) -> Vec<ObjectKey> {
+    keys.iter()
+        .map(|key| ObjectKey::new(*key).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_save_names_its_objects_by_token_and_generation() {
+    let first = save(3, 1, &["os-3-1.qcow2"], &["workspace-3-1.raw"]);
+
+    assert_eq!(first.directory, "saves/3-1");
+    assert_eq!(first.memory(), "saves/3-1/memory.bin");
+    assert_eq!(first.manifest(), "saves/3-1/manifest.json");
+    assert_eq!(
+        first.files().collect::<Vec<_>>(),
+        [
+            "disks/os-3-1.qcow2",
+            "disks/workspace-3-1.raw",
+            "image/id_ed25519",
+            "image/seed.img",
+            "saves/3-1/memory.bin",
+        ]
+    );
+}
+
+#[test]
+fn a_save_uploads_only_what_the_previous_one_lacks_and_replaces_the_rest() {
+    let first = save(3, 1, &["os-3-1.qcow2"], &["workspace-3-1.raw"]);
+    let second = save(
+        5,
+        1,
+        &["os-3-1.qcow2", "os-5-2.qcow2"],
+        &["workspace-3-1.raw", "workspace-5-2.qcow2"],
+    );
+
+    assert_eq!(first.uploads(None).len(), 5);
+    assert_eq!(
+        second.uploads(Some(&first)),
+        [
+            "disks/os-5-2.qcow2",
+            "disks/workspace-5-2.qcow2",
+            "saves/5-1/memory.bin",
+        ]
+    );
+    assert_eq!(
+        second.replaces(&first),
+        ["saves/3-1/manifest.json", "saves/3-1/memory.bin"]
+    );
+
+    // A hibernation flattens both chains, so the overlays go too.
+    let hibernated = save(5, 2, &["os-5-3.qcow2"], &["workspace-5-3.raw"]);
+    assert_eq!(
+        hibernated.replaces(&second),
+        [
+            "disks/os-3-1.qcow2",
+            "disks/os-5-2.qcow2",
+            "disks/workspace-3-1.raw",
+            "disks/workspace-5-2.qcow2",
+            "saves/5-1/manifest.json",
+            "saves/5-1/memory.bin",
+        ]
+    );
+}
+
+#[test]
+fn only_objects_of_the_workspace_outside_the_latest_save_are_unreferenced() {
+    let latest = save(5, 2, &["os-5-3.qcow2"], &["workspace-5-3.raw"]);
+    let listed = keys(&[
+        "workspaces/1/disks/os-4-2.qcow2",
+        "workspaces/1/disks/os-5-3.qcow2",
+        "workspaces/1/disks/workspace-5-3.raw",
+        "workspaces/1/image/id_ed25519",
+        "workspaces/1/image/seed.img",
+        "workspaces/1/saves/4-1/memory.bin",
+        "workspaces/1/saves/5-2/manifest.json",
+        "workspaces/1/saves/5-2/memory.bin",
+        "workspaces/10/saves/1-1/manifest.json",
+    ]);
+
+    let unreferenced = |latest| {
+        Save::unreferenced(latest, "workspaces/1", &listed)
+            .into_iter()
+            .map(ObjectKey::as_str)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        unreferenced(Some(&latest)),
+        [
+            "workspaces/1/disks/os-4-2.qcow2",
+            "workspaces/1/saves/4-1/memory.bin",
+        ]
+    );
+    assert_eq!(unreferenced(None).len(), 8);
+}
+
+#[test]
+fn a_save_manifest_carries_the_runner_sessions() {
+    let first = save(3, 1, &["os-3-1.qcow2"], &["workspace-3-1.raw"]);
+    let mut stored: Value = serde_json::to_value(&first).unwrap();
+    stored["sessions"] = json!({ "7": 120 });
+
+    let restored: Save = serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(restored.directory, "saves/3-1");
+    assert_eq!(serde_json::to_value(&restored).unwrap(), stored);
+}

@@ -1,5 +1,5 @@
 //! Every timing the units choose for themselves: how often they poll the database, how long
-//! leases last, and how long they wait on clients and harness processes. Timings that copy an
+//! leases last, and how long they wait on clients, harness processes and workspace VMs. Timings that copy an
 //! upstream harness's own limits stay with that harness's tools. Imports nothing from the crate.
 
 use std::time::Duration;
@@ -14,6 +14,28 @@ pub(crate) const THREAD_LEASE: Duration = Duration::from_secs(30);
 
 /// How often a harness manager renews a thread lease while its session waits.
 pub(crate) const THREAD_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a workspace service's claim on a workspace lasts without renewal. A service that
+/// dies holding a workspace releases it this long after its last renewal.
+pub(crate) const WORKSPACE_LEASE: Duration = Duration::from_secs(30);
+
+/// How often a workspace service renews its workspace lease.
+pub(crate) const WORKSPACE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How often a workspace build checks whether cloud-init has installed the guest's `python3`.
+pub(crate) const GUEST_SETUP_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The longest one workspace runner call waits for a command to exit.
+pub(crate) const RUNNER_WAIT_SLICE: Duration = Duration::from_secs(5);
+
+/// The SSH limit for one workspace runner call: a wait slice plus connection setup.
+pub(crate) const RUNNER_CALL_LIMIT: Duration = Duration::from_secs(30);
+
+/// Runner calls made before a failure counts as the workspace VM being gone.
+pub(crate) const RUNNER_ATTEMPTS: u32 = 3;
+
+/// How long a workspace waits before retrying a failed runner call.
+pub(crate) const RUNNER_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// The longest a client may ask the log endpoint to wait for new rows, in milliseconds.
 pub(crate) const LOG_MAX_WAIT_MS: u64 = 60_000;

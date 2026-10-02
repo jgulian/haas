@@ -1,14 +1,14 @@
-//! QMP steps that move a VM's disks and memory into and out of a checkpoint slot.
+//! QMP steps that move a VM's disks and memory into and out of a save.
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 use tokio::time::{sleep, timeout};
 use tracing::instrument;
 
 use super::super::{
     control::Qmp,
     host::{OP_TIMEOUT, poll, shell_path},
-    layout::{DiskChains, DiskFiles, OS_DISK, Slot, WORKSPACE_DISK},
+    layout::{DiskChains, DiskFiles, OS_DISK, WORKSPACE_DISK},
 };
 
 /// Atomically switches both drives to their prepared overlays; the previous tops stay frozen.
@@ -44,13 +44,14 @@ pub(crate) async fn snapshot(qmp: &Qmp, disks: &DiskFiles, overlays: &DiskChains
     Ok(())
 }
 
-/// Streams the stopped guest's RAM and device state into the slot; failure cancels the migration.
+/// Streams the stopped guest's RAM and device state into the new file `memory`; failure
+/// cancels the migration.
 ///
 /// # Errors
 /// - QMP or migration failures, or the migration or its writer exceeding the timeout.
 ///   The migration is cancelled and awaited first, so CPUs may be safely resumed.
-pub(crate) async fn save_memory(qmp: &Qmp, slot: &Slot) -> Result<()> {
-    let migrated = migrate(qmp, slot).await;
+pub(crate) async fn save_memory(qmp: &Qmp, memory: &Path) -> Result<()> {
+    let migrated = migrate(qmp, memory).await;
     if migrated.is_err() {
         cancel_migration(qmp).await?;
     }
@@ -63,8 +64,8 @@ pub(crate) async fn save_memory(qmp: &Qmp, slot: &Slot) -> Result<()> {
 /// # Errors
 /// - QMP failures, QEMU entering an error state, or the load exceeding the timeout.
 #[instrument(skip_all)]
-pub(crate) async fn load(qmp: &Qmp, slot: &Slot) -> Result<()> {
-    let uri = format!("exec:cat {}", shell_path(&slot.memory())?);
+pub(crate) async fn load(qmp: &Qmp, memory: &Path) -> Result<()> {
+    let uri = format!("exec:cat {}", shell_path(memory)?);
     qmp.execute("migrate-incoming", json!({ "uri": uri }))
         .await?;
 
@@ -86,11 +87,11 @@ pub(crate) async fn load(qmp: &Qmp, slot: &Slot) -> Result<()> {
 }
 
 #[instrument(skip_all)]
-async fn migrate(qmp: &Qmp, slot: &Slot) -> Result<()> {
-    let done = slot.memory_done();
+async fn migrate(qmp: &Qmp, memory: &Path) -> Result<()> {
+    let done = memory.with_extension("done");
     let uri = format!(
         "exec:cat > {} && touch {}",
-        shell_path(&slot.memory())?,
+        shell_path(memory)?,
         shell_path(&done)?
     );
     qmp.execute("migrate", json!({ "uri": uri })).await?;
@@ -112,7 +113,9 @@ async fn migrate(qmp: &Qmp, slot: &Slot) -> Result<()> {
         }
     })
     .await
-    .context("migration writer did not finish")
+    .context("migration writer did not finish")?;
+
+    Ok(tokio::fs::remove_file(&done).await?)
 }
 
 /// Cancellation is asynchronous: do not restart CPUs while the old
