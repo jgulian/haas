@@ -9,8 +9,11 @@ from .models import (
     LogRow,
     ModelCall,
     NotFound,
+    ThreadBusy,
     Tool,
     ToolCall,
+    TurnFailed,
+    TurnResult,
 )
 from .responder import Responder
 
@@ -27,7 +30,10 @@ __all__ = [
     "NotFound",
     "Responder",
     "Thread",
+    "ThreadBusy",
     "Tool",
     "ToolCall",
+    "TurnFailed",
+    "TurnResult",
     "Workspace",
 ]

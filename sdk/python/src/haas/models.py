@@ -3,7 +3,7 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
-from .events import Event
+from .events import Completed, Event, Interrupted
 
 EVENTS = TypeAdapter(Event)
 
@@ -26,6 +26,14 @@ class Conflict(HaasError):
 
 class ApiUnavailable(HaasError):
     """The API stayed unreachable for longer than the client's give_up_after."""
+
+
+class ThreadBusy(HaasError):
+    """`Thread.run` found a turn already running, so it sent nothing."""
+
+
+class TurnFailed(HaasError):
+    """The harness reported that the turn failed; the message is the harness's."""
 
 
 @dataclass(frozen=True)
@@ -75,6 +83,15 @@ class LogRow:
 class LogPage:
     rows: list[LogRow]
     next: int
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    """How a turn that `Thread.run` waited for ended. `text` is the model's last text in the
+    turn, or None when it wrote none."""
+
+    text: str | None
+    outcome: Completed | Interrupted
 
 
 @dataclass(frozen=True)

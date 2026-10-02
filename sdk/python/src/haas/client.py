@@ -8,6 +8,7 @@ from typing import Any, Self
 
 import httpx
 
+from .events import Content, Failed, TurnFinished, TurnStarted
 from .models import (
     Conflict,
     Consistency,
@@ -17,8 +18,11 @@ from .models import (
     LogRow,
     ModelCall,
     NotFound,
+    ThreadBusy,
     Tool,
     ToolCall,
+    TurnFailed,
+    TurnResult,
 )
 from .responder import Responder
 from .retry import Retryable, retry
@@ -227,11 +231,81 @@ class Thread:
         """Interrupt the current turn; returns the interrupt's event ID."""
         return await self._append("interrupt", {"type": "interrupt"}, idempotency_key)
 
+    async def run(self, text: str, *, idempotency_key: str | None = None) -> TurnResult:
+        """Send a user message to an idle thread and wait for the turn it starts to finish.
+
+        With `idempotency_key`, a rerun after a restart finds the message the first run sent and
+        waits on its turn instead of sending it again. A rollback that deletes the message
+        sends it again, once no turn is running.
+
+        Errors:
+        - ThreadBusy: a turn was already running, so nothing was sent.
+        - TurnFailed: the harness reported the turn failed; the message stays in the log.
+
+        Steps:
+        1. Read the whole log to find the message or, without it, to check no turn is open,
+           then send the message.
+        2. Follow the log from the message to the next `TurnFinished`, keeping the model's
+           text and dropping what rollbacks delete.
+        """
+        key = idempotency_key or new_key()
+        message = await self._start(text, key, wait=False)
+        texts: dict[int, str] = {}
+        after = message
+        while True:
+            page = await self.read(after, limit=1000, wait_ms=FOLLOW_WAIT_MS)
+            for row in page.rows:
+                after = row.event_id
+                rolled_back = row.rolled_back
+                if rolled_back is not None:
+                    texts = {
+                        i: said for i, said in texts.items() if i not in rolled_back
+                    }
+                    if message in rolled_back:
+                        message = after = await self._start(text, key, wait=True)
+                        break
+                    continue
+                event = row.event
+                if isinstance(event, Content) and event.kind == "text":
+                    texts[row.event_id] = event.text
+                if isinstance(event, TurnFinished):
+                    outcome = event.outcome
+                    if isinstance(outcome, Failed):
+                        raise TurnFailed(outcome.message)
+                    answer = next(reversed(texts.values()), None)
+                    return TurnResult(text=answer, outcome=outcome)
+
+    async def _start(self, text: str, key: str, *, wait: bool) -> int:
+        """Returns the event ID of the user message carrying `key`, sending it first when the
+        log has none. It sends only while no turn is running: with `wait` it waits for the
+        running turn to finish, and without it raises ThreadBusy."""
+        client = self._client
+        while True:
+            open_turn, found, end = await retry(
+                client._give_up_after, lambda: self._scan("user_message", key)
+            )
+            if found is not None:
+                return found
+            if not open_turn:
+                data = {"type": "user_message", "text": text}
+                return await self._post("messages", data, key, search=False)
+            if not wait:
+                raise ThreadBusy(f"Thread {self.id} is in the middle of a turn")
+            await self._turn_end(end)
+
+    async def _turn_end(self, after: int) -> None:
+        """Waits for a `TurnFinished` or a rollback after `after`."""
+        while True:
+            page = await self.read(after, limit=1000, wait_ms=FOLLOW_WAIT_MS)
+            for row in page.rows:
+                if row.rolled_back is not None or isinstance(row.event, TurnFinished):
+                    return
+            after = page.next
+
     async def _append(
         self, path: str, data: dict[str, Any], idempotency_key: str | None
     ) -> int:
-        """Posts a message or interrupt. The server doesn't deduplicate them, so before
-        repeating one whose first attempt may have landed, it looks for the key in the log."""
+        """Posts a message or interrupt unless the state file saved its key's event ID."""
         client = self._client
         kind = "messages" if path == "messages" else "interrupts"
         name = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
@@ -239,14 +313,28 @@ class Thread:
         if saved is not None:
             return saved
 
-        key = idempotency_key or new_key()
         # A key the program chose may have been sent by an earlier run that died.
-        search = idempotency_key is not None
+        event_id = await self._post(
+            path,
+            data,
+            idempotency_key or new_key(),
+            search=idempotency_key is not None,
+        )
+        client._save(kind, name, event_id)
+        return event_id
+
+    async def _post(
+        self, path: str, data: dict[str, Any], key: str, *, search: bool
+    ) -> int:
+        """Posts a message or interrupt carrying `key`. The server doesn't deduplicate them, so
+        before repeating one whose first attempt may have landed, it looks for the key in the
+        log; `search` looks before the first attempt too."""
+        client = self._client
 
         async def attempt() -> int:
             nonlocal search
             if search:
-                found = await self._find(data["type"], key)
+                _, found, _ = await self._scan(data["type"], key)
                 if found is not None:
                     return found
             search = True
@@ -260,28 +348,36 @@ class Thread:
             )
             return body["event_id"]
 
-        event_id = await retry(client._give_up_after, attempt)
-        client._save(kind, name, event_id)
-        return event_id
+        return await retry(client._give_up_after, attempt)
 
-    async def _find(self, kind: str, key: str) -> int | None:
-        """The event ID of the message or interrupt carrying `key`, if the log has one."""
+    async def _scan(self, kind: str, key: str) -> tuple[bool, int | None, int]:
+        """Reads the whole log once. Returns whether a turn is open at its end, the event ID of
+        the message or interrupt carrying `key` if the log has one, and the last event ID read.
+        Raises Retryable when the API can't be reached."""
         after = 0
+        open_turn = False
+        found = None
         while True:
             body = await self._client._attempt(
                 "GET", f"/threads/{self.id}/log", params={"after": after, "limit": 1000}
             )
-            for row in body["rows"]:
-                data = row["data"]
+            if not body["rows"]:
+                return open_turn, found, after
+            for fields in body["rows"]:
+                row = LogRow(**fields)
+                data = row.data
                 if (
-                    row["type"] == "response"
+                    row.type == "response"
                     and isinstance(data, dict)
                     and data.get("type") == kind
                     and data.get("idempotency_key") == key
                 ):
-                    return row["event_id"]
-            if not body["rows"]:
-                return None
+                    found = row.event_id
+                event = row.event
+                if isinstance(event, TurnStarted):
+                    open_turn = True
+                elif isinstance(event, TurnFinished):
+                    open_turn = False
             after = body["next"]
 
     async def read(self, after: int = 0, limit: int = 100, wait_ms: int = 0) -> LogPage:
