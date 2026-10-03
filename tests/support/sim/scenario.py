@@ -1,0 +1,202 @@
+"""Scenarios: everything a test does to one HaaS process and one thread, as a list of steps run
+in order. The scenario passes when every step completes, the thread's last turn finishes,
+nothing panicked and every request has exactly one answer. Start at Scenario."""
+
+import asyncio
+import json
+import re
+from collections import Counter
+from collections.abc import Sequence
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from typing import Any
+
+from .api import Api, Request
+from .process import Process
+
+# Escape sequences the log's colors are written with.
+COLOR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+@dataclass(frozen=True)
+class Send:
+    """Sends a user message to the thread."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class Answer:
+    """Waits for the thread's next request, checks it, and answers it.
+
+    `expect` is a partial match on the request's data, which is what the model or client
+    receives: a dict matches when each of its keys matches, a list when its items match items
+    of the request's list in order, with others allowed between them, and anything else when
+    it's equal.
+    """
+
+    target: str
+    answer: dict[str, Any]
+    expect: Any = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Span:
+    """The `nth` time a tracing span logs a line in the run, counting every start of the
+    process. The span is named by module and function, like `thread_lease::commit`, and logs
+    a line when something inside it does, such as `ret`'s record of its return."""
+
+    name: str
+    nth: int = 1
+
+    def logged(self, line: str) -> bool:
+        module, function = self.name.split("::")
+        pattern = rf"[\s:]{function}(\{{[^}}]*\}})?: haas::(\w+::)*{module}: "
+        return re.search(pattern, COLOR.sub("", line)) is not None
+
+
+@dataclass(frozen=True)
+class Kill:
+    """Kills the process and everything it started, at once."""
+
+
+@dataclass(frozen=True)
+class Pause:
+    """Freezes the process and everything it started for `seconds`."""
+
+    seconds: float
+
+
+@dataclass(frozen=True)
+class Start:
+    """Starts the process: first, and again after a Kill."""
+
+
+@dataclass(frozen=True)
+class At:
+    """Waits until the span has logged, then runs `action`. Without an action it only waits,
+    so the steps after it happen after the span.
+
+    Spans are read from the process's log, so the action lands shortly after the span, not
+    exactly at it."""
+
+    span: Span
+    action: Kill | Pause | None = None
+
+
+Step = Send | Answer | At | Kill | Pause | Start
+
+
+@dataclass(frozen=True)
+class Scenario:
+    """A thread's configuration, its workspace's consistency settings, and the steps run
+    against it."""
+
+    steps: Sequence[Step]
+    harness: str
+    model: str
+    tools: Sequence[dict[str, Any]] = ()
+    consistency: dict[str, bool] = field(default_factory=dict)
+
+    async def run(self, process: Process, timeout: float = 600) -> None:
+        """Runs the steps against `process` and checks the result.
+
+        Steps:
+        1. Run each step in order. The first Start also creates the workspace and the
+           thread; every Start connects a responder, which gets every open request.
+           Answer takes the thread's requests in the order they arrive.
+        2. Wait for the thread's last turn to finish, then check for panics and that every
+           request has exactly one answer.
+
+        Assumptions: `process` isn't running, and the first step is a Start.
+        """
+        try:
+            await asyncio.wait_for(self._run(process), timeout)
+        finally:
+            process.stop()
+        assert not process.panicked(), "\n".join(process.panicked())
+
+    async def _run(self, process: Process) -> None:
+        async with Api(process.url) as api, AsyncExitStack() as responders:
+            workspace = thread = sent = 0
+            responder = None
+            for index, step in enumerate(self.steps, 1):
+                match step:
+                    case Start():
+                        process.start()
+                        if not workspace:
+                            workspace = await api.create_workspace(self.consistency)
+                            thread = await api.create_thread(
+                                workspace,
+                                harness=self.harness,
+                                model=self.model,
+                                tools=self.tools,
+                            )
+                        responder = await responders.enter_async_context(
+                            api.responder([workspace])
+                        )
+                    case Send(text):
+                        sent = await api.send(thread, text)
+                    case Answer():
+                        assert responder is not None
+                        request = await responder.next()
+                        _check(index, step, request)
+                        reply = await responder.answer(request, step.answer)
+                        assert reply["type"] == "accepted", reply
+                    case At(span, action):
+                        await _wait_for_span(process, span)
+                        if action is not None:
+                            await _act(process, action)
+                    case Kill() | Pause():
+                        await _act(process, step)
+            await api.finish_turn(thread, sent)
+            rows = await api.log(thread)
+        answers = Counter(row.responds_to for row in rows if row.responds_to)
+        unanswered = [
+            row.event_id
+            for row in rows
+            if row.type == "request" and answers[row.event_id] != 1
+        ]
+        assert not unanswered, f"Requests without exactly one answer: {unanswered}"
+
+
+def _check(index: int, step: Answer, request: Request) -> None:
+    assert request.target == step.target and _matches(request.data, step.expect), (
+        f"Step {index} expected a {step.target} request containing\n"
+        f"{json.dumps(step.expect, indent=2)}\ngot a {request.target} request\n"
+        f"{json.dumps(request.data, indent=2)[:4000]}"
+    )
+
+
+def _matches(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(
+            key in actual and _matches(actual[key], value)
+            for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        if not isinstance(actual, list):
+            return False
+        items = iter(actual)
+        return all(any(_matches(item, wanted) for item in items) for wanted in expected)
+    return actual == expected
+
+
+async def _wait_for_span(process: Process, span: Span) -> None:
+    """Waits until the log holds `span.nth` complete lines from the span."""
+    while True:
+        lines = process.log.read_bytes().split(b"\n")[:-1]
+        logged = sum(span.logged(line.decode(errors="replace")) for line in lines)
+        if logged >= span.nth:
+            return
+        await asyncio.sleep(0.05)
+
+
+async def _act(process: Process, action: Kill | Pause) -> None:
+    match action:
+        case Kill():
+            process.kill()
+        case Pause(seconds):
+            process.stall()
+            await asyncio.sleep(seconds)
+            process.resume()

@@ -1,12 +1,10 @@
 import asyncio
-from collections import Counter
 from pathlib import Path
-from typing import Any
 
 import pytest
 from sim import answers
-from sim.api import Api, Request
 from sim.process import Process
+from sim.scenario import Answer, At, Kill, Scenario, Send, Span, Start
 
 ECHO = {
     "name": "echo",
@@ -21,45 +19,67 @@ ECHO = {
 
 @pytest.mark.parametrize("harness", ["codex", "opencode"])
 def test_a_turn_with_a_client_tool_completes(tmp_path: Path, harness: str):
-    haas = Process.all_in_one(tmp_path)
-    haas.start()
-    replies = iter(
-        [
-            answers.calls("r1", ("call_1", "echo", {"text": "hello"})),
-            answers.text("r2", "Done."),
-        ]
+    scenario = Scenario(
+        harness=harness,
+        model="gpt-5.1-codex",
+        tools=[ECHO],
+        steps=[
+            Start(),
+            Send("Echo hello"),
+            Answer(
+                "model",
+                answers.calls("r1", ("call_1", "echo", {"text": "hello"})),
+                expect={"body": {"input": [{"role": "user"}]}},
+            ),
+            At(Span("thread_lease::commit", nth=3)),
+            Answer(
+                "client",
+                answers.output("hello"),
+                expect={"name": "echo", "arguments": {"text": "hello"}},
+            ),
+            Answer(
+                "model",
+                answers.text("r2", "Done."),
+                expect={
+                    "body": {
+                        "input": [{"type": "function_call_output", "call_id": "call_1"}]
+                    }
+                },
+            ),
+        ],
     )
+    asyncio.run(scenario.run(Process.all_in_one(tmp_path)))
 
-    async def answer(request: Request) -> dict[str, Any]:
-        if request.target == "client":
-            return answers.output(request.data["arguments"]["text"])
-        return next(replies)
 
-    async def scenario():
-        async with Api(haas.url) as api:
-            workspace = await api.create_workspace()
-            thread = await api.create_thread(
-                workspace, harness=harness, model="gpt-5.1-codex", tools=[ECHO]
-            )
-            async with api.responder([workspace]) as responder:
-                message = await api.send(thread, "Echo hello")
-                rows = await asyncio.wait_for(
-                    responder.serve(answer, until=api.finish_turn(thread, message)),
-                    timeout=600,
-                )
-
-            assert rows[-1].event == {
-                "type": "turn_finished",
-                "outcome": {"type": "completed"},
-            }
-            log = await api.log(thread)
-            answered = Counter(row.responds_to for row in log if row.responds_to)
-            assert all(
-                answered[row.event_id] == 1 for row in log if row.type == "request"
-            ), log
-
-    try:
-        asyncio.run(scenario())
-    finally:
-        haas.stop()
-    assert not haas.panicked()
+@pytest.mark.parametrize("harness", ["codex", "opencode"])
+def test_a_turn_resumes_after_a_crash_once_its_client_request_is_committed(
+    tmp_path: Path, harness: str
+):
+    scenario = Scenario(
+        harness=harness,
+        model="gpt-5.1-codex",
+        tools=[ECHO],
+        consistency={"workspace": True},
+        steps=[
+            Start(),
+            Send("Echo hello"),
+            Answer("model", answers.calls("r1", ("call_1", "echo", {"text": "hello"}))),
+            At(Span("thread_lease::commit", nth=3), Kill()),
+            Start(),
+            Answer(
+                "client",
+                answers.output("hello"),
+                expect={"name": "echo", "arguments": {"text": "hello"}},
+            ),
+            Answer(
+                "model",
+                answers.text("r2", "Done."),
+                expect={
+                    "body": {
+                        "input": [{"type": "function_call_output", "call_id": "call_1"}]
+                    }
+                },
+            ),
+        ],
+    )
+    asyncio.run(scenario.run(Process.all_in_one(tmp_path)))
