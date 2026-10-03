@@ -1,4 +1,4 @@
-"""Scenarios: everything a test does to one HaaS process and one thread, as a list of steps run
+"""Scenarios: everything a test does to HaaS's processes and one thread, as a list of steps run
 in order. The scenario passes when every step completes, the thread's last turn finishes,
 nothing panicked and every request has exactly one answer. Start at Scenario."""
 
@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .api import Api, Request
@@ -42,11 +43,13 @@ class Answer:
 
 @dataclass(frozen=True)
 class Span:
-    """The `nth` time a tracing span logs a line in the run, counting every start of the
-    process. The span is named by module and function, like `thread_lease::commit`, and logs
-    a line when something inside it does, such as `ret`'s record of its return."""
+    """The `nth` time a tracing span logs a line in the process named `process`, counting
+    every start of it. The span is named by module and function, like
+    `thread_lease::commit`, and logs a line when something inside it does, such as `ret`'s
+    record of its return."""
 
     name: str
+    process: str
     nth: int = 1
 
     def logged(self, line: str) -> bool:
@@ -57,19 +60,26 @@ class Span:
 
 @dataclass(frozen=True)
 class Kill:
-    """Kills the process and everything it started, at once."""
+    """Kills the named process and everything it started, at once."""
+
+    process: str
 
 
 @dataclass(frozen=True)
 class Pause:
-    """Freezes the process and everything it started for `seconds`."""
+    """Freezes the named process and everything it started for `seconds`."""
 
+    process: str
     seconds: float
 
 
 @dataclass(frozen=True)
 class Start:
-    """Starts the process: first, and again after a Kill."""
+    """Starts the process `name` running `service`: "all", "api", "harness" or "workspace".
+    A name started again after a Kill runs the same service on the same port and log."""
+
+    name: str
+    service: str = "all"
 
 
 @dataclass(frozen=True)
@@ -98,33 +108,45 @@ class Scenario:
     tools: Sequence[dict[str, Any]] = ()
     consistency: dict[str, bool] = field(default_factory=dict)
 
-    async def run(self, process: Process, timeout: float = 600) -> None:
-        """Runs the steps against `process` and checks the result.
+    async def run(self, directory: Path, timeout: float = 600) -> None:
+        """Runs the steps with processes that share the database and file store in
+        `directory`, and checks the result.
 
         Steps:
-        1. Run each step in order. The first Start also creates the workspace and the
-           thread; every Start connects a responder, which gets every open request.
+        1. Run each step in order. The first Start of a process that serves the API also
+           creates the workspace and the thread, and the scenario talks to that process from
+           then on. Each Start of it connects a responder, which gets every open request.
            Answer takes the thread's requests in the order they arrive.
-        2. Wait for the thread's last turn to finish, then check for panics and that every
-           request has exactly one answer.
+        2. Wait for the thread's last turn to finish, then check for panics in every process
+           and that every request has exactly one answer.
 
-        Assumptions: `process` isn't running, and the first step is a Start.
+        Assumptions: a process that serves the API starts before any Send or Answer.
         """
+        processes: dict[str, Process] = {}
         try:
-            await asyncio.wait_for(self._run(process), timeout)
+            await asyncio.wait_for(self._run(directory, processes), timeout)
         finally:
-            process.stop()
-        assert not process.panicked(), "\n".join(process.panicked())
+            for process in processes.values():
+                process.stop()
+        panics = [line for process in processes.values() for line in process.panicked()]
+        assert not panics, "\n".join(panics)
 
-    async def _run(self, process: Process) -> None:
-        async with Api(process.url) as api, AsyncExitStack() as responders:
-            workspace = thread = sent = 0
+    async def _run(self, directory: Path, processes: dict[str, Process]) -> None:
+        async with AsyncExitStack() as stack:
+            api: Api | None = None
             responder = None
+            workspace = thread = sent = 0
             for index, step in enumerate(self.steps, 1):
                 match step:
-                    case Start():
+                    case Start(name, service):
+                        if name not in processes:
+                            processes[name] = Process.service(service, name, directory)
+                        process = processes[name]
                         process.start()
-                        if not workspace:
+                        if service not in ("all", "api"):
+                            continue
+                        if api is None:
+                            api = await stack.enter_async_context(Api(process.url))
                             workspace = await api.create_workspace(self.consistency)
                             thread = await api.create_thread(
                                 workspace,
@@ -132,10 +154,12 @@ class Scenario:
                                 model=self.model,
                                 tools=self.tools,
                             )
-                        responder = await responders.enter_async_context(
-                            api.responder([workspace])
-                        )
+                        if api.url == process.url:
+                            responder = await stack.enter_async_context(
+                                api.responder([workspace])
+                            )
                     case Send(text):
+                        assert api is not None
                         sent = await api.send(thread, text)
                     case Answer():
                         assert responder is not None
@@ -144,11 +168,12 @@ class Scenario:
                         reply = await responder.answer(request, step.answer)
                         assert reply["type"] == "accepted", reply
                     case At(span, action):
-                        await _wait_for_span(process, span)
+                        await _wait_for_span(processes[span.process], span)
                         if action is not None:
-                            await _act(process, action)
+                            await _act(processes, action)
                     case Kill() | Pause():
-                        await _act(process, step)
+                        await _act(processes, step)
+            assert api is not None
             await api.finish_turn(thread, sent)
             rows = await api.log(thread)
         answers = Counter(row.responds_to for row in rows if row.responds_to)
@@ -192,11 +217,11 @@ async def _wait_for_span(process: Process, span: Span) -> None:
         await asyncio.sleep(0.05)
 
 
-async def _act(process: Process, action: Kill | Pause) -> None:
+async def _act(processes: dict[str, Process], action: Kill | Pause) -> None:
     match action:
-        case Kill():
-            process.kill()
-        case Pause(seconds):
-            process.stall()
+        case Kill(name):
+            processes[name].kill()
+        case Pause(name, seconds):
+            processes[name].stall()
             await asyncio.sleep(seconds)
-            process.resume()
+            processes[name].resume()

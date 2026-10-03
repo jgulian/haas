@@ -14,6 +14,14 @@ ROOT = Path(__file__).resolve().parents[3]
 # What Rust prints when a thread panics.
 PANIC = "panicked at"
 
+# The binary that runs each service, or all of them.
+BINARIES = {
+    "all": "haas",
+    "api": "haas-api",
+    "harness": "haas-harness",
+    "workspace": "haas-workspace",
+}
+
 
 @cache
 def binary(name: str) -> Path:
@@ -38,7 +46,8 @@ def free_port() -> int:
 
 
 class Process:
-    """A HaaS binary on a SQLite file and file store, serving the API on its own port.
+    """A HaaS binary on a SQLite file and file store. One that serves the API does so on its
+    own port, and start() waits until it listens.
 
     stop() and start() restart it on the same port. It runs in its own process group with the
     Codex, OpenCode and QEMU processes it starts, and kill() and stall() act on the whole group,
@@ -54,6 +63,7 @@ class Process:
         store: Path,
         log: Path,
         env: dict[str, str] | None = None,
+        serves_api: bool = True,
     ) -> None:
         self.name = name
         self.database = database
@@ -62,31 +72,39 @@ class Process:
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self._env = env or {}
+        self._serves_api = serves_api
         self._process: subprocess.Popen[bytes] | None = None
 
     @classmethod
-    def all_in_one(cls, directory: Path) -> "Process":
-        """The `haas` binary, running an API server, a harness manager and a workspace service,
-        with its database, file store, log and workspaces in `directory`.
+    def service(cls, service: str, name: str, directory: Path) -> "Process":
+        """`service`, one of BINARIES, as the process `name`. It shares the database and file
+        store in `directory` with every other process there; its log is `<name>.log` and its
+        workspaces are under `<name>-workspaces`.
 
         Assumptions: `bun run setup` ran, QEMU is on PATH, and HAAS_QEMU_IMAGE names a
         prepared guest image directory.
         """
-        return cls(
-            "haas",
-            database=directory / "haas.sqlite",
-            store=directory / "store",
-            log=directory / "haas.log",
-            env={
-                "RUST_LOG": "info",
+        env = {"RUST_LOG": "info"}
+        if service in ("all", "harness"):
+            env |= {
                 "HAAS_HARNESS_OPENCODE_BIN": str(ROOT / ".haas/bin/opencode"),
                 "HAAS_HARNESS_OPENCODE_PLUGIN": str(ROOT / ".haas/build/thread.js"),
                 "HAAS_HARNESS_CONTEXT_LIMIT": "200000",
                 "HAAS_HARNESS_OUTPUT_LIMIT": "32000",
                 "HAAS_HARNESS_CODEX_ROOT": str(ROOT),
+            }
+        if service in ("all", "workspace"):
+            env |= {
                 "HAAS_WORKSPACE_IMAGE": os.environ["HAAS_QEMU_IMAGE"],
-                "HAAS_WORKSPACE_ROOT": str(directory / "workspaces"),
-            },
+                "HAAS_WORKSPACE_ROOT": str(directory / f"{name}-workspaces"),
+            }
+        return cls(
+            BINARIES[service],
+            database=directory / "haas.sqlite",
+            store=directory / "store",
+            log=directory / f"{name}.log",
+            env=env,
+            serves_api=service in ("all", "api"),
         )
 
     def start(self) -> None:
@@ -104,6 +122,8 @@ class Process:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+        if not self._serves_api:
+            return
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if self._process.poll() is not None:

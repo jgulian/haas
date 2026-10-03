@@ -3,7 +3,6 @@ from pathlib import Path
 
 import pytest
 from sim import answers
-from sim.process import Process
 from sim.scenario import Answer, At, Kill, Scenario, Send, Span, Start
 
 ECHO = {
@@ -24,14 +23,14 @@ def test_a_turn_with_a_client_tool_completes(tmp_path: Path, harness: str):
         model="gpt-5.1-codex",
         tools=[ECHO],
         steps=[
-            Start(),
+            Start("haas"),
             Send("Echo hello"),
             Answer(
                 "model",
                 answers.calls("r1", ("call_1", "echo", {"text": "hello"})),
                 expect={"body": {"input": [{"role": "user"}]}},
             ),
-            At(Span("thread_lease::commit", nth=3)),
+            At(Span("thread_lease::commit", "haas", nth=3)),
             Answer(
                 "client",
                 answers.output("hello"),
@@ -48,7 +47,7 @@ def test_a_turn_with_a_client_tool_completes(tmp_path: Path, harness: str):
             ),
         ],
     )
-    asyncio.run(scenario.run(Process.all_in_one(tmp_path)))
+    asyncio.run(scenario.run(tmp_path))
 
 
 @pytest.mark.parametrize("harness", ["codex", "opencode"])
@@ -61,11 +60,13 @@ def test_a_turn_resumes_after_a_crash_once_its_client_request_is_committed(
         tools=[ECHO],
         consistency={"workspace": True},
         steps=[
-            Start(),
+            Start("api", "api"),
+            Start("harness", "harness"),
+            Start("workspace", "workspace"),
             Send("Echo hello"),
             Answer("model", answers.calls("r1", ("call_1", "echo", {"text": "hello"}))),
-            At(Span("thread_lease::commit", nth=3), Kill()),
-            Start(),
+            At(Span("thread_lease::commit", "harness", nth=3), Kill("harness")),
+            Start("harness", "harness"),
             Answer(
                 "client",
                 answers.output("hello"),
@@ -82,4 +83,4 @@ def test_a_turn_resumes_after_a_crash_once_its_client_request_is_committed(
             ),
         ],
     )
-    asyncio.run(scenario.run(Process.all_in_one(tmp_path)))
+    asyncio.run(scenario.run(tmp_path))
