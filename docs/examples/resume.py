@@ -9,6 +9,7 @@ twice.
 import asyncio
 
 import haas
+from haas.openai import OpenAIModel
 
 
 async def main() -> None:
@@ -17,7 +18,7 @@ async def main() -> None:
             source="./my-repo", idempotency_key="nightly-2026-10-02"
         )
         thread = await workspace.create_thread(
-            model=haas.OpenAIModel("gpt-5"), idempotency_key="upgrade"
+            model=OpenAIModel("gpt-5"), idempotency_key="upgrade"
         )
         result = await thread.run(
             "Upgrade every dependency and fix what breaks.",

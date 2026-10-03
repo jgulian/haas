@@ -10,6 +10,7 @@ import asyncio
 from pathlib import Path
 
 import haas
+from haas.openai import OpenAIModel
 
 OUT = Path("deliveries")
 
@@ -29,7 +30,7 @@ async def main() -> None:
         result = await client.query(
             "Plot sales.csv by month as a PNG and deliver it.",
             source="./reports",
-            model=haas.OpenAIModel("gpt-5"),
+            model=OpenAIModel("gpt-5"),
             tools=[deliver],
         )
     print(result.text)

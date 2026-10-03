@@ -7,6 +7,7 @@ deletes the workspace afterwards. Needs `HAAS_URL` and `OPENAI_API_KEY`.
 import asyncio
 
 import haas
+from haas.openai import OpenAIModel
 
 
 async def main() -> None:
@@ -14,7 +15,7 @@ async def main() -> None:
         result = await client.query(
             "Why does `make test` fail on a clean checkout?",
             source=".",
-            model=haas.OpenAIModel("gpt-5"),
+            model=OpenAIModel("gpt-5"),
             harness="codex",
         )
     print(result.text)

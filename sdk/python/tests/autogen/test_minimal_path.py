@@ -6,9 +6,12 @@ from haas import Haas, ModelCall
 def test_a_responder_answers_a_model_call_and_the_log_shows_it(server, harness):
     calls = []
 
-    async def answer_model(call: ModelCall):
-        calls.append(call)
-        return [{"type": "response.completed", "echo": call.body["input"]}]
+    class Echo:
+        name = "echo"
+
+        async def respond(self, call: ModelCall):
+            calls.append(call)
+            return [{"type": "response.completed", "echo": call.body["input"]}]
 
     async def scenario():
         async with Haas(server.url) as haas:
@@ -24,7 +27,7 @@ def test_a_responder_answers_a_model_call_and_the_log_shows_it(server, harness):
                 "Say hi",
             )
 
-            async with haas.responder([workspace], model=answer_model):
+            async with haas.responder([workspace], model=Echo()):
                 request = harness.request_model(thread.id, {"input": "hi"})
                 assert (await anext(rows)).event_id == request
                 answer = await anext(rows)

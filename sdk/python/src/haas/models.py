@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import TypeAdapter
 
@@ -93,3 +93,13 @@ class ModelCall:
     thread_id: int
     request_id: int
     body: dict[str, Any]
+
+
+class Model(Protocol):
+    """Answers a thread's model calls, such as `haas.openai.OpenAIModel`. `respond` takes the
+    Responses API request the harness built and returns the response's stream events; what it
+    raises reaches the harness as an error event."""
+
+    name: str
+
+    async def respond(self, call: ModelCall) -> list[dict[str, Any]]: ...

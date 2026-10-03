@@ -9,6 +9,7 @@ import asyncio
 from typing import Annotated
 
 import haas
+from haas.openai import OpenAIModel
 from pydantic import Field
 
 TICKETS = {"ENG-12": "Login fails when the password contains a space."}
@@ -27,7 +28,7 @@ async def main() -> None:
         result = await client.query(
             "Fix ENG-12.",
             source="./my-repo",
-            model=haas.OpenAIModel("gpt-5"),
+            model=OpenAIModel("gpt-5"),
             instructions="Look tickets up with lookup_ticket before changing code.",
             tools=[lookup_ticket],
         )

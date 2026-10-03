@@ -8,6 +8,7 @@ keeps every file earlier turns wrote.
 import asyncio
 
 import haas
+from haas.openai import OpenAIModel
 
 
 async def main() -> None:
@@ -16,7 +17,7 @@ async def main() -> None:
             source=haas.Git("https://github.com/psf/requests", ref="main")
         )
         thread = await workspace.create_thread(
-            model=haas.OpenAIModel("gpt-5"),
+            model=OpenAIModel("gpt-5"),
             harness="opencode",
             instructions="You maintain this repository. Keep changes small.",
         )

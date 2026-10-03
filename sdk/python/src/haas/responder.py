@@ -1,13 +1,13 @@
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Self
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
-from .models import InvalidRequest, ModelCall
+from .models import InvalidRequest, Model, ModelCall
 from .retry import Retryable, retry
 from .tools import Tool, ToolContext
 
@@ -39,7 +39,7 @@ class Responder:
         client: "Haas",
         workspaces: list[int],
         *,
-        model: Callable[[ModelCall], Awaitable[list[dict[str, Any]]]] | None,
+        model: Model | None,
         tools: Iterable[Tool],
     ) -> None:
         self._client = client
@@ -174,9 +174,9 @@ class Responder:
             if self._model is None:
                 return None
             try:
-                events = await self._model(ModelCall(*ids, body=data["body"]))
+                events = await self._model.respond(ModelCall(*ids, body=data["body"]))
             except Exception as error:
-                logger.exception("The model handler failed")
+                logger.exception("Model %r failed", self._model.name)
                 events = [{"type": "error", "message": str(error)}]
             return {"type": "model", "events": events}
 

@@ -1,7 +1,7 @@
 import json
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Iterable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Self
@@ -16,7 +16,7 @@ from .models import (
     InvalidRequest,
     LogPage,
     LogRow,
-    ModelCall,
+    Model,
     NotFound,
     ThreadBusy,
     TurnFailed,
@@ -109,7 +109,7 @@ class Haas:
         self,
         workspaces: Iterable["Workspace | int"],
         *,
-        model: Callable[[ModelCall], Awaitable[list[dict[str, Any]]]] | None = None,
+        model: Model | None = None,
         tools: Iterable[Tool] = (),
     ) -> Responder:
         """Answer the model and client-tool requests of every thread on the workspaces."""

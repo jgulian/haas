@@ -9,8 +9,9 @@ import asyncio
 import os
 
 import haas
+from haas.openai import OpenAIModel
 
-model = haas.OpenAIModel(
+model = OpenAIModel(
     "thinkingmachines/inkling",
     base_url="https://openrouter.ai/api/v1",
     api_key=os.environ["OPENROUTER_API_KEY"],

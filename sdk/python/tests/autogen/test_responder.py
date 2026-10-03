@@ -18,6 +18,15 @@ async def response(harness, thread_id, request_id, timeout=10.0):
     return data
 
 
+class Completes:
+    """A model whose every response is just a completion."""
+
+    name = "test-model"
+
+    async def respond(self, call):
+        return [{"type": "response.completed"}]
+
+
 async def thread_on_new_workspace(haas, tools=()):
     workspace = await haas.create_workspace()
     thread = await workspace.create_thread(model="gpt-5", tools=tools)
@@ -39,12 +48,11 @@ def test_handlers_run_concurrently_and_failures_become_errors(server, harness):
             """Fails."""
             raise RuntimeError("no such ticket")
 
-        async def model(call):
-            return [{"type": "response.completed"}]
-
         async with Haas(server.url) as haas:
             workspace, thread = await thread_on_new_workspace(haas, [slow, fail])
-            async with haas.responder([workspace], model=model, tools=[slow, fail]):
+            async with haas.responder(
+                [workspace], model=Completes(), tools=[slow, fail]
+            ):
                 slow_request = harness.request_tool(thread.id, "slow", {})
                 model_request = harness.request_model(thread.id, {})
                 failing = harness.request_tool(thread.id, "fail", {})
@@ -98,14 +106,13 @@ def test_an_interrupt_cancels_the_running_handler(server, harness):
 
 def test_a_newer_responder_takes_over_and_the_older_one_stops(server, harness):
     async def scenario():
-        async def model(call):
-            return [{"type": "response.completed"}]
-
         async with Haas(server.url) as haas:
             workspace, thread = await thread_on_new_workspace(haas)
-            first = asyncio.create_task(haas.responder([workspace], model=model).run())
+            first = asyncio.create_task(
+                haas.responder([workspace], model=Completes()).run()
+            )
             await asyncio.sleep(0.5)
-            async with haas.responder([workspace], model=model):
+            async with haas.responder([workspace], model=Completes()):
                 await asyncio.wait_for(first, 10)
                 request = harness.request_model(thread.id, {})
                 await response(harness, thread.id, request)
