@@ -1,7 +1,7 @@
 import asyncio
 import json
 
-from haas import Haas, Tool
+from haas import Haas, ToolContext, tool
 
 
 def run(scenario):
@@ -18,11 +18,9 @@ async def response(harness, thread_id, request_id, timeout=10.0):
     return data
 
 
-async def thread_on_new_workspace(haas):
+async def thread_on_new_workspace(haas, tools=()):
     workspace = await haas.create_workspace()
-    thread = await workspace.create_thread(
-        model="gpt-5", tools=[Tool("slow", "Waits"), Tool("fail", "Fails")]
-    )
+    thread = await workspace.create_thread(model="gpt-5", tools=tools)
     return workspace, thread
 
 
@@ -30,20 +28,23 @@ def test_handlers_run_concurrently_and_failures_become_errors(server, harness):
     async def scenario():
         release = asyncio.Event()
 
-        async def slow(arguments, call):
+        @tool
+        async def slow() -> str:
+            """Waits."""
             await release.wait()
             return "done"
 
-        async def fail(arguments, call):
+        @tool
+        async def fail() -> str:
+            """Fails."""
             raise RuntimeError("no such ticket")
 
         async def model(call):
             return [{"type": "response.completed"}]
 
         async with Haas(server.url) as haas:
-            workspace, thread = await thread_on_new_workspace(haas)
-            tools = {"slow": slow, "fail": fail}
-            async with haas.responder([workspace], model=model, tools=tools):
+            workspace, thread = await thread_on_new_workspace(haas, [slow, fail])
+            async with haas.responder([workspace], model=model, tools=[slow, fail]):
                 slow_request = harness.request_tool(thread.id, "slow", {})
                 model_request = harness.request_model(thread.id, {})
                 failing = harness.request_tool(thread.id, "fail", {})
@@ -72,7 +73,9 @@ def test_an_interrupt_cancels_the_running_handler(server, harness):
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
-        async def slow(arguments, call):
+        @tool
+        async def slow() -> str:
+            """Waits until cancelled."""
             started.set()
             try:
                 await asyncio.Event().wait()
@@ -82,8 +85,8 @@ def test_an_interrupt_cancels_the_running_handler(server, harness):
             return "never reached"
 
         async with Haas(server.url) as haas:
-            workspace, thread = await thread_on_new_workspace(haas)
-            async with haas.responder([workspace], tools={"slow": slow}):
+            workspace, thread = await thread_on_new_workspace(haas, [slow])
+            async with haas.responder([workspace], tools=[slow]):
                 request = harness.request_tool(thread.id, "slow", {})
                 await asyncio.wait_for(started.wait(), 10)
                 await thread.interrupt()
@@ -116,15 +119,17 @@ def test_a_responder_rides_out_an_api_restart(server, harness):
         release = asyncio.Event()
         calls = []
 
-        async def slow(arguments, call):
-            calls.append(call.request_id)
+        @tool
+        async def slow(context: ToolContext) -> str:
+            """Waits."""
+            calls.append(context.request_id)
             started.set()
             await release.wait()
             return "done"
 
         async with Haas(server.url) as haas:
-            workspace, thread = await thread_on_new_workspace(haas)
-            async with haas.responder([workspace], tools={"slow": slow}):
+            workspace, thread = await thread_on_new_workspace(haas, [slow])
+            async with haas.responder([workspace], tools=[slow]):
                 request = harness.request_tool(thread.id, "slow", {})
                 await asyncio.wait_for(started.wait(), 10)
                 server.stop()
@@ -149,14 +154,16 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
     state = tmp_path / "agent.json"
 
     async def first_run():
-        async def lookup(arguments, call):
+        @tool
+        async def slow() -> str:
+            """Looks a ticket up."""
             # The API goes down before the answer can be sent, and the program then dies.
             await asyncio.to_thread(server.stop)
             return "ticket 12"
 
         async with Haas(server.url, state=state) as haas:
-            workspace, thread = await thread_on_new_workspace(haas)
-            async with haas.responder([workspace], tools={"slow": lookup}):
+            workspace, thread = await thread_on_new_workspace(haas, [slow])
+            async with haas.responder([workspace], tools=[slow]):
                 request = harness.request_tool(thread.id, "slow", {})
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + 10
@@ -172,12 +179,14 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
     server.start()
 
     async def restarted():
-        async def never(arguments, call):
+        @tool
+        async def slow() -> str:
+            """Never runs."""
             raise AssertionError("the saved answer should be sent instead")
 
         async with (
             Haas(server.url, state=state) as haas,
-            haas.responder([workspace_id], tools={"slow": never}),
+            haas.responder([workspace_id], tools=[slow]),
         ):
             assert await response(harness, thread_id, request) == {
                 "type": "client",
@@ -187,3 +196,26 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
         assert json.loads(state.read_text())["answers"] == {}
 
     run(restarted)
+
+
+def test_a_tool_gets_validated_arguments_and_its_calls_context(server, harness):
+    async def scenario():
+        @tool
+        async def lookup(context: ToolContext, ticket: str) -> str:
+            """Read a ticket."""
+            return f"{context.workspace.id}/{context.thread.id}/{context.request_id}: {ticket}"
+
+        async with Haas(server.url) as haas:
+            workspace, thread = await thread_on_new_workspace(haas, [lookup])
+            async with haas.responder([workspace], tools=[lookup]):
+                good = harness.request_tool(thread.id, "lookup", {"ticket": "ENG-12"})
+                bad = harness.request_tool(thread.id, "lookup", {"ticket": 12})
+                assert await response(harness, thread.id, good) == {
+                    "type": "client",
+                    "output": f"{workspace.id}/{thread.id}/{good}: ENG-12",
+                }
+                answer = await response(harness, thread.id, bad)
+                assert answer["type"] == "client"
+                assert "ticket" in answer["error"]
+
+    run(scenario)

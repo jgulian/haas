@@ -10,12 +10,11 @@ from .models import (
     ModelCall,
     NotFound,
     ThreadBusy,
-    Tool,
-    ToolCall,
     TurnFailed,
     TurnResult,
 )
 from .responder import Responder
+from .tools import Tool, ToolContext, tool
 
 __all__ = [
     "ApiUnavailable",
@@ -32,8 +31,9 @@ __all__ = [
     "Thread",
     "ThreadBusy",
     "Tool",
-    "ToolCall",
+    "ToolContext",
     "TurnFailed",
     "TurnResult",
     "Workspace",
+    "tool",
 ]

@@ -1,7 +1,7 @@
 import json
 import os
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Self
@@ -19,14 +19,13 @@ from .models import (
     ModelCall,
     NotFound,
     ThreadBusy,
-    Tool,
-    ToolCall,
     TurnFailed,
     TurnResult,
 )
 from .responder import Responder
 from .retry import Retryable, retry
 from .state import State
+from .tools import Tool
 
 # How long each long poll waits on the server for new rows.
 FOLLOW_WAIT_MS = 30_000
@@ -111,16 +110,14 @@ class Haas:
         workspaces: Iterable["Workspace | int"],
         *,
         model: Callable[[ModelCall], Awaitable[list[dict[str, Any]]]] | None = None,
-        tools: Mapping[str, Callable[[Any, ToolCall], Awaitable[str]]] | None = None,
+        tools: Iterable[Tool] = (),
     ) -> Responder:
         """Answer the model and client-tool requests of every thread on the workspaces."""
         return Responder(
-            self.base_url,
+            self,
             [w.id if isinstance(w, Workspace) else w for w in workspaces],
             model=model,
-            tools=tools or {},
-            state=self._state,
-            give_up_after=self._give_up_after,
+            tools=tools,
         )
 
     def _saved(self, kind: str, name: str | None) -> int | None:
@@ -203,7 +200,14 @@ class Workspace:
                 "workspace_id": self.id,
                 "harness": harness,
                 "system_prompt": system_prompt,
-                "tools": [asdict(tool) for tool in tools],
+                "tools": [
+                    {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                    for tool in tools
+                ],
                 "metadata": metadata,
                 "idempotency_key": idempotency_key or new_key(),
             },

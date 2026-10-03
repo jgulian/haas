@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import TypeAdapter
@@ -43,15 +43,6 @@ class Consistency:
     model: bool = False
     external_tool: bool = False
     workspace: bool = False
-
-
-@dataclass(frozen=True)
-class Tool:
-    """A tool offered to a thread's model. Client tools are answered by a Responder."""
-
-    name: str
-    description: str
-    parameters: dict[str, Any] = field(default_factory=lambda: {"type": "object"})
 
 
 @dataclass(frozen=True)
@@ -102,12 +93,3 @@ class ModelCall:
     thread_id: int
     request_id: int
     body: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class ToolCall:
-    workspace_id: int
-    thread_id: int
-    request_id: int
-    name: str
-    arguments: Any

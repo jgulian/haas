@@ -1,15 +1,18 @@
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Self
+from collections.abc import Awaitable, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Self
 
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
-from .models import InvalidRequest, ModelCall, ToolCall
+from .models import InvalidRequest, ModelCall
 from .retry import Retryable, retry
-from .state import State
+from .tools import Tool, ToolContext
+
+if TYPE_CHECKING:
+    from .client import Haas
 
 logger = logging.getLogger("haas")
 
@@ -33,30 +36,29 @@ class Responder:
 
     def __init__(
         self,
-        base_url: str,
+        client: "Haas",
         workspaces: list[int],
         *,
         model: Callable[[ModelCall], Awaitable[list[dict[str, Any]]]] | None,
-        tools: Mapping[str, Callable[[Any, ToolCall], Awaitable[str]]],
-        state: State | None,
-        give_up_after: float | None,
+        tools: Iterable[Tool],
     ) -> None:
-        self._url = base_url.replace("http", "ws", 1) + "/responder"
+        self._client = client
+        self._url = client.base_url.replace("http", "ws", 1) + "/responder"
         self._workspaces = workspaces
         self._model = model
-        self._tools = dict(tools)
-        self._state = state
-        self._give_up_after = give_up_after
+        self._tools = {tool.name: tool for tool in tools}
+        self._state = client._state
+        self._give_up_after = client._give_up_after
         self._targets = [
             target
-            for target, present in (("model", model), ("client", tools))
+            for target, present in (("model", model), ("client", self._tools))
             if present
         ]
         self._socket: ClientConnection | None = None
         # Each request this responder started: its running handler, or its answer until the
         # server accepts or rejects it. Saved answers from an earlier run start here too.
         self._requests: dict[Key, asyncio.Task[None] | dict[str, Any]] = dict(
-            state.answers() if state is not None else {}
+            self._state.answers() if self._state is not None else {}
         )
         self._task: asyncio.Task[None] | None = None
 
@@ -165,7 +167,7 @@ class Responder:
         await self._send_answer(key, answer)
 
     async def _answer(self, message: dict[str, Any]) -> dict[str, Any] | None:
-        """Runs the request's handler. Returns None when there is no handler for it."""
+        """Runs the request's model handler or tool. Returns None when there is none for it."""
         data = message["data"]
         ids = (message["workspace_id"], message["thread_id"], message["request_id"])
         if message["target"] == "model":
@@ -178,17 +180,19 @@ class Responder:
                 events = [{"type": "error", "message": str(error)}]
             return {"type": "model", "events": events}
 
-        call = ToolCall(*ids, name=data["name"], arguments=data["arguments"])
+        tool = self._tools.get(data["name"])
+        if tool is None:
+            logger.warning("No tool %r; leaving its call unanswered", data["name"])
+            return None
+        context = ToolContext(
+            workspace=self._client.workspace(message["workspace_id"]),
+            thread=self._client.thread(message["thread_id"]),
+            request_id=message["request_id"],
+        )
         try:
-            handler = self._tools.get(call.name)
-            if handler is None:
-                logger.warning(
-                    "No handler for tool %r; leaving it unanswered", call.name
-                )
-                return None
-            output = await handler(call.arguments, call)
+            output = await tool.call(data["arguments"], context)
         except Exception as error:
-            logger.exception("The handler for tool %r failed", call.name)
+            logger.exception("Tool %r failed", tool.name)
             return {"type": "client", "error": str(error)}
         return {"type": "client", "output": output}
 

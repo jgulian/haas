@@ -12,7 +12,7 @@ from haas import (
     HaasError,
     InvalidRequest,
     NotFound,
-    Tool,
+    tool,
 )
 
 
@@ -33,11 +33,16 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
             workspace = await haas.create_workspace(
                 archive, consistency=Consistency(model=True)
             )
-            tool = Tool("lookup", "Read a ticket")
+
+            @tool
+            async def lookup(ticket: str) -> str:
+                """Read a ticket."""
+                return ticket
+
             with pytest.raises(InvalidRequest):
-                await workspace.create_thread(model="gpt-5", tools=[tool, tool])
+                await workspace.create_thread(model="gpt-5", tools=[lookup, lookup])
             thread = await workspace.create_thread(
-                model="gpt-5", harness="codex", tools=[tool]
+                model="gpt-5", harness="codex", tools=[lookup]
             )
             await thread.send("hi")
             await thread.interrupt()
