@@ -1,5 +1,6 @@
-//! What a harness asks of the workspace: its metadata, one of the two workspace tools every
-//! native harness tool maps onto, or only a checkpoint, each optionally checkpointed. `tests/fixtures/tools.json` pins
+//! What a harness or a client asks of the workspace: its metadata, one of the two workspace
+//! tools every native harness tool maps onto, a file copied out or in, a snapshot, or only a
+//! checkpoint, each optionally checkpointed. `tests/fixtures/tools.json` pins
 //! the JSON. Types only: the workspace service answers them. Start at [`WorkspaceRequest`].
 
 use chrono::{DateTime, Utc};
@@ -26,6 +27,25 @@ pub enum WorkspaceTool {
     Metadata,
     Shell(ShellRequest),
     WriteStdin(WriteStdinRequest),
+    /// Copy one file, relative to the working directory, into the file store.
+    ReadFile {
+        path: String,
+    },
+    /// Copy the file-store object `key` to `path`, relative to the working directory, creating
+    /// its directories and replacing any file there.
+    WriteFile {
+        path: String,
+        key: String,
+    },
+    /// Copy a gzip tarball of the working directory's files into the file store: those an
+    /// `include` glob selects, or all of them without any, and no `exclude` glob does. Globs
+    /// follow `.gitignore`, as `runner.py`'s `files` describes.
+    Snapshot {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        include: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude: Vec<String>,
+    },
     /// Nothing but a checkpoint, which this request always takes whatever its `checkpoint` says.
     /// The harness manager sends it ahead of a request that waits for durability; harnesses
     /// never see it.
@@ -73,8 +93,16 @@ pub enum WorkspaceResult {
     Metadata(WorkspaceMetadata),
     /// The command ran, whatever its exit code.
     Command(CommandResult),
-    /// The workspace could not run it, for example because the session is unknown.
+    /// The workspace could not run it, for example because the session is unknown or the file
+    /// is missing.
     Error(String),
+    /// A file or snapshot copied into the file store, at `key`, `size` bytes long.
+    File {
+        key: String,
+        size: u64,
+    },
+    /// `write_file` replaced the file.
+    Written,
     /// The answer to [`WorkspaceTool::Checkpoint`]: the save holding every earlier request is
     /// committed.
     Checkpoint,

@@ -25,7 +25,7 @@ fn the_tool_fixtures_round_trip() {
 #[test]
 fn unknown_fields_and_tools_are_rejected() {
     let unknown_field = json!({ "tool": "shell", "argv": ["ls"], "workdir": "/", "env": {} });
-    let unknown_tool = json!({ "tool": "read_file", "path": "/a" });
+    let unknown_tool = json!({ "tool": "delete_file", "path": "/a" });
     let unknown_input = json!({ "agent": "interact", "thread": 1, "input": "delete" });
     assert!(serde_json::from_value::<WorkspaceRequest>(unknown_field).is_err());
     assert!(serde_json::from_value::<WorkspaceRequest>(unknown_tool).is_err());

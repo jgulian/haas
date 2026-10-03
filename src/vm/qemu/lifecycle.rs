@@ -299,6 +299,18 @@ impl Machine {
         self.ssh.exec_with_input(command, input, duration).await
     }
 
+    pub(super) async fn exec_files(
+        &self,
+        command: &str,
+        input: Option<&Path>,
+        output: Option<&Path>,
+        duration: Duration,
+    ) -> Result<CommandOutput> {
+        let _process = self.running().await?;
+
+        self.ssh.exec_files(command, input, output, duration).await
+    }
+
     pub(super) async fn kill(&self) -> Result<()> {
         self.process.lock().await.terminate().await
     }

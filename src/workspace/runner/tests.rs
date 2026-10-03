@@ -221,3 +221,104 @@ async fn the_git_root_is_the_nearest_directory_holding_git_or_none() -> Result<(
 
     Ok(())
 }
+
+/// The paths in the tarball a `snapshot` operation prints.
+async fn snapshot(
+    sessions: &Path,
+    directory: &Path,
+    include: Value,
+    exclude: Value,
+) -> Result<Value> {
+    let operation = json!({
+        "op": "snapshot", "directory": directory, "include": include, "exclude": exclude
+    });
+    let mut child = Command::new("python3")
+        .arg("-c")
+        .arg(RUNNER)
+        .arg(sessions)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(operation.to_string().as_bytes()).await?;
+    drop(stdin);
+    let tarball = child.wait_with_output().await?;
+    ensure!(tarball.status.success(), "The snapshot failed");
+    let mut listing = Command::new("tar")
+        .arg("tzf")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = listing.stdin.take().unwrap();
+    stdin.write_all(&tarball.stdout).await?;
+    drop(stdin);
+    let listed = listing.wait_with_output().await?;
+
+    Ok(json!(
+        String::from_utf8(listed.stdout)?
+            .lines()
+            .collect::<Vec<_>>()
+    ))
+}
+
+#[tokio::test]
+async fn a_snapshot_holds_what_gitignore_style_globs_include_and_not_what_they_exclude()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let directory = root.path().join("workspace");
+    for file in [
+        "README.md",
+        "src/main.py",
+        "src/a/b.py",
+        "src/a/run.log",
+        "node_modules/x/i.js",
+        "build/out.bin",
+    ] {
+        let path = directory.join(file);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, file)?;
+    }
+    std::os::unix::fs::symlink("README.md", directory.join("link.md"))?;
+    let sessions = root.path().join("sessions");
+
+    assert_eq!(
+        snapshot(
+            &sessions,
+            &directory,
+            json!([]),
+            json!(["node_modules/", "*.log"])
+        )
+        .await?,
+        json!([
+            "README.md",
+            "build/out.bin",
+            "link.md",
+            "src/a/b.py",
+            "src/main.py"
+        ])
+    );
+    // A directory an include names covers everything inside it.
+    assert_eq!(
+        snapshot(&sessions, &directory, json!(["src"]), json!(["*.log"])).await?,
+        json!(["src/a/b.py", "src/main.py"])
+    );
+    // A slash anchors a glob at the root, and `**/` matches no directories too.
+    assert_eq!(
+        snapshot(
+            &sessions,
+            &directory,
+            json!(["/src/**/*.py", "README.md"]),
+            json!([])
+        )
+        .await?,
+        json!(["README.md", "src/a/b.py", "src/main.py"])
+    );
+    assert_eq!(
+        snapshot(&sessions, &directory, json!(["*.py"]), json!(["src/a/"])).await?,
+        json!(["src/main.py"])
+    );
+    assert!(!sessions.exists(), "a snapshot creates no sessions");
+
+    Ok(())
+}

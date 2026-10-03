@@ -23,7 +23,7 @@ use self::{runner::Runner, save::Save};
 
 use crate::{
     database::{WorkspaceEvent, WorkspaceLease, WorkspaceState},
-    file_store::ObjectKey,
+    file_store::{FileStore, ObjectKey},
     harness::contract::{Request, Response},
     service::Shared,
     timing::{GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
@@ -211,6 +211,7 @@ impl Holder<'_> {
             let result = answer(
                 &vm,
                 &mut runner,
+                self.shared.file_store.as_ref(),
                 platform,
                 event.sequence_index,
                 request.tool,
@@ -491,9 +492,11 @@ fn parse(event: &WorkspaceEvent) -> Result<WorkspaceRequest> {
 ///
 /// # Errors
 /// - The runner keeps failing over SSH; the VM is then treated as gone.
+/// - The file store fails to take or give a file.
 async fn answer(
     vm: &Qemu,
     runner: &mut Runner,
+    file_store: &dyn FileStore,
     platform: &str,
     sequence_index: i64,
     tool: WorkspaceTool,
@@ -501,6 +504,15 @@ async fn answer(
     Ok(match tool {
         WorkspaceTool::Shell(shell) => runner.shell(vm, sequence_index as u64, &shell).await?,
         WorkspaceTool::WriteStdin(write) => runner.write_stdin(vm, sequence_index, &write).await?,
+        WorkspaceTool::ReadFile { path } => {
+            Runner::read_file(vm, file_store, GUEST_WORKSPACE, &path).await?
+        }
+        WorkspaceTool::WriteFile { path, key } => {
+            Runner::write_file(vm, file_store, GUEST_WORKSPACE, &path, &key).await?
+        }
+        WorkspaceTool::Snapshot { include, exclude } => {
+            Runner::snapshot(vm, file_store, GUEST_WORKSPACE, &include, &exclude).await?
+        }
         WorkspaceTool::Checkpoint => WorkspaceResult::Checkpoint,
         WorkspaceTool::Metadata => WorkspaceResult::Metadata(WorkspaceMetadata {
             directory: GUEST_WORKSPACE.into(),

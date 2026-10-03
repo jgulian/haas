@@ -1,5 +1,10 @@
 use anyhow::{Context, Result};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 use super::super::{config::SshConfig, host::OP_TIMEOUT};
@@ -66,6 +71,56 @@ impl Ssh {
         })
         .await
         .context("SSH command timeout (remote process may still run)")??;
+
+        Ok(CommandOutput {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            exit_code: output.status.code().unwrap_or(-1),
+        })
+    }
+
+    /// Runs `command` in the guest with stdin read from the host file `input` and stdout
+    /// written to the host file `output`, so bytes pass unchanged and none are held in memory.
+    /// Without `input` stdin is empty; without `output` stdout is captured as with
+    /// [`Self::exec_with_input`].
+    ///
+    /// A non-zero exit status is returned in [`CommandOutput`], not as an error.
+    ///
+    /// # Errors
+    /// - A host file can't be opened or created, SSH cannot start, or the command exceeds
+    ///   `duration`. A timeout stops SSH but may leave the guest process running.
+    pub(crate) async fn exec_files(
+        &self,
+        command: &str,
+        input: Option<&Path>,
+        output: Option<&Path>,
+        duration: Duration,
+    ) -> Result<CommandOutput> {
+        let stdin = match input {
+            Some(path) => {
+                Stdio::from(File::open(path).with_context(|| format!("Open {}", path.display()))?)
+            }
+            None => Stdio::null(),
+        };
+        let stdout = match output {
+            Some(path) => Stdio::from(
+                File::create(path).with_context(|| format!("Create {}", path.display()))?,
+            ),
+            None => Stdio::piped(),
+        };
+        let mut cmd = self.command("ssh");
+        cmd.arg(format!("{}@127.0.0.1", self.config.user))
+            .arg(command)
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(Stdio::piped());
+
+        // `output()` would replace the configured stdout with a pipe.
+        let child = cmd.spawn().context("Start SSH command")?;
+        let output = timeout(duration, child.wait_with_output())
+            .await
+            .context("SSH command timeout (remote process may still run)")?
+            .context("Run SSH command")?;
 
         Ok(CommandOutput {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

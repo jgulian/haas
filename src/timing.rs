@@ -38,6 +38,9 @@ pub(crate) const RUNNER_WAIT_SLICE: Duration = Duration::from_secs(5);
 /// The SSH limit for one workspace runner call: a wait slice plus connection setup.
 pub(crate) const RUNNER_CALL_LIMIT: Duration = Duration::from_secs(30);
 
+/// The SSH limit for copying one file or snapshot into or out of the guest.
+pub(crate) const FILE_TRANSFER_LIMIT: Duration = Duration::from_secs(600);
+
 /// Runner calls made before a failure counts as the workspace VM being gone.
 pub(crate) const RUNNER_ATTEMPTS: u32 = 3;
 

@@ -148,6 +148,24 @@ impl Qemu {
         self.machine.exec_with_input(command, input, duration).await
     }
 
+    /// Runs `command` in the guest over SSH with stdin from the host file `input` and stdout
+    /// into the host file `output`, byte for byte.
+    ///
+    /// # Errors
+    /// - A host file can't be opened or created, SSH fails, or the command exceeds
+    ///   `duration`; a non-zero exit is not an error.
+    pub async fn exec_files(
+        &self,
+        command: &str,
+        input: Option<&Path>,
+        output: Option<&Path>,
+        duration: Duration,
+    ) -> Result<CommandOutput> {
+        self.machine
+            .exec_files(command, input, output, duration)
+            .await
+    }
+
     pub async fn exec(&self, command: &str) -> Result<CommandOutput> {
         self.exec_with_input(command, &[], None).await
     }

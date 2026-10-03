@@ -270,6 +270,9 @@ impl State {
                     WorkspaceResult::Checkpoint => {
                         panic!("The harness manager never shows a harness a checkpoint result")
                     }
+                    WorkspaceResult::File { .. } | WorkspaceResult::Written => {
+                        panic!("Only a client asks to copy files, and a harness never sees it")
+                    }
                 };
                 let is_error = result.is_err();
                 let context = self.contexts.get(call_id).unwrap_or(&Value::Null);

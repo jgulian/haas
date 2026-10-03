@@ -682,6 +682,112 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     Ok(())
 }
 
+/// A real workspace copies a binary file in and out byte for byte, answers a missing file with
+/// an error, and snapshots only what the include and exclude globs select.
+#[test]
+#[ignore = "requires QEMU and HAAS_QEMU_IMAGE"]
+fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> {
+    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let root = tempfile::tempdir()?;
+    let control = Runtime::new()?;
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        root.path().join("haas.sqlite").display()
+    );
+    let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
+    let shared = Shared {
+        database: control.block_on(Database::open(&url))?,
+        file_store: store.clone(),
+    };
+    let database = &shared.database;
+    let service = Runtime::new()?;
+    service.spawn(workspace::run(
+        shared.clone(),
+        Flags::try_parse_from([
+            "workspace".into(),
+            "--workspace-image".into(),
+            image.into_os_string(),
+            "--workspace-root".into(),
+            root.path().join("host").into_os_string(),
+            "--workspace-accelerator".into(),
+            accelerator().to_string().into(),
+        ])?
+        .workspace,
+    ));
+
+    let (_, thread) = control.block_on(workspace_thread(database))?;
+    let message = control.block_on(database.append_response(thread, None, &json!("hi")))?;
+    let haas::database::Append::Appended(mut after) = message else {
+        anyhow::bail!("The thread takes a message");
+    };
+    let mut ask = |tool: WorkspaceTool| -> anyhow::Result<WorkspaceResult> {
+        let request = WorkspaceRequest {
+            tool,
+            checkpoint: false,
+        };
+        let asked = control.block_on(harness_request(database, after, &request))?;
+        let (answered, result) = control.block_on(answer(database, thread, asked))?;
+        after = answered;
+        Ok(result)
+    };
+    let stored = |key: &str| -> anyhow::Result<Vec<u8>> {
+        Ok(control
+            .block_on(store.get_bytes(&ObjectKey::new(key)?))?
+            .to_vec())
+    };
+
+    let binary: Vec<u8> = (0..=255).cycle().take(70_000).collect();
+    control.block_on(store.put_bytes(&ObjectKey::new("files/input")?, binary.clone().into()))?;
+    let written = ask(WorkspaceTool::WriteFile {
+        path: "data/blob.bin".into(),
+        key: "files/input".into(),
+    })?;
+    assert_eq!(written, WorkspaceResult::Written);
+    let WorkspaceResult::File { key, size } = ask(WorkspaceTool::ReadFile {
+        path: "data/blob.bin".into(),
+    })?
+    else {
+        anyhow::bail!("Expected a file");
+    };
+    assert_eq!(size, binary.len() as u64);
+    assert_eq!(stored(&key)?, binary, "the bytes come back unchanged");
+    assert!(matches!(
+        ask(WorkspaceTool::ReadFile {
+            path: "missing.txt".into(),
+        })?,
+        WorkspaceResult::Error(_)
+    ));
+
+    let shell = ShellRequest {
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            "mkdir -p src/a && echo 1 > src/a/b.py && echo 2 > src/run.log && echo 3 > top.md"
+                .into(),
+        ],
+        workdir: "/workspace".into(),
+        stdin: None,
+        tty: false,
+        yield_time_ms: None,
+        timeout_ms: None,
+    };
+    command(ask(WorkspaceTool::Shell(shell))?)?;
+    let WorkspaceResult::File { key, .. } = ask(WorkspaceTool::Snapshot {
+        include: vec!["src".into()],
+        exclude: vec!["*.log".into()],
+    })?
+    else {
+        anyhow::bail!("Expected a snapshot");
+    };
+    let tarball = root.path().join("snapshot.tar.gz");
+    std::fs::write(&tarball, stored(&key)?)?;
+    let listed = host(Command::new("tar").arg("tzf").arg(&tarball))?;
+    assert_eq!(listed.lines().collect::<Vec<_>>(), ["src/a/b.py"]);
+
+    service.shutdown_background();
+    Ok(())
+}
+
 async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, ThreadId)> {
     let consistency = Consistency {
         model: false,

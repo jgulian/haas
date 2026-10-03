@@ -1,9 +1,10 @@
-"""Let the agent hand files back while it works.
+"""Move files between this program and the workspace while the agent works.
 
-A tool whose first parameter is a `haas.ToolContext` gets the workspace the call came from as
-`ctx.workspace`. Here the agent calls `deliver` with the paths it wants to hand over, and the
-handler downloads them as one gzip tarball. Nothing is transferred until the handler asks, so a
-tool that only needs a file's name pays nothing for its size.
+A tool whose first parameter is typed `haas.Workspace` gets the workspace its call came from,
+and the model only names a path. `workspace.read(path)` returns one file's bytes, and
+`workspace.read(path, save_to=dest)` streams it to a local file instead, so a large file never
+sits in memory. `workspace.write(path, data)` puts bytes at a path in the workspace. Either way
+the bytes skip the model's tokens.
 """
 
 import asyncio
@@ -13,25 +14,39 @@ import haas
 from haas.openai import OpenAIModel
 
 OUT = Path("deliveries")
+TEMPLATE = Path("report_template.md")
 
 
 @haas.tool
-async def deliver(ctx: haas.ToolContext, paths: list[str]) -> str:
-    """Hand finished files to the user. Paths are relative to the working directory."""
-    archive = await ctx.workspace.download(
-        OUT / f"{ctx.request_id}.tar.gz", paths=paths
-    )
-    return f"Delivered {len(paths)} paths ({archive.stat().st_size} bytes)."
+async def get_template(workspace: haas.Workspace, path: str) -> str:
+    """Put the report template at a path relative to the working directory."""
+    await workspace.write(path, TEMPLATE.read_bytes())
+    return f"Wrote the template to {path}."
+
+
+@haas.tool
+async def show(workspace: haas.Workspace, path: str) -> str:
+    """Show the user a short text file. The path is relative to the working directory."""
+    print((await workspace.read(path)).decode())
+    return f"Showed {path}."
+
+
+@haas.tool
+async def deliver(workspace: haas.Workspace, path: str) -> str:
+    """Hand the user a finished file. The path is relative to the working directory."""
+    await workspace.read(path, save_to=OUT / Path(path).name)
+    return f"Delivered {path}."
 
 
 async def main() -> None:
     OUT.mkdir(exist_ok=True)
     async with haas.Haas() as client:
         result = await client.query(
-            "Plot sales.csv by month as a PNG and deliver it.",
-            source="./reports",
+            "Get the report template, fill it in for this project as report.md, show "
+            "it to me, then deliver it.",
+            source=".",
             model=OpenAIModel("gpt-5"),
-            tools=[deliver],
+            tools=[get_template, show, deliver],
         )
     print(result.text)
 
