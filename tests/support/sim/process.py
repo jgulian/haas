@@ -1,0 +1,154 @@
+"""One HaaS binary running as a real process, which a test can stop, kill or stall."""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import time
+from functools import cache
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+
+# What Rust prints when a thread panics.
+PANIC = "panicked at"
+
+
+@cache
+def binary(name: str) -> Path:
+    """Builds the binary once per test session and returns its path."""
+    build = subprocess.run(
+        ["cargo", "build", "--locked", "--bin", name, "--message-format=json"],
+        cwd=ROOT,
+        check=True,
+        stdout=subprocess.PIPE,
+    )
+    for line in build.stdout.decode().splitlines():
+        message = json.loads(line)
+        if message.get("executable") and message["target"]["name"] == name:
+            return Path(message["executable"])
+    raise RuntimeError(f"cargo built no {name} executable")
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class Process:
+    """A HaaS binary on a SQLite file and file store, serving the API on its own port.
+
+    stop() and start() restart it on the same port. It runs in its own process group with the
+    Codex, OpenCode and QEMU processes it starts, and kill() and stall() act on the whole group,
+    as when the machine or container running it dies or freezes. Its output goes to `log`, which
+    panicked() reads, so a panic is seen even after the process is gone.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        database: Path,
+        store: Path,
+        log: Path,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self.name = name
+        self.database = database
+        self.store = store
+        self.log = log
+        self.port = free_port()
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._env = env or {}
+        self._process: subprocess.Popen[bytes] | None = None
+
+    @classmethod
+    def all_in_one(cls, directory: Path) -> "Process":
+        """The `haas` binary, running an API server, a harness manager and a workspace service,
+        with its database, file store, log and workspaces in `directory`.
+
+        Assumptions: `bun run setup` ran, QEMU is on PATH, and HAAS_QEMU_IMAGE names a
+        prepared guest image directory.
+        """
+        return cls(
+            "haas",
+            database=directory / "haas.sqlite",
+            store=directory / "store",
+            log=directory / "haas.log",
+            env={
+                "RUST_LOG": "info",
+                "HAAS_HARNESS_OPENCODE_BIN": str(ROOT / ".haas/bin/opencode"),
+                "HAAS_HARNESS_OPENCODE_PLUGIN": str(ROOT / ".haas/build/thread.js"),
+                "HAAS_HARNESS_CONTEXT_LIMIT": "200000",
+                "HAAS_HARNESS_OUTPUT_LIMIT": "32000",
+                "HAAS_HARNESS_CODEX_ROOT": str(ROOT),
+                "HAAS_WORKSPACE_IMAGE": os.environ["HAAS_QEMU_IMAGE"],
+                "HAAS_WORKSPACE_ROOT": str(directory / "workspaces"),
+            },
+        )
+
+    def start(self) -> None:
+        with self.log.open("ab") as output:
+            self._process = subprocess.Popen(
+                [binary(self.name)],
+                env={
+                    **os.environ,
+                    "HAAS_DATABASE_URL": f"sqlite:{self.database}?mode=rwc",
+                    "HAAS_FILE_STORE": str(self.store),
+                    "HAAS_API_LISTEN": f"127.0.0.1:{self.port}",
+                    **self._env,
+                },
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if self._process.poll() is not None:
+                raise RuntimeError(
+                    f"{self.name} exited with {self._process.returncode}; see {self.log}"
+                )
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError(f"{self.name} didn't start listening; see {self.log}")
+
+    def stop(self) -> None:
+        """Shut down gracefully, then kill whatever the process left running."""
+        if self._process is not None:
+            self._process.terminate()
+            self._process.wait(timeout=30)
+            self._signal(signal.SIGKILL)
+            self._process = None
+
+    def kill(self) -> None:
+        """Die at once, as in a crash."""
+        if self._process is not None:
+            self._signal(signal.SIGKILL)
+            self._process.wait()
+            self._process = None
+
+    def stall(self) -> None:
+        """Freeze the process and its children until resume()."""
+        self._signal(signal.SIGSTOP)
+
+    def resume(self) -> None:
+        self._signal(signal.SIGCONT)
+
+    def _signal(self, number: signal.Signals) -> None:
+        assert self._process is not None
+        try:
+            os.killpg(self._process.pid, number)
+        except ProcessLookupError:
+            pass
+
+    def panicked(self) -> list[str]:
+        """The log lines that report a panic."""
+        if not self.log.exists():
+            return []
+        lines = self.log.read_text(errors="replace").splitlines()
+        return [line for line in lines if PANIC in line]

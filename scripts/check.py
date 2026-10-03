@@ -14,6 +14,8 @@ PYTHON = ["uv", "run", "--frozen", "--all-packages", "--all-extras"]
 PYTEST = [*PYTHON, "pytest", "-c", "sdk/python/pyproject.toml"]
 PYTHON_SOURCES = [
     "sdk/python",
+    "tests/support/sim",
+    "tests/sim",
     "scripts",
     "third_party/opencode/build.py",
     "third_party/codex/fetch.py",
@@ -59,6 +61,14 @@ def main():
         action="store_true",
         help="Also run real QEMU integrations; requires HAAS_QEMU_IMAGE",
     )
+    parser.add_argument(
+        "--sim",
+        action="store_true",
+        help=(
+            "Also run the simulation tests, which run HaaS as real processes with real "
+            "harnesses and VMs; requires what --opencode, --codex and --qemu require"
+        ),
+    )
     args = parser.parse_args()
 
     for executable in ["cargo", "cargo-modules", "bun", "uv"]:
@@ -74,6 +84,8 @@ def main():
         os.environ.get("HAAS_CODEX_BIN") or codex_binary().is_file()
     ):
         parser.error(f"Codex is missing; run bun run setup to fetch {codex_binary()}")
+    if args.sim:
+        args.opencode = args.codex = args.qemu = True
     if args.qemu:
         image = os.environ.get("HAAS_QEMU_IMAGE")
         if not image:
@@ -103,7 +115,7 @@ def main():
     )
     run([*PYTHON, "ruff", "check", *PYTHON_SOURCES])
     run([*PYTHON, "ruff", "format", "--check", *PYTHON_SOURCES])
-    run([*PYTHON, "pyright", "sdk/python"])
+    run([*PYTHON, "pyright", "sdk/python", "tests/support/sim", "tests/sim"])
     run(["bun", "run", "format", "--check"])
     run(["bun", "run", "typecheck"])
     run(["cargo", "test", "--locked"])
@@ -129,6 +141,8 @@ def main():
         run(["cargo", "test", "--locked", "--lib", "harness::codex", "--", "--ignored"])
     if args.qemu:
         run(["cargo", "test", "--locked", "--test", "qemu", "--", "--ignored"])
+    if args.sim:
+        run([*PYTEST, "tests/sim", "-ra"])
 
     print("\nAll selected checks passed.")
 
