@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::{Mutex, MutexGuard},
@@ -309,6 +309,17 @@ impl Machine {
         let _process = self.running().await?;
 
         self.ssh.exec_files(command, input, output, duration).await
+    }
+
+    /// The guest's clock, read through the guest agent.
+    ///
+    /// # Errors
+    /// - Resuming a stopped guest fails, or the guest agent fails.
+    pub(super) async fn time(&self) -> Result<SystemTime> {
+        let _process = self.running().await?;
+        let nanos = self.guest_agent.time().await?;
+
+        Ok(UNIX_EPOCH + Duration::from_nanos(nanos))
     }
 
     pub(super) async fn kill(&self) -> Result<()> {

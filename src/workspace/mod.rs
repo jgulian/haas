@@ -514,6 +514,7 @@ async fn answer(
             Runner::snapshot(vm, file_store, GUEST_WORKSPACE, &include, &exclude).await?
         }
         WorkspaceTool::Checkpoint => WorkspaceResult::Checkpoint,
+        WorkspaceTool::Clock => WorkspaceResult::Clock(vm.time().await?.into()),
         WorkspaceTool::Metadata => WorkspaceResult::Metadata(WorkspaceMetadata {
             directory: GUEST_WORKSPACE.into(),
             git_root: Runner::git_root(vm, GUEST_WORKSPACE).await?,

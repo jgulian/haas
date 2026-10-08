@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -359,6 +359,37 @@ async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do sleep 1; done; test -x /etc/local.d/haas-network.start && test ! -d /sys/class/net/eth1 && doas -n /etc/local.d/haas-network.start && ! ip -4 rule show | grep -q '^110:'"
     )).await??;
     anyhow::ensure!(output.success(), "{} {}", output.stdout, output.stderr);
+    vm.kill().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
+async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = empty_archive(root.path())?;
+    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let vm = Qemu::builder(image.join("base.qcow2"))
+        .seed(image.join("seed.img"))
+        .ssh(SshConfig {
+            identity_file: Some(image.join("id_ed25519")),
+            ..Default::default()
+        })
+        .accelerator(accelerator())
+        .memory_mib(512)
+        .cpus(1)
+        .spawn(&archive, &vm_directory(root.path(), "vm")?, 1, None)
+        .await?;
+    vm.wait_until_ready().await?;
+
+    // The guest boots from the host's clock, at the RTC's one-second resolution.
+    let host = SystemTime::now();
+    let guest = vm.time().await?;
+    let skew = guest
+        .duration_since(host)
+        .unwrap_or_else(|behind| behind.duration());
+    anyhow::ensure!(skew < Duration::from_secs(2), "guest clock is {skew:?} off");
     vm.kill().await?;
 
     Ok(())

@@ -1,7 +1,7 @@
-//! What a harness or a client asks of the workspace: its metadata, one of the two workspace
-//! tools every native harness tool maps onto, a file copied out or in, a snapshot, or only a
-//! checkpoint, each optionally checkpointed. `tests/fixtures/tools.json` pins
-//! the JSON. Types only: the workspace service answers them. Start at [`WorkspaceRequest`].
+//! What a harness or a client asks of the workspace: its metadata, its clock, one of the two
+//! workspace tools every native harness tool maps onto, a file copied out or in, a snapshot, or
+//! only a checkpoint, each optionally checkpointed. `tests/fixtures/tools.json` pins the JSON.
+//! Types only: the workspace service answers them. Start at [`WorkspaceRequest`].
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,8 @@ pub struct WorkspaceRequest {
 pub enum WorkspaceTool {
     /// The workspace's [`WorkspaceMetadata`]. A harness asks once, before its first turn.
     Metadata,
+    /// The guest's clock.
+    Clock,
     Shell(ShellRequest),
     WriteStdin(WriteStdinRequest),
     /// Copy one file, relative to the working directory, into the file store.
@@ -91,6 +93,8 @@ pub struct WriteStdinRequest {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceResult {
     Metadata(WorkspaceMetadata),
+    /// The guest's clock, as milliseconds since the Unix epoch.
+    Clock(#[serde(with = "chrono::serde::ts_milliseconds")] DateTime<Utc>),
     /// The command ran, whatever its exit code.
     Command(CommandResult),
     /// The workspace could not run it, for example because the session is unknown or the file

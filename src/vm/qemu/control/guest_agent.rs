@@ -40,6 +40,17 @@ impl GuestAgent {
         Ok(())
     }
 
+    /// The guest's clock, in nanoseconds since the Unix epoch.
+    ///
+    /// # Errors
+    /// - The agent fails, or answers with something other than a non-negative integer.
+    pub(crate) async fn time(&self) -> Result<u64> {
+        self.execute("guest-get-time")
+            .await?
+            .as_u64()
+            .context("guest-get-time returned no time")
+    }
+
     async fn execute(&self, command: &str) -> Result<Value> {
         timeout(CONTROL_TIMEOUT, agent_request(&self.socket, command))
             .await

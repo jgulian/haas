@@ -39,7 +39,11 @@ mod lifecycle;
 mod process;
 
 use anyhow::Result;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tracing::instrument;
 
 use crate::{network::NetworkAttachment, vm::CommandOutput};
@@ -168,6 +172,14 @@ impl Qemu {
 
     pub async fn exec(&self, command: &str) -> Result<CommandOutput> {
         self.exec_with_input(command, &[], None).await
+    }
+
+    /// The guest's clock, read through the guest agent.
+    ///
+    /// # Errors
+    /// - Resuming a stopped guest fails, or the guest agent fails.
+    pub async fn time(&self) -> Result<SystemTime> {
+        self.machine.time().await
     }
 
     pub async fn kill(self) -> Result<()> {

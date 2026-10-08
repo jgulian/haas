@@ -267,6 +267,7 @@ impl State {
                     WorkspaceResult::Error(error) => Err(error),
                     // A metadata result answers its own request, not a call.
                     WorkspaceResult::Metadata(_) => return,
+                    WorkspaceResult::Clock(_) => panic!("Codex never asks for the workspace clock"),
                     WorkspaceResult::Checkpoint => {
                         panic!("The harness manager never shows a harness a checkpoint result")
                     }

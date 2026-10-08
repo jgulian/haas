@@ -648,6 +648,9 @@ impl Harness for OpenCodeHarness {
                 Response::Workspace(WorkspaceResult::File { .. } | WorkspaceResult::Written) => {
                     panic!("Only a client asks to copy files, and a harness never sees it")
                 }
+                Response::Workspace(WorkspaceResult::Clock(_)) => {
+                    panic!("OpenCode never asks for the workspace clock")
+                }
                 Response::Workspace(WorkspaceResult::Error(error)) => {
                     if let Some(call_id) = &call_id {
                         self.finish(session, call_id, Err(error)).await?;
