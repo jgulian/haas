@@ -5,17 +5,16 @@
 > of Harnesses?
 
 Future features
- * Subagents (And supporting consistent-multi-"thread" environments)
  * Image attachments
- * Custom Tools
-   * Code submission
-   * MCPs
  * Analytics
  * LLM Provider Multiplexing
  * Live tool call prediction and scaling
  * Codex
-   * Parallel Tool Calls
-   * Long running processes / tool calls. 
-   * Steering
+   * Steering (kind of implemented)
  * Auth 
  * Tinker export / integration
+
+Benchmarking Todo
+ * [FreeInference Agentic Trace](https://huggingface.co/datasets/harvardMadsys/freeinference_agentic_trace):
+   16 weeks of real agent sessions (timing, token counts, tool calls; no message
+   text), a candidate source for replay benchmarks.
