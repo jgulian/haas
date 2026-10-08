@@ -1,6 +1,8 @@
 import asyncio
+import io
 import json
 import os
+import subprocess
 import tarfile
 import tempfile
 import uuid
@@ -16,6 +18,7 @@ from .events import Content, Failed, TurnFinished, TurnStarted
 from .models import (
     Conflict,
     Consistency,
+    Git,
     HaasError,
     InvalidRequest,
     LogPage,
@@ -79,12 +82,19 @@ class Haas:
 
     async def create_workspace(
         self,
-        archive: str | Path | None = None,
+        source: str | Path | Git | None = None,
         *,
         idempotency_key: str | None = None,
         consistency: Consistency | None = None,
     ) -> "Workspace":
-        """Upload a gzip tar archive, if any, and ask for a workspace built from it."""
+        """Asks for a workspace holding `source`, uploaded from this machine: a local directory,
+        everything in it included; a gzip tarball of one; or a `Git` repository. Without one the
+        workspace starts empty.
+
+        Errors:
+        - HaasError: the API refused, or cloning the repository failed.
+        - FileNotFoundError: `source` doesn't exist, or a `Git` source needs `git` installed.
+        """
         saved = self._saved("workspaces", idempotency_key)
         if saved is not None:
             return Workspace(self, saved)
@@ -96,11 +106,9 @@ class Haas:
         files: list[tuple[str, Any]] = [
             ("config", (None, json.dumps(config), "application/json"))
         ]
-        if archive is not None:
-            path = Path(archive)
-            files.append(
-                ("archive", (path.name, path.read_bytes(), "application/gzip"))
-            )
+        if source is not None:
+            archive = await _archive(source)
+            files.append(("archive", ("source.tar.gz", archive, "application/gzip")))
         body = await self._request("POST", "/workspaces", files=files)
         self._save("workspaces", idempotency_key, body["workspace_id"])
         return Workspace(self, body["workspace_id"])
@@ -109,25 +117,23 @@ class Haas:
         self,
         prompt: str,
         *,
-        source: str | Path,
+        source: str | Path | Git,
         model: Model,
         harness: str = "opencode",
         system_prompt: str | None = None,
         tools: Iterable["Tool"] = (),
     ) -> TurnResult:
-        """Runs `prompt` as one turn on a new workspace holding the local directory `source`,
-        everything in it included, and deletes the workspace afterwards. This client answers the
+        """Runs `prompt` as one turn on a new workspace holding `source`, as `create_workspace`
+        takes it, and deletes the workspace afterwards. This client answers the
         thread's model calls with `model` and its client tool calls with `tools` meanwhile.
 
         Errors:
         - TurnFailed: the turn failed.
-        - ThreadBusy, HaasError: as `create_workspace`, `create_thread` and `Thread.run` raise.
+        - ThreadBusy, HaasError, FileNotFoundError: as `create_workspace`, `create_thread` and
+          `Thread.run` raise.
         """
         tools = list(tools)
-        with tempfile.TemporaryDirectory() as directory:
-            archive = Path(directory) / "source.tar.gz"
-            await asyncio.to_thread(_pack, Path(source), archive)
-            workspace = await self.create_workspace(archive)
+        workspace = await self.create_workspace(source)
         try:
             thread = await workspace.create_thread(
                 model=model.name,
@@ -228,11 +234,43 @@ class Haas:
         raise error(f"{method} {path}: {response.status_code} {message}")
 
 
-def _pack(directory: Path, archive: Path) -> None:
-    """Writes a gzip tarball of everything in `directory`, named relative to it."""
-    with tarfile.open(archive, "w:gz") as tarball:
+async def _archive(source: str | Path | Git) -> bytes:
+    """The gzip tarball `create_workspace` uploads for `source`."""
+    if isinstance(source, Git):
+        with tempfile.TemporaryDirectory() as directory:
+            await asyncio.to_thread(_clone, source, Path(directory))
+            skip = () if source.include_git else (".git",)
+            return await asyncio.to_thread(_pack, Path(directory), skip)
+    path = Path(source)
+    if path.is_dir():
+        return await asyncio.to_thread(_pack, path)
+    return await asyncio.to_thread(path.read_bytes)
+
+
+def _clone(repository: Git, directory: Path) -> None:
+    """Clones `repository` into the empty `directory` and checks out its `ref`."""
+    _git("clone", "--quiet", str(repository.repository), str(directory))
+    if repository.ref is not None:
+        _git("-C", str(directory), "checkout", "--quiet", repository.ref)
+
+
+def _git(*arguments: str) -> None:
+    done = subprocess.run(
+        ["git", *arguments], capture_output=True, text=True, check=False
+    )
+    if done.returncode != 0:
+        raise HaasError(f"git {arguments[0]} failed: {done.stderr.strip()}")
+
+
+def _pack(directory: Path, skip: tuple[str, ...] = ()) -> bytes:
+    """A gzip tarball of everything in `directory` but its top-level entries named in `skip`,
+    named relative to it."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tarball:
         for child in sorted(directory.iterdir()):
-            tarball.add(child, arcname=child.name)
+            if child.name not in skip:
+                tarball.add(child, arcname=child.name)
+    return buffer.getvalue()
 
 
 def _path(save_to: str | Path | None) -> Path | None:

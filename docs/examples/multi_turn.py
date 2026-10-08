@@ -10,23 +10,26 @@ import asyncio
 import haas
 from haas.openai import OpenAIModel
 
+MODEL = OpenAIModel("gpt-5")
+
 
 async def main() -> None:
     async with haas.Haas() as client:
         workspace = await client.create_workspace(
-            source=haas.Git("https://github.com/psf/requests", ref="main")
+            haas.Git("https://github.com/psf/requests", ref="main")
         )
         thread = await workspace.create_thread(
-            model=OpenAIModel("gpt-5"),
-            harness="opencode",
-            instructions="You maintain this repository. Keep changes small.",
+            model=MODEL.name,
+            system_prompt="You maintain this repository. Keep changes small.",
         )
+        async with client.responder([workspace], model=MODEL):
+            plan = await thread.run(
+                "Read the README and list three quick improvements."
+            )
+            print(plan.text)
 
-        plan = await thread.run("Read the README and list three quick improvements.")
-        print(plan.text)
-
-        done = await thread.run("Do the first one, then run the tests.")
-        print(done.text)
+            done = await thread.run("Do the first one, then run the tests.")
+            print(done.text)
 
         await workspace.delete()
 

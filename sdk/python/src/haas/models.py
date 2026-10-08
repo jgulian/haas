@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import TypeAdapter
@@ -12,7 +13,8 @@ EVENTS = TypeAdapter(Event)
 
 
 class HaasError(Exception):
-    """A request the API refused, or an API that couldn't be reached."""
+    """A request the API refused, an API that couldn't be reached, or a workspace source that
+    couldn't be fetched."""
 
 
 class InvalidRequest(HaasError):
@@ -96,6 +98,20 @@ class ModelCall:
     thread_id: int
     request_id: int
     body: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Git:
+    """A Git repository to build a workspace from: a URL, or a path to a local repository or
+    worktree. The SDK clones it on this machine, with this machine's Git and credentials, and
+    uploads the clone checked out at `ref` (a branch, tag or commit) or else at the repository's
+    HEAD, with its `.git` (history, branches and tags) unless `include_git` is false. Only
+    committed files arrive: a local repository's uncommitted changes and its untracked and
+    ignored files stay behind."""
+
+    repository: str | Path
+    ref: str | None = None
+    include_git: bool = True
 
 
 @dataclass(frozen=True)
