@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -28,7 +29,7 @@ async def thread_with_workspace(haas):
     return await workspace.create_thread(model="gpt-5")
 
 
-def test_reads_writes_and_snapshots_are_client_workspace_requests(
+def test_reads_writes_snapshots_and_the_clock_are_client_workspace_requests(
     server, harness, tmp_path
 ):
     async def scenario():
@@ -72,6 +73,12 @@ def test_reads_writes_and_snapshots_are_client_workspace_requests(
             )
             assert await snapshot is None
             assert saved.read_bytes() == b"tarball"
+
+            clock = asyncio.create_task(workspace.clock())
+            event_id, data, _ = await next_request(harness, thread.id)
+            assert data == {"type": "workspace", "tool": "clock"}
+            harness.answer_workspace(thread.id, event_id, {"clock": 1790794175829})
+            assert await clock == datetime(2026, 9, 30, 18, 49, 35, 829000, tzinfo=UTC)
 
             missing = asyncio.create_task(workspace.read("missing.txt"))
             event_id, _, _ = await next_request(harness, thread.id)

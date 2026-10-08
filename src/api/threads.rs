@@ -189,8 +189,8 @@ async fn append(
     }
 }
 
-/// `POST /threads/{id}/workspace`: queues a client's `read_file`, `write_file` or `snapshot`
-/// in the thread's workspace and answers with the request's event ID. The workspace's answer
+/// `POST /threads/{id}/workspace`: queues a client's `read_file`, `write_file`, `snapshot` or
+/// `clock` in the thread's workspace and answers with the request's event ID. The workspace's answer
 /// follows in the log as a response to it. It is refused while the thread's harness is
 /// running a step, unless the harness is waiting on one of its client tool calls.
 pub(super) async fn workspace(
@@ -200,7 +200,7 @@ pub(super) async fn workspace(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let Json(request) = body?;
     match &request.tool {
-        WorkspaceTool::ReadFile { .. } | WorkspaceTool::Snapshot { .. } => {}
+        WorkspaceTool::ReadFile { .. } | WorkspaceTool::Snapshot { .. } | WorkspaceTool::Clock => {}
         WorkspaceTool::WriteFile { key, .. } => {
             let stored = key
                 .strip_prefix("files/")
@@ -212,7 +212,7 @@ pub(super) async fn workspace(
         }
         _ => {
             return Err(ApiError::bad_request(
-                "A client may ask only for read_file, write_file or snapshot",
+                "A client may ask only for read_file, write_file, snapshot or clock",
             ));
         }
     }

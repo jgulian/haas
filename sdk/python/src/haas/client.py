@@ -4,6 +4,7 @@ import os
 import uuid
 from collections.abc import AsyncGenerator, Iterable
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, overload
 
@@ -230,7 +231,7 @@ class Workspace:
         - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
         """
         answer = await self._ask({"tool": "read_file", "path": path})
-        return await self._client._download(answer["key"], _path(save_to))
+        return await self._client._download(answer["file"]["key"], _path(save_to))
 
     async def write(self, path: str, data: bytes) -> None:
         """Writes `data` to a file of the workspace, relative to its working directory,
@@ -282,11 +283,23 @@ class Workspace:
         answer = await self._ask(
             {"tool": "snapshot", "include": list(include), "exclude": list(exclude)}
         )
-        return await self._client._download(answer["key"], _path(save_to))
+        return await self._client._download(answer["file"]["key"], _path(save_to))
 
-    async def _ask(self, tool: dict[str, Any]) -> dict[str, Any]:
-        """Queues `tool` in the bound thread's log and waits for the workspace's answer.
-        Returns the answer's `file` for reads and snapshots, or {} for a write."""
+    async def clock(self) -> datetime:
+        """The workspace's clock, in UTC: the time the thread's harness gives the model, which
+        can differ from this machine's.
+
+        Errors:
+        - HaasError: the workspace isn't bound to a thread, the clock can't be read, or a
+          rollback undid the request.
+        - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
+        """
+        answer = await self._ask({"tool": "clock"})
+        return datetime.fromtimestamp(answer["clock"] / 1000, tz=UTC)
+
+    async def _ask(self, tool: dict[str, Any]) -> Any:
+        """Queues `tool` in the bound thread's log, waits for the workspace's answer, and
+        returns it."""
         if self._thread_id is None:
             raise HaasError(
                 f"Workspace {self.id} isn't bound to a thread; use thread.workspace or a "
@@ -306,9 +319,9 @@ class Workspace:
                     raise HaasError(f"A rollback undid workspace request {request}")
                 if row.responds_to == request:
                     answer = row.data
-                    if "error" in answer:
+                    if isinstance(answer, dict) and "error" in answer:
                         raise HaasError(f"{tool['tool']} failed: {answer['error']}")
-                    return answer.get("file", {})
+                    return answer
             after = page.next
 
     async def create_thread(
