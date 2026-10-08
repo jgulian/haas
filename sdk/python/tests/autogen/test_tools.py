@@ -2,20 +2,22 @@ import asyncio
 from typing import Annotated
 
 import pytest
-from haas import Haas, Workspace, tool
+from haas import Haas, ToolContext, tool
 from pydantic import Field, ValidationError
 
 
 @tool
 async def lookup(
-    workspace: Workspace,
+    ctx: ToolContext,
     ticket: Annotated[str, Field(description="Tracker ID, such as ENG-12")],
     comments: int = 0,
 ) -> str:
     """Read a ticket.
 
     Includes its newest comments."""
-    return f"{workspace.id}: {ticket} with {comments}"
+    return (
+        f"{ctx.workspace.id}/{ctx.thread_id}/{ctx.request_id}: {ticket} with {comments}"
+    )
 
 
 def test_the_definition_comes_from_the_function():
@@ -32,33 +34,39 @@ def test_the_definition_comes_from_the_function():
     }
 
 
-def test_a_call_validates_the_arguments_and_passes_the_workspace_first():
+def test_a_call_validates_the_arguments_and_passes_the_context_first():
     async def scenario():
         async with Haas("http://127.0.0.1:1") as haas:
-            workspace = haas.workspace(1, thread_id=2)
-            assert await lookup.call({"ticket": "ENG-12"}, workspace) == (
-                "1: ENG-12 with 0"
+            ctx = ToolContext(
+                workspace=haas.workspace(1, thread_id=2), thread_id=2, request_id=3
+            )
+            assert (
+                await lookup.call({"ticket": "ENG-12"}, ctx) == "1/2/3: ENG-12 with 0"
             )
             with pytest.raises(ValidationError):
-                await lookup.call({"ticket": "ENG-12", "comments": "many"}, workspace)
+                await lookup.call({"ticket": "ENG-12", "comments": "many"}, ctx)
             with pytest.raises(ValidationError):
-                await lookup.call({}, workspace)
+                await lookup.call({}, ctx)
 
     asyncio.run(scenario())
 
 
 def test_functions_that_cannot_be_tools_are_refused():
-    def sync() -> str:
+    def sync(ctx: ToolContext) -> str:
         """Not async."""
         return ""
 
-    async def undocumented() -> str:
+    async def undocumented(ctx: ToolContext) -> str:
         return ""
 
-    async def untyped(ticket) -> str:
+    async def untyped(ctx: ToolContext, ticket) -> str:
         """No type hint."""
         return ticket
 
-    for function in [sync, undocumented, untyped]:
+    async def no_context(ticket: str) -> str:
+        """No context."""
+        return ticket
+
+    for function in [sync, undocumented, untyped, no_context]:
         with pytest.raises(TypeError):
             tool(function)  # type: ignore[arg-type]

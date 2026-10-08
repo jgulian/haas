@@ -1,9 +1,12 @@
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import TypeAdapter
 
 from .events import Completed, Event, Interrupted
+
+if TYPE_CHECKING:
+    from .client import Workspace
 
 EVENTS = TypeAdapter(Event)
 
@@ -93,6 +96,18 @@ class ModelCall:
     thread_id: int
     request_id: int
     body: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolContext:
+    """What a tool call answers and where it came from; every tool takes one first. `workspace`
+    is the calling thread's, bound to it. A request delivered again, as after a responder
+    restart while the tool ran, has the same ids, so a tool with side effects keys its work on
+    `thread_id` and `request_id` to do it once."""
+
+    workspace: "Workspace"
+    thread_id: int
+    request_id: int
 
 
 class Model(Protocol):

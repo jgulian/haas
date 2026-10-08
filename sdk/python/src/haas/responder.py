@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Self
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
-from .models import InvalidRequest, Model, ModelCall
+from .models import InvalidRequest, Model, ModelCall, ToolContext
 from .retry import Retryable, retry
 
 if TYPE_CHECKING:
@@ -184,11 +184,15 @@ class Responder:
         if tool is None:
             logger.warning("No tool %r; leaving its call unanswered", data["name"])
             return None
-        workspace = self._client.workspace(
-            message["workspace_id"], thread_id=message["thread_id"]
+        ctx = ToolContext(
+            workspace=self._client.workspace(
+                message["workspace_id"], thread_id=message["thread_id"]
+            ),
+            thread_id=message["thread_id"],
+            request_id=message["request_id"],
         )
         try:
-            output = await tool.call(data["arguments"], workspace)
+            output = await tool.call(data["arguments"], ctx)
         except Exception as error:
             logger.exception("Tool %r failed", tool.name)
             return {"type": "client", "error": str(error)}

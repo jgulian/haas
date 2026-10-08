@@ -11,6 +11,7 @@ from .models import (
     ModelCall,
     NotFound,
     ThreadBusy,
+    ToolContext,
     TurnFailed,
     TurnResult,
 )
@@ -33,6 +34,7 @@ __all__ = [
     "Thread",
     "ThreadBusy",
     "Tool",
+    "ToolContext",
     "TurnFailed",
     "TurnResult",
     "Workspace",

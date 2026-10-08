@@ -12,7 +12,7 @@ from typing import Any, get_type_hints
 
 from pydantic import BaseModel, create_model
 
-from .client import Workspace
+from .models import ToolContext
 
 
 @dataclass(frozen=True)
@@ -25,10 +25,9 @@ class Tool:
     parameters: dict[str, Any]
     function: Callable[..., Awaitable[str]]
     arguments: type[BaseModel]
-    takes_workspace: bool
 
-    async def call(self, arguments: Any, workspace: Workspace) -> str:
-        """Run the function on the model's arguments.
+    async def call(self, arguments: Any, ctx: ToolContext) -> str:
+        """Run the function on `ctx` and the model's arguments.
 
         Errors:
         - pydantic.ValidationError: the arguments don't match the schema.
@@ -36,20 +35,18 @@ class Tool:
         """
         parsed = self.arguments.model_validate(arguments)
         values = {name: getattr(parsed, name) for name in type(parsed).model_fields}
-        if self.takes_workspace:
-            return await self.function(workspace, **values)
-        return await self.function(**values)
+        return await self.function(ctx, **values)
 
 
 def tool(function: Callable[..., Awaitable[str]]) -> Tool:
     """Make an async function a tool. Its name is the tool's name, its docstring the
     description, and its parameters' type hints the argument schema, with descriptions from
-    `Annotated[..., Field(description=...)]`. A first parameter typed `Workspace` receives the
-    workspace the call came from, bound to the calling thread, and is left out of the schema.
+    `Annotated[..., Field(description=...)]`. The first parameter is the call's `ToolContext`,
+    which the schema leaves out.
 
     Errors:
-    - TypeError: the function isn't async, has no docstring, or has a parameter without a type
-      hint.
+    - TypeError: the function isn't async, has no docstring, doesn't take a `ToolContext` first,
+      or has another parameter without a type hint.
     """
     if not inspect.iscoroutinefunction(function):
         raise TypeError(f"Tool {function.__name__} must be an async function")
@@ -60,9 +57,10 @@ def tool(function: Callable[..., Awaitable[str]]) -> Tool:
         )
     hints = get_type_hints(function, include_extras=True)
     parameters = list(inspect.signature(function).parameters.values())
-    takes_workspace = bool(parameters) and hints.get(parameters[0].name) is Workspace
+    if not parameters or hints.get(parameters[0].name) is not ToolContext:
+        raise TypeError(f"Tool {function.__name__} must take a ToolContext first")
     fields: dict[str, Any] = {}
-    for parameter in parameters[takes_workspace:]:
+    for parameter in parameters[1:]:
         if parameter.name not in hints:
             raise TypeError(
                 f"Parameter {parameter.name} of tool {function.__name__} needs a type hint"
@@ -76,5 +74,4 @@ def tool(function: Callable[..., Awaitable[str]]) -> Tool:
         parameters=arguments.model_json_schema(),
         function=function,
         arguments=arguments,
-        takes_workspace=takes_workspace,
     )

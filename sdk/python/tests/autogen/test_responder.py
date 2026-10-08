@@ -1,7 +1,7 @@
 import asyncio
 import json
 
-from haas import Haas, Workspace, tool
+from haas import Haas, ToolContext, tool
 
 
 def run(scenario):
@@ -38,13 +38,13 @@ def test_handlers_run_concurrently_and_failures_become_errors(server, harness):
         release = asyncio.Event()
 
         @tool
-        async def slow() -> str:
+        async def slow(ctx: ToolContext) -> str:
             """Waits."""
             await release.wait()
             return "done"
 
         @tool
-        async def fail() -> str:
+        async def fail(ctx: ToolContext) -> str:
             """Fails."""
             raise RuntimeError("no such ticket")
 
@@ -82,7 +82,7 @@ def test_an_interrupt_cancels_the_running_handler(server, harness):
         cancelled = asyncio.Event()
 
         @tool
-        async def slow() -> str:
+        async def slow(ctx: ToolContext) -> str:
             """Waits until cancelled."""
             started.set()
             try:
@@ -127,7 +127,7 @@ def test_a_responder_rides_out_an_api_restart(server, harness):
         calls = []
 
         @tool
-        async def slow() -> str:
+        async def slow(ctx: ToolContext) -> str:
             """Waits."""
             calls.append(1)
             started.set()
@@ -160,7 +160,7 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
 
     async def first_run():
         @tool
-        async def slow() -> str:
+        async def slow(ctx: ToolContext) -> str:
             """Looks a ticket up."""
             # The API goes down before the answer can be sent, and the program then dies.
             await asyncio.to_thread(server.stop)
@@ -185,7 +185,7 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
 
     async def restarted():
         @tool
-        async def slow() -> str:
+        async def slow(ctx: ToolContext) -> str:
             """Never runs."""
             raise AssertionError("the saved answer should be sent instead")
 
@@ -203,12 +203,12 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
     run(restarted)
 
 
-def test_a_tool_gets_validated_arguments_and_its_calls_workspace(server, harness):
+def test_a_tool_gets_validated_arguments_and_its_calls_context(server, harness):
     async def scenario():
         @tool
-        async def lookup(workspace: Workspace, ticket: str) -> str:
+        async def lookup(ctx: ToolContext, ticket: str) -> str:
             """Read a ticket."""
-            return f"{workspace.id}: {ticket}"
+            return f"{ctx.workspace.id}/{ctx.thread_id}/{ctx.request_id}: {ticket}"
 
         async with Haas(server.url) as haas:
             workspace, thread = await thread_on_new_workspace(haas, [lookup])
@@ -217,7 +217,7 @@ def test_a_tool_gets_validated_arguments_and_its_calls_workspace(server, harness
                 bad = harness.request_tool(thread.id, "lookup", {"ticket": 12})
                 assert await response(harness, thread.id, good) == {
                     "type": "client",
-                    "output": f"{workspace.id}: ENG-12",
+                    "output": f"{workspace.id}/{thread.id}/{good}: ENG-12",
                 }
                 answer = await response(harness, thread.id, bad)
                 assert answer["type"] == "client"

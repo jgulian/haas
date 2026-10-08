@@ -3,7 +3,7 @@
 The harness gives the model the workspace's clock, never this machine's, so dates the agent
 writes, such as "today" in a changelog, follow it. `workspace.clock()` reads that clock, as a
 UTC `datetime`, so a tool can stamp its records on the same timeline. It is queued in the
-thread's log like the file operations, from a tool's `Workspace` parameter or from
+thread's log like the file operations, from a tool's `ctx.workspace` or from
 `thread.workspace` once the turn is over.
 """
 
@@ -20,11 +20,11 @@ PROGRESS: list[str] = []
 
 @haas.tool
 async def log_progress(
-    workspace: haas.Workspace,
+    ctx: haas.ToolContext,
     note: Annotated[str, Field(description="What was just finished, in one line")],
 ) -> str:
     """Record a step of progress for the user."""
-    now = await workspace.clock()
+    now = await ctx.workspace.clock()
     PROGRESS.append(f"{now:%Y-%m-%d %H:%M:%S} {note}")
     return "Logged."
 

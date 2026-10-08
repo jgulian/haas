@@ -12,6 +12,7 @@ from haas import (
     HaasError,
     InvalidRequest,
     NotFound,
+    ToolContext,
     tool,
 )
 
@@ -35,7 +36,7 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
             )
 
             @tool
-            async def lookup(ticket: str) -> str:
+            async def lookup(ctx: ToolContext, ticket: str) -> str:
                 """Read a ticket."""
                 return ticket
 

@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import tarfile
+import tempfile
 import uuid
 from collections.abc import AsyncGenerator, Iterable
 from dataclasses import asdict
@@ -103,6 +105,41 @@ class Haas:
         self._save("workspaces", idempotency_key, body["workspace_id"])
         return Workspace(self, body["workspace_id"])
 
+    async def query(
+        self,
+        prompt: str,
+        *,
+        source: str | Path,
+        model: Model,
+        harness: str = "opencode",
+        system_prompt: str | None = None,
+        tools: Iterable["Tool"] = (),
+    ) -> TurnResult:
+        """Runs `prompt` as one turn on a new workspace holding the local directory `source`,
+        everything in it included, and deletes the workspace afterwards. This client answers the
+        thread's model calls with `model` and its client tool calls with `tools` meanwhile.
+
+        Errors:
+        - TurnFailed: the turn failed.
+        - ThreadBusy, HaasError: as `create_workspace`, `create_thread` and `Thread.run` raise.
+        """
+        tools = list(tools)
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "source.tar.gz"
+            await asyncio.to_thread(_pack, Path(source), archive)
+            workspace = await self.create_workspace(archive)
+        try:
+            thread = await workspace.create_thread(
+                model=model.name,
+                harness=harness,
+                system_prompt=system_prompt,
+                tools=tools,
+            )
+            async with self.responder([workspace], model=model, tools=tools):
+                return await thread.run(prompt)
+        finally:
+            await workspace.delete()
+
     def workspace(
         self, workspace_id: int, *, thread_id: int | None = None
     ) -> "Workspace":
@@ -191,6 +228,13 @@ class Haas:
         raise error(f"{method} {path}: {response.status_code} {message}")
 
 
+def _pack(directory: Path, archive: Path) -> None:
+    """Writes a gzip tarball of everything in `directory`, named relative to it."""
+    with tarfile.open(archive, "w:gz") as tarball:
+        for child in sorted(directory.iterdir()):
+            tarball.add(child, arcname=child.name)
+
+
 def _path(save_to: str | Path | None) -> Path | None:
     return None if save_to is None else Path(save_to)
 
@@ -202,7 +246,7 @@ def new_key() -> str:
 
 class Workspace:
     """A workspace. A workspace reached through a thread, such as `Thread.workspace` or a tool's
-    `Workspace` parameter, is bound to that thread, and its file operations are queued in the
+    `ctx.workspace`, is bound to that thread, and its file operations are queued in the
     thread's log, so they run in order with the thread's own work, are checkpointed as its
     consistency asks, and are rolled back with it."""
 
@@ -303,7 +347,7 @@ class Workspace:
         if self._thread_id is None:
             raise HaasError(
                 f"Workspace {self.id} isn't bound to a thread; use thread.workspace or a "
-                "tool's Workspace parameter"
+                "tool's ctx.workspace"
             )
         thread = Thread(self._client, self._thread_id, workspace_id=self.id)
         body = await self._client._request(
