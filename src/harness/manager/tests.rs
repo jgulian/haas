@@ -31,6 +31,7 @@ fn stored(
         target: None,
         responds_to: responds_to.map(EventId),
         data,
+        issuer: database::Issuer::Harness,
     }
 }
 

@@ -116,6 +116,12 @@ impl FileStore for LocalFileStore {
         Ok(Bytes::from(bytes))
     }
 
+    async fn exists(&self, key: &ObjectKey) -> Result<bool> {
+        Ok(tokio::fs::try_exists(self.path(key))
+            .await
+            .with_context(|| format!("Look up {key}"))?)
+    }
+
     async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>> {
         let root = self.root.clone();
         let directory = self.path(prefix);

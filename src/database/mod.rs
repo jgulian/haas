@@ -2,6 +2,12 @@
 //! threads, each thread's log, and each workspace's ordered queue of work. It runs on a SQLite
 //! file or Postgres through sqlx's `Any` driver, so every query is written once.
 //! Start at [`Database`]; writes that need a lease live on [`ThreadLease`] and [`WorkspaceLease`].
+//!
+//! Known gap: services coordinate by polling these tables and by interactive transactions that
+//! hold row locks (on SQLite, the whole database) across several round trips while Rust runs
+//! between statements. Ordering a workspace's queue, for one, rests on every writer updating
+//! the same `workspaces` row. This is a major limit on throughput and on how far the design
+//! scales; the intended direction is a message broker that owns delivery and ordering.
 
 mod records;
 mod thread_lease;
@@ -20,11 +26,12 @@ use sqlx::{
 };
 
 pub use records::{
-    Append, Consistency, EntryType, EventId, Keyed, LogRow, NewEntry, NewThread, PendingRequest,
-    Target, ThreadId, ThreadMetadata, ThreadRecord, WorkspaceEvent, WorkspaceId, WorkspaceRecord,
-    WorkspaceState,
+    Append, ClientRequest, Consistency, EntryType, EventId, Issuer, Keyed, LogRow, NewEntry,
+    NewThread, PendingRequest, Target, ThreadId, ThreadMetadata, ThreadRecord, WorkspaceEvent,
+    WorkspaceId, WorkspaceRecord, WorkspaceState,
 };
 pub use thread_lease::{Commit, ThreadLease};
+use thread_lease::{insert_row, queue_workspace_request, reserve_sequence};
 pub use workspace_lease::WorkspaceLease;
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -235,6 +242,60 @@ impl Database {
         Ok(appended)
     }
 
+    /// Appends a client's workspace request to `thread`'s log and queues it in the thread's
+    /// workspace, in one transaction. The request, and the workspace's answer to it, are a
+    /// client's rows, which the thread's harness never sees. The request is taken only while no
+    /// harness holds the thread, or while the harness is blocked on one of its client tool
+    /// calls, so it never lands between two steps of a running harness; otherwise nothing is
+    /// written.
+    pub async fn append_client_request(
+        &self,
+        thread: ThreadId,
+        data: &Value,
+    ) -> Result<ClientRequest> {
+        let mut transaction = self.pool.begin().await?;
+        let Some(allocated) = sqlx::query(
+            "UPDATE threads SET next_event_id = next_event_id + 1 \
+             WHERE id = $1 AND state = 'alive' AND (lease_owner IS NULL OR EXISTS ( \
+                 SELECT 1 FROM thread_log q \
+                 WHERE q.thread_id = $1 AND q.type = 'request' AND q.target = 'client' \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM thread_log r \
+                       WHERE r.thread_id = q.thread_id AND r.responds_to = q.event_id))) \
+             RETURNING next_event_id, workspace_id",
+        )
+        .bind(thread.0)
+        .fetch_optional(&mut *transaction)
+        .await?
+        else {
+            let alive = sqlx::query("SELECT 1 FROM threads WHERE id = $1 AND state = 'alive'")
+                .bind(thread.0)
+                .fetch_optional(&mut *transaction)
+                .await?;
+            return Ok(match alive {
+                Some(_) => ClientRequest::Busy,
+                None => ClientRequest::ThreadNotAlive,
+            });
+        };
+        let event_id = allocated.try_get::<i64, _>("next_event_id")? - 1;
+        let workspace = WorkspaceId(allocated.try_get("workspace_id")?);
+        let sequence = reserve_sequence(&mut transaction, workspace, 1).await?;
+        insert_row(
+            &mut transaction,
+            thread,
+            event_id,
+            EntryType::Request,
+            Some(Target::Workspace),
+            data,
+            Issuer::Client,
+        )
+        .await?;
+        queue_workspace_request(&mut transaction, workspace, sequence, thread, event_id).await?;
+        transaction.commit().await?;
+
+        Ok(ClientRequest::Queued(EventId(event_id)))
+    }
+
     /// Answers `parent`'s spawn `request` in one transaction: creates `child` with the `forked`
     /// rows copied as they are, adds `prompt` as the next response, then appends `answer(child)`
     /// as the request's response. Nothing is written unless the answer is appended, and the
@@ -257,8 +318,8 @@ impl Database {
         for row in forked {
             sqlx::query(
                 "INSERT INTO thread_log \
-                 (thread_id, event_id, type, target, responds_to, event_data) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                 (thread_id, event_id, type, target, responds_to, event_data, issuer) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(created.0)
             .bind(row.event_id.0)
@@ -266,6 +327,7 @@ impl Database {
             .bind(row.target.map(Target::as_sql))
             .bind(row.responds_to.map(|id| id.0))
             .bind(row.data.to_string())
+            .bind(row.issuer.as_sql())
             .execute(&mut *transaction)
             .await?;
         }
@@ -322,7 +384,7 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<LogRow>> {
         sqlx::query(
-            "SELECT event_id, type, target, responds_to, event_data FROM thread_log \
+            "SELECT event_id, type, target, responds_to, event_data, issuer FROM thread_log \
              WHERE thread_id = $1 AND event_id > $2 ORDER BY event_id LIMIT $3",
         )
         .bind(thread.0)
@@ -457,7 +519,8 @@ impl Database {
     /// Leases a live thread with work for its harness: a response after the harness's last
     /// entry, or a previous holder whose lease expired without releasing it. The harness's
     /// entries are its `request` and `log` rows. A `rollback` row isn't one, so responses on
-    /// either side of it that the harness hasn't seen still count as new.
+    /// either side of it that the harness hasn't seen still count as new. A client's rows are
+    /// neither the harness's entries nor work for it.
     pub async fn claim_thread(
         &self,
         owner: &str,
@@ -473,9 +536,11 @@ impl Database {
                    AND (t.lease_owner IS NOT NULL OR EXISTS ( \
                        SELECT 1 FROM thread_log r \
                        WHERE r.thread_id = t.id AND r.type = 'response' \
+                         AND r.issuer = 'harness' \
                          AND r.event_id > ( \
                              SELECT COALESCE(MAX(h.event_id), 0) FROM thread_log h \
-                             WHERE h.thread_id = t.id AND h.type IN ('request', 'log')))) \
+                             WHERE h.thread_id = t.id AND h.type IN ('request', 'log') \
+                               AND h.issuer = 'harness'))) \
                  ORDER BY t.id LIMIT 1) \
                AND (lease_expiration IS NULL OR lease_expiration < $3) \
              RETURNING {THREAD_COLUMNS}, lease_token"
@@ -492,7 +557,7 @@ impl Database {
         let thread = ThreadRecord::from_row(&row)?;
         let consumed = sqlx::query(
             "SELECT COALESCE(MAX(event_id), 0) AS consumed FROM thread_log \
-             WHERE thread_id = $1 AND type IN ('request', 'log')",
+             WHERE thread_id = $1 AND type IN ('request', 'log') AND issuer = 'harness'",
         )
         .bind(thread.id.0)
         .fetch_one(&self.pool)

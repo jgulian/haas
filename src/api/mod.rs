@@ -1,9 +1,11 @@
 //! The HTTP API and websocket clients use: they create and delete workspaces and threads, send
-//! messages and interrupts, follow thread logs, and answer model and client requests. It
+//! messages and interrupts, follow thread logs, answer model and client requests, and move
+//! files into and out of a thread's workspace. It
 //! reads and writes only the database and the file store, so any number of API processes can
 //! serve one database. Start at [`ApiConfig::router`]; `responder` holds the websocket.
 
 mod error;
+mod files;
 mod responder;
 mod threads;
 mod workspaces;
@@ -51,6 +53,9 @@ impl ApiConfig {
             .route("/threads/{id}/messages", post(threads::send))
             .route("/threads/{id}/interrupt", post(threads::interrupt))
             .route("/threads/{id}/log", get(threads::log))
+            .route("/threads/{id}/workspace", post(threads::workspace))
+            .route("/files", post(files::upload))
+            .route("/files/{id}", get(files::download))
             .route("/responder", get(responder::Responder::connect))
             // Archives are as large as the client's workspace.
             .layer(DefaultBodyLimit::disable())

@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS thread_log (
     target TEXT CHECK (target IN ('model', 'workspace', 'client', 'thread')),
     responds_to BIGINT,
     event_data TEXT NOT NULL,
+    issuer TEXT NOT NULL DEFAULT 'harness' CHECK (issuer IN ('harness', 'client')),
     PRIMARY KEY (thread_id, event_id),
     UNIQUE (thread_id, responds_to),
     FOREIGN KEY (thread_id, responds_to) REFERENCES thread_log (thread_id, event_id) ON DELETE CASCADE,

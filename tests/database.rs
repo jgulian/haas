@@ -6,8 +6,8 @@ use std::{
 use anyhow::Result;
 use haas::{
     database::{
-        Append, Commit, Consistency, Database, EntryType, EventId, Keyed, LogRow, NewEntry,
-        NewThread, Target, ThreadId, ThreadMetadata, WorkspaceId, WorkspaceState,
+        Append, ClientRequest, Commit, Consistency, Database, EntryType, EventId, Issuer, Keyed,
+        LogRow, NewEntry, NewThread, Target, ThreadId, ThreadMetadata, WorkspaceId, WorkspaceState,
     },
     harness::HarnessType,
 };
@@ -190,6 +190,13 @@ async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
             Append::ThreadNotAlive,
             "{name}: a dead thread takes no responses"
         );
+        assert_eq!(
+            database
+                .append_client_request(thread, &json!({ "tool": "client" }))
+                .await?,
+            ClientRequest::ThreadNotAlive,
+            "{name}: a dead thread takes no client requests"
+        );
         assert!(database.claim_thread("worker", LEASE).await?.is_none());
         assert!(database.claim_workspace("worker", LEASE).await?.is_none());
     }
@@ -278,6 +285,76 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
             ]
         );
         assert_eq!(log[2].target, Some(Target::Client));
+        lease.release().await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_clients_workspace_work_is_queued_in_order_but_never_work_for_the_harness() -> Result<()>
+{
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (_, thread) = thread(&database).await?;
+        let message = append(&database, thread, None, json!({ "user": "Hi" })).await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert_eq!(
+            database
+                .append_client_request(thread, &json!({ "tool": "client" }))
+                .await?,
+            ClientRequest::Busy,
+            "{name}: the harness is running a step"
+        );
+        let ids = committed(
+            lease
+                .commit(
+                    message,
+                    vec![
+                        request(Target::Workspace, json!({ "tool": "harness" })),
+                        request(Target::Client, json!({ "tool": "ask" })),
+                    ],
+                    true,
+                )
+                .await?,
+        );
+        let harness_request = ids[0];
+
+        // While the harness waits on its client call, a client queues a request after the
+        // harness's own.
+        let ClientRequest::Queued(client_request) = database
+            .append_client_request(thread, &json!({ "tool": "client" }))
+            .await?
+        else {
+            panic!("{name}: a harness waiting on its client call takes a client's request");
+        };
+        let workspace_lease = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        for expected in [harness_request, client_request] {
+            let event = workspace_lease.next_event().await?.unwrap();
+            assert_eq!(event.request, expected, "{name}");
+            workspace_lease
+                .respond(&event, &json!({ "done": true }), None, None)
+                .await?
+                .unwrap();
+        }
+        workspace_lease.release().await?;
+
+        // The harness's answer is work for it; the client's request and answer are not, and
+        // don't move what the harness has consumed.
+        let log = database.read_log(thread, message, 100).await?;
+        let issuers: Vec<_> = log.iter().map(|row| row.issuer).collect();
+        assert_eq!(
+            issuers,
+            [
+                Issuer::Harness,
+                Issuer::Harness,
+                Issuer::Client,
+                Issuer::Harness,
+                Issuer::Client,
+            ],
+            "{name}"
+        );
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert_eq!(lease.consumed_through(), ids[1], "{name}");
         lease.release().await?;
     }
 

@@ -50,6 +50,8 @@ async fn bytes_round_trip_and_a_key_is_never_rewritten() -> Result<()> {
         Bytes::from_static(b"first")
     );
     assert!(store.get_bytes(&key("missing")).await.is_err());
+    assert!(store.exists(&manifest).await?);
+    assert!(!store.exists(&key("missing")).await?);
 
     Ok(())
 }

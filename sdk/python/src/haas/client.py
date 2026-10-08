@@ -1,10 +1,11 @@
+import asyncio
 import json
 import os
 import uuid
 from collections.abc import AsyncGenerator, Iterable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self, overload
 
 import httpx
 
@@ -25,7 +26,9 @@ from .models import (
 from .responder import Responder
 from .retry import Retryable, retry
 from .state import State
-from .tools import Tool
+
+if TYPE_CHECKING:
+    from .tools import Tool
 
 # How long each long poll waits on the server for new rows.
 FOLLOW_WAIT_MS = 30_000
@@ -99,8 +102,10 @@ class Haas:
         self._save("workspaces", idempotency_key, body["workspace_id"])
         return Workspace(self, body["workspace_id"])
 
-    def workspace(self, workspace_id: int) -> "Workspace":
-        return Workspace(self, workspace_id)
+    def workspace(
+        self, workspace_id: int, *, thread_id: int | None = None
+    ) -> "Workspace":
+        return Workspace(self, workspace_id, thread_id=thread_id)
 
     def thread(self, thread_id: int) -> "Thread":
         return Thread(self, thread_id)
@@ -110,7 +115,7 @@ class Haas:
         workspaces: Iterable["Workspace | int"],
         *,
         model: Model | None = None,
-        tools: Iterable[Tool] = (),
+        tools: Iterable["Tool"] = (),
     ) -> Responder:
         """Answer the model and client-tool requests of every thread on the workspaces."""
         return Responder(
@@ -140,10 +145,40 @@ class Haas:
             response = await self._http.request(method, path, **kwargs)
         except httpx.TransportError as error:
             raise Retryable(f"{method} {path}: {error!r}") from error
+        self._check(method, path, response)
+        return response.json() if response.content else None
+
+    async def _download(self, key: str, save_to: Path | None) -> bytes | None:
+        """Streams the file-store object `key` from `GET /{key}`, into `save_to` or memory,
+        retrying from the start whenever the API can't be reached."""
+
+        async def attempt() -> bytes | None:
+            path = f"/{key}"
+            try:
+                async with self._http.stream("GET", path) as response:
+                    if not response.is_success:
+                        await response.aread()
+                    self._check("GET", path, response)
+                    if save_to is None:
+                        return await response.aread()
+                    file = await asyncio.to_thread(save_to.open, "wb")
+                    try:
+                        async for chunk in response.aiter_bytes():
+                            await asyncio.to_thread(file.write, chunk)
+                    finally:
+                        await asyncio.to_thread(file.close)
+                    return None
+            except httpx.TransportError as error:
+                raise Retryable(f"GET {path}: {error!r}") from error
+
+        return await retry(self._give_up_after, attempt)
+
+    def _check(self, method: str, path: str, response: httpx.Response) -> None:
+        """Raises the error a failed response means: Retryable for a 5xx."""
         if response.status_code >= 500:
             raise Retryable(f"{method} {path}: {response.status_code}")
         if response.is_success:
-            return response.json() if response.content else None
+            return
 
         try:
             message = response.json()["error"]
@@ -155,15 +190,126 @@ class Haas:
         raise error(f"{method} {path}: {response.status_code} {message}")
 
 
+def _path(save_to: str | Path | None) -> Path | None:
+    return None if save_to is None else Path(save_to)
+
+
 def new_key() -> str:
     """A key for a call the program didn't name, so retrying it can't repeat it."""
     return uuid.uuid4().hex
 
 
 class Workspace:
-    def __init__(self, client: Haas, workspace_id: int) -> None:
+    """A workspace. A workspace reached through a thread, such as `Thread.workspace` or a tool's
+    `Workspace` parameter, is bound to that thread, and its file operations are queued in the
+    thread's log, so they run in order with the thread's own work, are checkpointed as its
+    consistency asks, and are rolled back with it."""
+
+    def __init__(
+        self, client: Haas, workspace_id: int, *, thread_id: int | None = None
+    ) -> None:
         self._client = client
         self.id = workspace_id
+        self._thread_id = thread_id
+
+    @overload
+    async def read(self, path: str, *, save_to: None = None) -> bytes: ...
+
+    @overload
+    async def read(self, path: str, *, save_to: str | Path) -> None: ...
+
+    async def read(
+        self, path: str, *, save_to: str | Path | None = None
+    ) -> bytes | None:
+        """One file of the workspace, relative to its working directory: its bytes, or with
+        `save_to` streamed to that local file instead.
+
+        Errors:
+        - HaasError: the workspace isn't bound to a thread, the file can't be read, or a
+          rollback undid the request.
+        - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
+        """
+        answer = await self._ask({"tool": "read_file", "path": path})
+        return await self._client._download(answer["key"], _path(save_to))
+
+    async def write(self, path: str, data: bytes) -> None:
+        """Writes `data` to a file of the workspace, relative to its working directory,
+        creating its directories and replacing any file there.
+
+        Errors:
+        - HaasError: the workspace isn't bound to a thread, the file can't be written, or a
+          rollback undid the request.
+        - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
+        """
+        uploaded = await self._client._request("POST", "/files", content=data)
+        await self._ask({"tool": "write_file", "path": path, "key": uploaded["key"]})
+
+    @overload
+    async def snapshot(
+        self,
+        *,
+        include: Iterable[str] = (),
+        exclude: Iterable[str] = (),
+        save_to: None = None,
+    ) -> bytes: ...
+
+    @overload
+    async def snapshot(
+        self,
+        *,
+        include: Iterable[str] = (),
+        exclude: Iterable[str] = (),
+        save_to: str | Path,
+    ) -> None: ...
+
+    async def snapshot(
+        self,
+        *,
+        include: Iterable[str] = (),
+        exclude: Iterable[str] = (),
+        save_to: str | Path | None = None,
+    ) -> bytes | None:
+        """A gzip tarball of the working directory's files that an `include` glob selects, or
+        all of them without any, and no `exclude` glob does: its bytes, or with `save_to`
+        streamed to that local file instead. Globs follow `.gitignore`: `*` stays within a path
+        segment, `**` crosses them, a leading slash anchors at the working directory, a trailing
+        slash matches only directories, and a matched directory covers everything inside it.
+
+        Errors:
+        - HaasError: the workspace isn't bound to a thread, or a rollback undid the request.
+        - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
+        """
+        answer = await self._ask(
+            {"tool": "snapshot", "include": list(include), "exclude": list(exclude)}
+        )
+        return await self._client._download(answer["key"], _path(save_to))
+
+    async def _ask(self, tool: dict[str, Any]) -> dict[str, Any]:
+        """Queues `tool` in the bound thread's log and waits for the workspace's answer.
+        Returns the answer's `file` for reads and snapshots, or {} for a write."""
+        if self._thread_id is None:
+            raise HaasError(
+                f"Workspace {self.id} isn't bound to a thread; use thread.workspace or a "
+                "tool's Workspace parameter"
+            )
+        thread = Thread(self._client, self._thread_id, workspace_id=self.id)
+        body = await self._client._request(
+            "POST", f"/threads/{thread.id}/workspace", json=tool
+        )
+        request = body["event_id"]
+        after = request
+        while True:
+            page = await thread.read(after, limit=1000, wait_ms=FOLLOW_WAIT_MS)
+            for row in page.rows:
+                rolled_back = row.rolled_back
+                if rolled_back is not None and request in rolled_back:
+                    raise HaasError(f"A rollback undid workspace request {request}")
+                if row.responds_to == request:
+                    answer = row.data
+                    if "error" in answer:
+                        raise HaasError(f"{tool['tool']} failed: {answer['error']}")
+                    return answer.get("file", {})
+            after = page.next
 
     async def create_thread(
         self,
@@ -171,7 +317,7 @@ class Workspace:
         model: str,
         harness: str = "opencode",
         system_prompt: str | None = None,
-        tools: Iterable[Tool] = (),
+        tools: Iterable["Tool"] = (),
         name: str | None = None,
         agent: str | None = None,
         reasoning_effort: str | None = None,
@@ -181,7 +327,7 @@ class Workspace:
         saved_as = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
         saved = client._saved("threads", saved_as)
         if saved is not None:
-            return Thread(client, saved)
+            return Thread(client, saved, workspace_id=self.id)
 
         metadata = {
             key: value
@@ -213,7 +359,7 @@ class Workspace:
             },
         )
         client._save("threads", saved_as, body["thread_id"])
-        return Thread(client, body["thread_id"])
+        return Thread(client, body["thread_id"], workspace_id=self.id)
 
     async def delete(self) -> None:
         """Mark the workspace and its threads dead. Deleting again succeeds."""
@@ -221,9 +367,26 @@ class Workspace:
 
 
 class Thread:
-    def __init__(self, client: Haas, thread_id: int) -> None:
+    def __init__(
+        self, client: Haas, thread_id: int, *, workspace_id: int | None = None
+    ) -> None:
         self._client = client
         self.id = thread_id
+        self._workspace_id = workspace_id
+
+    @property
+    def workspace(self) -> Workspace:
+        """The thread's workspace, bound to the thread. Only a thread from
+        `Workspace.create_thread` knows its workspace.
+
+        Errors:
+        - HaasError: the thread was made with `Haas.thread`, which doesn't know it.
+        """
+        if self._workspace_id is None:
+            raise HaasError(
+                f"Thread {self.id} doesn't know its workspace; get it from create_thread"
+            )
+        return Workspace(self._client, self._workspace_id, thread_id=self.id)
 
     async def send(self, text: str, *, idempotency_key: str | None = None) -> int:
         """Send a user message once, however often it's retried; returns its event ID."""

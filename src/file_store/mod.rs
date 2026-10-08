@@ -73,6 +73,9 @@ pub trait FileStore: Send + Sync {
     /// - The key is missing.
     async fn get_bytes(&self, key: &ObjectKey) -> Result<Bytes>;
 
+    /// Whether an object is stored at `key`.
+    async fn exists(&self, key: &ObjectKey) -> Result<bool>;
+
     /// Every key under `prefix`, sorted. A prefix with no keys under it gives none.
     async fn list(&self, prefix: &ObjectKey) -> Result<Vec<ObjectKey>>;
 

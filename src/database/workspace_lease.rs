@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::{Any, AssertSqlSafe, Row, Transaction};
@@ -123,9 +123,13 @@ impl WorkspaceLease {
         .fetch_one(&mut *transaction)
         .await?;
         let event_id = allocated.try_get::<i64, _>("next_event_id")? - 1;
-        sqlx::query(
-            "INSERT INTO thread_log (thread_id, event_id, type, responds_to, event_data) \
-             VALUES ($1, $2, 'response', $3, $4)",
+        // The answer takes its request's issuer, so a client's answer stays hidden from the
+        // harness too.
+        let recorded = sqlx::query(
+            "INSERT INTO thread_log \
+             (thread_id, event_id, type, responds_to, event_data, issuer) \
+             SELECT $1, $2, 'response', $3, $4, issuer FROM thread_log \
+             WHERE thread_id = $1 AND event_id = $3",
         )
         .bind(event.thread_id.0)
         .bind(event_id)
@@ -134,6 +138,11 @@ impl WorkspaceLease {
         .execute(&mut *transaction)
         .await
         .context("Record the workspace response")?;
+        ensure!(
+            recorded.rows_affected() == 1,
+            "Workspace request {} no longer exists",
+            event.request.0
+        );
         if let Some(metadata) = metadata {
             sqlx::query(
                 "UPDATE workspace_events SET metadata = $1 \

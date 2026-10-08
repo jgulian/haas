@@ -9,10 +9,10 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .models import InvalidRequest, Model, ModelCall
 from .retry import Retryable, retry
-from .tools import Tool, ToolContext
 
 if TYPE_CHECKING:
     from .client import Haas
+    from .tools import Tool
 
 logger = logging.getLogger("haas")
 
@@ -40,7 +40,7 @@ class Responder:
         workspaces: list[int],
         *,
         model: Model | None,
-        tools: Iterable[Tool],
+        tools: Iterable["Tool"],
     ) -> None:
         self._client = client
         self._url = client.base_url.replace("http", "ws", 1) + "/responder"
@@ -184,13 +184,11 @@ class Responder:
         if tool is None:
             logger.warning("No tool %r; leaving its call unanswered", data["name"])
             return None
-        context = ToolContext(
-            workspace=self._client.workspace(message["workspace_id"]),
-            thread=self._client.thread(message["thread_id"]),
-            request_id=message["request_id"],
+        workspace = self._client.workspace(
+            message["workspace_id"], thread_id=message["thread_id"]
         )
         try:
-            output = await tool.call(data["arguments"], context)
+            output = await tool.call(data["arguments"], workspace)
         except Exception as error:
             logger.exception("Tool %r failed", tool.name)
             return {"type": "client", "error": str(error)}

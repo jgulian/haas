@@ -1,7 +1,7 @@
 import asyncio
 import json
 
-from haas import Haas, ToolContext, tool
+from haas import Haas, Workspace, tool
 
 
 def run(scenario):
@@ -127,9 +127,9 @@ def test_a_responder_rides_out_an_api_restart(server, harness):
         calls = []
 
         @tool
-        async def slow(context: ToolContext) -> str:
+        async def slow() -> str:
             """Waits."""
-            calls.append(context.request_id)
+            calls.append(1)
             started.set()
             await release.wait()
             return "done"
@@ -148,9 +148,7 @@ def test_a_responder_rides_out_an_api_restart(server, harness):
                     "type": "client",
                     "output": "done",
                 }
-            assert calls == [request], (
-                "the re-sent request doesn't run the handler again"
-            )
+            assert calls == [1], "the re-sent request doesn't run the handler again"
 
     run(scenario)
 
@@ -205,12 +203,12 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
     run(restarted)
 
 
-def test_a_tool_gets_validated_arguments_and_its_calls_context(server, harness):
+def test_a_tool_gets_validated_arguments_and_its_calls_workspace(server, harness):
     async def scenario():
         @tool
-        async def lookup(context: ToolContext, ticket: str) -> str:
+        async def lookup(workspace: Workspace, ticket: str) -> str:
             """Read a ticket."""
-            return f"{context.workspace.id}/{context.thread.id}/{context.request_id}: {ticket}"
+            return f"{workspace.id}: {ticket}"
 
         async with Haas(server.url) as haas:
             workspace, thread = await thread_on_new_workspace(haas, [lookup])
@@ -219,7 +217,7 @@ def test_a_tool_gets_validated_arguments_and_its_calls_context(server, harness):
                 bad = harness.request_tool(thread.id, "lookup", {"ticket": 12})
                 assert await response(harness, thread.id, good) == {
                     "type": "client",
-                    "output": f"{workspace.id}/{thread.id}/{good}: ENG-12",
+                    "output": f"{workspace.id}: ENG-12",
                 }
                 answer = await response(harness, thread.id, bad)
                 assert answer["type"] == "client"

@@ -77,6 +77,31 @@ impl EntryType {
     }
 }
 
+/// Who wrote a request and so owns its answer: the thread's harness, or a client working in the
+/// thread's workspace. The harness never sees a client's rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Issuer {
+    Harness,
+    Client,
+}
+
+impl Issuer {
+    pub(super) fn as_sql(self) -> &'static str {
+        match self {
+            Self::Harness => "harness",
+            Self::Client => "client",
+        }
+    }
+
+    fn from_sql(value: &str) -> Result<Self> {
+        match value {
+            "harness" => Ok(Self::Harness),
+            "client" => Ok(Self::Client),
+            other => bail!("Invalid log row issuer: {other}"),
+        }
+    }
+}
+
 /// Who answers a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -258,6 +283,9 @@ pub struct LogRow {
     /// Set on responses that answer a request.
     pub responds_to: Option<EventId>,
     pub data: Value,
+    /// A response's issuer is its request's.
+    #[serde(skip_serializing)]
+    pub issuer: Issuer,
 }
 
 impl LogRow {
@@ -272,6 +300,7 @@ impl LogRow {
             responds_to: row.try_get::<Option<i64>, _>("responds_to")?.map(EventId),
             data: serde_json::from_str(&row.try_get::<String, _>("event_data")?)
                 .context("Parse event data")?,
+            issuer: Issuer::from_sql(&row.try_get::<String, _>("issuer")?)?,
         })
     }
 }
@@ -321,6 +350,16 @@ pub enum Append {
     /// `responds_to` names no request in the thread (for example one a rollback deleted), or
     /// that request already has a response.
     NotAnswerable,
+}
+
+/// The outcome of [`Database::append_client_request`](super::Database::append_client_request).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientRequest {
+    Queued(EventId),
+    /// The thread's harness is running a step.
+    Busy,
+    /// The thread is dead or missing.
+    ThreadNotAlive,
 }
 
 /// A request that nobody has answered yet, on a workspace a responder owns.

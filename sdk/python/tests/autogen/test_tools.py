@@ -2,20 +2,20 @@ import asyncio
 from typing import Annotated
 
 import pytest
-from haas import Haas, ToolContext, tool
+from haas import Haas, Workspace, tool
 from pydantic import Field, ValidationError
 
 
 @tool
 async def lookup(
-    context: ToolContext,
+    workspace: Workspace,
     ticket: Annotated[str, Field(description="Tracker ID, such as ENG-12")],
     comments: int = 0,
 ) -> str:
     """Read a ticket.
 
     Includes its newest comments."""
-    return f"{context.thread.id}/{context.request_id}: {ticket} with {comments}"
+    return f"{workspace.id}: {ticket} with {comments}"
 
 
 def test_the_definition_comes_from_the_function():
@@ -32,19 +32,17 @@ def test_the_definition_comes_from_the_function():
     }
 
 
-def test_a_call_validates_the_arguments_and_passes_the_context_first():
+def test_a_call_validates_the_arguments_and_passes_the_workspace_first():
     async def scenario():
         async with Haas("http://127.0.0.1:1") as haas:
-            context = ToolContext(
-                workspace=haas.workspace(1), thread=haas.thread(2), request_id=3
-            )
-            assert await lookup.call({"ticket": "ENG-12"}, context) == (
-                "2/3: ENG-12 with 0"
+            workspace = haas.workspace(1, thread_id=2)
+            assert await lookup.call({"ticket": "ENG-12"}, workspace) == (
+                "1: ENG-12 with 0"
             )
             with pytest.raises(ValidationError):
-                await lookup.call({"ticket": "ENG-12", "comments": "many"}, context)
+                await lookup.call({"ticket": "ENG-12", "comments": "many"}, workspace)
             with pytest.raises(ValidationError):
-                await lookup.call({}, context)
+                await lookup.call({}, workspace)
 
     asyncio.run(scenario())
 

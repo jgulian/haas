@@ -339,13 +339,17 @@ fn track(unanswered: &mut HashMap<EventId, Request>, rows: &[LogRow]) {
     }
 }
 
-/// Stored rows as the harness reads them: all but checkpoint requests and their answers.
+/// Stored rows as the harness reads them: all but checkpoint requests and their answers, and a
+/// client's workspace requests and their answers.
 ///
 /// # Errors
 /// - A row's `event_data` doesn't fit its type.
 fn harness_rows(stored: Vec<database::LogRow>) -> Result<Vec<LogRow>> {
     let mut rows = Vec::with_capacity(stored.len());
     for row in stored {
+        if row.issuer == database::Issuer::Client {
+            continue;
+        }
         let row = log_row(row)?;
         if !row.entry.is_checkpoint() {
             rows.push(row);

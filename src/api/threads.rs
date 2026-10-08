@@ -1,4 +1,5 @@
-//! Creating and deleting threads, writing user messages and interrupts, and reading logs.
+//! Creating and deleting threads, writing user messages and interrupts, a client's work in a
+//! thread's workspace, and reading logs.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -11,15 +12,18 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
-use super::error::ApiError;
+use super::{error::ApiError, files};
 use crate::{
-    database::{Append, EventId, Keyed, NewThread, ThreadId, ThreadMetadata, WorkspaceId},
+    database::{
+        Append, ClientRequest, EventId, Keyed, NewThread, ThreadId, ThreadMetadata, WorkspaceId,
+    },
     harness::{
         HarnessType,
-        contract::{Response, ToolDefinition},
+        contract::{Request, Response, ToolDefinition},
     },
     service::Shared,
     timing::{LOG_MAX_WAIT_MS, POLL_INTERVAL},
+    tools::{WorkspaceRequest, WorkspaceTool},
 };
 
 const MAX_LIMIT: i64 = 1000;
@@ -182,6 +186,51 @@ async fn append(
         Append::Appended(event) => Ok((StatusCode::CREATED, Json(json!({ "event_id": event })))),
         Append::ThreadNotAlive => Err(ApiError::new(StatusCode::CONFLICT, "The thread is dead")),
         Append::NotAnswerable => unreachable!("a response that answers nothing is answerable"),
+    }
+}
+
+/// `POST /threads/{id}/workspace`: queues a client's `read_file`, `write_file` or `snapshot`
+/// in the thread's workspace and answers with the request's event ID. The workspace's answer
+/// follows in the log as a response to it. It is refused while the thread's harness is
+/// running a step, unless the harness is waiting on one of its client tool calls.
+pub(super) async fn workspace(
+    State(shared): State<Shared>,
+    Path(id): Path<ThreadId>,
+    body: Result<Json<WorkspaceRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let Json(request) = body?;
+    match &request.tool {
+        WorkspaceTool::ReadFile { .. } | WorkspaceTool::Snapshot { .. } => {}
+        WorkspaceTool::WriteFile { key, .. } => {
+            let stored = key
+                .strip_prefix("files/")
+                .ok_or_else(|| ApiError::bad_request("write_file takes a key from POST /files"))
+                .and_then(files::key)?;
+            if !shared.file_store.exists(&stored).await? {
+                return Err(ApiError::bad_request(format!("No file {key}")));
+            }
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "A client may ask only for read_file, write_file or snapshot",
+            ));
+        }
+    }
+    if shared.database.thread(id).await?.is_none() {
+        return Err(ApiError::not_found("No such thread"));
+    }
+    let data = serde_json::to_value(Request::Workspace(request)).map_err(anyhow::Error::from)?;
+    match shared.database.append_client_request(id, &data).await? {
+        ClientRequest::Queued(event) => {
+            Ok((StatusCode::CREATED, Json(json!({ "event_id": event }))))
+        }
+        ClientRequest::Busy => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "The thread's harness is running a step",
+        )),
+        ClientRequest::ThreadNotAlive => {
+            Err(ApiError::new(StatusCode::CONFLICT, "The thread is dead"))
+        }
     }
 }
 

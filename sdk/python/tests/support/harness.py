@@ -51,6 +51,54 @@ class FakeHarness:
             ).fetchone()
         return None if row is None else json.loads(row[0])
 
+    def workspace_requests(self, thread_id: int) -> list[tuple[int, Any, str]]:
+        """Each unanswered workspace request: its event ID, data and issuer."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT q.event_id, q.event_data, q.issuer FROM thread_log q "
+                "WHERE q.thread_id = ? AND q.type = 'request' AND q.target = 'workspace' "
+                "AND NOT EXISTS (SELECT 1 FROM thread_log r "
+                "WHERE r.thread_id = q.thread_id AND r.responds_to = q.event_id) "
+                "ORDER BY q.event_id",
+                (thread_id,),
+            ).fetchall()
+        return [(event_id, json.loads(data), issuer) for event_id, data, issuer in rows]
+
+    def answer_workspace(self, thread_id: int, request_id: int, result: Any) -> int:
+        """Answers a workspace request as the workspace service does, the answer taking the
+        request's issuer; returns the answer's event ID."""
+        with self._connect() as connection:
+            (next_event_id,) = connection.execute(
+                "UPDATE threads SET next_event_id = next_event_id + 1 WHERE id = ? "
+                "RETURNING next_event_id",
+                (thread_id,),
+            ).fetchone()
+            event_id = next_event_id - 1
+            connection.execute(
+                "INSERT INTO thread_log "
+                "(thread_id, event_id, type, responds_to, event_data, issuer) "
+                "SELECT ?, ?, 'response', ?, ?, issuer FROM thread_log "
+                "WHERE thread_id = ? AND event_id = ?",
+                (
+                    thread_id,
+                    event_id,
+                    request_id,
+                    json.dumps({"type": "workspace", **result}),
+                    thread_id,
+                    request_id,
+                ),
+            )
+        return event_id
+
+    def hold(self, thread_id: int) -> None:
+        """Leases the thread as a harness running a step does."""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE threads SET lease_owner = 'harness', lease_expiration = ? "
+                "WHERE id = ?",
+                (2**62, thread_id),
+            )
+
     def rollback(self, thread_id: int, first: int) -> int:
         """Deletes `first` and every later event, then appends the rollback marker, as
         WorkspaceLease::rollback does; returns the marker's event ID."""
