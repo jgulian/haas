@@ -80,7 +80,7 @@ export const HaasThreadPlugin = async (input: PatchedInput): Promise<PatchedHook
       if (!input.sessionID) throw new Error("OpenCode did not provide a session ID");
       const { environment } = await thread(input.sessionID);
       if (!environment) throw new Error("The session has no workspace metadata");
-      // The date comes from the workspace metadata, never from this host's clock.
+      // The date comes from the workspace's clock, never from this host's.
       replaceEnvironment(output.system, block, environment);
     },
   };

@@ -1,9 +1,9 @@
 //! Codex's native tools as HaaS runs them (codex-cli 0.159.0): `exec_command`, `write_stdin` and
 //! `apply_patch` become one workspace call each, the multi-agent v1 tools become agent requests,
-//! `request_user_input_async` becomes a client tool call, and `clock` is answered here. Each result
-//! is formatted into Codex's exact output: model text for a direct call, or the JSON a script's
-//! promise resolves with for a call `exec` makes. Used by the Codex harness and `code_mode`; start
-//! at [`plan`] and [`plan_nested`].
+//! `request_user_input_async` becomes a client tool call, `clock.curr_time` reads the workspace's
+//! clock, and `clock.sleep` is answered here. Each result is formatted into Codex's exact output:
+//! model text for a direct call, or the JSON a script's promise resolves with for a call `exec`
+//! makes. Used by the Codex harness and `code_mode`; start at [`plan`] and [`plan_nested`].
 //!
 //! # Deviations
 //! Each is a stable error from [`unsupported`] or the v2 target check, returned as the call's
@@ -152,8 +152,6 @@ pub(super) enum Plan {
 
 /// How HaaS answers a call a script makes through `exec`.
 pub(super) enum NestedPlan {
-    /// The JSON text the call's promise resolves with, at once.
-    Done(String),
     Workspace {
         request: WorkspaceTool,
         context: Value,
@@ -427,8 +425,7 @@ pub(super) fn plan(
     planned.unwrap_or_else(Plan::Done)
 }
 
-/// How HaaS runs a call a script made through `exec`. `input` is the script's argument; `now` is
-/// the step's time in Unix milliseconds.
+/// How HaaS runs a call a script made through `exec`. `input` is the script's argument.
 ///
 /// # Errors
 /// Returns the error text the script's promise rejects with: invalid arguments, as Codex reports
@@ -438,7 +435,6 @@ pub(super) fn plan_nested(
     input: Option<&Value>,
     place: &Place,
     thread_tool: bool,
-    now: u64,
 ) -> Result<NestedPlan, String> {
     let name = qualified(tool.namespace.as_deref(), &tool.tool);
     let arguments = match tool.kind {
@@ -457,12 +453,10 @@ pub(super) fn plan_nested(
         "write_stdin" => write_stdin(&arguments, place)?,
         "apply_patch" => apply_patch(&arguments, place),
         "clock.curr_time" => {
-            let time = DateTime::<Utc>::from_timestamp_millis(now as i64)
-                .unwrap_or_default()
-                .format("%Y-%m-%d %H:%M:%S UTC");
-            return Ok(NestedPlan::Done(
-                json!({ "current_time": time.to_string() }).to_string(),
-            ));
+            return Ok(NestedPlan::Workspace {
+                request: WorkspaceTool::Clock,
+                context: Value::Null,
+            });
         }
         _ if thread_tool => {
             return Ok(NestedPlan::Thread(ToolCall {
@@ -477,6 +471,12 @@ pub(super) fn plan_nested(
         Plan::Done(output) => Err(output),
         _ => Err(unsupported(&name)),
     }
+}
+
+/// The JSON text a script's `clock.curr_time` call resolves with, given the workspace's clock.
+pub(super) fn current_time(time: DateTime<Utc>) -> String {
+    let time = time.format("%Y-%m-%d %H:%M:%S UTC");
+    json!({ "current_time": time.to_string() }).to_string()
 }
 
 /// The JSON text a script's workspace call resolves with.

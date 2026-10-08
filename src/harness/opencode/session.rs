@@ -47,13 +47,14 @@ pub(crate) struct OpenCodeSession {
 }
 
 impl OpenCodeSession {
-    /// The session's OpenCode metadata record, which the thread plugin reads.
+    /// The session's OpenCode metadata record, which the thread plugin reads. It holds the
+    /// environment once the workspace has answered the turn's requests.
     pub(super) fn thread_metadata(&self) -> Value {
         let mut thread = json!({ "tools": self.tools });
-        if let Some(metadata) = &self.metadata.workspace {
+        if let (Some(metadata), Some(time)) = (&self.metadata.workspace, self.metadata.turn_time) {
             // "Today's date" as JavaScript's `toDateString` prints it, such as `Wed Sep 30 2026`,
-            // from the metadata's time in UTC rather than this host's clock.
-            let date = metadata.time.format("%a %b %d %Y").to_string();
+            // from the turn's time in UTC rather than this host's clock.
+            let date = time.format("%a %b %d %Y").to_string();
             thread["environment"] = json!({
                 "directory": metadata.directory,
                 "worktree": metadata.git_root.as_ref().unwrap_or(&metadata.directory),
@@ -95,6 +96,7 @@ impl OpenCodeSession {
 
     pub(super) fn finish_turn(&mut self, out: &mut Vec<LogEntry>, outcome: TurnOutcome) {
         self.in_turn = false;
+        self.metadata.turn_time = None;
         out.push(LogEntry::Log {
             event: Some(Event::TurnFinished { outcome }),
             native: None,

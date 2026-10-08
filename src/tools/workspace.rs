@@ -25,7 +25,8 @@ pub struct WorkspaceRequest {
 pub enum WorkspaceTool {
     /// The workspace's [`WorkspaceMetadata`]. A harness asks once, before its first turn.
     Metadata,
-    /// The guest's clock.
+    /// The guest's clock: what time it is for the model. A harness asks before every turn, and
+    /// whenever the model asks the time.
     Clock,
     Shell(ShellRequest),
     WriteStdin(WriteStdinRequest),
@@ -130,8 +131,7 @@ pub struct CommandResult {
     pub wall_time_ms: u64,
 }
 
-/// Where the model's tools act and what time it is, as the workspace answers the harness's
-/// metadata request.
+/// Where the model's tools act, as the workspace answers the harness's metadata request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceMetadata {
@@ -141,8 +141,4 @@ pub struct WorkspaceMetadata {
     pub git_root: Option<String>,
     /// The workspace's operating system, such as `linux`.
     pub platform: String,
-    /// The current time (UTC), as the workspace read it, encoded as milliseconds since the Unix
-    /// epoch. Every date the model sees comes from it, never the host clock.
-    #[serde(with = "chrono::serde::ts_milliseconds")]
-    pub time: DateTime<Utc>,
 }

@@ -4,8 +4,11 @@
 //! harness manager unit, which claims threads and drives their sessions through the contract.
 //! Start at `contract`.
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
+use serde_json::Value;
 
-use crate::tools::WorkspaceMetadata;
+use self::contract::{LogEntry, Request};
+use crate::tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceTool};
 
 pub(crate) mod codex;
 pub mod contract;
@@ -15,18 +18,54 @@ pub mod manager;
 pub(crate) mod opencode;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod tests;
 
 pub use event::{ContentKind, Event, TurnOutcome};
 
-/// What a session tells the model about where and as what it runs: the thread-level fields,
-/// fixed when the session opens, and the workspace's answer to its metadata request once it
-/// arrives.
+/// What a session tells the model about where, when and as what it runs: the thread-level
+/// fields, fixed when the session opens, and the workspace's answers to the requests a turn waits
+/// for before it starts (see [`Metadata::turn_requests`]).
 #[derive(Clone, Debug, Default)]
 struct Metadata {
     model: String,
     agent: Option<String>,
     reasoning_effort: Option<String>,
     workspace: Option<WorkspaceMetadata>,
+    /// The workspace's clock as the current turn starts, set until the turn ends. Every date the
+    /// model sees comes from it, never this host's clock.
+    turn_time: Option<DateTime<Utc>>,
+}
+
+impl Metadata {
+    /// The workspace has answered everything the next turn needs to start.
+    fn ready(&self) -> bool {
+        self.workspace.is_some() && self.turn_time.is_some()
+    }
+
+    /// The workspace requests the next turn still needs, leaving out any already `pending`: the
+    /// metadata before the first turn, and the clock before every turn. They go out in one batch,
+    /// so one round trip answers both.
+    fn turn_requests<'a>(&self, pending: impl IntoIterator<Item = &'a Request>) -> Vec<LogEntry> {
+        let pending: Vec<&Request> = pending.into_iter().collect();
+        let metadata = self.workspace.is_none().then_some(WorkspaceTool::Metadata);
+        let clock = self.turn_time.is_none().then_some(WorkspaceTool::Clock);
+        metadata
+            .into_iter()
+            .chain(clock)
+            .map(|tool| {
+                Request::Workspace(WorkspaceRequest {
+                    tool,
+                    checkpoint: false,
+                })
+            })
+            .filter(|request| !pending.contains(&request))
+            .map(|request| LogEntry::Request {
+                request,
+                native: Value::Null,
+            })
+            .collect()
+    }
 }
 
 #[derive(

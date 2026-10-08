@@ -21,7 +21,7 @@
     {"error": "unknown session 7"},
     "checkpoint",
     {"clock": 1790794175829},
-    {"metadata": {"directory": "/workspace", "git_root": null, "platform": "linux", "time": 1790794175829}},
+    {"metadata": {"directory": "/workspace", "git_root": null, "platform": "linux"}},
     {"file": {"key": "files/3f2a", "size": 48213}},
     "written"
   ],

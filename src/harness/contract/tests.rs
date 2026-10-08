@@ -42,6 +42,7 @@ fn the_shared_fixtures_round_trip() {
 fn harness_only_variants_encode_like_the_shared_ones() {
     let requests = serde_json::json!([
         { "type": "workspace", "tool": "metadata" },
+        { "type": "workspace", "tool": "clock" },
         { "type": "workspace", "tool": "shell", "argv": ["bash", "-c", "ls"], "workdir": "/workspace" },
         { "type": "workspace", "tool": "write_stdin", "session_id": 3, "yield_time_ms": 250 },
         { "type": "agent", "agent": "spawn", "prompt": "Say hi", "fork": "all" },
@@ -51,8 +52,8 @@ fn harness_only_variants_encode_like_the_shared_ones() {
     let responses = serde_json::json!([
         { "type": "workspace", "metadata": {
             "directory": "/workspace", "git_root": null, "platform": "linux",
-            "time": 1_790_794_175_829_u64,
         }},
+        { "type": "workspace", "clock": 1_790_794_175_829_u64 },
         { "type": "workspace", "command": { "output": "a\n", "exit_code": 0, "wall_time_ms": 3 } },
         { "type": "workspace", "error": "unknown session 7" },
         { "type": "agent", "agent": "spawned", "thread": 12 },

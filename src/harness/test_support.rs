@@ -16,7 +16,7 @@ use super::contract::{
 };
 use crate::{
     database::EventId,
-    tools::{CommandResult, WorkspaceMetadata, WorkspaceTool},
+    tools::{CommandResult, WorkspaceMetadata, WorkspaceResult, WorkspaceTool},
 };
 
 /// Run a `shell` request on this machine to completion, as the workspace would in its VM.
@@ -112,6 +112,40 @@ impl TestLog {
             .collect()
     }
 
+    /// Answer the open requests a turn waits for before it starts, as the workspace would, and
+    /// return the rows to hand to `advance`.
+    pub(super) fn answer_turn(&mut self) -> Vec<LogRow> {
+        let answered: Vec<EventId> = self
+            .rows
+            .iter()
+            .filter_map(|row| match row.entry {
+                LogEntry::Response { responds_to, .. } => responds_to,
+                _ => None,
+            })
+            .collect();
+        let answers: Vec<LogEntry> = self
+            .rows
+            .iter()
+            .filter(|row| !answered.contains(&row.id))
+            .filter_map(|row| match &row.entry {
+                LogEntry::Request {
+                    request: Request::Workspace(request),
+                    native: Value::Null,
+                } => match request.tool {
+                    WorkspaceTool::Metadata => Some(answer(
+                        row.id,
+                        Response::Workspace(WorkspaceResult::Metadata(metadata())),
+                    )),
+                    WorkspaceTool::Clock => Some(answer(row.id, clock())),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(!answers.is_empty(), "no turn request is open");
+        self.deliver(|| answers.clone())
+    }
+
     /// Delete `from` and every later row, as a rollback does.
     pub(super) fn rollback(&mut self, from: EventId) {
         self.rows.retain(|row| row.id < from);
@@ -185,8 +219,14 @@ pub(crate) fn metadata() -> WorkspaceMetadata {
         directory: "/workspace/project".into(),
         git_root: Some("/workspace/project".into()),
         platform: "linux".into(),
-        time: "2026-09-30T12:00:00Z".parse().unwrap(),
     }
+}
+
+/// The workspace's answer to a clock request.
+pub(crate) fn clock() -> Response {
+    Response::Workspace(WorkspaceResult::Clock(
+        "2026-09-30T12:00:00Z".parse().unwrap(),
+    ))
 }
 
 pub(super) fn user(text: &str) -> LogEntry {

@@ -54,9 +54,7 @@ use super::{
 };
 use crate::harness::contract::ToolResult;
 use crate::timing::{CODEX_PROBE_TIMEOUT, unix_millis};
-use crate::tools::{
-    AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult, WorkspaceTool,
-};
+use crate::tools::{AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult};
 
 /// The header Codex sets on model calls, naming its thread.
 const THREAD_HEADER: &str = "thread-id";
@@ -649,11 +647,7 @@ impl CodexSession {
             return;
         };
         let thread_tool = tool.namespace.is_none() && self.thread_tools.contains(&tool.tool);
-        let (request, context) = match tools::plan_nested(tool, input, &place, thread_tool, now) {
-            Ok(NestedPlan::Done(json)) => {
-                self.state.cells.deliver(cell, id, Ok(json), now, out);
-                return;
-            }
+        let (request, context) = match tools::plan_nested(tool, input, &place, thread_tool) {
             Err(error) => {
                 self.state.cells.deliver(cell, id, Err(error), now, out);
                 return;
@@ -700,6 +694,7 @@ impl CodexSession {
             Response::Workspace(WorkspaceResult::Error(error)) => {
                 tools::finish_nested_workspace(&tool.tool, context, Err(error))
             }
+            Response::Workspace(WorkspaceResult::Clock(time)) => Ok(tools::current_time(time)),
             Response::Client(ToolResult::Output(text) | ToolResult::Error(text)) => {
                 Ok(Value::String(text).to_string())
             }
@@ -892,6 +887,10 @@ impl Harness for CodexHarness {
                 (Response::Workspace(WorkspaceResult::Metadata(metadata)), Some(_)) => {
                     session.state.metadata.workspace = Some(metadata);
                 }
+                // A script's clock call has a `native`; the turn's own has none.
+                (Response::Workspace(WorkspaceResult::Clock(time)), Some((_, None))) => {
+                    session.state.metadata.turn_time = Some(time);
+                }
                 (
                     Response::Agent(AgentResponse::Message {
                         text, start_turn, ..
@@ -950,23 +949,15 @@ impl Harness for CodexHarness {
                 continue;
             }
             if state.queued.is_empty() {
+                if !state.in_turn {
+                    // An interrupt cleared the messages it was read for; the next turn reads again.
+                    state.metadata.turn_time = None;
+                }
                 break;
             }
-            if state.metadata.workspace.is_none() {
-                let metadata = Request::Workspace(WorkspaceRequest {
-                    tool: WorkspaceTool::Metadata,
-                    checkpoint: false,
-                });
-                if !state
-                    .requests
-                    .values()
-                    .any(|(request, _)| *request == metadata)
-                {
-                    out.push(LogEntry::Request {
-                        request: metadata,
-                        native: Value::Null,
-                    });
-                }
+            if !state.metadata.ready() {
+                let pending = state.requests.values().map(|(request, _)| request);
+                out.extend(state.metadata.turn_requests(pending));
                 break;
             }
             if !state.in_turn {

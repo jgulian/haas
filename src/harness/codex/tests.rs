@@ -7,12 +7,12 @@ use super::*;
 use crate::database::{EventId, ThreadId};
 use crate::harness::contract::ToolResult;
 use crate::harness::test_support::{
-    TestLog, answer, call_result, events, interrupt, items_result, metadata, request_row, requests,
-    root, text_result, thread, tool_events, user,
+    TestLog, answer, call_result, events, interrupt, items_result, request_row, requests, root,
+    text_result, thread, tool_events, user,
 };
 use crate::tools::{
     AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus, CommandResult, ToolCall,
-    WorkspaceResult,
+    WorkspaceResult, WorkspaceTool,
 };
 
 async fn start() -> CodexHarness {
@@ -33,6 +33,10 @@ fn kinds(entries: &[LogEntry]) -> Vec<&'static str> {
                 tool: WorkspaceTool::Metadata,
                 ..
             }) => "metadata",
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Clock,
+                ..
+            }) => "clock",
             Request::Workspace(_) => "workspace",
             Request::Agent(_) => "agent",
             Request::Client(_) => "tool",
@@ -80,15 +84,11 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
         .await
         .unwrap()
         .entries;
-    assert_eq!(kinds(&out), ["metadata"]);
-    let ids = log.commit(out);
+    // The first turn asks for the workspace's metadata and clock together.
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
 
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -126,7 +126,7 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
         first[1].contains("<cwd>/workspace/project</cwd>"),
         "{first:?}"
     );
-    // The date comes from the workspace metadata's time, not this host's clock.
+    // The date comes from the workspace's clock, not this host's.
     assert!(
         first[1].contains("<current_date>2026-09-30</current_date>")
             && first[1].contains("<timezone>Etc/UTC</timezone>"),
@@ -204,8 +204,23 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
     ));
     log.commit(out);
 
-    // The next turn needs no metadata and sees the whole conversation once.
+    // The next turn asks only for the clock, is dated by it, and sees the whole conversation
+    // once.
     let responses = log.deliver(|| vec![user("Again")]);
+    let out = other
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(kinds(&out), ["clock"]);
+    let ids = log.commit(out);
+    let responses = log.deliver(|| {
+        let time = "2026-10-01T09:00:00Z".parse().unwrap();
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Clock(time)),
+        )]
+    });
     let out = other
         .advance(&mut session, responses)
         .await
@@ -213,7 +228,12 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
         .entries;
     assert!(matches!(events(&out).first(), Some(Event::TurnStarted)));
     let third = transcript(model_body(&out));
-    assert_eq!(third[..5], second[..]);
+    // Only the environment context's date differs from the last request.
+    let redated = second[1].replace("2026-09-30", "2026-10-01");
+    assert_eq!(third[1], redated);
+    assert_ne!(third[1], second[1]);
+    assert_eq!(third[..1], second[..1]);
+    assert_eq!(third[2..5], second[2..]);
     assert_eq!(
         third[5..],
         ["assistant: Done.".to_owned(), "user: Again".to_owned()]
@@ -236,13 +256,9 @@ async fn real_codex_reopens_after_a_rollback() {
         .await
         .unwrap()
         .entries;
-    let ids = log.commit(out);
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -334,13 +350,9 @@ async fn real_codex_answers_native_tools_through_haas() {
         .await
         .unwrap()
         .entries;
-    let ids = log.commit(out);
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -534,6 +546,13 @@ async fn real_codex_answers_native_tools_through_haas() {
         .await
         .unwrap()
         .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let texts = transcript(model_body(&out));
     let notification = "user: <subagent_notification>\n{\"agent_path\":\"12\",\"status\":{\"completed\":\"Found.\"}}\n</subagent_notification>";
     assert_eq!(
@@ -559,13 +578,9 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
         .await
         .unwrap()
         .entries;
-    let ids = log.commit(out);
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -635,6 +650,13 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
         .await
         .unwrap()
         .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     let again = transcript(model_body(&out));
     assert_eq!(again[..again.len() - 2], body[..]);
     assert!(
@@ -689,13 +711,9 @@ async fn real_codex_offers_native_code_mode_tools_to_a_catalog_model() {
         .await
         .unwrap()
         .entries;
-    let ids = log.commit(out);
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -823,13 +841,9 @@ async fn real_codex_runs_exec_scripts_and_resumes_them_from_the_log() {
         .await
         .unwrap()
         .entries;
-    let ids = log.commit(out);
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -987,4 +1001,51 @@ fn new_input_ends_a_v2_wait_and_its_late_answer_is_dropped() {
     assert!(next.is_none());
     assert_eq!(session.state.calls[0].output, Some(Value::String(steered)));
     assert!(session.state.log_ended().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+async fn real_codex_reads_the_clock_again_after_an_interrupt_before_the_turn() {
+    let harness = start().await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Hi")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+
+    // The interrupt clears the message before the answers arrive, so no turn starts.
+    let responses = log.deliver(|| vec![interrupt()]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
+    assert!(events(&out).is_empty(), "{:?}", events(&out));
+    log.commit(out);
+
+    // The next message reads the clock again instead of using the one read for the cleared
+    // message.
+    let responses = log.deliver(|| vec![user("Again")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(kinds(&out), ["clock"]);
+    log.commit(out);
+    harness.freeze(session).await.unwrap();
 }

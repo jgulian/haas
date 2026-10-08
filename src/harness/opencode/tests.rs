@@ -5,8 +5,8 @@ use serde_json::json;
 use super::*;
 use crate::harness::contract::LogEntry;
 use crate::harness::test_support::{
-    TestLog, answer, call_result, events, interrupt, metadata, repository_path, requests,
-    text_result, thread, tool_events, user,
+    TestLog, answer, call_result, events, interrupt, repository_path, requests, text_result,
+    thread, tool_events, user,
 };
 use crate::tools::{CommandResult, WorkspaceRequest, WorkspaceResult, WorkspaceTool};
 
@@ -30,6 +30,10 @@ fn kinds(entries: &[LogEntry]) -> Vec<&'static str> {
                 tool: WorkspaceTool::Metadata,
                 ..
             }) => "metadata",
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Clock,
+                ..
+            }) => "clock",
             Request::Workspace(_) => "workspace",
             Request::Agent(_) => "agent",
             Request::Client(_) => "tool",
@@ -52,22 +56,17 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
 
-    // The first message waits for the workspace's metadata.
+    // The first message waits for the workspace's metadata and clock, asked together.
     let responses = log.deliver(|| vec![user("Echo hello")]);
     let out = harness
         .advance(&mut session, responses)
         .await
         .unwrap()
         .entries;
-    assert_eq!(kinds(&out), ["metadata"]);
-    let ids = log.commit(out);
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
 
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -97,7 +96,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
         ],
         "{body}"
     );
-    // Today's date comes from the workspace metadata's time, not this host's clock.
+    // Today's date comes from the workspace's clock, not this host's.
     assert!(
         body.to_string().contains("Today's date: Wed Sep 30 2026"),
         "{body}"
@@ -187,13 +186,34 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
     ));
     log.commit(out);
 
-    // A failed model call fails the turn.
+    // The next turn reads the clock again and is dated by it.
     let responses = log.deliver(|| vec![user("Again")]);
     let out = other
         .advance(&mut session, responses)
         .await
         .unwrap()
         .entries;
+    assert_eq!(kinds(&out), ["clock"]);
+    let ids = log.commit(out);
+    let responses = log.deliver(|| {
+        let time = "2026-10-01T09:00:00Z".parse().unwrap();
+        vec![answer(
+            ids[0],
+            Response::Workspace(WorkspaceResult::Clock(time)),
+        )]
+    });
+    let out = other
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let body = model_body(&out);
+    assert!(
+        body.to_string().contains("Today's date: Thu Oct 01 2026"),
+        "{body}"
+    );
+
+    // A failed model call fails the turn.
     let ids = log.commit(out);
     let responses = log.deliver(|| {
         vec![answer(
@@ -241,13 +261,9 @@ async fn real_opencode_reopens_after_a_rollback() {
         .await
         .unwrap()
         .entries;
-    let ids = log.commit(out);
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -354,13 +370,9 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
         .await
         .unwrap()
         .entries;
-    let ids = log.commit(out);
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -484,6 +496,14 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
         .await
         .unwrap()
         .entries;
+    assert_eq!(kinds(&out), ["clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
     assert!(matches!(events(&out).first(), Some(Event::TurnStarted)));
     let body = model_body(&out);
     let failed: Vec<String> = outputs(body).into_iter().map(|(call, _)| call).collect();
@@ -544,13 +564,9 @@ async fn real_opencode_runs_todos_itself_and_asks_the_user_through_the_client() 
         .await
         .unwrap()
         .entries;
-    let ids = log.commit(out);
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -629,13 +645,9 @@ async fn real_opencode_allows_its_doom_loop_and_answers_parallel_calls() {
         .await
         .unwrap()
         .entries;
-    let ids = log.commit(out);
-    let responses = log.deliver(|| {
-        vec![answer(
-            ids[0],
-            Response::Workspace(WorkspaceResult::Metadata(metadata())),
-        )]
-    });
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+    let responses = log.answer_turn();
     let out = harness
         .advance(&mut session, responses)
         .await
@@ -680,6 +692,53 @@ async fn real_opencode_allows_its_doom_loop_and_answers_parallel_calls() {
     assert_eq!(calls, ["call_1", "call_2", "call_3"]);
     assert!(outputs[0].1.contains("one") && outputs[2].1.contains("three"));
     assert!(outputs[1].1.contains("two failed"), "{outputs:?}");
+    log.commit(out);
+    harness.freeze(session).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_reads_the_clock_again_after_an_interrupt_before_the_turn() {
+    let harness = start().await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Hi")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(kinds(&out), ["metadata", "clock"]);
+    log.commit(out);
+
+    // The interrupt clears the message before the answers arrive, so no turn starts.
+    let responses = log.deliver(|| vec![interrupt()]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
+    assert!(events(&out).is_empty(), "{:?}", events(&out));
+    log.commit(out);
+
+    // The next message reads the clock again instead of using the one read for the cleared
+    // message.
+    let responses = log.deliver(|| vec![user("Again")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(kinds(&out), ["clock"]);
     log.commit(out);
     harness.freeze(session).await.unwrap();
 }

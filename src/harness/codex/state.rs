@@ -173,6 +173,10 @@ impl State {
                         (Response::Workspace(WorkspaceResult::Metadata(metadata)), Some(_)) => {
                             state.metadata.workspace = Some(metadata);
                         }
+                        // A script's clock call has a `native`; the turn's own has none.
+                        (Response::Workspace(WorkspaceResult::Clock(time)), Some((_, None))) => {
+                            state.metadata.turn_time = Some(time);
+                        }
                         // Queued messages come back with the queue marker that follows.
                         (
                             Response::Agent(AgentResponse::Message {
@@ -204,15 +208,16 @@ impl State {
         Ok(state)
     }
 
-    /// A model request with the date in Codex's environment context taken from the metadata's
-    /// time: Codex writes this host's local date and timezone there, which the model must not
-    /// see. The time is UTC, so the timezone becomes `Etc/UTC`.
+    /// A model request with the date in Codex's environment context taken from the turn's time:
+    /// Codex writes this host's local date and timezone there, which the model must not see. The
+    /// time is UTC, so the timezone becomes `Etc/UTC`.
     pub(super) fn dated(&self, mut body: Value, initial_context: usize) -> Value {
-        let Some(metadata) = &self.metadata.workspace else {
-            return body;
-        };
+        let time = self
+            .metadata
+            .turn_time
+            .expect("a model request runs in a turn, which starts only once it has its time");
         // As Codex formats `current_date`.
-        let date = metadata.time.format("%Y-%m-%d").to_string();
+        let date = time.format("%Y-%m-%d").to_string();
         let items = body["input"].as_array_mut().into_iter().flatten();
         for item in items.take(initial_context) {
             let parts = item["content"].as_array_mut().into_iter().flatten();
@@ -267,7 +272,9 @@ impl State {
                     WorkspaceResult::Error(error) => Err(error),
                     // A metadata result answers its own request, not a call.
                     WorkspaceResult::Metadata(_) => return,
-                    WorkspaceResult::Clock(_) => panic!("Codex never asks for the workspace clock"),
+                    WorkspaceResult::Clock(_) => {
+                        panic!("Codex asks the clock for a turn or a script, never for a call")
+                    }
                     WorkspaceResult::Checkpoint => {
                         panic!("The harness manager never shows a harness a checkpoint result")
                     }
@@ -467,6 +474,7 @@ impl State {
     /// answered leaves its input as the history.
     pub(super) fn end_turn(&mut self) {
         self.in_turn = false;
+        self.metadata.turn_time = None;
         if let Some(pending) = self.pending.take() {
             self.history = pending;
         }

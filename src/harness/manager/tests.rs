@@ -14,7 +14,7 @@ use crate::{
     database::{Consistency, Keyed, NewThread, ThreadMetadata, WorkspaceId},
     harness::{
         contract::ToolResult,
-        test_support::{items_result, metadata, repository_path, root, text_result},
+        test_support::{clock, items_result, metadata, repository_path, root, text_result},
     },
     tools::{CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
 };
@@ -274,7 +274,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
     };
 
     // The test answers as the workspace service and as the client would.
-    answer_metadata(&database, workspace).await;
+    answer_turn(&database, workspace).await;
     let model = requested(&database, thread, Target::Model).await;
     let result = serde_json::to_value(text_result("r1", "Hi.")).unwrap();
     database
@@ -311,8 +311,9 @@ async fn real_opencode_runs_a_turn_through_the_database() {
     );
 }
 
-/// Claims the workspace and answers its metadata request.
-async fn answer_metadata(database: &Database, workspace: WorkspaceId) {
+/// Claims the workspace and answers its open requests: the metadata and clock a turn waits for,
+/// which come in one batch, and checkpoints.
+async fn answer_turn(database: &Database, workspace: WorkspaceId) {
     let lease = loop {
         if let Some(lease) = database
             .claim_workspace("test", THREAD_LEASE)
@@ -324,15 +325,27 @@ async fn answer_metadata(database: &Database, workspace: WorkspaceId) {
         sleep(POLL_INTERVAL).await;
     };
     assert_eq!(lease.workspace().id, workspace);
-    let event = loop {
+    let mut event = loop {
         if let Some(event) = lease.next_event().await.unwrap() {
-            break event;
+            break Some(event);
         }
         sleep(POLL_INTERVAL).await;
     };
-    let answer =
-        serde_json::to_value(Response::Workspace(WorkspaceResult::Metadata(metadata()))).unwrap();
-    lease.respond(&event, &answer, None, None).await.unwrap();
+    while let Some(next) = event {
+        let (Request::Workspace(request), _) = Request::from_stored(next.data.clone()).unwrap()
+        else {
+            panic!("a workspace event holds a workspace request");
+        };
+        let answer = match request.tool {
+            WorkspaceTool::Metadata => Response::Workspace(WorkspaceResult::Metadata(metadata())),
+            WorkspaceTool::Clock => clock(),
+            WorkspaceTool::Checkpoint => Response::Workspace(WorkspaceResult::Checkpoint),
+            tool => panic!("these threads ask the workspace for no {tool:?}"),
+        };
+        let answer = serde_json::to_value(answer).unwrap();
+        lease.respond(&next, &answer, None, None).await.unwrap();
+        event = lease.next_event().await.unwrap();
+    }
     lease.release().await.unwrap();
 }
 
@@ -770,7 +783,7 @@ async fn real_codex_forks_of_a_suspended_exec_cell_finish_identically() {
     let original = TempDir::new().unwrap();
     let (database, workspace, thread) = codex_thread(original.path()).await;
     let manager = manage(codex_harness().await, &database);
-    answer_metadata(&database, workspace).await;
+    answer_turn(&database, workspace).await;
 
     // The model runs a script that calls the thread's tool twice, the second call depending on
     // the first.
@@ -884,7 +897,7 @@ async fn real_codex_v2_agents_spawn_wait_and_list_through_the_answerer() {
         let database = database.clone();
         tokio::spawn(async move {
             loop {
-                answer_metadata(&database, workspace).await;
+                answer_turn(&database, workspace).await;
             }
         })
     };

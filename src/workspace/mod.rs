@@ -11,7 +11,6 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail};
@@ -519,7 +518,6 @@ async fn answer(
             directory: GUEST_WORKSPACE.into(),
             git_root: Runner::git_root(vm, GUEST_WORKSPACE).await?,
             platform: platform.into(),
-            time: SystemTime::now().into(),
         }),
     })
 }

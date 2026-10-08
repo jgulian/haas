@@ -181,13 +181,15 @@ impl OpenCodeHarness {
         }));
     }
 
-    /// Send the queued user messages, unless they must wait for metadata or a re-driven step.
+    /// Send the queued user messages, unless they must wait for the workspace's answers to the
+    /// turn's requests or a re-driven step. A turn they start first gives the thread plugin its
+    /// environment, dated by the turn's time.
     async fn send_queued(
         &self,
         session: &mut OpenCodeSession,
         out: &mut Vec<LogEntry>,
     ) -> Result<(), ()> {
-        if session.metadata.workspace.is_none() || session.redrive.is_some() {
+        if !session.metadata.ready() || session.redrive.is_some() {
             return Ok(());
         }
         for text in std::mem::take(&mut session.queued) {
@@ -197,6 +199,9 @@ impl OpenCodeHarness {
                     event: Some(Event::TurnStarted),
                     native: None,
                 });
+                let body = json!({ "metadata": session.thread_metadata() });
+                let path = format!("/session/{}", session.id);
+                self.call(Method::PATCH, &path, Some(body)).await?;
             }
             self.send(session, text).await?;
         }
@@ -546,6 +551,7 @@ impl Harness for OpenCodeHarness {
                 agent: thread.agent.clone(),
                 reasoning_effort: thread.reasoning_effort.clone(),
                 workspace: restored.metadata,
+                turn_time: restored.turn_time,
             },
             flushed: restored
                 .events
@@ -632,9 +638,11 @@ impl Harness for OpenCodeHarness {
                     // Otherwise a late answer to a request an interrupt abandoned.
                     if target.is_some() {
                         session.metadata.workspace = Some(metadata);
-                        let body = json!({ "metadata": session.thread_metadata() });
-                        let path = format!("/session/{}", session.id);
-                        self.call(Method::PATCH, &path, Some(body)).await?;
+                    }
+                }
+                Response::Workspace(WorkspaceResult::Clock(time)) => {
+                    if target.is_some() {
+                        session.metadata.turn_time = Some(time);
                     }
                 }
                 Response::Workspace(WorkspaceResult::Command(result)) => {
@@ -647,9 +655,6 @@ impl Harness for OpenCodeHarness {
                 }
                 Response::Workspace(WorkspaceResult::File { .. } | WorkspaceResult::Written) => {
                     panic!("Only a client asks to copy files, and a harness never sees it")
-                }
-                Response::Workspace(WorkspaceResult::Clock(_)) => {
-                    panic!("OpenCode never asks for the workspace clock")
                 }
                 Response::Workspace(WorkspaceResult::Error(error)) => {
                     if let Some(call_id) = &call_id {
@@ -670,21 +675,13 @@ impl Harness for OpenCodeHarness {
         if waiting_on_calls && !session.waiting_on_calls() && !interrupted {
             continue_loop = true;
         }
-        if !session.queued.is_empty() && session.metadata.workspace.is_none() {
-            let metadata = Request::Workspace(WorkspaceRequest {
-                tool: WorkspaceTool::Metadata,
-                checkpoint: false,
-            });
-            if !session
-                .requests
-                .values()
-                .any(|(request, _)| *request == metadata)
-            {
-                out.push(LogEntry::Request {
-                    request: metadata,
-                    native: Value::Null,
-                });
-            }
+        if session.queued.is_empty() && !session.in_turn {
+            // An interrupt cleared the messages it was read for; the next turn reads again.
+            session.metadata.turn_time = None;
+        }
+        if !session.queued.is_empty() && !session.metadata.ready() {
+            let pending = session.requests.values().map(|(request, _)| request);
+            out.extend(session.metadata.turn_requests(pending));
         } else if !session.queued.is_empty() && session.redrive.is_none() {
             self.send_queued(session, &mut out).await?;
             // Messages sent while calls are open wait for them, like a step in progress.

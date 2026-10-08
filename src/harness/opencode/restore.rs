@@ -6,6 +6,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::native::{Native, View};
@@ -26,6 +27,8 @@ pub(super) struct Restored {
     pub(super) requested: HashSet<String>,
     pub(super) contexts: HashMap<String, Value>,
     pub(super) metadata: Option<WorkspaceMetadata>,
+    /// The workspace's clock for the turn that is starting or running.
+    pub(super) turn_time: Option<DateTime<Utc>>,
     pub(super) queued: Vec<String>,
     pub(super) in_turn: bool,
     /// A consumed model result whose step never reached the log; running the step again
@@ -42,6 +45,7 @@ impl Restored {
             requested: HashSet::new(),
             contexts: HashMap::new(),
             metadata: None,
+            turn_time: None,
             queued: Vec::new(),
             in_turn: false,
             redrive: None,
@@ -54,6 +58,7 @@ impl Restored {
                         Some(Event::TurnFinished { .. }) => {
                             // An interrupted turn abandons whatever it still waited for.
                             restored.in_turn = false;
+                            restored.turn_time = None;
                             restored.requests.retain(|_, (request, _)| {
                                 matches!(
                                     request,
@@ -116,6 +121,9 @@ impl Restored {
                     match response {
                         Response::Workspace(WorkspaceResult::Metadata(metadata)) => {
                             restored.metadata = Some(metadata.clone());
+                        }
+                        Response::Workspace(WorkspaceResult::Clock(time)) => {
+                            restored.turn_time = Some(*time);
                         }
                         Response::Model { events } => restored.redrive = Some(events.clone()),
                         _ => {}

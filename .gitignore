@@ -1,5 +1,5 @@
 # Generated OpenCode builds, dependencies, and local runtime files
-/.haas/
+/.haas
 node_modules/
 
 # Python build-helper cache

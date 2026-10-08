@@ -421,35 +421,35 @@ fn nested(name: &str, namespace: Option<&str>, kind: CodeModeToolKind) -> Nested
 fn nested_calls_take_script_arguments_and_reject_bad_ones() {
     let exec = nested("exec_command", None, CodeModeToolKind::Function);
     let Ok(NestedPlan::Workspace { request, context }) =
-        plan_nested(&exec, Some(&json!({ "cmd": "ls" })), &PLACE, false, 0)
+        plan_nested(&exec, Some(&json!({ "cmd": "ls" })), &PLACE, false)
     else {
         panic!("exec_command is a workspace call");
     };
     assert!(matches!(request, WorkspaceTool::Shell(_)));
     assert!(context["max_output_tokens"].is_null());
     assert_eq!(
-        plan_nested(&exec, Some(&json!("ls")), &PLACE, false, 0).err(),
+        plan_nested(&exec, Some(&json!("ls")), &PLACE, false).err(),
         Some("tool `exec_command` expects a JSON object for arguments".to_owned())
     );
     assert_eq!(
-        plan_nested(&exec, None, &PLACE, false, 0).err(),
+        plan_nested(&exec, None, &PLACE, false).err(),
         Some(
             "failed to parse function arguments: missing field `cmd` at line 1 column 2".to_owned()
         )
     );
     let patch = nested("apply_patch", None, CodeModeToolKind::Freeform);
     assert_eq!(
-        plan_nested(&patch, Some(&json!({})), &PLACE, false, 0).err(),
+        plan_nested(&patch, Some(&json!({})), &PLACE, false).err(),
         Some("tool `apply_patch` expects a string input".to_owned())
     );
     let goal = nested("create_goal", None, CodeModeToolKind::Function);
     assert_eq!(
-        plan_nested(&goal, None, &PLACE, false, 0).err(),
+        plan_nested(&goal, None, &PLACE, false).err(),
         Some("create_goal is not supported by HaaS".to_owned())
     );
     let thread = nested("echo", None, CodeModeToolKind::Function);
     let Ok(NestedPlan::Thread(call)) =
-        plan_nested(&thread, Some(&json!({ "text": "hi" })), &PLACE, true, 0)
+        plan_nested(&thread, Some(&json!({ "text": "hi" })), &PLACE, true)
     else {
         panic!("a thread tool goes to the client");
     };
@@ -457,13 +457,17 @@ fn nested_calls_take_script_arguments_and_reject_bad_ones() {
 }
 
 #[test]
-fn the_clock_reads_the_step_time() {
+fn the_clock_reads_the_workspace_clock() {
     let clock = nested("curr_time", Some("clock"), CodeModeToolKind::Function);
-    let Ok(NestedPlan::Done(json)) = plan_nested(&clock, None, &PLACE, false, 1_700_000_000_000)
-    else {
-        panic!("the clock answers at once");
+    let Ok(NestedPlan::Workspace { request, .. }) = plan_nested(&clock, None, &PLACE, false) else {
+        panic!("the clock asks the workspace");
     };
-    assert_eq!(json, r#"{"current_time":"2023-11-14 22:13:20 UTC"}"#);
+    assert_eq!(request, WorkspaceTool::Clock);
+    let time = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+    assert_eq!(
+        current_time(time),
+        r#"{"current_time":"2023-11-14 22:13:20 UTC"}"#
+    );
 }
 
 #[test]
