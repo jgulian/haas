@@ -170,11 +170,23 @@ impl State {
                     let target = responds_to.and_then(|id| state.requests.remove(&id));
                     match (response.clone(), target) {
                         (Response::Model { events }, Some(_)) => state.deliver(&events),
-                        (Response::Workspace(WorkspaceResult::Metadata(metadata)), Some(_)) => {
+                        (
+                            Response::Workspace {
+                                result: WorkspaceResult::Metadata(metadata),
+                                ..
+                            },
+                            Some(_),
+                        ) => {
                             state.metadata.workspace = Some(metadata);
                         }
                         // A script's clock call has a `native`; the turn's own has none.
-                        (Response::Workspace(WorkspaceResult::Clock(time)), Some((_, None))) => {
+                        (
+                            Response::Workspace {
+                                result: WorkspaceResult::Clock(time),
+                                ..
+                            },
+                            Some((_, None)),
+                        ) => {
                             state.metadata.turn_time = Some(time);
                         }
                         // Queued messages come back with the queue marker that follows.
@@ -263,7 +275,7 @@ impl State {
                 };
                 self.answer(call_id, output, is_error);
             }
-            Response::Workspace(result) => {
+            Response::Workspace { result, .. } => {
                 let Some(name) = self.call_name(call_id) else {
                     return;
                 };

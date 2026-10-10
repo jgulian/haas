@@ -50,12 +50,16 @@ fn harness_only_variants_encode_like_the_shared_ones() {
         { "type": "client", "name": "question", "arguments": { "questions": [] } },
     ]);
     let responses = serde_json::json!([
-        { "type": "workspace", "metadata": {
+        { "type": "workspace", "result": { "metadata": {
             "directory": "/workspace", "git_root": null, "platform": "linux",
-        }},
-        { "type": "workspace", "clock": 1_790_794_175_829_u64 },
-        { "type": "workspace", "command": { "output": "a\n", "exit_code": 0, "wall_time_ms": 3 } },
-        { "type": "workspace", "error": "unknown session 7" },
+        }}, "command_time": { "step_ms": 0, "total_ms": 0 } },
+        { "type": "workspace", "result": { "clock": 1_790_794_175_829_u64 },
+          "command_time": { "step_ms": 0, "total_ms": 1200 } },
+        { "type": "workspace",
+          "result": { "command": { "output": "a\n", "exit_code": 0, "wall_time_ms": 3 } },
+          "command_time": { "step_ms": 3, "total_ms": 1203 } },
+        { "type": "workspace", "result": { "error": "unknown session 7" },
+          "command_time": { "step_ms": 0, "total_ms": 1203 } },
         { "type": "agent", "agent": "spawned", "thread": 12 },
         { "type": "agent", "agent": "notify", "thread": 12, "status": { "completed": "Done." } },
     ]);

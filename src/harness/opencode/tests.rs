@@ -6,7 +6,7 @@ use super::*;
 use crate::harness::contract::LogEntry;
 use crate::harness::test_support::{
     TestLog, answer, call_result, events, interrupt, repository_path, requests, text_result,
-    thread, tool_events, user,
+    thread, tool_events, user, workspace_answer,
 };
 use crate::tools::{CommandResult, WorkspaceRequest, WorkspaceResult, WorkspaceTool};
 
@@ -199,7 +199,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
         let time = "2026-10-01T09:00:00Z".parse().unwrap();
         vec![answer(
             ids[0],
-            Response::Workspace(WorkspaceResult::Clock(time)),
+            workspace_answer(WorkspaceResult::Clock(time)),
         )]
     });
     let out = other
@@ -419,7 +419,7 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
     let responses = log.deliver(|| {
         vec![answer(
             ids[0],
-            Response::Workspace(WorkspaceResult::Command(CommandResult {
+            workspace_answer(WorkspaceResult::Command(CommandResult {
                 output: "hi\n".into(),
                 exit_code: Some(0),
                 session_id: None,

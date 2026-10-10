@@ -13,6 +13,6 @@ pub use agents::{
 };
 pub use client::ToolCall;
 pub use workspace::{
-    CommandResult, ShellRequest, WorkspaceMetadata, WorkspaceRequest, WorkspaceResult,
+    CommandResult, CommandTime, ShellRequest, WorkspaceMetadata, WorkspaceRequest, WorkspaceResult,
     WorkspaceTool, WriteStdinRequest,
 };

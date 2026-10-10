@@ -14,7 +14,9 @@ use crate::{
     database::{Consistency, Keyed, NewThread, ThreadMetadata, WorkspaceId},
     harness::{
         contract::ToolResult,
-        test_support::{clock, items_result, metadata, repository_path, root, text_result},
+        test_support::{
+            clock, items_result, metadata, repository_path, root, text_result, workspace_answer,
+        },
     },
     tools::{CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
 };
@@ -337,9 +339,9 @@ async fn answer_turn(database: &Database, workspace: WorkspaceId) {
             panic!("a workspace event holds a workspace request");
         };
         let answer = match request.tool {
-            WorkspaceTool::Metadata => Response::Workspace(WorkspaceResult::Metadata(metadata())),
+            WorkspaceTool::Metadata => workspace_answer(WorkspaceResult::Metadata(metadata())),
             WorkspaceTool::Clock => clock(),
-            WorkspaceTool::Checkpoint => Response::Workspace(WorkspaceResult::Checkpoint),
+            WorkspaceTool::Checkpoint => workspace_answer(WorkspaceResult::Checkpoint),
             tool => panic!("these threads ask the workspace for no {tool:?}"),
         };
         let answer = serde_json::to_value(answer).unwrap();
@@ -484,7 +486,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
         sleep(POLL_INTERVAL).await;
     };
     let event = next_event(&workspace_lease).await;
-    let ran = Response::Workspace(WorkspaceResult::Command(CommandResult {
+    let ran = workspace_answer(WorkspaceResult::Command(CommandResult {
         output: String::new(),
         exit_code: Some(0),
         session_id: None,
@@ -511,7 +513,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
     );
 
     // Its answer releases the model request and is nothing new to the harness.
-    let checkpointed = Response::Workspace(WorkspaceResult::Checkpoint);
+    let checkpointed = workspace_answer(WorkspaceResult::Checkpoint);
     workspace_lease
         .respond(
             &checkpoint,

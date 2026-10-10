@@ -1,10 +1,16 @@
-use std::{path::Path, process::Stdio};
+use std::{
+    collections::HashMap,
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, process::Command};
 
-use super::RUNNER;
+use super::{RUNNER, Runner, Session};
+use crate::tools::CommandTime;
 
 async fn call(sessions: &Path, operation: Value) -> Result<Value> {
     let mut child = Command::new("python3")
@@ -321,4 +327,75 @@ async fn a_snapshot_holds_what_gitignore_style_globs_include_and_not_what_they_e
     assert!(!sessions.exists(), "a snapshot creates no sessions");
 
     Ok(())
+}
+
+fn session(thread: i64, exited: bool) -> Session {
+    Session {
+        thread,
+        offset: 0,
+        exited,
+    }
+}
+
+/// A runner last counted `ago`, holding `sessions`.
+fn counted(ago: Duration, sessions: HashMap<u64, Session>) -> Runner {
+    Runner {
+        sessions,
+        threads: HashMap::new(),
+        counted_until: Some(Instant::now() - ago),
+    }
+}
+
+#[test]
+fn a_thread_accrues_command_time_once_however_many_of_its_sessions_run() {
+    let mut runner = counted(
+        Duration::from_secs(10),
+        HashMap::from([
+            (1, session(1, false)),
+            (2, session(1, false)),
+            (3, session(2, false)),
+            (4, session(3, true)),
+        ]),
+    );
+
+    let first = runner.command_time(1);
+    assert!((10_000..11_000).contains(&first.total_ms), "{first:?}");
+    assert_eq!(first.step_ms, first.total_ms);
+    assert!((10_000..11_000).contains(&runner.command_time(2).total_ms));
+    assert_eq!(
+        runner.command_time(3),
+        CommandTime {
+            step_ms: 0,
+            total_ms: 0
+        },
+        "a session seen to exit accrues nothing"
+    );
+
+    runner.sessions.clear();
+    runner.counted_until = Some(Instant::now() - Duration::from_secs(5));
+    assert_eq!(
+        runner.command_time(1),
+        CommandTime {
+            step_ms: 0,
+            total_ms: first.total_ms
+        },
+        "nothing accrues once no session runs"
+    );
+}
+
+#[test]
+fn a_restored_runner_does_not_count_the_time_it_spent_saved() {
+    let mut runner = counted(
+        Duration::from_secs(10),
+        HashMap::from([(1, session(1, false))]),
+    );
+    let before = runner.command_time(1);
+
+    let mut restored: Runner =
+        serde_json::from_value(serde_json::to_value(&runner).unwrap()).unwrap();
+    assert_eq!(restored.command_time(1).total_ms, before.total_ms);
+    restored.counted_until = Some(Instant::now() - Duration::from_secs(3));
+    let after = restored.command_time(1);
+    assert!((3_000..4_000).contains(&after.step_ms), "{after:?}");
+    assert_eq!(after.total_ms, before.total_ms + after.step_ms);
 }

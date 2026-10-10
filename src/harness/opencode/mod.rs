@@ -634,29 +634,47 @@ impl Harness for OpenCodeHarness {
                         self.complete(session, call_id, outcome).await?;
                     }
                 }
-                Response::Workspace(WorkspaceResult::Metadata(metadata)) => {
+                Response::Workspace {
+                    result: WorkspaceResult::Metadata(metadata),
+                    ..
+                } => {
                     // Otherwise a late answer to a request an interrupt abandoned.
                     if target.is_some() {
                         session.metadata.workspace = Some(metadata);
                     }
                 }
-                Response::Workspace(WorkspaceResult::Clock(time)) => {
+                Response::Workspace {
+                    result: WorkspaceResult::Clock(time),
+                    ..
+                } => {
                     if target.is_some() {
                         session.metadata.turn_time = Some(time);
                     }
                 }
-                Response::Workspace(WorkspaceResult::Command(result)) => {
+                Response::Workspace {
+                    result: WorkspaceResult::Command(result),
+                    ..
+                } => {
                     if let Some(call_id) = &call_id {
                         self.finish(session, call_id, Ok(result)).await?;
                     }
                 }
-                Response::Workspace(WorkspaceResult::Checkpoint) => {
+                Response::Workspace {
+                    result: WorkspaceResult::Checkpoint,
+                    ..
+                } => {
                     panic!("The harness manager never shows a harness a checkpoint result")
                 }
-                Response::Workspace(WorkspaceResult::File { .. } | WorkspaceResult::Written) => {
+                Response::Workspace {
+                    result: WorkspaceResult::File { .. } | WorkspaceResult::Written,
+                    ..
+                } => {
                     panic!("Only a client asks to copy files, and a harness never sees it")
                 }
-                Response::Workspace(WorkspaceResult::Error(error)) => {
+                Response::Workspace {
+                    result: WorkspaceResult::Error(error),
+                    ..
+                } => {
                     if let Some(call_id) = &call_id {
                         self.finish(session, call_id, Err(error)).await?;
                     }

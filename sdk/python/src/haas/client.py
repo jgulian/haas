@@ -400,7 +400,7 @@ class Workspace:
                 if rolled_back is not None and request in rolled_back:
                     raise HaasError(f"A rollback undid workspace request {request}")
                 if row.responds_to == request:
-                    answer = row.data
+                    answer = row.data["result"]
                     if isinstance(answer, dict) and "error" in answer:
                         raise HaasError(f"{tool['tool']} failed: {answer['error']}")
                     return answer
@@ -641,6 +641,24 @@ class Thread:
                 elif isinstance(event, TurnFinished):
                     open_turn = False
             after = body["next"]
+
+    async def command_time(self) -> int:
+        """How long the thread's commands have run in its workspace, in milliseconds: the
+        `total_ms` of the newest workspace response that no rollback deleted, or 0 before any."""
+        totals: dict[int, int] = {}
+        after = 0
+        while True:
+            page = await self.read(after, limit=1000)
+            if not page.rows:
+                return totals[max(totals)] if totals else 0
+            for row in page.rows:
+                rolled_back = row.rolled_back
+                if rolled_back is not None:
+                    totals = {i: t for i, t in totals.items() if i not in rolled_back}
+                command_time = row.command_time
+                if command_time is not None:
+                    totals[row.event_id] = command_time.total_ms
+            after = page.next
 
     async def read(self, after: int = 0, limit: int = 100, wait_ms: int = 0) -> LogPage:
         """Log rows after `after`, waiting up to wait_ms for the first one."""

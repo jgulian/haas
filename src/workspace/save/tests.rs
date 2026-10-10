@@ -125,7 +125,10 @@ fn only_objects_of_the_workspace_outside_the_latest_save_are_unreferenced() {
 fn a_save_manifest_carries_the_runner_sessions() {
     let first = save(3, 1, &["os-3-1.qcow2"], &["workspace-3-1.raw"]);
     let mut stored: Value = serde_json::to_value(&first).unwrap();
-    stored["sessions"] = json!({ "7": 120 });
+    stored["sessions"] = json!({
+        "sessions": { "7": { "thread": 2, "offset": 120, "exited": false } },
+        "threads": { "2": { "total": { "secs": 4, "nanos": 500_000_000 }, "reported_ms": 4000 } },
+    });
 
     let restored: Save = serde_json::from_value(stored.clone()).unwrap();
     assert_eq!(restored.directory, "saves/3-1");

@@ -16,7 +16,7 @@ use super::contract::{
 };
 use crate::{
     database::EventId,
-    tools::{CommandResult, WorkspaceMetadata, WorkspaceResult, WorkspaceTool},
+    tools::{CommandResult, CommandTime, WorkspaceMetadata, WorkspaceResult, WorkspaceTool},
 };
 
 /// Run a `shell` request on this machine to completion, as the workspace would in its VM.
@@ -134,7 +134,7 @@ impl TestLog {
                 } => match request.tool {
                     WorkspaceTool::Metadata => Some(answer(
                         row.id,
-                        Response::Workspace(WorkspaceResult::Metadata(metadata())),
+                        workspace_answer(WorkspaceResult::Metadata(metadata())),
                     )),
                     WorkspaceTool::Clock => Some(answer(row.id, clock())),
                     _ => None,
@@ -222,9 +222,20 @@ pub(crate) fn metadata() -> WorkspaceMetadata {
     }
 }
 
+/// The workspace's answer `result`, measuring no command time.
+pub(crate) fn workspace_answer(result: WorkspaceResult) -> Response {
+    Response::Workspace {
+        result,
+        command_time: CommandTime {
+            step_ms: 0,
+            total_ms: 0,
+        },
+    }
+}
+
 /// The workspace's answer to a clock request.
 pub(crate) fn clock() -> Response {
-    Response::Workspace(WorkspaceResult::Clock(
+    workspace_answer(WorkspaceResult::Clock(
         "2026-09-30T12:00:00Z".parse().unwrap(),
     ))
 }

@@ -1,6 +1,7 @@
 from .client import Haas, Thread, Workspace
 from .models import (
     ApiUnavailable,
+    CommandTime,
     Conflict,
     Consistency,
     Git,
@@ -21,6 +22,7 @@ from .tools import Tool, tool
 
 __all__ = [
     "ApiUnavailable",
+    "CommandTime",
     "Conflict",
     "Consistency",
     "Git",

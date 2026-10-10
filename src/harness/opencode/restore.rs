@@ -119,10 +119,16 @@ impl Restored {
                         restored.requested.remove(call_id);
                     }
                     match response {
-                        Response::Workspace(WorkspaceResult::Metadata(metadata)) => {
+                        Response::Workspace {
+                            result: WorkspaceResult::Metadata(metadata),
+                            ..
+                        } => {
                             restored.metadata = Some(metadata.clone());
                         }
-                        Response::Workspace(WorkspaceResult::Clock(time)) => {
+                        Response::Workspace {
+                            result: WorkspaceResult::Clock(time),
+                            ..
+                        } => {
                             restored.turn_time = Some(*time);
                         }
                         Response::Model { events } => restored.redrive = Some(events.clone()),

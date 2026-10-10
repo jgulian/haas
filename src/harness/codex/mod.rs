@@ -688,13 +688,18 @@ impl CodexSession {
             return;
         };
         let result = match response {
-            Response::Workspace(WorkspaceResult::Command(result)) => {
-                tools::finish_nested_workspace(&tool.tool, context, Ok(result))
-            }
-            Response::Workspace(WorkspaceResult::Error(error)) => {
-                tools::finish_nested_workspace(&tool.tool, context, Err(error))
-            }
-            Response::Workspace(WorkspaceResult::Clock(time)) => Ok(tools::current_time(time)),
+            Response::Workspace {
+                result: WorkspaceResult::Command(result),
+                ..
+            } => tools::finish_nested_workspace(&tool.tool, context, Ok(result)),
+            Response::Workspace {
+                result: WorkspaceResult::Error(error),
+                ..
+            } => tools::finish_nested_workspace(&tool.tool, context, Err(error)),
+            Response::Workspace {
+                result: WorkspaceResult::Clock(time),
+                ..
+            } => Ok(tools::current_time(time)),
             Response::Client(ToolResult::Output(text) | ToolResult::Error(text)) => {
                 Ok(Value::String(text).to_string())
             }
@@ -884,11 +889,23 @@ impl Harness for CodexHarness {
                         None => session.redrive = Some(events),
                     }
                 }
-                (Response::Workspace(WorkspaceResult::Metadata(metadata)), Some(_)) => {
+                (
+                    Response::Workspace {
+                        result: WorkspaceResult::Metadata(metadata),
+                        ..
+                    },
+                    Some(_),
+                ) => {
                     session.state.metadata.workspace = Some(metadata);
                 }
                 // A script's clock call has a `native`; the turn's own has none.
-                (Response::Workspace(WorkspaceResult::Clock(time)), Some((_, None))) => {
+                (
+                    Response::Workspace {
+                        result: WorkspaceResult::Clock(time),
+                        ..
+                    },
+                    Some((_, None)),
+                ) => {
                     session.state.metadata.turn_time = Some(time);
                 }
                 (

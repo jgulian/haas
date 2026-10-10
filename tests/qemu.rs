@@ -13,7 +13,7 @@ use haas::{
     network::{LocalNetworkManager, NetworkManager, NetworkSession},
     service::Shared,
     tools::{
-        CommandResult, ShellRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool,
+        CommandResult, CommandTime, ShellRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool,
         WriteStdinRequest,
     },
     vm::qemu::{Accelerator, Manifest, OfflineFile, Qemu, SshConfig},
@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -683,10 +683,12 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     // The first holder builds the VM, runs the command and, as it asked, commits its answer
     // with a save.
     let first = service("host-one")?;
-    let (answered, result) = control.block_on(answer(database, thread, started))?;
+    let (answered, result, before_crash) = control.block_on(answer(database, thread, started))?;
+    assert_eq!(before_crash.step_ms, before_crash.total_ms);
     let output = command(result)?;
     assert_eq!(output.output, "started\n");
-    assert_eq!(output.session_id, Some(started.0 as u64));
+    // Sessions are named by the workspace's sequence index, the thread's first request here.
+    assert_eq!(output.session_id, Some(1));
     let pointer = control
         .block_on(database.workspace(workspace))?
         .unwrap()
@@ -703,19 +705,30 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     first.shutdown_background();
     let write = WorkspaceRequest {
         tool: WorkspaceTool::WriteStdin(WriteStdinRequest {
-            session_id: started.0 as u64,
+            session_id: 1,
             chars: "hello\n".into(),
             yield_time_ms: 2000,
         }),
         checkpoint: true,
     };
     let written = control.block_on(harness_request(database, answered, &write))?;
+    let crashed = Instant::now();
     let second = service("host-two")?;
-    let (_, result) = control.block_on(answer(database, thread, written))?;
+    let (_, result, after_restore) = control.block_on(answer(database, thread, written))?;
     let output = command(result)?;
     assert_eq!(
         output.output, "hello\n",
         "the restored session continues after the output already returned"
+    );
+    assert_eq!(
+        after_restore.total_ms,
+        before_crash.total_ms + after_restore.step_ms
+    );
+    // The second host waits out the crashed holder's 30-second lease, during which no guest
+    // runs, so the still-running session must not gain it.
+    assert!(
+        after_restore.step_ms + 10_000 < crashed.elapsed().as_millis() as u64,
+        "the session counts only while the guest ran, not the outage: {after_restore:?}"
     );
     let restored = pointer.rsplit('/').nth(1).unwrap();
     assert!(
@@ -811,7 +824,7 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
             checkpoint: false,
         };
         let asked = control.block_on(harness_request(database, after, &request))?;
-        let (answered, result) = control.block_on(answer(database, thread, asked))?;
+        let (answered, result, _) = control.block_on(answer(database, thread, asked))?;
         after = answered;
         Ok(result)
     };
@@ -931,15 +944,19 @@ async fn answer(
     database: &Database,
     thread: ThreadId,
     request: EventId,
-) -> anyhow::Result<(EventId, WorkspaceResult)> {
+) -> anyhow::Result<(EventId, WorkspaceResult, CommandTime)> {
     tokio::time::timeout(Duration::from_secs(900), async {
         loop {
             let log = database.read_log(thread, request, 100).await?;
             if let Some(row) = log.iter().find(|row| row.responds_to == Some(request)) {
-                let Response::Workspace(result) = serde_json::from_value(row.data.clone())? else {
+                let Response::Workspace {
+                    result,
+                    command_time,
+                } = serde_json::from_value(row.data.clone())?
+                else {
                     anyhow::bail!("Not a workspace answer: {}", row.data);
                 };
-                return Ok((row.event_id, result));
+                return Ok((row.event_id, result, command_time));
             }
 
             tokio::time::sleep(Duration::from_millis(200)).await;

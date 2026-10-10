@@ -51,6 +51,17 @@ class Consistency:
 
 
 @dataclass(frozen=True)
+class CommandTime:
+    """How long a thread's commands have run in its workspace, counting time when several run
+    at once only once, on the host clock: a command counts from its `shell` request until the
+    workspace sees it exit."""
+
+    step_ms: int
+    """How much `total_ms` grew since the thread's previous workspace response."""
+    total_ms: int
+
+
+@dataclass(frozen=True)
 class LogRow:
     event_id: int
     type: Literal["request", "response", "log", "rollback"]
@@ -64,6 +75,13 @@ class LogRow:
         output had no harness-neutral meaning carries none."""
         if self.type == "log" and self.data["event"] is not None:
             return EVENTS.validate_python(self.data["event"])
+        return None
+
+    @property
+    def command_time(self) -> CommandTime | None:
+        """For a workspace response row, the thread's command time once it was answered."""
+        if self.type == "response" and self.data["type"] == "workspace":
+            return CommandTime(**self.data["command_time"])
         return None
 
     @property

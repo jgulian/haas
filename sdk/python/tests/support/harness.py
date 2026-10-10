@@ -64,9 +64,12 @@ class FakeHarness:
             ).fetchall()
         return [(event_id, json.loads(data), issuer) for event_id, data, issuer in rows]
 
-    def answer_workspace(self, thread_id: int, request_id: int, result: Any) -> int:
+    def answer_workspace(
+        self, thread_id: int, request_id: int, result: Any, total_ms: int = 0
+    ) -> int:
         """Answers a workspace request as the workspace service does, the answer taking the
-        request's issuer; returns the answer's event ID."""
+        request's issuer, with the thread's command time at `total_ms`; returns the answer's
+        event ID."""
         with self._connect() as connection:
             (next_event_id,) = connection.execute(
                 "UPDATE threads SET next_event_id = next_event_id + 1 WHERE id = ? "
@@ -83,7 +86,13 @@ class FakeHarness:
                     thread_id,
                     event_id,
                     request_id,
-                    json.dumps({"type": "workspace", **result}),
+                    json.dumps(
+                        {
+                            "type": "workspace",
+                            "result": result,
+                            "command_time": {"step_ms": 0, "total_ms": total_ms},
+                        }
+                    ),
                     thread_id,
                     request_id,
                 ),

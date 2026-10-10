@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
-from haas import Conflict, Haas, HaasError
+from haas import CommandTime, Conflict, Haas, HaasError
 
 
 async def next_request(harness, thread_id):
@@ -131,5 +131,34 @@ def test_the_route_takes_only_file_work_and_not_mid_step(server, harness):
 
             with pytest.raises(HaasError, match="bound"):
                 await haas.workspace(1).read("a.txt")
+
+    asyncio.run(scenario())
+
+
+def test_command_time_is_the_newest_surviving_workspace_answer(server, harness):
+    async def scenario():
+        async with Haas(server.url) as haas:
+            thread = await thread_with_workspace(haas)
+            assert await thread.command_time() == 0
+
+            answered = []
+            for total_ms in [1200, 3400]:
+                clock = asyncio.create_task(thread.workspace.clock())
+                event_id, _, _ = await next_request(harness, thread.id)
+                answered.append(
+                    harness.answer_workspace(
+                        thread.id, event_id, {"clock": 1790794175829}, total_ms
+                    )
+                )
+                await clock
+            log = await thread.read()
+            assert [row.command_time for row in log.rows if row.command_time] == [
+                CommandTime(step_ms=0, total_ms=1200),
+                CommandTime(step_ms=0, total_ms=3400),
+            ]
+            assert await thread.command_time() == 3400
+
+            harness.rollback(thread.id, answered[1])
+            assert await thread.command_time() == 1200
 
     asyncio.run(scenario())

@@ -11,6 +11,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, bail};
@@ -25,7 +26,10 @@ use crate::{
     file_store::{FileStore, ObjectKey},
     harness::contract::{Request, Response},
     service::Shared,
-    timing::{GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
+    timing::{
+        COMMAND_POLL_INTERVAL, GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_LEASE,
+        WORKSPACE_RENEW_INTERVAL,
+    },
     tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
     vm::{
         GUEST_WORKSPACE,
@@ -187,6 +191,7 @@ impl Holder<'_> {
             }
         };
 
+        let mut polled: Option<Instant> = None;
         loop {
             let current = self
                 .shared
@@ -198,6 +203,11 @@ impl Holder<'_> {
                 return self.die(&vm, &runner, &latest).await;
             }
 
+            // The first poll also starts the runner's clock after a build or restore.
+            if polled.is_none_or(|polled| polled.elapsed() >= COMMAND_POLL_INTERVAL) {
+                runner.poll(&vm).await?;
+                polled = Some(Instant::now());
+            }
             let Some(event) = self.lease.next_event().await? else {
                 sleep(POLL_INTERVAL).await;
                 continue;
@@ -213,9 +223,11 @@ impl Holder<'_> {
                 self.shared.file_store.as_ref(),
                 platform,
                 event.sequence_index,
+                event.thread_id.0,
                 request.tool,
             )
             .await?;
+            let command_time = runner.command_time(event.thread_id.0);
             let save = if checkpoint {
                 Some(
                     self.save(&vm, &runner, Some(&latest), CheckpointKind::Persist)
@@ -225,7 +237,10 @@ impl Holder<'_> {
                 None
             };
 
-            let response = serde_json::to_value(Response::Workspace(result))?;
+            let response = serde_json::to_value(Response::Workspace {
+                result,
+                command_time,
+            })?;
             let pointer = save
                 .as_ref()
                 .map(|save| self.key(&save.manifest()))
@@ -486,8 +501,8 @@ fn parse(event: &WorkspaceEvent) -> Result<WorkspaceRequest> {
     Ok(request)
 }
 
-/// Runs the workspace request at `sequence_index` and returns its answer. A request the
-/// workspace can't carry out is answered with an error.
+/// Runs the workspace request at `sequence_index`, sent by `thread`, and returns its answer. A
+/// request the workspace can't carry out is answered with an error.
 ///
 /// # Errors
 /// - The runner keeps failing over SSH; the VM is then treated as gone.
@@ -498,10 +513,15 @@ async fn answer(
     file_store: &dyn FileStore,
     platform: &str,
     sequence_index: i64,
+    thread: i64,
     tool: WorkspaceTool,
 ) -> Result<WorkspaceResult> {
     Ok(match tool {
-        WorkspaceTool::Shell(shell) => runner.shell(vm, sequence_index as u64, &shell).await?,
+        WorkspaceTool::Shell(shell) => {
+            runner
+                .shell(vm, sequence_index as u64, thread, &shell)
+                .await?
+        }
         WorkspaceTool::WriteStdin(write) => runner.write_stdin(vm, sequence_index, &write).await?,
         WorkspaceTool::ReadFile { path } => {
             Runner::read_file(vm, file_store, GUEST_WORKSPACE, &path).await?

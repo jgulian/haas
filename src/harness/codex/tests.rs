@@ -8,7 +8,7 @@ use crate::database::{EventId, ThreadId};
 use crate::harness::contract::ToolResult;
 use crate::harness::test_support::{
     TestLog, answer, call_result, events, interrupt, items_result, request_row, requests, root,
-    text_result, thread, tool_events, user,
+    text_result, thread, tool_events, user, workspace_answer,
 };
 use crate::tools::{
     AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus, CommandResult, ToolCall,
@@ -218,7 +218,7 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
         let time = "2026-10-01T09:00:00Z".parse().unwrap();
         vec![answer(
             ids[0],
-            Response::Workspace(WorkspaceResult::Clock(time)),
+            workspace_answer(WorkspaceResult::Clock(time)),
         )]
     });
     let out = other
@@ -432,7 +432,7 @@ async fn real_codex_answers_native_tools_through_haas() {
     harness.freeze(session).await.unwrap();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let ran = |output: &str| {
-        Response::Workspace(WorkspaceResult::Command(CommandResult {
+        workspace_answer(WorkspaceResult::Command(CommandResult {
             output: output.into(),
             exit_code: Some(0),
             session_id: None,
@@ -900,7 +900,7 @@ async fn real_codex_runs_exec_scripts_and_resumes_them_from_the_log() {
     let responses = log.deliver(|| {
         vec![answer(
             ids[0],
-            Response::Workspace(WorkspaceResult::Command(CommandResult {
+            workspace_answer(WorkspaceResult::Command(CommandResult {
                 output: "hi\n".into(),
                 exit_code: Some(0),
                 session_id: None,

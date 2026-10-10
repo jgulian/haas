@@ -14,8 +14,8 @@ use super::Event;
 use crate::{
     database::EventId,
     tools::{
-        AgentRequest, AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult,
-        WorkspaceTool,
+        AgentRequest, AgentResponse, CommandTime, Fork, ToolCall, WorkspaceRequest,
+        WorkspaceResult, WorkspaceTool,
     },
 };
 
@@ -68,7 +68,11 @@ pub enum Response {
     Model {
         events: Vec<Value>,
     },
-    Workspace(WorkspaceResult),
+    /// The workspace's answer, and the requesting thread's command time once it was answered.
+    Workspace {
+        result: WorkspaceResult,
+        command_time: CommandTime,
+    },
     /// The answer to an agent request, or a notice from another thread, which has no
     /// `responds_to`.
     Agent(AgentResponse),
@@ -138,7 +142,10 @@ impl LogEntry {
                 }),
                 ..
             } | Self::Response {
-                response: Response::Workspace(WorkspaceResult::Checkpoint),
+                response: Response::Workspace {
+                    result: WorkspaceResult::Checkpoint,
+                    ..
+                },
                 ..
             }
         )

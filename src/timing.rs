@@ -32,6 +32,10 @@ pub(crate) const WORKSPACE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 /// How often a workspace build checks whether cloud-init has installed the guest's `python3`.
 pub(crate) const GUEST_SETUP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often a workspace checks whether its running commands have exited, so one that exits
+/// while nobody is waiting on it stops costing its thread command time.
+pub(crate) const COMMAND_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
 /// The longest one workspace runner call waits for a command to exit.
 pub(crate) const RUNNER_WAIT_SLICE: Duration = Duration::from_secs(5);
 

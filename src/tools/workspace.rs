@@ -113,6 +113,19 @@ pub enum WorkspaceResult {
     Checkpoint,
 }
 
+/// How long a thread's commands have run in the workspace, counting time when several run at
+/// once only once, on the host clock: a command counts from its `shell` request until the
+/// workspace sees it exit, and a saved or restored VM adds nothing. Every workspace response
+/// carries it; the harness never shows it to the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandTime {
+    /// How much `total_ms` grew since the thread's previous workspace response.
+    pub step_ms: u64,
+    /// The thread's command time so far.
+    pub total_ms: u64,
+}
+
 /// What a command produced, for both workspace tools.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
