@@ -44,7 +44,7 @@ async def main() -> None:
             "Get the report template, fill it in for this project as report.md, show "
             "it to me, then deliver it.",
             source=".",
-            model=OpenAIModel("gpt-5"),
+            model=OpenAIModel("gpt-5", base_url="https://api.openai.com/v1"),
             tools=[get_template, show, deliver],
         )
     print(result.text)

@@ -31,7 +31,7 @@ async def main() -> None:
         result = await client.query(
             "Fix ENG-12.",
             source="./my-repo",
-            model=OpenAIModel("gpt-5"),
+            model=OpenAIModel("gpt-5", base_url="https://api.openai.com/v1"),
             system_prompt="Look tickets up with lookup_ticket before changing code.",
             tools=[lookup_ticket],
         )

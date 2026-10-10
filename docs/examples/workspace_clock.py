@@ -14,7 +14,7 @@ import haas
 from haas.openai import OpenAIModel
 from pydantic import Field
 
-MODEL = OpenAIModel("gpt-5")
+MODEL = OpenAIModel("gpt-5", base_url="https://api.openai.com/v1")
 PROGRESS: list[str] = []
 
 

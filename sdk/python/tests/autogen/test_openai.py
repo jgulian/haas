@@ -1,12 +1,24 @@
 import asyncio
 import json
+import stat
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 
 import openai
 import pytest
 from haas import ModelCall
 from haas.openai import OpenAIModel
+
+TOKENS = {
+    "id_token": "id-2",
+    "access_token": "access-2",
+    "refresh_token": "refresh-2",
+    "token_type": "Bearer",
+    "expires_in": 3600,
+    "scope": "chatgpt.tokens.use.direct email offline_access openid profile resource.invoke",
+}
 
 EVENTS = [
     {
@@ -32,12 +44,22 @@ EVENTS = [
 @pytest.fixture
 def endpoint():
     """A local Responses API endpoint that records each request. It streams EVENTS, or refuses
-    a request for the model named `refused`."""
+    a request for the model named `refused`. `/token` answers an OAuth refresh with TOKENS."""
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/token":
+                requests.append((self.path, parse_qs(raw.decode())))
+                reply = json.dumps(TOKENS).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+                return
+            body = json.loads(raw)
             requests.append((self.path, self.headers["Authorization"], body))
             if body["model"] == "refused":
                 error = json.dumps({"error": {"message": "unknown model"}}).encode()
@@ -93,3 +115,56 @@ def test_a_refused_request_raises(endpoint):
 
     with pytest.raises(openai.BadRequestError, match="unknown model"):
         asyncio.run(model.respond(call({"input": []})))
+
+
+def test_a_chatgpt_plan_session_refreshes_its_expired_token_and_turns_store_off(
+    endpoint, tmp_path, monkeypatch
+):
+    url, requests = endpoint
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("haas.openai.TOKEN_URL", url.removesuffix("/v1") + "/token")
+    session = tmp_path / ".config/openhaas/chatgpt.json"
+    session.parent.mkdir(parents=True)
+    session.write_text(
+        json.dumps(
+            {
+                "host_id": "urn:uuid:host",
+                "client_id": "oaiapp_1",
+                "id_token": "id-1",
+                "access_token": "access-1",
+                "refresh_token": "refresh-1",
+                "expires_at": time.time() - 1,
+            }
+        )
+    )
+    model = OpenAIModel("gpt-test", base_url=url, sign_in_with_chatgpt=True)
+
+    asyncio.run(model.respond(call({"input": [], "store": True})))
+
+    assert requests == [
+        (
+            "/token",
+            {
+                "grant_type": ["refresh_token"],
+                "client_id": ["oaiapp_1"],
+                "refresh_token": ["refresh-1"],
+                "resource": ["https://api.openai.com/v1"],
+            },
+        ),
+        (
+            "/v1/responses",
+            "Bearer access-2",
+            {"input": [], "store": False, "model": "gpt-test", "stream": True},
+        ),
+    ]
+    saved = json.loads(session.read_text())
+    assert saved["refresh_token"] == "refresh-2"
+    assert saved["host_id"] == "urn:uuid:host"
+    assert stat.S_IMODE(session.stat().st_mode) == 0o600
+
+
+def test_an_api_key_and_chatgpt_sign_in_together_are_refused():
+    with pytest.raises(ValueError, match="not both"):
+        OpenAIModel(
+            "gpt-test", base_url="http://x", api_key="k", sign_in_with_chatgpt=True
+        )

@@ -15,7 +15,7 @@ async def main() -> None:
         result = await client.query(
             "Why does `make test` fail on a clean checkout?",
             source=".",
-            model=OpenAIModel("gpt-5"),
+            model=OpenAIModel("gpt-5", base_url="https://api.openai.com/v1"),
             harness="codex",
         )
     print(result.text)

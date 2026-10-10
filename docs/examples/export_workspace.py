@@ -12,7 +12,7 @@ import asyncio
 import haas
 from haas.openai import OpenAIModel
 
-MODEL = OpenAIModel("gpt-5")
+MODEL = OpenAIModel("gpt-5", base_url="https://api.openai.com/v1")
 
 
 async def main() -> None:
