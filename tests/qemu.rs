@@ -395,6 +395,60 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
+async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let archive = empty_archive(root.path())?;
+    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let directory = vm_directory(root.path(), "vm")?;
+    let vm = Qemu::builder(image.join("base.qcow2"))
+        .seed(image.join("seed.img"))
+        .ssh(SshConfig {
+            identity_file: Some(image.join("id_ed25519")),
+            ..Default::default()
+        })
+        .accelerator(accelerator())
+        .memory_mib(512)
+        .cpus(1)
+        .spawn(&archive, &directory, 1, None)
+        .await?;
+    vm.wait_until_ready().await?;
+
+    // A save pauses the guest while it captures memory.
+    vm.persist(&root.path().join("persisted.bin")).await?;
+    let skew = clock_skew(&vm).await?;
+    anyhow::ensure!(
+        skew < Duration::from_secs(2),
+        "after a save the guest clock is {skew:?} off"
+    );
+
+    // A restore resumes the guest long after the save captured its clock.
+    let memory = root.path().join("hibernated.bin");
+    let manifest = vm.hibernate(&memory).await?;
+    vm.kill().await?;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let restored = Qemu::restore(manifest, &directory, &memory, 2, None).await?;
+    let skew = clock_skew(&restored).await?;
+    anyhow::ensure!(
+        skew < Duration::from_secs(2),
+        "after a restore the guest clock is {skew:?} off"
+    );
+    restored.kill().await?;
+
+    Ok(())
+}
+
+/// How far the guest's clock is from the host's, either way.
+async fn clock_skew(vm: &Qemu) -> anyhow::Result<Duration> {
+    let host = SystemTime::now();
+    let guest = vm.time().await?;
+
+    Ok(guest
+        .duration_since(host)
+        .unwrap_or_else(|behind| behind.duration()))
+}
+
 async fn qmp(vm: &Qemu, command: &str, arguments: Value) -> anyhow::Result<Value> {
     let (reader, mut writer) = UnixStream::connect(vm.qmp_socket_path())
         .await?

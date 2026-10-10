@@ -114,12 +114,14 @@ impl Machine {
     /// # Errors
     /// - File system and `qemu-img` failures while preparing overlays.
     /// - Launch errors (see [`Self::launch`]), migration failures, or a guest agent that
-    ///   does not thaw after a hibernation. A partly started runtime is left for cleanup.
+    ///   does not thaw after a hibernation or set the clock. A partly started runtime is left
+    ///   for cleanup.
     ///
     /// # Steps
     /// 1. Create fresh overlays on the save's disk chains.
     /// 2. Launch QEMU paused for incoming migration and stream the saved memory in.
     /// 3. Thaw guest filesystems if the save is a hibernation.
+    /// 4. Set the guest's clock, which resumes at the time of the save.
     pub(super) async fn restore(
         mut manifest: Manifest,
         directory: &Path,
@@ -148,6 +150,7 @@ impl Machine {
                 .instrument(info_span!("thaw"))
                 .await?;
         }
+        machine.set_clock().await?;
 
         Ok(machine)
     }
@@ -168,7 +171,8 @@ impl Machine {
     ///
     /// # Steps
     /// 1. Remove unreferenced disk files and prepare new overlays on the current chains.
-    /// 2. Stop CPUs, switch both drives to the overlays, stream RAM into `memory`, resume.
+    /// 2. Stop CPUs, switch both drives to the overlays, stream RAM into `memory`, resume and
+    ///    set the guest's clock.
     /// 3. Sync the frozen chains and memory.
     #[instrument(name = "persist", skip_all)]
     pub(super) async fn persist(&self, memory: &Path) -> Result<Manifest> {
@@ -350,24 +354,40 @@ impl Machine {
         Ok(process)
     }
 
-    /// Stays marked stopped until both steps succeed, so the next operation retries.
+    /// Stays marked stopped until every step succeeds, so the next operation retries.
     async fn resume(&self, process: &mut Process) -> Result<()> {
         self.qmp.execute("cont", json!({})).await?;
         self.guest_agent.thaw().await?;
+        self.set_clock().await?;
         process.stopped = false;
 
         Ok(())
     }
 
-    /// Restarts CPUs of a guest whose filesystems were never frozen, without the guest guest_agent.
+    /// Restarts CPUs of a guest whose filesystems were never frozen. Stays marked stopped until
+    /// the clock is set too, so the next operation retries.
     async fn cont(&self, process: &mut Process) -> Result<()> {
         self.qmp
             .execute("cont", json!({}))
             .instrument(info_span!("cont"))
             .await?;
+        self.set_clock().await?;
         process.stopped = false;
 
         Ok(())
+    }
+
+    /// Sets the guest's clock to this host's. A guest's clock stands still while its CPUs are
+    /// stopped, so it falls behind by every pause and resumes a save at the time it was taken.
+    ///
+    /// # Errors
+    /// - The guest agent fails.
+    async fn set_clock(&self) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        self.guest_agent
+            .set_time(now.as_nanos() as u64)
+            .instrument(info_span!("set_clock"))
+            .await
     }
 }
 

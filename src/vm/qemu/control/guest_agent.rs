@@ -29,13 +29,13 @@ impl GuestAgent {
     }
 
     pub(crate) async fn freeze(&self) -> Result<()> {
-        self.execute("guest-fsfreeze-freeze").await?;
+        self.execute("guest-fsfreeze-freeze", json!({})).await?;
 
         Ok(())
     }
 
     pub(crate) async fn thaw(&self) -> Result<()> {
-        self.execute("guest-fsfreeze-thaw").await?;
+        self.execute("guest-fsfreeze-thaw", json!({})).await?;
 
         Ok(())
     }
@@ -45,25 +45,39 @@ impl GuestAgent {
     /// # Errors
     /// - The agent fails, or answers with something other than a non-negative integer.
     pub(crate) async fn time(&self) -> Result<u64> {
-        self.execute("guest-get-time")
+        self.execute("guest-get-time", json!({}))
             .await?
             .as_u64()
             .context("guest-get-time returned no time")
     }
 
-    async fn execute(&self, command: &str) -> Result<Value> {
-        timeout(CONTROL_TIMEOUT, agent_request(&self.socket, command))
-            .await
-            .context(
-                "qemu-guest-agent did not answer; the QEMU backend requires a guest image \
+    /// Sets the guest's clock, and its hardware clock, to `nanos` since the Unix epoch.
+    ///
+    /// # Errors
+    /// - The agent fails, for example because the guest can't set its hardware clock.
+    pub(crate) async fn set_time(&self, nanos: u64) -> Result<()> {
+        self.execute("guest-set-time", json!({ "time": nanos }))
+            .await?;
+
+        Ok(())
+    }
+
+    async fn execute(&self, command: &str, arguments: Value) -> Result<Value> {
+        timeout(
+            CONTROL_TIMEOUT,
+            agent_request(&self.socket, command, &arguments),
+        )
+        .await
+        .context(
+            "qemu-guest-agent did not answer; the QEMU backend requires a guest image \
              running it on org.qemu.guest_agent.0 (build one with qemu-image)",
-            )?
-            .with_context(|| format!("guest agent {command}"))
+        )?
+        .with_context(|| format!("guest agent {command}"))
     }
 }
 
 // Like QMP, one connection per command: the chardev serves one client at a time.
-async fn agent_request(path: &Path, command: &str) -> Result<Value> {
+async fn agent_request(path: &Path, command: &str, arguments: &Value) -> Result<Value> {
     let mut stream = BufReader::new(UnixStream::connect(path).await?);
     let id = SystemTime::now().duration_since(UNIX_EPOCH)?.subsec_nanos();
 
@@ -88,7 +102,7 @@ async fn agent_request(path: &Path, command: &str) -> Result<Value> {
         }
     }
 
-    let mut request = serde_json::to_vec(&json!({ "execute": command }))?;
+    let mut request = serde_json::to_vec(&json!({ "execute": command, "arguments": arguments }))?;
     request.push(b'\n');
     stream.get_mut().write_all(&request).await?;
 
