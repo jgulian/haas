@@ -60,6 +60,40 @@ fn model_body(entries: &[LogEntry]) -> &Value {
 
 #[tokio::test]
 #[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_requests_encrypted_reasoning_only_for_reasoning_models() {
+    let harness = start().await;
+    for (model, include) in [
+        ("gpt-6-luna", Some(json!(["reasoning.encrypted_content"]))),
+        ("gpt-4.1", None),
+    ] {
+        let thread = ThreadConfiguration {
+            model: model.into(),
+            ..thread()
+        };
+        let mut log = TestLog::default();
+        let mut session = log.open(&harness, &thread).await.unwrap();
+        let responses = log.deliver(|| vec![user("Echo hello")]);
+        let out = harness
+            .advance(&mut session, responses)
+            .await
+            .unwrap()
+            .entries;
+        log.commit(out);
+        let responses = log.answer_turn();
+        let out = harness
+            .advance(&mut session, responses)
+            .await
+            .unwrap()
+            .entries;
+        let body = model_body(&out);
+
+        assert_eq!(body["model"], model);
+        assert_eq!(body.get("include").cloned(), include, "{body}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
 async fn real_opencode_freezes_during_model_and_tool_calls() {
     let harness = start().await;
     let thread = thread();

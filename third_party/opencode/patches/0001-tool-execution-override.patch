@@ -52,17 +52,26 @@ index 6f05329..822e0fd 100644
          yield* Effect.addFinalizer(() => unsubscribe)
  
 diff --git a/packages/opencode/src/provider/provider.ts b/packages/opencode/src/provider/provider.ts
-index 867ef2c..0f34bdb 100644
+index 867ef2c..cd9f0c4 100644
 --- a/packages/opencode/src/provider/provider.ts
 +++ b/packages/opencode/src/provider/provider.ts
-@@ -1883,6 +1883,11 @@ const layer = Layer.effect(
+@@ -1883,6 +1883,20 @@ const layer = Layer.effect(
        }
  
        const info = provider.models[modelID]
 +      // A provider with `anyModel` serves any model name, with its one configured model's settings.
 +      const template = provider.options?.anyModel === true ? Object.values(provider.models)[0] : undefined
 +      if (!info && template) {
-+        return { ...template, id: modelID, name: modelID, api: { ...template.api, id: modelID } }
++        // Requests run with `store: false`, so reasoning reaches the next call only as encrypted
++        // content, which OpenCode requests only for `gpt-5*` names; non-reasoning models reject
++        // it. This is the AI SDK's reasoning-model rule. TODO: check how to migrate to OpenCode
++        // 2.0, which requests it for every OpenAI model, and drop this then.
++        const gpt = /^gpt-(\d+)(?:\.(\d+))?(?:-(.+))?$/.exec(modelID)
++        const reasoning =
++          /^o\d+(?:-|$)/.test(modelID) ||
++          (gpt !== null && Number(gpt[1]) >= 5 && !(gpt[2] === undefined && gpt[3]?.startsWith("chat")))
++        const options = reasoning ? { ...template.options, include: ["reasoning.encrypted_content"] } : template.options
++        return { ...template, id: modelID, name: modelID, api: { ...template.api, id: modelID }, options }
 +      }
        if (!info) {
          const current = modelSuggestions(provider, modelID, runtimeFlags.enableExperimentalModels)
