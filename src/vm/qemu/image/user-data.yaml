@@ -19,6 +19,8 @@ bootcmd:
   # The workspace runner keeps its sessions here; /run is tmpfs, emptied on every boot.
   - [install, -d, -o, "{uid}", -g, "{uid}", /run/haas]
 packages:
+  # The OpenCode harness runs its shell, glob and grep tools through `bash -c`.
+  - bash
   - git
   - iproute2
   - python3

@@ -99,7 +99,9 @@ class Responder:
     async def _subscribe(self) -> ClientConnection:
         """Connects and takes the workspaces. Raises Retryable when the API can't be reached."""
         try:
-            socket = await connect(self._url)
+            # Requests carry model inputs, images included, so they can exceed the websockets
+            # default of 1 MiB; they come from the API this client chose to trust.
+            socket = await connect(self._url, max_size=None)
         except (OSError, TimeoutError, WebSocketException) as error:
             raise Retryable(f"Connect to {self._url}: {error!r}") from error
         subscribe = {
@@ -131,8 +133,11 @@ class Responder:
                     await self._send_answer(key, entry)
             async for text in socket:
                 await self._receive(json.loads(text))
-        except ConnectionClosed:
-            pass
+        except ConnectionClosed as closed:
+            if closed.rcvd is None or closed.rcvd.code != SUPERSEDED:
+                logger.warning(
+                    "The responder's connection closed, reconnecting: %s", closed
+                )
         finally:
             self._socket = None
         return socket.close_code == SUPERSEDED

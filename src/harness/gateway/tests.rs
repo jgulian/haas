@@ -76,3 +76,27 @@ async fn dropping_an_old_receiver_keeps_a_newer_one() {
     drop(old);
     assert!(gateway.routes.lock().unwrap().contains_key("a"));
 }
+
+#[tokio::test]
+async fn a_call_larger_than_axums_default_limit_arrives() {
+    let gateway = Gateway::start("x-route").await.unwrap();
+    let mut calls = gateway.calls("a");
+    let image = format!("data:image/png;base64,{}", "A".repeat(3 * 1024 * 1024));
+    let body = json!({ "model": "m", "input": [{ "type": "input_image", "image_url": image }] });
+    let url = format!("{}/responses", gateway.base_url());
+    tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(url)
+            .header("x-route", "a")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    });
+
+    let call = calls.next().await.unwrap();
+    assert_eq!(
+        call.body["input"][0]["image_url"].as_str().unwrap().len(),
+        image.len()
+    );
+}

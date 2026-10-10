@@ -72,8 +72,13 @@ class LogRow:
     @property
     def event(self) -> Event | None:
         """The harness event a log row carries, such as `TurnFinished`. A log row whose harness
-        output had no harness-neutral meaning carries none."""
-        if self.type == "log" and self.data["event"] is not None:
+        output had no harness-neutral meaning carries none, and one with no output at all has
+        null data."""
+        if (
+            self.type == "log"
+            and self.data is not None
+            and self.data["event"] is not None
+        ):
             return EVENTS.validate_python(self.data["event"])
         return None
 

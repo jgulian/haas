@@ -55,3 +55,7 @@ def test_only_log_rows_carry_events():
     )
 
     assert response.event is None
+
+
+def test_an_empty_log_row_carries_no_event():
+    assert log_row(None).event is None

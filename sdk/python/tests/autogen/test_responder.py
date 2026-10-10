@@ -272,3 +272,23 @@ def test_the_model_gets_images_in_place_of_their_references(server, harness):
         ]
 
     run(scenario)
+
+
+def test_a_model_request_over_a_mebibyte_is_answered(server, harness):
+    async def scenario():
+        image = "data:image/png;base64," + "A" * (2 * 1024 * 1024)
+        body = {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": image}],
+                }
+            ]
+        }
+        async with Haas(server.url) as haas:
+            workspace, thread = await thread_on_new_workspace(haas)
+            async with haas.responder([workspace], model=Completes()):
+                request = harness.request_model(thread.id, body)
+                assert (await response(harness, thread.id, request))["type"] == "model"
+
+    run(scenario)

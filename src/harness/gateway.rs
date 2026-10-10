@@ -12,7 +12,7 @@ use std::{
 use axum::{
     Router,
     body::Body,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -67,6 +67,8 @@ impl Gateway {
         let routes = Routes::default();
         let app = Router::new()
             .route("/v1/responses", post(respond))
+            // A body holds the whole conversation, images included.
+            .layer(DefaultBodyLimit::disable())
             .with_state(GatewayState {
                 header,
                 routes: routes.clone(),

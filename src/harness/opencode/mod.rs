@@ -578,8 +578,13 @@ impl Harness for OpenCodeHarness {
                 let id = first["aggregate_id"].as_str().ok_or(())?.to_owned();
                 // A session dropped after an error may still run here.
                 self.discard(&id).await?;
-                let events: Vec<Value> = restored.events.iter().map(replay_event).collect();
-                let body = json!({ "directory": self.server.work(), "events": events });
+                let directory = self.server.work();
+                let events: Vec<Value> = restored
+                    .events
+                    .iter()
+                    .map(|event| replay_event(event, &directory))
+                    .collect();
+                let body = json!({ "directory": directory, "events": events });
                 self.call(Method::POST, "/sync/replay", Some(body)).await?;
                 id
             }

@@ -184,3 +184,23 @@ fn empty_batch_and_rollback_rows_leave_no_trace_in_the_rebuilt_session() {
         .collect();
     assert_eq!(open, [(EventId(5), json!("c1"))]);
 }
+
+#[test]
+fn replayed_sessions_move_to_the_replaying_servers_directory() {
+    let event = json!({
+        "id": "e1",
+        "aggregate_id": "ses_1",
+        "seq": 3,
+        "type": "session.updated",
+        "data": { "info": { "id": "ses_1", "directory": "/tmp/gone/work" } },
+    });
+    let message = json!({ "aggregate_id": "ses_1", "data": { "part": { "text": "hi" } } });
+
+    let replayed = replay_event(&event, Path::new("/tmp/now/work"));
+    assert_eq!(replayed["aggregateID"], "ses_1");
+    assert_eq!(replayed["data"]["info"]["directory"], "/tmp/now/work");
+    assert_eq!(
+        replay_event(&message, Path::new("/tmp/now/work"))["data"],
+        message["data"]
+    );
+}

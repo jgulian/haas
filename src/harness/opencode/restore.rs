@@ -4,7 +4,10 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -142,12 +145,18 @@ impl Restored {
 }
 
 /// `/sync/history` names the aggregate `aggregate_id`; `/sync/replay` wants `aggregateID`.
-pub(super) fn replay_event(event: &Value) -> Value {
+/// A session's info names the work directory of the server that recorded it, which is gone
+/// once that server is, so it is replaced with `directory`, the replaying server's.
+pub(super) fn replay_event(event: &Value, directory: &Path) -> Value {
+    let mut data = event["data"].clone();
+    if let Some(recorded) = data.pointer_mut("/info/directory") {
+        *recorded = json!(directory);
+    }
     json!({
         "id": event["id"],
         "aggregateID": event["aggregate_id"],
         "seq": event["seq"],
         "type": event["type"],
-        "data": event["data"],
+        "data": data,
     })
 }
