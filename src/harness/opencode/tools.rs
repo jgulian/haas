@@ -1,14 +1,27 @@
 //! OpenCode's built-in tools as HaaS runs them: `bash`, `glob` and `grep` become one workspace call
 //! whose result is formatted back into OpenCode 1.18.30's exact output, `read`, `write`, `edit` and
-//! `apply_patch` run as one call to their Python port (`files.py`), and `question` goes to the
-//! client as it is. Used by the OpenCode harness; start at [`plan`].
+//! `apply_patch` run as one call to their Python port (`files.py`), a `read` of an image copies it
+//! into the file store to attach it, and `question` goes to the client as it is. Used by the
+//! OpenCode harness; start at [`plan`].
+//!
+//! # Deviations
+//! - A `read` is an image read by its file's extension alone, where OpenCode also sniffs the
+//!   file's first bytes, so an image with another extension fails as a binary file.
+//! - An image read attaches no instruction files, so its metadata's `loaded` is empty, and a
+//!   path the workspace can't read fails with the workspace's error rather than `File not found`.
+//! - An image is downscaled to OpenCode's 2000 pixels a side as Codex resizes images, not with
+//!   OpenCode's resizer, and OpenCode's 5 MB cap on its encoded size is not applied.
 
 #[cfg(test)]
 mod tests;
 
+use codex_utils_image::{PromptImageMode, PromptImageResizeLimits};
 use serde_json::{Value, json};
 
-use crate::tools::{CommandResult, ShellRequest, WorkspaceTool};
+use crate::{
+    harness::image::Image,
+    tools::{CommandResult, ShellRequest, WorkspaceTool},
+};
 
 /// OpenCode's `bash` default timeout, in milliseconds.
 const DEFAULT_TIMEOUT_MS: u64 = 2 * 60 * 1000;
@@ -22,6 +35,15 @@ const MAX_RECORD_BYTES: usize = 1024 * 1024;
 const TRUNCATION_DIR: &str = "/tmp/opencode/tool-output";
 /// OpenCode's file tools, ported to Python so each call runs in one workspace call.
 const FILES: &str = include_str!("files.py");
+/// The extensions of the images `read` attaches: OpenCode's `SUPPORTED_IMAGE_MIMES`.
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+/// OpenCode's image limits (`image.ts`): at most 2000 pixels a side.
+pub(super) const IMAGE_MODE: PromptImageMode =
+    PromptImageMode::ResizeWithLimits(PromptImageResizeLimits {
+        max_dimension: 2000,
+        max_patches: usize::MAX,
+    });
+const IMAGE_READ: &str = "Image read successfully";
 
 /// Runs the command with its output also copied to `$2`, which is removed unless OpenCode
 /// would cut the output (more than 2000 lines or 50 KB).
@@ -56,6 +78,8 @@ pub(super) enum CallOutcome {
         output: String,
         title: String,
         metadata: Value,
+        /// An image read's image, attached for the model.
+        attachment: Option<Image>,
     },
     Failed(String),
     /// Scratched by an interrupt.
@@ -87,6 +111,13 @@ pub(super) enum Plan {
 pub(super) fn plan(tool: &str, call_id: &str, input: &Value, place: &Place) -> Option<Plan> {
     let plan = match tool {
         "bash" => bash(call_id, input, place),
+        "read" if is_image(str_field(input, "filePath")) => {
+            let path = resolve(place.directory, str_field(input, "filePath"));
+            Plan::Workspace {
+                request: WorkspaceTool::ReadFile { path },
+                context: json!({}),
+            }
+        }
         "read" | "write" | "edit" | "apply_patch" => files(tool, input, place),
         "glob" => {
             let search = input["path"].as_str().unwrap_or(place.directory);
@@ -119,6 +150,38 @@ pub(super) fn finish(
         "grep" => finish_grep(input, context, result),
         _ => finish_files(tool, input, result, place),
     }
+}
+
+/// An image read's outcome, as OpenCode's `read` and its processor give it: the image attached,
+/// or, for a file that isn't one, a note that it was left out.
+pub(super) fn finish_image(
+    input: &Value,
+    image: Result<Image, &str>,
+    place: &Place,
+) -> CallOutcome {
+    let path = resolve(place.directory, str_field(input, "filePath"));
+    let (output, attachment) = match image {
+        Ok(image) => (IMAGE_READ.to_owned(), Some(image)),
+        Err(_) => (
+            format!(
+                "{IMAGE_READ}\n\n[1 image omitted: could not be resized below the image size limit.]"
+            ),
+            None,
+        ),
+    };
+    CallOutcome::Completed {
+        output,
+        title: relative(place.worktree, &path),
+        metadata: json!({ "preview": IMAGE_READ, "truncated": false, "loaded": [] }),
+        attachment,
+    }
+}
+
+fn is_image(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map(|(_, extension)| extension);
+    extension.is_some_and(|extension| {
+        IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+    })
 }
 
 /// One of the file tools, as one run of `files.py` with the call on its standard input.
@@ -163,6 +226,7 @@ fn finish_files(tool: &str, input: &Value, result: CommandResult, place: &Place)
         output,
         title,
         metadata: answer["metadata"].clone(),
+        attachment: None,
     }
 }
 
@@ -238,6 +302,7 @@ fn finish_bash(input: &Value, context: &Value, result: CommandResult) -> CallOut
         title: str_field(input, "command").to_owned(),
         output,
         metadata,
+        attachment: None,
     }
 }
 
@@ -349,6 +414,7 @@ fn finish_glob(context: &Value, result: CommandResult, place: &Place) -> CallOut
         output: output.join("\n"),
         title: relative(place.worktree, search),
         metadata: json!({ "count": files.len(), "truncated": truncated }),
+        attachment: None,
     }
 }
 
@@ -408,6 +474,7 @@ fn finish_grep(input: &Value, context: &Value, result: CommandResult) -> CallOut
             output: "No files found".into(),
             title: pattern.to_owned(),
             metadata: json!({ "matches": 0, "truncated": false }),
+            attachment: None,
         };
     }
     let truncated = rows.len() == SEARCH_LIMIT;
@@ -436,6 +503,7 @@ fn finish_grep(input: &Value, context: &Value, result: CommandResult) -> CallOut
         output: output.join("\n"),
         title: pattern.to_owned(),
         metadata: json!({ "matches": rows.len(), "truncated": truncated }),
+        attachment: None,
     }
 }
 

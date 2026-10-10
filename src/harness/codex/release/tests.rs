@@ -1,7 +1,7 @@
 use super::*;
 use crate::harness::{
     codex::{CodexHarness, CodexHarnessConfig},
-    test_support::root,
+    test_support::{TestStore, root},
 };
 
 #[tokio::test]
@@ -27,6 +27,7 @@ async fn only_the_pinned_codex_release_starts() {
     let result = CodexHarness::start(CodexHarnessConfig {
         binary: Some(fake("older", "0.158.0")),
         root: root().to_owned(),
+        file_store: TestStore::new().store,
     })
     .await;
     assert!(result.is_err());
@@ -49,5 +50,5 @@ fn the_app_server_lists_exec_tools_through_the_code_mode_host() {
         .filter(|pair| pair[0] == "--disable")
         .map(|pair| &pair[1])
         .collect();
-    assert_eq!(disabled, ["view_image", "goals"]);
+    assert_eq!(disabled, ["goals"]);
 }

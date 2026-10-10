@@ -1,5 +1,6 @@
 //! Codex's native tools as HaaS runs them (codex-cli 0.159.0): `exec_command`, `write_stdin` and
-//! `apply_patch` become one workspace call each, the multi-agent v1 tools become agent requests,
+//! `apply_patch` become one workspace call each, `view_image` reads its file into the file store,
+//! the multi-agent v1 tools become agent requests,
 //! `request_user_input_async` becomes a client tool call, `clock.curr_time` reads the workspace's
 //! clock, and `clock.sleep` is answered here. Each result is formatted into Codex's exact output:
 //! model text for a direct call, or the JSON a script's promise resolves with for a call `exec`
@@ -14,6 +15,8 @@
 //! - v2 `list_agents` lists only the caller's children, where Codex lists the whole agent tree,
 //!   root included.
 //! - A tool the model was never offered.
+//! - `view_image` of a path the workspace can't read answers `unable to read image at` with the
+//!   workspace's error, where Codex tells a missing path from one that isn't a file.
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +24,7 @@ mod tests;
 use chrono::{DateTime, Utc};
 use codex_code_mode_protocol::CodeModeToolKind;
 use codex_protocol::{AgentPath, openai_models::ReasoningEffort};
+use codex_utils_image::PromptImageMode;
 use codex_utils_output_truncation::{TruncationPolicy, truncate_text};
 use codex_utils_string::{
     approx_bytes_for_tokens, approx_token_count, approx_tokens_from_byte_count,
@@ -32,6 +36,7 @@ use serde_json::{Value, json};
 use super::code_mode::NestedTool;
 use crate::{
     database::ThreadId,
+    harness::image::Image,
     tools::{
         AgentInput, AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus,
         CommandResult, Fork, ShellRequest, ToolCall, WorkspaceTool, WriteStdinRequest,
@@ -66,6 +71,8 @@ const COMPLETION_ERROR_MAX_TOKENS: usize = 1_000 - 100;
 const COMPLETION_ERROR_NEXT_ACTION: &str = "This agent's turn failed. If you still need this agent, use the available collaboration tools to give it another task.";
 /// Codex's `apply_patch`, ported to Python so the whole patch applies in one workspace call.
 const APPLY_PATCH: &str = include_str!("apply_patch.py");
+const VIEW_IMAGE_UNSUPPORTED: &str =
+    "view_image is not allowed because you do not support image inputs";
 
 /// Codex's `TruncationPolicy`: the model's budget for tool output.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,6 +136,36 @@ impl Truncation {
     }
 }
 
+/// The image input a model takes, from Codex's catalog entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Images {
+    /// No image input: `view_image` refuses.
+    Unsupported,
+    /// Images at high detail only.
+    High,
+    /// Images at high detail, or at original detail when `view_image` asks for it.
+    Original,
+}
+
+impl Images {
+    /// The model's image input from Codex's catalog entry; models outside it get Codex's fallback,
+    /// which takes images at high detail.
+    pub(super) fn of(model: Option<&Value>) -> Self {
+        let Some(model) = model else {
+            return Self::High;
+        };
+        let modalities = model["input_modalities"].as_array();
+        if modalities.is_some_and(|modalities| !modalities.contains(&json!("image"))) {
+            return Self::Unsupported;
+        }
+        if model["supports_image_detail_original"] == true {
+            Self::Original
+        } else {
+            Self::High
+        }
+    }
+}
+
 /// How HaaS answers one native call.
 pub(super) enum Plan {
     /// Answered at once with this output.
@@ -184,12 +221,13 @@ pub(super) enum AgentStep {
     },
 }
 
-/// Where a session's tools act, how much tool output its model sees, and Codex's subagent
-/// nicknames.
+/// Where a session's tools act, how much tool output its model sees, the images it takes, and
+/// Codex's subagent nicknames.
 pub(super) struct Place<'a> {
     pub(super) directory: &'a str,
     pub(super) agent_names: &'a [String],
     pub(super) truncation: Truncation,
+    pub(super) images: Images,
 }
 
 /// The subagents a session spawned, as its model knows them.
@@ -405,6 +443,7 @@ pub(super) fn plan(
         "exec_command" => exec_command(arguments, place),
         "write_stdin" => write_stdin(arguments, place),
         "apply_patch" => Ok(apply_patch(arguments, place)),
+        "view_image" => view_image(arguments, place),
         "request_user_input" => Ok(Plan::Done(DEFAULT_MODE.into())),
         ASYNC_QUESTION => request_user_input_async(arguments),
         "spawn_agent" => spawn_agent(arguments, agents, place.agent_names),
@@ -452,6 +491,7 @@ pub(super) fn plan_nested(
         "exec_command" => exec_command(&arguments, place)?,
         "write_stdin" => write_stdin(&arguments, place)?,
         "apply_patch" => apply_patch(&arguments, place),
+        "view_image" => view_image(&arguments, place)?,
         "clock.curr_time" => {
             return Ok(NestedPlan::Workspace {
                 request: WorkspaceTool::Clock,
@@ -488,6 +528,10 @@ pub(super) fn finish_nested_workspace(
     context: &Value,
     result: Result<CommandResult, String>,
 ) -> Result<String, String> {
+    if name == "view_image" {
+        let error = result.expect_err("a read_file answer is a file or an error");
+        return Err(unreadable_image(context, &error));
+    }
     let result = result.map_err(|error| format!("{name} failed: {error}"))?;
     if name == "apply_patch" {
         let answer = serde_json::from_str::<Value>(&result.output)
@@ -564,13 +608,87 @@ pub(super) fn finish_workspace(
     result: Result<CommandResult, String>,
 ) -> String {
     let result = match result {
+        Ok(_) if name == "view_image" => panic!("a read_file answer is a file or an error"),
         Ok(result) => result,
+        Err(error) if name == "view_image" => return unreadable_image(context, &error),
         Err(error) => return format!("{name} failed: {error}"),
     };
     if name == "apply_patch" {
         return patch_output(context, &result);
     }
     exec_output(context, &result)
+}
+
+#[derive(Deserialize)]
+struct ViewImageArgs {
+    path: String,
+    detail: Option<String>,
+}
+
+/// Reads the image into the file store. HaaS prepares the image as Codex prepares every image it
+/// adds to the history, so the model sees what Codex would show it.
+fn view_image(arguments: &str, place: &Place) -> Result<Plan, String> {
+    if place.images == Images::Unsupported {
+        return Err(VIEW_IMAGE_UNSUPPORTED.into());
+    }
+    let args: ViewImageArgs = parse(arguments)?;
+    let original = match args.detail.as_deref() {
+        None | Some("high") => false,
+        Some("original") => true,
+        Some(detail) => {
+            return Err(format!(
+                "view_image.detail only supports `high` or `original`; omit `detail` for default \
+                 high resized behavior, got `{detail}`"
+            ));
+        }
+    };
+    let detail = if original && place.images == Images::Original {
+        "original"
+    } else {
+        "high"
+    };
+    let path = absolute(place.directory, &args.path);
+    Ok(Plan::Workspace {
+        request: WorkspaceTool::ReadFile { path: path.clone() },
+        context: json!({ "path": path, "detail": detail }),
+    })
+}
+
+/// How a `view_image` call's image is prepared: within Codex's limits for its detail.
+pub(super) fn image_mode(context: &Value) -> PromptImageMode {
+    if context["detail"] == "original" {
+        PromptImageMode::ORIGINAL_DETAIL
+    } else {
+        PromptImageMode::HIGH_DETAIL
+    }
+}
+
+/// A direct `view_image` call's output: the one `input_image` item Codex answers with, or the
+/// error the model sees.
+pub(super) fn view_image_output(
+    context: &Value,
+    image: Result<Image, &'static str>,
+) -> Result<Value, String> {
+    let image = image.map_err(str::to_owned)?;
+    Ok(json!([{ "type": "input_image", "image_url": image.url, "detail": context["detail"] }]))
+}
+
+/// The JSON a script's `view_image` call resolves with (Codex's `code_mode_result`).
+///
+/// # Errors
+/// Returns the error text the script's promise rejects with.
+pub(super) fn view_image_result(
+    context: &Value,
+    image: Result<Image, &'static str>,
+) -> Result<String, String> {
+    let image = image.map_err(str::to_owned)?;
+    Ok(json!({ "image_url": image.url, "detail": context["detail"] }).to_string())
+}
+
+/// What the model sees for a `view_image` path the workspace couldn't read.
+fn unreadable_image(context: &Value, error: &str) -> String {
+    let path = str_field(context, "path");
+    format!("unable to read image at `{path}`: {error}")
 }
 
 /// Runs the patch in the workspace. `arguments` is the custom call's input, or the function form's
@@ -1002,11 +1120,10 @@ fn exec_command(arguments: &str, place: &Place) -> Result<Plan, String> {
     {
         return Err(ESCALATION_REJECTED.into());
     }
-    let workdir = match &args.workdir {
-        Some(dir) if dir.starts_with('/') => normalize(dir),
-        Some(dir) => normalize(&format!("{}/{dir}", place.directory)),
-        None => place.directory.to_owned(),
-    };
+    let workdir = args.workdir.as_deref().map_or_else(
+        || place.directory.to_owned(),
+        |dir| absolute(place.directory, dir),
+    );
     let shell = args.shell.unwrap_or_else(|| SHELL.to_owned());
     let flag = if args.login.unwrap_or(true) {
         "-lc"
@@ -1424,6 +1541,15 @@ fn status(status: &AgentStatus) -> Value {
 
 fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
+}
+
+/// `path` in the workspace, resolved against `directory` when it is relative.
+fn absolute(directory: &str, path: &str) -> String {
+    if path.starts_with('/') {
+        normalize(path)
+    } else {
+        normalize(&format!("{directory}/{path}"))
+    }
 }
 
 fn normalize(path: &str) -> String {

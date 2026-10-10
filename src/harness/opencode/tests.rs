@@ -5,17 +5,22 @@ use serde_json::json;
 use super::*;
 use crate::harness::contract::LogEntry;
 use crate::harness::test_support::{
-    TestLog, answer, call_result, events, interrupt, repository_path, requests, text_result,
-    thread, tool_events, user, workspace_answer,
+    TestLog, TestStore, answer, call_result, events, interrupt, repository_path, requests,
+    text_result, thread, tool_events, user, workspace_answer,
 };
 use crate::tools::{CommandResult, WorkspaceRequest, WorkspaceResult, WorkspaceTool};
 
 async fn start() -> OpenCodeHarness {
+    start_with(&TestStore::new()).await
+}
+
+async fn start_with(store: &TestStore) -> OpenCodeHarness {
     OpenCodeHarness::start(OpenCodeHarnessConfig {
         binary: repository_path(".haas/bin/opencode"),
         plugin: repository_path(".haas/build/thread.js"),
         context_limit: 100_000,
         output_limit: 4_000,
+        file_store: store.store.clone(),
     })
     .await
     .expect("OpenCode starts")
@@ -741,4 +746,87 @@ async fn real_opencode_reads_the_clock_again_after_an_interrupt_before_the_turn(
     assert_eq!(kinds(&out), ["clock"]);
     log.commit(out);
     harness.freeze(session).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_attaches_an_image_it_reads_for_the_model() {
+    let store = TestStore::new();
+    let harness = start_with(&store).await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Look")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(kinds(&out), ["model"]);
+    let ids = log.commit(out);
+
+    // A 1x1 PNG, within OpenCode's limits, so the model gets its bytes unchanged.
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let frame = directory.path().join("frame.png");
+    std::fs::write(&frame, png).unwrap();
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            call_result(
+                "r1",
+                &[(
+                    "call_1",
+                    "read",
+                    json!({ "filePath": frame.to_string_lossy() }),
+                )],
+            ),
+        )]
+    });
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let read = match requests(&out)[..] {
+        [Request::Workspace(WorkspaceRequest { tool, .. })] => tool.clone(),
+        _ => panic!("expected one read_file request, got {:?}", kinds(&out)),
+    };
+    let ids = log.commit(out);
+
+    let file = store.read_locally(&read).await;
+    let responses = log.deliver(|| vec![answer(ids[0], workspace_answer(file.clone()))]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let body = model_body(&out).to_string();
+    let base64 = codex_utils_image::data_url_from_bytes("image/png", png);
+    let base64 = base64.split_once(',').unwrap().1;
+    assert!(body.contains(base64), "{body}");
+    assert!(body.contains("Image read successfully"), "{body}");
+    log.commit(out);
+
+    // A session reopened from the log still holds the attachment.
+    harness.freeze(session).await.unwrap();
+    let session = log.open(&harness, &thread).await.unwrap();
+    let part = session.view.tool("call_1").unwrap();
+    assert_eq!(
+        part["state"]["attachments"][0]["mime"], "image/png",
+        "{part}"
+    );
 }

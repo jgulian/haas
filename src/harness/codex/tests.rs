@@ -7,8 +7,8 @@ use super::*;
 use crate::database::{EventId, ThreadId};
 use crate::harness::contract::ToolResult;
 use crate::harness::test_support::{
-    TestLog, answer, call_result, events, interrupt, items_result, request_row, requests, root,
-    text_result, thread, tool_events, user, workspace_answer,
+    TestLog, TestStore, answer, call_result, events, interrupt, items_result, request_row,
+    requests, root, text_result, thread, tool_events, user, workspace_answer,
 };
 use crate::tools::{
     AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus, CommandResult, ToolCall,
@@ -16,9 +16,14 @@ use crate::tools::{
 };
 
 async fn start() -> CodexHarness {
+    start_with(&TestStore::new()).await
+}
+
+async fn start_with(store: &TestStore) -> CodexHarness {
     CodexHarness::start(CodexHarnessConfig {
         binary: std::env::var_os("HAAS_CODEX_BIN").map(PathBuf::from),
         root: root().to_owned(),
+        file_store: store.store.clone(),
     })
     .await
     .expect("Codex starts")
@@ -102,13 +107,14 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     // A model outside Codex's catalog gets its fallback tools, without `apply_patch`, then the
-    // thread's own; `view_image` and the goal tools are never offered (`release`).
+    // thread's own; the goal tools are never offered (`release`).
     assert_eq!(
         tools,
         [
             "exec_command",
             "write_stdin",
             "request_user_input",
+            "view_image",
             "multi_agent_v1",
             "echo"
         ],
@@ -764,6 +770,7 @@ async fn real_codex_offers_native_code_mode_tools_to_a_catalog_model() {
             "apply_patch",
             "echo",
             "exec_command",
+            "view_image",
             "write_stdin",
             "clock__curr_time",
         ]
@@ -1048,4 +1055,141 @@ async fn real_codex_reads_the_clock_again_after_an_interrupt_before_the_turn() {
     assert_eq!(kinds(&out), ["clock"]);
     log.commit(out);
     harness.freeze(session).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+async fn real_codex_shows_the_model_an_image_from_the_workspace() {
+    let store = TestStore::new();
+    let harness = start_with(&store).await;
+    let thread = ThreadConfiguration {
+        model: "gpt-5.5".into(),
+        ..thread()
+    };
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Look")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let ids = log.commit(out);
+
+    // A 1x1 PNG, which fits Codex's limits and so reaches the model byte for byte.
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let frame = directory.path().join("frame.png");
+    std::fs::write(&frame, png).unwrap();
+    let arguments = json!({ "path": frame.to_string_lossy() }).to_string();
+    let result = items_result(
+        "r1",
+        vec![
+            json!({ "type": "function_call", "id": "fc_1", "call_id": "call_view", "name": "view_image", "arguments": arguments, "status": "completed" }),
+        ],
+    );
+    let responses = log.deliver(|| vec![answer(ids[0], result.clone())]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let read = match requests(&out)[..] {
+        [Request::Workspace(WorkspaceRequest { tool, .. })] => tool.clone(),
+        _ => panic!("expected one read_file request, got {:?}", kinds(&out)),
+    };
+    assert_eq!(
+        read,
+        WorkspaceTool::ReadFile {
+            path: frame.to_string_lossy().into_owned()
+        }
+    );
+    let ids = log.commit(out);
+
+    // A session reopened while the read is answered reads the image back from the file store.
+    harness.freeze(session).await.unwrap();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let file = store.read_locally(&read).await;
+    let responses = log.deliver(|| vec![answer(ids[0], workspace_answer(file.clone()))]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let url = codex_utils_image::data_url_from_bytes("image/png", png);
+    assert!(
+        tool_events(&out).contains(&&Event::ToolFinished {
+            call_id: "call_view".into(),
+            output: format!("<image data URL omitted: {} bytes>", url.len()),
+            is_error: false,
+        }),
+        "{:?}",
+        tool_events(&out)
+    );
+    let body = model_body(&out);
+    let output = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    assert_eq!(
+        output["output"],
+        json!([{ "type": "input_image", "image_url": url, "detail": "high" }]),
+        "{body}"
+    );
+    let ids = log.commit(out);
+
+    // A file that is not an image is the model's mistake.
+    let text = directory.path().join("notes.txt");
+    std::fs::write(&text, "not an image").unwrap();
+    let arguments = json!({ "path": text.to_string_lossy() }).to_string();
+    let result = items_result(
+        "r2",
+        vec![
+            json!({ "type": "function_call", "id": "fc_2", "call_id": "call_text", "name": "view_image", "arguments": arguments, "status": "completed" }),
+        ],
+    );
+    let responses = log.deliver(|| vec![answer(ids[0], result.clone())]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let read = match requests(&out)[..] {
+        [Request::Workspace(WorkspaceRequest { tool, .. })] => tool.clone(),
+        _ => panic!("expected one read_file request, got {:?}", kinds(&out)),
+    };
+    let ids = log.commit(out);
+    let file = store.read_locally(&read).await;
+    let responses = log.deliver(|| vec![answer(ids[0], workspace_answer(file.clone()))]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let body = model_body(&out);
+    let output = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|item| item["type"] == "function_call_output")
+        .unwrap();
+    assert_eq!(
+        output["output"],
+        "unable to process image: invalid or unsupported image data"
+    );
 }

@@ -22,7 +22,7 @@ mod session;
 mod tests;
 mod tools;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use reqwest::{Client, Method, StatusCode};
@@ -42,8 +42,10 @@ use super::{
     },
     event::Event,
     gateway::{Gateway, ModelCall},
+    image::Image,
 };
 use crate::{
+    file_store::FileStore,
     timing::{OPENCODE_CONNECT_TIMEOUT, unix_millis},
     tools::{
         AgentResponse, CommandResult, Fork, ToolCall, WorkspaceRequest, WorkspaceResult,
@@ -66,6 +68,8 @@ pub(crate) struct OpenCodeHarnessConfig {
     /// comes from its configuration.
     pub(crate) context_limit: u64,
     pub(crate) output_limit: u64,
+    /// Where the workspace copies the images `read` attaches.
+    pub(crate) file_store: Arc<dyn FileStore>,
 }
 
 pub(crate) struct OpenCodeHarness {
@@ -73,6 +77,7 @@ pub(crate) struct OpenCodeHarness {
     server: Server,
     gateway: Gateway,
     client: Client,
+    file_store: Arc<dyn FileStore>,
 }
 
 enum Next {
@@ -94,6 +99,7 @@ impl OpenCodeHarness {
             server,
             gateway,
             client,
+            file_store: config.file_store,
         })
     }
 
@@ -244,6 +250,22 @@ impl OpenCodeHarness {
         self.complete(session, call_id, outcome).await
     }
 
+    /// Attach the image an image read copied into the file store at `key`, and complete the call.
+    ///
+    /// # Errors
+    /// Fails when the file store can't give the image back, or OpenCode refuses the part.
+    async fn finish_image(
+        &self,
+        session: &OpenCodeSession,
+        call_id: &str,
+        key: &str,
+    ) -> Result<(), ()> {
+        let part = session.view.tool(call_id).ok_or(())?;
+        let image = Image::read(&*self.file_store, key, tools::IMAGE_MODE).await?;
+        let outcome = tools::finish_image(&part["state"]["input"], image, &session.place()?);
+        self.complete(session, call_id, outcome).await
+    }
+
     /// Write a deferred call's outcome into its part, exactly as OpenCode's processor would.
     async fn complete(
         &self,
@@ -263,14 +285,30 @@ impl OpenCodeHarness {
                 output,
                 title,
                 metadata,
-            } => json!({
-                "status": "completed",
-                "input": state["input"],
-                "output": output,
-                "title": title,
-                "metadata": metadata,
-                "time": time,
-            }),
+                attachment,
+            } => {
+                let mut completed = json!({
+                    "status": "completed",
+                    "input": state["input"],
+                    "output": output,
+                    "title": title,
+                    "metadata": metadata,
+                    "time": time,
+                });
+                if let Some(image) = attachment {
+                    // OpenCode gives each attachment its own part ID.
+                    let id = format!("prt_{}", uuid::Uuid::new_v4().simple());
+                    completed["attachments"] = json!([{
+                        "id": id,
+                        "sessionID": session.id,
+                        "messageID": part["messageID"],
+                        "type": "file",
+                        "mime": image.mime,
+                        "url": image.url,
+                    }]);
+                }
+                completed
+            }
             // As `failToolCall`, which keeps the metadata the call had while running.
             CallOutcome::Failed(error) => json!({
                 "status": "error",
@@ -628,6 +666,7 @@ impl Harness for OpenCodeHarness {
                                 output,
                                 title: String::new(),
                                 metadata: json!({}),
+                                attachment: None,
                             },
                             ToolResult::Error(error) => CallOutcome::Failed(error),
                         };
@@ -665,11 +704,20 @@ impl Harness for OpenCodeHarness {
                 } => {
                     panic!("The harness manager never shows a harness a checkpoint result")
                 }
+                // Only an image read reads a file.
                 Response::Workspace {
-                    result: WorkspaceResult::File { .. } | WorkspaceResult::Written,
+                    result: WorkspaceResult::File { key, .. },
                     ..
                 } => {
-                    panic!("Only a client asks to copy files, and a harness never sees it")
+                    if let Some(call_id) = &call_id {
+                        self.finish_image(session, call_id, &key).await?;
+                    }
+                }
+                Response::Workspace {
+                    result: WorkspaceResult::Written,
+                    ..
+                } => {
+                    panic!("Only a client asks to write a file, and a harness never sees it")
                 }
                 Response::Workspace {
                     result: WorkspaceResult::Error(error),

@@ -110,7 +110,9 @@ class TurnResult:
 
 @dataclass(frozen=True)
 class ModelCall:
-    """A model request: body is the OpenAI Responses API request the harness built."""
+    """A model request: body is the OpenAI Responses API request the harness built. The log and
+    the responder's websocket carry its images as file-store references; the responder downloads
+    them, so body holds them as `data:` URLs again."""
 
     workspace_id: int
     thread_id: int

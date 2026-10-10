@@ -1,21 +1,25 @@
 //! Test-only helpers shared by the harness implementations' tests: a thread log that plays the
 //! harness manager's and database's part, Responses API streams standing in for the client
-//! that answers model requests, and a local stand-in for the workspace's `shell` tool.
+//! that answers model requests, and local stand-ins for the workspace's `shell` and `read_file`
+//! tools.
 
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     time::Instant,
 };
 
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 use super::contract::{
     Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration, ToolDefinition,
 };
 use crate::{
     database::EventId,
+    file_store::{FileStore, LocalFileStore, ObjectKey},
     tools::{CommandResult, CommandTime, WorkspaceMetadata, WorkspaceResult, WorkspaceTool},
 };
 
@@ -48,6 +52,41 @@ pub(super) fn run_locally(request: &WorkspaceTool) -> CommandResult {
         session_id: None,
         timed_out: false,
         wall_time_ms: start.elapsed().as_millis() as u64,
+    }
+}
+
+/// A file store in a temporary directory, shared by the stand-in workspace and a harness. A
+/// harness started with `TestStore::new().store` reads no files: the directory goes at once.
+pub(super) struct TestStore {
+    pub(super) store: Arc<LocalFileStore>,
+    _directory: TempDir,
+}
+
+impl TestStore {
+    pub(super) fn new() -> Self {
+        let directory = TempDir::new().unwrap();
+        Self {
+            store: Arc::new(LocalFileStore::open(directory.path()).unwrap()),
+            _directory: directory,
+        }
+    }
+
+    /// Copy the file a `read_file` request names on this machine into the store, as the
+    /// workspace would; a missing file is answered with an error.
+    pub(super) async fn read_locally(&self, request: &WorkspaceTool) -> WorkspaceResult {
+        let WorkspaceTool::ReadFile { path } = request else {
+            panic!("only read_file requests are read locally: {request:?}");
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            return WorkspaceResult::Error(format!("cat: {path}: No such file or directory"));
+        };
+        let key = format!("files/{}", uuid::Uuid::new_v4());
+        let size = bytes.len() as u64;
+        self.store
+            .put_bytes(&ObjectKey::new(key.as_str()).unwrap(), bytes.into())
+            .await
+            .unwrap();
+        WorkspaceResult::File { key, size }
     }
 }
 

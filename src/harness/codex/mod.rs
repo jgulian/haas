@@ -44,14 +44,16 @@ use self::{
     release::{Upstream, app_server_args, check_version},
     rpc::{AppServer, Incoming, ThreadEvents},
     state::{State, output_items},
-    tools::{ACCEPTED, NestedPlan, Place, Plan, Truncation, WaitOutcome},
+    tools::{ACCEPTED, Images, NestedPlan, Place, Plan, Truncation, WaitOutcome},
 };
 use super::{
     TurnOutcome,
     contract::{Advanced, Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration},
     event::Event,
     gateway::{Gateway, ModelCalls},
+    image::Image,
 };
+use crate::file_store::FileStore;
 use crate::harness::contract::ToolResult;
 use crate::timing::{CODEX_PROBE_TIMEOUT, unix_millis};
 use crate::tools::{AgentResponse, Fork, ToolCall, WorkspaceRequest, WorkspaceResult};
@@ -66,6 +68,8 @@ pub(crate) struct CodexHarnessConfig {
     /// Where `bun run setup` ran: the directory `release.json` names for Codex's files is
     /// relative to it.
     pub(crate) root: PathBuf,
+    /// Where the workspace copies the files `view_image` reads.
+    pub(crate) file_store: Arc<dyn FileStore>,
 }
 
 pub(crate) struct CodexHarness {
@@ -73,6 +77,7 @@ pub(crate) struct CodexHarness {
     gateway: Gateway,
     probe: Probe,
     upstream: Upstream,
+    file_store: Arc<dyn FileStore>,
     _home: TempDir,
 }
 
@@ -131,6 +136,7 @@ impl CodexHarness {
             gateway,
             probe,
             upstream,
+            file_store: config.file_store,
             _home: home,
         })
     }
@@ -418,18 +424,18 @@ impl CodexHarness {
 
 impl CodexSession {
     /// Where tools act for `model`: the workspace `directory`, Codex's subagent names, and the
-    /// model's output budget.
+    /// model's output budget and image input.
     fn place<'a>(model: &str, directory: &'a str, upstream: &'a Upstream) -> Place<'a> {
+        let entry = upstream.catalog["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["slug"] == model);
         Place {
             directory,
             agent_names: &upstream.agent_names,
-            truncation: Truncation::of(
-                upstream.catalog["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|entry| entry["slug"] == model),
-            ),
+            truncation: Truncation::of(entry),
+            images: Images::of(entry),
         }
     }
 
@@ -683,10 +689,22 @@ impl CodexSession {
     }
 
     /// A nested call's answer, as the script's promise gets it in the next batch.
-    fn nested_answer(&mut self, cell: u64, id: &str, response: Response, out: &mut Vec<LogEntry>) {
+    ///
+    /// # Errors
+    /// Fails when the file store can't give back the image a `view_image` call read.
+    async fn nested_answer(
+        &mut self,
+        cell: u64,
+        id: &str,
+        response: Response,
+        store: &dyn FileStore,
+        out: &mut Vec<LogEntry>,
+    ) -> Result<(), ()> {
         let Some((tool, context)) = self.state.cells.requested(cell, id) else {
-            return;
+            return Ok(());
         };
+        let (tool, context) = (tool.clone(), context.clone());
+        let context = &context;
         let result = match response {
             Response::Workspace {
                 result: WorkspaceResult::Command(result),
@@ -700,6 +718,13 @@ impl CodexSession {
                 result: WorkspaceResult::Clock(time),
                 ..
             } => Ok(tools::current_time(time)),
+            Response::Workspace {
+                result: WorkspaceResult::File { key, .. },
+                ..
+            } => {
+                let image = Image::read(store, &key, tools::image_mode(context)).await?;
+                tools::view_image_result(context, image)
+            }
             Response::Client(ToolResult::Output(text) | ToolResult::Error(text)) => {
                 Ok(Value::String(text).to_string())
             }
@@ -711,6 +736,7 @@ impl CodexSession {
         self.state
             .cells
             .deliver(cell, id, result, unix_millis(), out);
+        Ok(())
     }
 
     /// Run what cells queued in earlier batches (see [`code_mode::Cells::run`]) and act on it.
@@ -815,7 +841,7 @@ impl Harness for CodexHarness {
                 })
             })
             .collect();
-        let mut state = State::read(history, thread.name.as_deref()).await?;
+        let mut state = State::read(history, thread.name.as_deref(), &*self.file_store).await?;
         state.metadata.model = thread.model.clone();
         state.metadata.agent = thread.agent.clone();
         state.metadata.reasoning_effort = thread.reasoning_effort.clone();
@@ -926,12 +952,15 @@ impl Harness for CodexHarness {
                     }
                 }
                 (response, Some((_, Some(Awaiting::Nested { cell, tool })))) => {
-                    session.nested_answer(cell, &tool, response, &mut out);
+                    session
+                        .nested_answer(cell, &tool, response, &*self.file_store, &mut out)
+                        .await?;
                 }
                 (response, Some(request)) => session.state.respond(request, response),
                 // Late answers to requests an interrupt abandoned.
                 _ => {}
             }
+            session.state.read_images(&*self.file_store).await?;
             out.extend(session.state.log_ended());
         }
         session.tick(&self.upstream, &mut out);

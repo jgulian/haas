@@ -3,7 +3,13 @@ use std::{fs, path::Path};
 use tempfile::TempDir;
 
 use super::*;
-use crate::harness::test_support::run_locally;
+use crate::{
+    harness::{
+        image::INVALID,
+        test_support::{TestStore, run_locally},
+    },
+    tools::WorkspaceResult,
+};
 
 struct Workspace {
     dir: TempDir,
@@ -81,6 +87,7 @@ fn bash_runs_in_the_workdir_and_formats_like_opencode() {
         output,
         title,
         metadata,
+        ..
     } = outcome
     else {
         panic!("bash failed");
@@ -181,10 +188,10 @@ fn read_numbers_lines_and_reports_what_is_left() {
             workspace.path("A.tx")
         )
     );
-    workspace.write("image.png", "\u{89}PNG\r\n\u{1a}\n\0\0");
+    workspace.write("image.bmp", "BM\0\0\0\0");
     assert_eq!(
-        error(workspace.call("read", json!({ "filePath": workspace.path("image.png") }))),
-        format!("Cannot read binary file: {}", workspace.path("image.png"))
+        error(workspace.call("read", json!({ "filePath": workspace.path("image.bmp") }))),
+        format!("Cannot read binary file: {}", workspace.path("image.bmp"))
     );
 }
 
@@ -392,4 +399,71 @@ fn paths_resolve_like_node() {
     assert_eq!(relative("/w", "/w"), "");
     assert_eq!(parent("/w/a"), "/w");
     assert_eq!(parent("/a"), "/");
+}
+
+#[tokio::test]
+async fn reading_an_image_attaches_it() {
+    let workspace = Workspace::new();
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    fs::write(workspace.dir.path().join("frame.PNG"), png).unwrap();
+    let root = workspace.root();
+    let place = Place {
+        directory: &root,
+        worktree: &root,
+        loaded: Vec::new(),
+    };
+    let input = json!({ "filePath": "frame.PNG" });
+    let Some(Plan::Workspace { request, .. }) = plan("read", "call_1", &input, &place) else {
+        panic!("an image read is a workspace call");
+    };
+    assert_eq!(
+        request,
+        WorkspaceTool::ReadFile {
+            path: workspace.path("frame.PNG")
+        }
+    );
+
+    let store = TestStore::new();
+    let WorkspaceResult::File { key, .. } = store.read_locally(&request).await else {
+        panic!("the image is copied into the file store");
+    };
+    let image = Image::read(&*store.store, &key, IMAGE_MODE).await.unwrap();
+    let CallOutcome::Completed {
+        output,
+        title,
+        metadata,
+        attachment: Some(image),
+    } = finish_image(&input, image, &place)
+    else {
+        panic!("the image is attached");
+    };
+    assert_eq!(output, "Image read successfully");
+    assert_eq!(title, "frame.PNG");
+    assert_eq!(
+        metadata,
+        json!({ "preview": "Image read successfully", "truncated": false, "loaded": [] })
+    );
+    assert_eq!(image.mime, "image/png");
+    assert_eq!(
+        image.url,
+        codex_utils_image::data_url_from_bytes("image/png", png)
+    );
+
+    let CallOutcome::Completed {
+        output, attachment, ..
+    } = finish_image(&input, Err(INVALID), &place)
+    else {
+        panic!("a file that is not an image still completes");
+    };
+    assert_eq!(
+        output,
+        "Image read successfully\n\n[1 image omitted: could not be resized below the image size limit.]"
+    );
+    assert!(attachment.is_none());
 }

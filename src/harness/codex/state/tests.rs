@@ -5,16 +5,31 @@ use crate::{
     database::EventId,
     harness::{
         TurnOutcome,
-        test_support::{answer, call_result, request_row},
+        test_support::{TestStore, answer, call_result, request_row, workspace_answer},
     },
     tools::ToolCall,
 };
+
+/// A 1x1 PNG.
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
 
 fn row(id: i64, entry: LogEntry) -> LogRow {
     LogRow {
         id: EventId(id),
         entry,
     }
+}
+
+/// The state a log rebuilds, in a test that reads no images.
+async fn read(history: &[LogRow]) -> State {
+    let store = TestStore::new();
+    State::read(history, None, &*store.store).await.unwrap()
 }
 
 fn native_row(id: i64, native: Native) -> LogRow {
@@ -106,7 +121,7 @@ async fn the_log_rebuilds_history_without_initial_context() {
             Response::Client(ToolResult::Error("failed".into())),
         ),
     ));
-    let state = State::read(&history, None).await.unwrap();
+    let state = read(&history).await;
 
     let result = call_result(
         "r1",
@@ -170,7 +185,7 @@ async fn an_interrupt_writes_codex_aborted_outputs_and_survives_a_reopen() {
             Response::Client(ToolResult::Output("done".into())),
         ),
     ));
-    let mut state = State::read(&history, None).await.unwrap();
+    let mut state = read(&history).await;
     let items = state.abort(3_400);
     let outputs: Vec<&Value> = items.iter().map(|item| &item["output"]).collect();
     assert_eq!(outputs[..2], ["done", "aborted by user after 2.4s"]);
@@ -182,7 +197,7 @@ async fn an_interrupt_writes_codex_aborted_outputs_and_survives_a_reopen() {
         outcome: TurnOutcome::Interrupted { reason: None },
     };
     history.push(row(10, Native::Aborted { items }.into_log(Some(finished))));
-    let reopened = State::read(&history, None).await.unwrap();
+    let reopened = read(&history).await;
     assert_eq!(reopened.history, state.history);
     assert!(!reopened.in_turn && reopened.requests.is_empty());
 }
@@ -200,7 +215,7 @@ async fn an_interrupt_during_a_model_call_keeps_its_input() {
             ],
         ),
     ];
-    let mut state = State::read(&history, None).await.unwrap();
+    let mut state = read(&history).await;
     let items = state.abort(0);
     assert_eq!(items.len(), 1);
     assert_eq!(state.history, [message("user", "hi"), items[0].clone()]);
@@ -225,7 +240,7 @@ async fn an_unanswered_model_request_is_pending() {
             },
         ),
     ];
-    let state = State::read(&history, None).await.unwrap();
+    let state = read(&history).await;
     assert_eq!(state.pending, Some(vec![message("user", "hi")]));
     assert!(state.waiting_on_model());
     assert_eq!(state.queued, ["later"]);
@@ -247,10 +262,10 @@ async fn empty_batch_and_rollback_rows_leave_no_trace_in_the_rebuilt_session() {
     history.push(empty(11));
     history.push(row(12, LogEntry::Rollback { from: EventId(13) }));
     history.extend(tool_rows(5, "c1"));
-    let with_empty = State::read(&history, None).await.unwrap();
+    let with_empty = read(&history).await;
     let mut history = first_step();
     history.extend(tool_rows(5, "c1"));
-    let without = State::read(&history, None).await.unwrap();
+    let without = read(&history).await;
     assert_eq!(with_empty.history, without.history);
     assert_eq!(with_empty.calls.len(), without.calls.len());
     assert_eq!(with_empty.requests, without.requests);
@@ -263,4 +278,89 @@ fn elements_are_replaced_wherever_they_appear() {
         replace_element("a <d>x</d> b <d></d> <d>unclosed", "d", "y"),
         "a <d>y</d> b <d>y</d> <d>unclosed"
     );
+}
+
+/// A turn whose model called `view_image` on `frame.png`, which the workspace read into the file
+/// store as `files/frame`.
+fn viewed_image() -> Vec<LogRow> {
+    let mut history = first_step();
+    history[3] = result_row(
+        4,
+        3,
+        call_result(
+            "r1",
+            &[("c1", "view_image", json!({ "path": "frame.png" }))],
+        ),
+    );
+    history.push(native_row(
+        5,
+        Native::Call {
+            call_id: "c1".into(),
+            tool: "view_image".into(),
+            arguments: json!({ "path": "frame.png" }).to_string().into(),
+            context: json!({ "path": "/workspace/project/frame.png", "detail": "high" }),
+            at: 1_000,
+        },
+    ));
+    history.push(request_row(
+        6,
+        json!("c1"),
+        Request::Workspace(WorkspaceRequest {
+            tool: WorkspaceTool::ReadFile {
+                path: "/workspace/project/frame.png".into(),
+            },
+            checkpoint: false,
+        }),
+    ));
+    history.push(result_row(
+        7,
+        6,
+        workspace_answer(WorkspaceResult::File {
+            key: "files/frame".into(),
+            size: PNG.len() as u64,
+        }),
+    ));
+    history
+}
+
+#[tokio::test]
+async fn an_open_view_image_call_rereads_its_image_from_the_file_store() {
+    let store = TestStore::new();
+    store
+        .store
+        .put_bytes(
+            &crate::file_store::ObjectKey::new("files/frame").unwrap(),
+            PNG.into(),
+        )
+        .await
+        .unwrap();
+    let state = State::read(&viewed_image(), None, &*store.store)
+        .await
+        .unwrap();
+
+    let url = codex_utils_image::data_url_from_bytes("image/png", PNG);
+    assert_eq!(
+        state.calls[0].output,
+        Some(json!([{ "type": "input_image", "image_url": url, "detail": "high" }]))
+    );
+    // The log already holds the call's `ToolFinished`.
+    assert!(state.ended.is_empty());
+}
+
+#[tokio::test]
+async fn an_answered_view_image_call_leaves_the_file_store_alone() {
+    let mut history = viewed_image();
+    history.push(native_row(8, Native::Model { initial_context: 2 }));
+    history.push(model_row(
+        9,
+        vec![
+            message("developer", "instructions"),
+            message("user", "<environment_context>"),
+            message("user", "hi"),
+        ],
+    ));
+
+    // The store is empty: reading the image would fail.
+    let state = read(&history).await;
+    assert!(state.calls.is_empty());
 }

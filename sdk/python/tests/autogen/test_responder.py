@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import json
 
+import httpx
 from haas import Haas, ToolContext, tool
 
 
@@ -222,5 +224,51 @@ def test_a_tool_gets_validated_arguments_and_its_calls_context(server, harness):
                 answer = await response(harness, thread.id, bad)
                 assert answer["type"] == "client"
                 assert "ticket" in answer["error"]
+
+    run(scenario)
+
+
+class Records:
+    """A model that keeps the body of each request it answers."""
+
+    name = "test-model"
+
+    def __init__(self):
+        self.bodies = []
+
+    async def respond(self, call):
+        self.bodies.append(call.body)
+        return [{"type": "response.completed"}]
+
+
+def test_the_model_gets_images_in_place_of_their_references(server, harness):
+    async def scenario():
+        async with httpx.AsyncClient(base_url=server.url) as http:
+            uploaded = await http.post("/files", content=b"png bytes")
+        key = uploaded.json()["key"]
+        reference = f"haas-file:image/png;{key}"
+        url = f"data:image/png;base64,{base64.b64encode(b'png bytes').decode()}"
+        model = Records()
+        async with Haas(server.url) as haas:
+            workspace, thread = await thread_on_new_workspace(haas)
+            async with haas.responder([workspace], model=model):
+                request = harness.request_model(
+                    thread.id,
+                    {
+                        "input": [
+                            {"type": "input_image", "image_url": reference},
+                            {"type": "input_text", "text": reference + " no"},
+                        ]
+                    },
+                )
+                await response(harness, thread.id, request)
+        assert model.bodies == [
+            {
+                "input": [
+                    {"type": "input_image", "image_url": url},
+                    {"type": "input_text", "text": reference + " no"},
+                ]
+            }
+        ]
 
     run(scenario)

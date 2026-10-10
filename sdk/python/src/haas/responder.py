@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import json
 import logging
+import re
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Self
 
@@ -20,6 +22,10 @@ logger = logging.getLogger("haas")
 SUPERSEDED = 4000
 
 Key = tuple[int, int]
+
+# A reference, `haas-file:<mime>;files/<uuid>`, that stands in a model request where an image
+# `data:` URL stood; the harness manager's `images` module writes them.
+IMAGE_REFERENCE = re.compile(r"haas-file:(image/[^;,]+);(files/[0-9a-f-]{36})")
 
 
 class Responder:
@@ -166,6 +172,44 @@ class Responder:
             self._state.set_answer(key, answer)
         await self._send_answer(key, answer)
 
+    async def _attach_images(self, body: Any) -> Any:
+        """`body` with each image reference replaced by the `data:` URL it stood for, downloading
+        each image once.
+
+        Errors:
+        - HaasError: an image couldn't be downloaded.
+        """
+        urls: dict[str, str] = {}
+
+        def references(value: Any) -> None:
+            if isinstance(value, str) and IMAGE_REFERENCE.fullmatch(value):
+                urls[value] = ""
+            elif isinstance(value, list):
+                for item in value:
+                    references(item)
+            elif isinstance(value, dict):
+                for item in value.values():
+                    references(item)
+
+        def attach(value: Any) -> Any:
+            if isinstance(value, str):
+                return urls.get(value, value)
+            if isinstance(value, list):
+                return [attach(item) for item in value]
+            if isinstance(value, dict):
+                return {name: attach(item) for name, item in value.items()}
+            return value
+
+        references(body)
+        for reference in urls:
+            parts = IMAGE_REFERENCE.fullmatch(reference)
+            assert parts is not None
+            mime, key = parts.groups()
+            data = await self._client._download(key, None)
+            assert data is not None
+            urls[reference] = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+        return attach(body)
+
     async def _answer(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Runs the request's model handler or tool. Returns None when there is none for it."""
         data = message["data"]
@@ -174,7 +218,8 @@ class Responder:
             if self._model is None:
                 return None
             try:
-                events = await self._model.respond(ModelCall(*ids, body=data["body"]))
+                body = await self._attach_images(data["body"])
+                events = await self._model.respond(ModelCall(*ids, body=body))
             except Exception as error:
                 logger.exception("Model %r failed", self._model.name)
                 events = [{"type": "error", "message": str(error)}]

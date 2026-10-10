@@ -26,10 +26,6 @@ const RELEASE: &str = include_str!("../../../third_party/codex/release.json");
 /// Codex features the harness turns off, so their tools are never offered (checked against
 /// codex-cli 0.159.0). Each is a recorded deviation from native Codex.
 const DISABLED_FEATURES: &[&str] = &[
-    // `view_image` shows the model an image file from the machine running Codex. Not offered:
-    // HaaS has no workspace request that reads a file's bytes, and Codex resizes and encodes
-    // the image before the model sees it.
-    "view_image",
     // `get_goal`, `create_goal` and `update_goal` track a goal and its token budget. Not
     // offered: Codex keeps that state in its own thread, outside the history HaaS rebuilds for
     // each model request, and drives turns from it.

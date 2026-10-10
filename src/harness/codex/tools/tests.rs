@@ -9,6 +9,7 @@ const PLACE: Place = Place {
     directory: "/work",
     agent_names: &[],
     truncation: Truncation::Tokens(10_000),
+    images: Images::Original,
 };
 
 fn planned(name: &str, arguments: Value, agents: &Agents) -> Plan {
@@ -354,7 +355,7 @@ fn a_child_notifies_its_parent_once_per_spawn_or_resume() {
 
 #[test]
 fn unsupported_tools_fail_with_a_stable_error() {
-    for name in ["create_goal", "get_goal", "update_goal", "view_image"] {
+    for name in ["create_goal", "get_goal", "update_goal"] {
         assert_eq!(
             done(planned(name, json!({}), &Agents::default())),
             format!("{name} is not supported by HaaS")
@@ -990,4 +991,100 @@ fn v2_children_report_to_the_parents_mailbox() {
             .unwrap()
             .ends_with("Payload:\nAgent shut down.")
     );
+}
+
+fn image(url: &str) -> Result<Image, &'static str> {
+    Ok(Image {
+        mime: "image/png".into(),
+        url: url.into(),
+    })
+}
+
+#[test]
+fn view_image_reads_the_file_into_the_file_store() {
+    let Plan::Workspace { request, context } = planned(
+        "view_image",
+        json!({ "path": "out/../frame.png" }),
+        &Agents::default(),
+    ) else {
+        panic!("view_image is a workspace call");
+    };
+
+    assert_eq!(
+        request,
+        WorkspaceTool::ReadFile {
+            path: "/work/frame.png".into()
+        }
+    );
+    assert_eq!(image_mode(&context), PromptImageMode::HIGH_DETAIL);
+    assert_eq!(
+        view_image_output(&context, image("data:image/png;base64,AA")).unwrap(),
+        json!([{ "type": "input_image", "image_url": "data:image/png;base64,AA", "detail": "high" }])
+    );
+    assert_eq!(
+        view_image_result(&context, image("data:image/png;base64,AA")).unwrap(),
+        r#"{"detail":"high","image_url":"data:image/png;base64,AA"}"#
+    );
+    assert_eq!(
+        view_image_output(&context, Err(crate::harness::image::INVALID)).unwrap_err(),
+        crate::harness::image::INVALID
+    );
+    assert_eq!(
+        finish_workspace("view_image", &context, Err("cat: no such file".into())),
+        "unable to read image at `/work/frame.png`: cat: no such file"
+    );
+}
+
+#[test]
+fn view_image_detail_follows_the_models_catalog_entry() {
+    let original = json!({ "path": "/a.png", "detail": "original" });
+    let detail = |images: Images| {
+        let place = Place { images, ..PLACE };
+        match plan(
+            "view_image",
+            &original.to_string(),
+            &place,
+            &Agents::default(),
+            false,
+        ) {
+            Plan::Workspace { context, .. } => context["detail"].clone(),
+            _ => panic!("view_image is a workspace call"),
+        }
+    };
+
+    assert_eq!(detail(Images::Original), json!("original"));
+    assert_eq!(detail(Images::High), json!("high"));
+    assert_eq!(
+        done(planned(
+            "view_image",
+            json!({ "path": "/a.png", "detail": "low" }),
+            &Agents::default()
+        )),
+        "view_image.detail only supports `high` or `original`; omit `detail` for default high \
+         resized behavior, got `low`"
+    );
+    let unsupported = Place {
+        images: Images::Unsupported,
+        ..PLACE
+    };
+    assert_eq!(
+        done(plan(
+            "view_image",
+            "{}",
+            &unsupported,
+            &Agents::default(),
+            false
+        )),
+        "view_image is not allowed because you do not support image inputs"
+    );
+}
+
+#[test]
+fn images_come_from_the_catalog_with_codexs_fallback() {
+    assert_eq!(Images::of(None), Images::High);
+    let text_only = json!({ "input_modalities": ["text"] });
+    assert_eq!(Images::of(Some(&text_only)), Images::Unsupported);
+    let original =
+        json!({ "input_modalities": ["text", "image"], "supports_image_detail_original": true });
+    assert_eq!(Images::of(Some(&original)), Images::Original);
 }

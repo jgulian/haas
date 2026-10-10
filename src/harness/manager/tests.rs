@@ -15,7 +15,8 @@ use crate::{
     harness::{
         contract::ToolResult,
         test_support::{
-            clock, items_result, metadata, repository_path, root, text_result, workspace_answer,
+            TestStore, clock, items_result, metadata, repository_path, root, text_result,
+            workspace_answer,
         },
     },
     tools::{CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
@@ -262,6 +263,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
         plugin: repository_path(".haas/build/thread.js"),
         context_limit: 100_000,
         output_limit: 4_000,
+        file_store: TestStore::new().store,
     })
     .await
     .expect("OpenCode starts");
@@ -272,7 +274,15 @@ async fn real_opencode_runs_a_turn_through_the_database() {
         .expect("the message makes the thread claimable");
     let driven = {
         let database = database.clone();
-        tokio::spawn(async move { drive(&harness, lease, &database).await })
+        tokio::spawn(async move {
+            drive(
+                &harness,
+                lease,
+                &database,
+                LogImages::new(TestStore::new().store),
+            )
+            .await
+        })
     };
 
     // The test answers as the workspace service and as the client would.
@@ -471,7 +481,15 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
     let driven = {
         let database = database.clone();
         let harness = harness.clone();
-        tokio::spawn(async move { drive(&*harness, lease, &database).await })
+        tokio::spawn(async move {
+            drive(
+                &*harness,
+                lease,
+                &database,
+                LogImages::new(TestStore::new().store),
+            )
+            .await
+        })
     };
 
     // The shell call is answered without a save, so the model request must wait for one.
@@ -610,6 +628,7 @@ async fn codex_harness() -> CodexHarness {
     CodexHarness::start(CodexHarnessConfig {
         binary: std::env::var_os("HAAS_CODEX_BIN").map(PathBuf::from),
         root: root().to_owned(),
+        file_store: TestStore::new().store,
     })
     .await
     .expect("Codex starts")
@@ -622,7 +641,14 @@ fn manage(harness: CodexHarness, database: &Database) -> tokio::task::JoinHandle
     tokio::spawn(async move {
         loop {
             match database.claim_thread("test", THREAD_LEASE).await.unwrap() {
-                Some(lease) => drive(&harness, lease, &database).await.unwrap(),
+                Some(lease) => drive(
+                    &harness,
+                    lease,
+                    &database,
+                    LogImages::new(TestStore::new().store),
+                )
+                .await
+                .unwrap(),
                 None => sleep(POLL_INTERVAL).await,
             }
         }
@@ -861,7 +887,16 @@ fn manage_all(harness: Arc<CodexHarness>, database: &Database) -> tokio::task::J
                 Some(lease) => {
                     let harness = Arc::clone(&harness);
                     let database = database.clone();
-                    tokio::spawn(async move { drive(&*harness, lease, &database).await.unwrap() });
+                    tokio::spawn(async move {
+                        drive(
+                            &*harness,
+                            lease,
+                            &database,
+                            LogImages::new(TestStore::new().store),
+                        )
+                        .await
+                        .unwrap()
+                    });
                 }
                 None => sleep(POLL_INTERVAL).await,
             }
@@ -985,4 +1020,56 @@ async fn real_codex_v2_agents_spawn_wait_and_list_through_the_answerer() {
     manager.abort();
     answerer.abort();
     workspace_service.abort();
+}
+
+#[tokio::test]
+async fn images_are_committed_as_references_and_reopen_as_they_were() {
+    let directory = TempDir::new().unwrap();
+    let (database, _, thread) = codex_thread(directory.path()).await;
+    let test = TestStore::new();
+    let url = "data:image/png;base64,cG5n";
+    let body = json!({ "input": [{ "type": "input_image", "image_url": url }] });
+    let first = Scripted::default();
+    first
+        .batches
+        .lock()
+        .unwrap()
+        .push_back(vec![LogEntry::Request {
+            request: Request::Model { body: body.clone() },
+            native: Value::Null,
+        }]);
+    let lease = database.claim_thread("test", THREAD_LEASE).await.unwrap();
+    let driven = {
+        let database = database.clone();
+        let images = LogImages::new(test.store.clone());
+        tokio::spawn(async move { drive(&first, lease.unwrap(), &database, images).await })
+    };
+
+    let model = requested(&database, thread, Target::Model).await;
+    let reference = model.data["body"]["input"][0]["image_url"]
+        .as_str()
+        .unwrap();
+    assert!(reference.starts_with("haas-file:image/png;files/"));
+    respond(&database, thread, &model, text_result("r1", "A PNG.")).await;
+    driven.await.unwrap().unwrap();
+
+    database
+        .append_response(
+            thread,
+            None,
+            &json!({ "type": "user_message", "text": "Again" }),
+        )
+        .await
+        .unwrap();
+    let second = Scripted::default();
+    let lease = database.claim_thread("test", THREAD_LEASE).await.unwrap();
+    let images = LogImages::new(test.store.clone());
+    drive(&second, lease.unwrap(), &database, images)
+        .await
+        .unwrap();
+    let shown = second.shown.lock().unwrap();
+    assert!(shown.iter().any(|row| matches!(
+        &row.entry,
+        LogEntry::Request { request: Request::Model { body: shown }, .. } if *shown == body
+    )));
 }

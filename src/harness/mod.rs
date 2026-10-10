@@ -2,7 +2,7 @@
 //! trait the harness manager drives; `opencode` and `codex` implement it and share the model
 //! `gateway`. `event` holds the harness-neutral events a thread records. `manager` is the
 //! harness manager unit, which claims threads and drives their sessions through the contract.
-//! Start at `contract`.
+//! `image` prepares workspace images for both harnesses' models. Start at `contract`.
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -14,6 +14,7 @@ pub(crate) mod codex;
 pub mod contract;
 mod event;
 mod gateway;
+mod image;
 pub mod manager;
 pub(crate) mod opencode;
 #[cfg(test)]

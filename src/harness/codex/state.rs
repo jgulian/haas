@@ -1,7 +1,7 @@
 //! A Codex session's state between threads: the model-visible history, the calls of the last
 //! model result, the requests still open and the code-mode cells, all rebuilt from the log by
-//! [`State::read`]. Uses `native` for the log's markers, `tools` to format answers and
-//! `code_mode` for cells.
+//! [`State::read`]. Uses `native` for the log's markers, `tools` to format answers, `code_mode`
+//! for cells and `image` for the images `view_image` reads.
 
 #[cfg(test)]
 mod tests;
@@ -18,10 +18,12 @@ use super::{
 };
 use crate::{
     database::EventId,
+    file_store::FileStore,
     harness::{
         Metadata,
         contract::{LogEntry, LogRow, Request, Response, ToolResult},
         event::Event,
+        image::Image,
     },
     tools::{AgentResponse, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
 };
@@ -53,6 +55,9 @@ pub(super) struct State {
     /// What formatting each translated call's answer needs, by call ID.
     pub(super) contexts: HashMap<String, Value>,
     pub(super) cells: Cells,
+    /// `view_image` calls the workspace answered with a file-store key, by call ID, until
+    /// [`State::read_images`] reads their images.
+    images: Vec<(String, String)>,
     /// `ToolFinished` events for answers not logged yet. `read` drops them: the log has them.
     ended: Vec<Event>,
 }
@@ -96,8 +101,18 @@ impl Call {
 
 impl State {
     /// Rebuild a session's state from its log. `name` is the name the thread's parent gave it,
-    /// which names a multi-agent v2 child's agent path.
-    pub(super) async fn read(history: &[LogRow], name: Option<&str>) -> Result<Self, ()> {
+    /// which names a multi-agent v2 child's agent path. Only the images of `view_image` calls
+    /// still open are read from `store`: an answered call's image is in the model request that
+    /// followed it.
+    ///
+    /// # Errors
+    /// Fails when the log holds a payload the harness didn't write, the file store can't give back
+    /// an open call's image, or a code-mode cell fails to replay.
+    pub(super) async fn read(
+        history: &[LogRow],
+        name: Option<&str>,
+        store: &dyn FileStore,
+    ) -> Result<Self, ()> {
         let mut state = Self::default();
         state.agents.set_path(name);
         let mut initial_context = 0;
@@ -209,6 +224,7 @@ impl State {
                 }
             }
         }
+        state.read_images(store).await?;
         state.ended.clear();
         let open: HashSet<String> = state
             .calls
@@ -290,8 +306,13 @@ impl State {
                     WorkspaceResult::Checkpoint => {
                         panic!("The harness manager never shows a harness a checkpoint result")
                     }
-                    WorkspaceResult::File { .. } | WorkspaceResult::Written => {
-                        panic!("Only a client asks to copy files, and a harness never sees it")
+                    // Only `view_image` reads a file; its image is read from the file store later.
+                    WorkspaceResult::File { key, .. } => {
+                        self.images.push((call_id.to_owned(), key));
+                        return;
+                    }
+                    WorkspaceResult::Written => {
+                        panic!("Only a client asks to write a file, and a harness never sees it")
                     }
                 };
                 let is_error = result.is_err();
@@ -301,6 +322,35 @@ impl State {
             }
             _ => {}
         }
+    }
+
+    /// Answer each `view_image` call the workspace answered with its image, read from `store`.
+    /// A call no longer open, such as one an interrupt aborted, is skipped.
+    ///
+    /// # Errors
+    /// Fails when the file store can't give an image back.
+    pub(super) async fn read_images(&mut self, store: &dyn FileStore) -> Result<(), ()> {
+        for (call_id, key) in std::mem::take(&mut self.images) {
+            let open = self
+                .calls
+                .iter()
+                .any(|call| call.id == call_id && call.output.is_none());
+            if !open {
+                continue;
+            }
+            let context = self.contexts.get(&call_id).cloned().unwrap_or(Value::Null);
+            let image = Image::read(store, &key, tools::image_mode(&context)).await?;
+            match tools::view_image_output(&context, image) {
+                Ok(items) => {
+                    let url = items[0]["image_url"].as_str().unwrap_or_default();
+                    // Codex's `log_output` for the call.
+                    let text = format!("<image data URL omitted: {} bytes>", url.len());
+                    self.finish_call(&call_id, items, text, false);
+                }
+                Err(error) => self.answer(&call_id, error, true),
+            }
+        }
+        Ok(())
     }
 
     /// An agent response: the answer to a call, or a notice from a child. Returns the call's next
@@ -398,6 +448,11 @@ impl State {
     /// Answer a call that has no output yet. A later answer, such as a `wait_agent` result after
     /// new input already ended the wait, is dropped.
     pub(super) fn answer(&mut self, call_id: &str, output: String, is_error: bool) {
+        self.finish_call(call_id, Value::String(output.clone()), output, is_error);
+    }
+
+    /// Answer a call that has no output yet with `output`, which clients see as `text`.
+    fn finish_call(&mut self, call_id: &str, output: Value, text: String, is_error: bool) {
         if let Some(call) = self
             .calls
             .iter_mut()
@@ -405,10 +460,10 @@ impl State {
         {
             self.ended.push(Event::ToolFinished {
                 call_id: call_id.to_owned(),
-                output: output.clone(),
+                output: text,
                 is_error,
             });
-            call.output = Some(Value::String(output));
+            call.output = Some(output);
         }
     }
 
