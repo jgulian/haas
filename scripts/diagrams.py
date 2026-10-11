@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Generate the Mermaid diagrams the Rust docs include, from the code they describe.
 
-Each diagram is a `.mmd` file beside the module whose docs include it. `--check` fails instead of
-writing when a checked-in diagram is stale.
+`scripts/docs.py` runs this before every build. Each diagram is written to `target/diagrams/`,
+which the docs include only under `cfg(doc)`, so other builds never need it.
 """
 
-import argparse
+import re
 import sqlite3
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / "target/diagrams"
 SCHEMA = ROOT / "src/database/schema.sql"
+# A `uses` edge in `cargo modules dependencies` output, captured as the top-level modules of its
+# two ends.
+USES = re.compile(r'"haas::(\w+)[^"]*" -> "haas::(\w+)[^"]*" \[label="uses"')
+# A node line for a top-level module, so modules with no edges still show.
+MODULE = re.compile(r'^\s*"haas::(\w+)" \[label="[^"|]*mod\|', re.MULTILINE)
 
 
 def schema_diagram() -> str:
@@ -76,31 +83,42 @@ def schema_diagram() -> str:
     return "\n".join(lines + relationships) + "\n"
 
 
-DIAGRAMS: dict[Path, Callable[[], str]] = {
-    ROOT / "src/database/schema.mmd": schema_diagram,
+def module_diagram() -> str:
+    """Which of the library's top-level modules use which, from `cargo-modules`."""
+    graph = subprocess.run(
+        [
+            "cargo",
+            "modules",
+            "dependencies",
+            "--lib",
+            "--no-externs",
+            "--no-sysroot",
+            "--no-owns",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    edges = sorted({(user, used) for user, used in USES.findall(graph) if user != used})
+    modules = sorted(
+        {*MODULE.findall(graph), *(module for edge in edges for module in edge)}
+    )
+    lines = ["flowchart TD", *(f"    {module}" for module in modules)]
+    lines += [f"    {user} --> {used}" for user, used in edges]
+    return "\n".join(lines) + "\n"
+
+
+DIAGRAMS: dict[str, Callable[[], str]] = {
+    "schema.mmd": schema_diagram,
+    "modules.mmd": module_diagram,
 }
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Fail if a generated diagram differs from the checked-in one",
-    )
-    args = parser.parse_args()
-
-    stale = []
-    for path, generate in DIAGRAMS.items():
-        diagram = generate()
-        if not args.check:
-            path.write_text(diagram)
-        elif not path.is_file() or path.read_text() != diagram:
-            stale.append(str(path.relative_to(ROOT)))
-    if stale:
-        raise SystemExit(
-            "Stale diagrams, run `python3 scripts/diagrams.py`:\n" + "\n".join(stale)
-        )
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    for name, generate in DIAGRAMS.items():
+        (OUTPUT / name).write_text(generate())
 
 
 if __name__ == "__main__":

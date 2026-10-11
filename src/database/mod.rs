@@ -10,7 +10,14 @@
 //! scales; the intended direction is a message broker that owns delivery and ordering.
 //!
 //! The tables, generated from `schema.sql` by `scripts/diagrams.py`:
-#![doc = concat!("```mermaid\n", include_str!("schema.mmd"), "```")]
+#![cfg_attr(
+    all(doc, not(doctest)),
+    doc = concat!(
+        "```mermaid\n",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/diagrams/schema.mmd")),
+        "```"
+    )
+)]
 
 mod records;
 mod thread_lease;

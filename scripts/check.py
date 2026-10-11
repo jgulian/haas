@@ -61,7 +61,7 @@ def main():
     )
     args = parser.parse_args()
 
-    for executable in ["cargo", "bun", "uv"]:
+    for executable in ["cargo", "cargo-modules", "bun", "uv"]:
         if shutil.which(executable) is None:
             parser.error(f"{executable} must be installed and on PATH")
     if args.postgres and not os.environ.get("HAAS_TEST_POSTGRES_URL"):
@@ -108,7 +108,6 @@ def main():
     run(["bun", "run", "typecheck"])
     run(["cargo", "test", "--locked"])
     run([*PYTHON, "python", "scripts/sdk_events.py", "--check"])
-    run(["python3", "scripts/diagrams.py", "--check"])
     run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 

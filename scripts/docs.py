@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +34,7 @@ def check_test_references():
 
 def build():
     check_test_references()
+    subprocess.run([sys.executable, ROOT / "scripts/diagrams.py"], check=True)
     # Rustdoc never deletes pages for removed crates or modules.
     shutil.rmtree(DOCS, ignore_errors=True)
     subprocess.run(
