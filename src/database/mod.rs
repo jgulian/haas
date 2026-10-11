@@ -8,6 +8,9 @@
 //! between statements. Ordering a workspace's queue, for one, rests on every writer updating
 //! the same `workspaces` row. This is a major limit on throughput and on how far the design
 //! scales; the intended direction is a message broker that owns delivery and ordering.
+//!
+//! The tables, generated from `schema.sql` by `scripts/diagrams.py`:
+#![doc = concat!("```mermaid\n", include_str!("schema.mmd"), "```")]
 
 mod records;
 mod thread_lease;

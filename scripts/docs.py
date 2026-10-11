@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "target/doc"
+HEADER = ROOT / "scripts/rustdoc-header.html"
 # A `# Properties` entry names its test as `path/to/file.rs::test_name`.
 TEST_REFERENCE = re.compile(r"`((?:src|tests)/[\w/]+\.rs)::(\w+)`")
 
@@ -41,7 +42,8 @@ def build():
         # These docs always include private items, so public overviews may link to them.
         env={
             **os.environ,
-            "RUSTDOCFLAGS": "-D warnings -A rustdoc::private-intra-doc-links",
+            "RUSTDOCFLAGS": "-D warnings -A rustdoc::private-intra-doc-links "
+            f"--html-in-header {HEADER}",
         },
     )
 
