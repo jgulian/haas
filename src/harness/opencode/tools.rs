@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::{
     harness::image::Image,
-    tools::{CommandResult, FileError, ShellRequest, WorkspaceTool},
+    tools::{AgentRequest, CommandResult, FileError, ShellRequest, WorkspaceTool},
 };
 
 /// OpenCode's `bash` default timeout, in milliseconds.
@@ -108,6 +108,12 @@ pub(super) enum Plan {
     },
     /// The native call goes to the client, whose answer is the call's output.
     Client,
+    /// A subagent request, which `task` follows with a wait (see the `task` module); `context`
+    /// is what formatting needs besides the child's status.
+    Agent {
+        request: AgentRequest,
+        context: Value,
+    },
 }
 
 /// How HaaS runs `tool` called with `input`, or `None` for a tool it does not translate.

@@ -100,6 +100,7 @@ fn new_thread(workspace: WorkspaceId, parent: Option<ThreadId>) -> NewThread {
             agent: None,
             reasoning_effort: None,
             forked_through: None,
+            depth: 0,
         },
     }
 }

@@ -30,8 +30,8 @@ const threadSchema = s
   .strict();
 
 // Built-in tools that stay available. `invalid` and `todowrite` run here, since they need nothing
-// outside OpenCode; the workspace tools and questions to the user are answered through HaaS.
-// `task` is off: subagents are not offered to OpenCode threads.
+// outside OpenCode; the workspace tools, questions to the user and `task`'s subagents are answered
+// through HaaS.
 const builtins = [
   "bash",
   "read",
@@ -41,6 +41,7 @@ const builtins = [
   "glob",
   "grep",
   "question",
+  "task",
   "invalid",
   "todowrite",
 ];

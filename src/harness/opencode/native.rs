@@ -172,13 +172,30 @@ impl View {
             .collect()
     }
 
-    /// How the turn ended, judged by its last assistant message.
-    pub(super) fn outcome(&self) -> TurnOutcome {
-        let Some(error) = self.last_assistant.as_ref().map(|info| &info["error"]) else {
+    /// How the turn ended, judged by its last assistant message. A `subagent`'s turn also fails
+    /// when a call in that message failed, with the last such call's error, as `task` judges a
+    /// subagent's answer.
+    pub(super) fn outcome(&self, subagent: bool) -> TurnOutcome {
+        let Some(info) = self.last_assistant.as_ref() else {
             return TurnOutcome::Completed;
         };
+        let error = &info["error"];
         if error.is_null() {
-            return TurnOutcome::Completed;
+            if !subagent {
+                return TurnOutcome::Completed;
+            }
+            let failed = self
+                .calls
+                .iter()
+                .rev()
+                .map(|id| &self.tools[id])
+                .find(|part| part["messageID"] == info["id"] && part["state"]["status"] == "error");
+            return failed.map_or(TurnOutcome::Completed, |part| TurnOutcome::Failed {
+                message: part["state"]["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            });
         }
         let name = error["name"].as_str().unwrap_or("UnknownError");
         if name == "MessageAbortedError" {

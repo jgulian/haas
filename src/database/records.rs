@@ -214,6 +214,11 @@ pub struct ThreadMetadata {
     /// spawn sets it; the API rejects it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_through: Option<EventId>,
+    /// How many ancestors the thread has, 0 for a root. OpenCode's `task` refuses past its depth
+    /// limit, and a child's OpenCode session gets its subagent's permissions; Codex ignores it.
+    /// Only a spawn sets it; the API rejects it.
+    #[serde(default)]
+    pub depth: u32,
 }
 
 impl NewThread {

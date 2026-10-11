@@ -252,6 +252,7 @@ pub(super) fn thread() -> ThreadConfiguration {
         name: None,
         agent: None,
         reasoning_effort: None,
+        depth: 0,
     }
 }
 

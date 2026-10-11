@@ -196,6 +196,10 @@ async fn a_thread_checks_its_tools_and_workspace_and_a_repeated_key_creates_noth
     forked["metadata"]["forked_through"] = json!(1);
     let (status, _) = server.post("/threads", forked).await?;
     assert_eq!(status, 400, "only a spawn forks");
+    let mut nested = body(json!([tool]), workspace);
+    nested["metadata"]["depth"] = json!(1);
+    let (status, _) = server.post("/threads", nested).await?;
+    assert_eq!(status, 400, "only a spawn nests");
     let (status, _) = server.post("/threads", body(json!([tool]), 999)).await?;
     assert_eq!(status, 404);
 
@@ -421,6 +425,7 @@ async fn a_subagent_thread_is_covered_by_its_workspace_subscription() -> Result<
             agent: None,
             reasoning_effort: None,
             forked_through: None,
+            depth: 0,
         },
     };
     let Some(Keyed::Created(child)) = server.database.create_thread(&child, None).await? else {

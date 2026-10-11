@@ -42,8 +42,15 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
 
             with pytest.raises(InvalidRequest):
                 await workspace.create_thread(model="gpt-5", tools=[lookup, lookup])
+            with pytest.raises(InvalidRequest):
+                await workspace.create_thread(
+                    model="gpt-5", harness_options={"temperature": "0"}
+                )
             thread = await workspace.create_thread(
-                model="gpt-5", harness="codex", tools=[lookup]
+                model="gpt-5",
+                harness="codex",
+                tools=[lookup],
+                harness_options={"reasoning_effort": "high", "name": "Ada"},
             )
             await thread.send("hi")
             await thread.interrupt()

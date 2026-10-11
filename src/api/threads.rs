@@ -80,6 +80,9 @@ pub(super) async fn create(
             "forked_through is set only by a spawn",
         ));
     }
+    if body.metadata.depth != 0 {
+        return Err(ApiError::bad_request("depth is set only by a spawn"));
+    }
     let mut names = HashSet::new();
     for tool in &body.tools {
         if tool.name.is_empty() || !names.insert(tool.name.as_str()) {

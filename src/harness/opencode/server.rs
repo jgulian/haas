@@ -35,7 +35,7 @@ impl Server {
             .map_err(|_| tracing::error!("Invalid thread plugin path"))?;
         let directory = TempDir::new()
             .map_err(|error| tracing::error!("Create OpenCode's directory: {error}"))?;
-        for child in ["work", "data", "config", "state"] {
+        for child in ["work", "home", "data", "config", "state"] {
             std::fs::create_dir(directory.path().join(child))
                 .map_err(|error| tracing::error!("Create OpenCode's {child} directory: {error}"))?;
         }
@@ -69,6 +69,9 @@ impl Server {
             .current_dir(directory.path().join("work"))
             .env("OPENCODE_CONFIG_CONTENT", opencode.to_string())
             .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+            // OpenCode also discovers skills and instructions under the home directory, such as
+            // `~/.claude/skills`; nothing of the host user's may reach a thread's prompt.
+            .env("HOME", directory.path().join("home"))
             .env("XDG_DATA_HOME", directory.path().join("data"))
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_STATE_HOME", directory.path().join("state"))

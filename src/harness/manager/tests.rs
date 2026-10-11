@@ -244,6 +244,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
             agent: None,
             reasoning_effort: None,
             forked_through: None,
+            depth: 0,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
@@ -394,6 +395,85 @@ impl Harness for Scripted {
     }
 }
 
+/// A harness with nothing to do whose freeze sends the thread a message and tries to claim the
+/// thread as another manager would, recording whether the claim succeeded.
+struct ClaimsWhileFreezing {
+    database: Database,
+    thread: ThreadId,
+    claimed: Mutex<Option<bool>>,
+}
+
+#[async_trait]
+impl Harness for ClaimsWhileFreezing {
+    type Session = ();
+
+    async fn open(&self, _: &ThreadConfiguration, _: &[LogRow]) -> Result<(), ()> {
+        Ok(())
+    }
+
+    async fn advance(&self, _: &mut (), _: Vec<LogRow>) -> Result<Advanced, ()> {
+        Ok(Advanced {
+            entries: Vec::new(),
+            wake_at: None,
+        })
+    }
+
+    async fn freeze(&self, _: ()) -> Result<(), ()> {
+        self.database
+            .append_response(
+                self.thread,
+                None,
+                &json!({ "type": "user_message", "text": "Again" }),
+            )
+            .await
+            .unwrap();
+        let rival = self
+            .database
+            .claim_thread("rival", THREAD_LEASE)
+            .await
+            .unwrap();
+        *self.claimed.lock().unwrap() = Some(rival.is_some());
+        Ok(())
+    }
+
+    fn fork(_: &[LogRow], _: Fork) -> Option<Vec<LogRow>> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn a_thread_is_released_only_after_its_session_is_frozen() {
+    let directory = TempDir::new().unwrap();
+    let (database, _, thread) = codex_thread(directory.path()).await;
+    let lease = database
+        .claim_thread("test", THREAD_LEASE)
+        .await
+        .unwrap()
+        .expect("the message makes the thread claimable");
+    let harness = ClaimsWhileFreezing {
+        database: database.clone(),
+        thread,
+        claimed: Mutex::new(None),
+    };
+    run_session(
+        &harness,
+        &lease,
+        &database,
+        LogImages::new(TestStore::new().store),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*harness.claimed.lock().unwrap(), Some(false));
+    // The message sent while freezing made the final commit stale, which releases the thread.
+    assert!(
+        database
+            .claim_thread("rival", THREAD_LEASE)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 /// Polls `lease` until the workspace has a request without a response.
 async fn next_event(lease: &database::WorkspaceLease) -> database::WorkspaceEvent {
     loop {
@@ -436,6 +516,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
             agent: None,
             reasoning_effort: None,
             forked_through: None,
+            depth: 0,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
@@ -601,6 +682,7 @@ async fn codex_thread(directory: &Path) -> (Database, WorkspaceId, ThreadId) {
             agent: None,
             reasoning_effort: None,
             forked_through: None,
+            depth: 0,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {

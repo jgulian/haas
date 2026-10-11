@@ -14,12 +14,12 @@ use serde_json::{Value, json};
 
 use super::native::{Native, View};
 use crate::{
-    database::EventId,
+    database::{EventId, ThreadId},
     harness::{
         contract::{LogEntry, LogRow, Request, Response},
         event::Event,
     },
-    tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
+    tools::{AgentResponse, WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
 };
 
 /// A session's state, read back from its log.
@@ -29,6 +29,8 @@ pub(super) struct Restored {
     pub(super) requests: HashMap<EventId, (Request, Value)>,
     pub(super) requested: HashSet<String>,
     pub(super) contexts: HashMap<String, Value>,
+    /// The children the session's `task` calls spawned.
+    pub(super) children: HashSet<ThreadId>,
     pub(super) metadata: Option<WorkspaceMetadata>,
     /// The workspace's clock for the turn that is starting or running.
     pub(super) turn_time: Option<DateTime<Utc>>,
@@ -47,6 +49,7 @@ impl Restored {
             requests: HashMap::new(),
             requested: HashSet::new(),
             contexts: HashMap::new(),
+            children: HashSet::new(),
             metadata: None,
             turn_time: None,
             queued: Vec::new(),
@@ -102,6 +105,11 @@ impl Restored {
                     }
                 }
                 LogEntry::Request { request, native } => {
+                    // A call's request holds its call ID as `native`; a `task` call's wait
+                    // follows the request that started its child.
+                    if let Some(call_id) = native.as_str() {
+                        restored.requested.insert(call_id.to_owned());
+                    }
                     restored
                         .requests
                         .insert(row.id, (request.clone(), native.clone()));
@@ -135,6 +143,9 @@ impl Restored {
                             restored.turn_time = Some(*time);
                         }
                         Response::Model { events } => restored.redrive = Some(events.clone()),
+                        Response::Agent(AgentResponse::Spawned { thread }) => {
+                            restored.children.insert(*thread);
+                        }
                         _ => {}
                     }
                 }

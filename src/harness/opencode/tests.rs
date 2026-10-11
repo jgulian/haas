@@ -3,12 +3,16 @@ use std::collections::HashSet;
 use serde_json::json;
 
 use super::*;
+use crate::database::ThreadId;
 use crate::harness::contract::LogEntry;
 use crate::harness::test_support::{
     TestLog, TestStore, answer, call_result, events, interrupt, repository_path, requests,
     text_result, thread, tool_events, user, workspace_answer,
 };
-use crate::tools::{CommandResult, WorkspaceRequest, WorkspaceResult, WorkspaceTool};
+use crate::tools::{
+    AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus, CommandResult,
+    WorkspaceRequest, WorkspaceResult, WorkspaceTool,
+};
 
 async fn start() -> OpenCodeHarness {
     start_with(&TestStore::new()).await
@@ -86,7 +90,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
         .collect();
     tools.sort();
     // OpenCode's workspace tools for a GPT model, which gets `apply_patch` instead of `edit` and
-    // `write`; `task` is off.
+    // `write`.
     assert_eq!(
         tools,
         [
@@ -97,10 +101,14 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
             "grep",
             "question",
             "read",
+            "task",
             "todowrite"
         ],
         "{body}"
     );
+    // Nothing from the host user's home, such as their Claude Code skills, reaches the prompt.
+    let home = std::env::var("HOME").unwrap();
+    assert!(!body.to_string().contains(&home), "{body}");
     // Today's date comes from the workspace's clock, not this host's.
     assert!(
         body.to_string().contains("Today's date: Wed Sep 30 2026"),
@@ -829,4 +837,150 @@ async fn real_opencode_attaches_an_image_it_reads_for_the_model() {
         part["state"]["attachments"][0]["mime"], "image/png",
         "{part}"
     );
+}
+
+/// The tools a session's first model request offers, sorted.
+async fn first_tools(harness: &OpenCodeHarness, thread: &ThreadConfiguration) -> Vec<String> {
+    let mut log = TestLog::default();
+    let mut session = log.open(harness, thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Hi")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let mut tools: Vec<String> = model_body(&out)["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    tools.sort();
+    harness.freeze(session).await.unwrap();
+    tools
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_runs_a_task_as_a_child_thread_and_waits_for_it() {
+    let harness = start().await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Delegate")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let ids = log.commit(out);
+
+    let task =
+        json!({ "description": "Find it", "prompt": "Find the bug", "subagent_type": "general" });
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            call_result("r1", &[("call_task", "task", task.clone())]),
+        )]
+    });
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let spawn = AgentSpawn {
+        prompt: "Find the bug".into(),
+        name: None,
+        agent_type: Some("general".into()),
+        fork: Fork::None,
+        model: None,
+        reasoning_effort: None,
+    };
+    assert_eq!(
+        requests(&out),
+        [&Request::Agent(AgentRequest::Spawn(spawn))]
+    );
+    let ids = log.commit(out);
+
+    // Once the child exists, the call waits for it.
+    let child = ThreadId(7);
+    let responses = log.deliver(|| {
+        vec![answer(
+            ids[0],
+            Response::Agent(AgentResponse::Spawned { thread: child }),
+        )]
+    });
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(
+        requests(&out),
+        [&Request::Agent(AgentRequest::Wait {
+            threads: vec![child],
+            timeout_ms: None,
+        })]
+    );
+    let ids = log.commit(out);
+
+    // A restored session waits for the same child.
+    harness.freeze(session).await.unwrap();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    assert!(session.children.contains(&child));
+    assert!(session.requested.contains("call_task"));
+
+    let waited = AgentResponse::Waited {
+        updates: vec![AgentState {
+            thread: child,
+            name: None,
+            status: AgentStatus::Completed(Some("Found it".into())),
+        }],
+        timed_out: false,
+    };
+    let responses = log.deliver(|| vec![answer(ids[0], Response::Agent(waited.clone()))]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(
+        outputs(model_body(&out)),
+        [(
+            "call_task".to_owned(),
+            json!(
+                "<task id=\"7\" state=\"completed\">\n<task_result>\nFound it\n</task_result>\n</task>"
+            )
+            .to_string()
+        )]
+    );
+    log.commit(out);
+    harness.freeze(session).await.unwrap();
+
+    // The child's own session has `task`'s permissions for its agent: no tasks of its own.
+    // `general`'s own rules mention `todowrite`, so it keeps it, under HaaS's allow-all
+    // configuration as natively.
+    let child = ThreadConfiguration {
+        agent: Some("general".into()),
+        depth: 1,
+        ..thread
+    };
+    let tools = first_tools(&harness, &child).await;
+    assert!(!tools.contains(&"task".to_owned()), "{tools:?}");
+    assert!(tools.contains(&"todowrite".to_owned()), "{tools:?}");
+    assert!(tools.contains(&"bash".to_owned()), "{tools:?}");
 }

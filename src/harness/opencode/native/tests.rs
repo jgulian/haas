@@ -79,7 +79,7 @@ fn only_complete_assistant_parts_project_to_content() {
         json!({ "finish": "stop" }),
     );
     assert_eq!(view.apply(&completed), []);
-    assert_eq!(view.outcome(), TurnOutcome::Completed);
+    assert_eq!(view.outcome(false), TurnOutcome::Completed);
 }
 
 #[test]
@@ -155,7 +155,10 @@ fn the_last_assistant_error_decides_the_outcome() {
         json!({ "created": 1 }),
         aborted,
     ));
-    assert_eq!(view.outcome(), TurnOutcome::Interrupted { reason: None });
+    assert_eq!(
+        view.outcome(false),
+        TurnOutcome::Interrupted { reason: None }
+    );
 
     let failed = json!({ "error": { "name": "APIError", "data": { "message": "Overloaded" } } });
     view.apply(&message(
@@ -166,11 +169,43 @@ fn the_last_assistant_error_decides_the_outcome() {
         failed,
     ));
     assert_eq!(
-        view.outcome(),
+        view.outcome(false),
         TurnOutcome::Failed {
             message: "Overloaded".into()
         }
     );
+}
+
+#[test]
+fn a_subagent_fails_with_the_last_failed_call_of_its_final_message() {
+    let mut view = View::default();
+    let failed = |error: &str| json!({ "status": "error", "input": {}, "error": error, "time": { "start": 1, "end": 2 } });
+    view.apply(&tool(0, "a", failed("First")));
+    view.apply(&tool(1, "b", failed("Second")));
+    view.apply(&message(
+        2,
+        "msg_a",
+        "assistant",
+        json!({ "created": 1, "completed": 2 }),
+        json!({}),
+    ));
+    assert_eq!(view.outcome(false), TurnOutcome::Completed);
+    assert_eq!(
+        view.outcome(true),
+        TurnOutcome::Failed {
+            message: "Second".into()
+        }
+    );
+
+    // A later message without a failed call completes.
+    view.apply(&message(
+        3,
+        "msg_b",
+        "assistant",
+        json!({ "created": 3, "completed": 4 }),
+        json!({}),
+    ));
+    assert_eq!(view.outcome(true), TurnOutcome::Completed);
 }
 
 #[test]

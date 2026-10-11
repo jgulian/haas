@@ -55,6 +55,7 @@ impl Workspace {
                 finish(tool, &input, &context, Ok(result), &place)
             }
             Plan::Client => panic!("{tool} goes to the client"),
+            Plan::Agent { .. } => panic!("only `task` makes agent requests"),
         }
     }
 }

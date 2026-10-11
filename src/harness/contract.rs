@@ -169,6 +169,8 @@ pub struct ThreadConfiguration {
     /// Codex's reasoning effort, sent as `effort` with each turn. OpenCode has no field for it,
     /// so OpenCode ignores it.
     pub reasoning_effort: Option<String>,
+    /// The thread's [`crate::database::ThreadMetadata::depth`].
+    pub depth: u32,
 }
 
 /// What one [`Harness::advance`] produced.

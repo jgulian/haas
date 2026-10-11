@@ -82,6 +82,11 @@ class OpenAIModel:
         return [event async for event in stream]
 
 
+# Each session file's one session in this process, shared by every model signed in with it:
+# a refresh rotates the refresh token, so a second copy would refresh with a spent one.
+_SESSIONS: dict[Path, "_ChatGPTSignIn"] = {}
+
+
 class _ChatGPTSignIn:
     """This host's Sign in with ChatGPT session, granted the user's plan usage: OpenAI's OAuth
     client issued to it, the tokens, and the host ID OpenAI attributes usage to. Kept in
@@ -98,7 +103,8 @@ class _ChatGPTSignIn:
 
     @classmethod
     def load(cls) -> "_ChatGPTSignIn":
-        """The saved session, or a new one after signing in through the browser.
+        """This process's session: the saved one, or a new one after signing in through the
+        browser.
 
         Errors:
         - OSError: the session file can't be read or written, or port 1455 is taken.
@@ -106,11 +112,14 @@ class _ChatGPTSignIn:
         - PermissionError: the user denied the sign-in or didn't grant plan usage.
         """
         path = Path.home() / ".config/openhaas/chatgpt.json"
-        if path.exists():
-            return cls(path, json.loads(path.read_text()))
-        session = cls(path, {"host_id": f"urn:uuid:{uuid.uuid4()}"})
-        session._sign_in()
-        return session
+        if path not in _SESSIONS:
+            if path.exists():
+                session = cls(path, json.loads(path.read_text()))
+            else:
+                session = cls(path, {"host_id": f"urn:uuid:{uuid.uuid4()}"})
+                session._sign_in()
+            _SESSIONS[path] = session
+        return _SESSIONS[path]
 
     def _sign_in(self) -> None:
         """Steps:

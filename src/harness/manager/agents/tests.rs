@@ -142,6 +142,7 @@ async fn parent() -> (TempDir, Database, WorkspaceId, ThreadLease) {
             agent: None,
             reasoning_effort: Some("high".into()),
             forked_through: None,
+            depth: 0,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
@@ -255,6 +256,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
             agent: Some("explore".into()),
             reasoning_effort: Some("high".into()),
             forked_through: None,
+            depth: 1,
         }
     );
     let child_log = read_stored(&database, child, EventId(0))

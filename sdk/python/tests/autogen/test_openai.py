@@ -163,6 +163,43 @@ def test_a_chatgpt_plan_session_refreshes_its_expired_token_and_turns_store_off(
     assert stat.S_IMODE(session.stat().st_mode) == 0o600
 
 
+def test_models_signed_in_with_chatgpt_share_one_session(
+    endpoint, tmp_path, monkeypatch
+):
+    url, requests = endpoint
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("haas.openai.TOKEN_URL", url.removesuffix("/v1") + "/token")
+    session = tmp_path / ".config/openhaas/chatgpt.json"
+    session.parent.mkdir(parents=True)
+    session.write_text(
+        json.dumps(
+            {
+                "host_id": "urn:uuid:host",
+                "client_id": "oaiapp_1",
+                "id_token": "id-1",
+                "access_token": "access-1",
+                "refresh_token": "refresh-1",
+                "expires_at": time.time() - 1,
+            }
+        )
+    )
+    first = OpenAIModel("gpt-a", base_url=url, sign_in_with_chatgpt=True)
+    second = OpenAIModel("gpt-b", base_url=url, sign_in_with_chatgpt=True)
+
+    async def both():
+        await first.respond(call({"input": []}))
+        await second.respond(call({"input": []}))
+
+    asyncio.run(both())
+
+    tokens = [request for request in requests if request[0] == "/token"]
+    assert len(tokens) == 1
+    assert [request[1] for request in requests if request[0] == "/v1/responses"] == [
+        "Bearer access-2",
+        "Bearer access-2",
+    ]
+
+
 def test_an_api_key_and_chatgpt_sign_in_together_are_refused():
     with pytest.raises(ValueError, match="not both"):
         OpenAIModel(

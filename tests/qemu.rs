@@ -925,6 +925,7 @@ async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, T
             agent: None,
             reasoning_effort: None,
             forked_through: None,
+            depth: 0,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await? else {

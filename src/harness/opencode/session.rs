@@ -13,10 +13,17 @@ use crate::harness::{
     event::Event,
     gateway::ModelCalls,
 };
-use crate::{database::EventId, tools::ToolCall};
+use crate::{
+    database::{EventId, ThreadId},
+    tools::ToolCall,
+};
 
 pub(crate) struct OpenCodeSession {
     pub(super) id: String,
+    /// The thread's depth in its tree; see `ThreadConfiguration::depth`.
+    pub(super) depth: u32,
+    /// The children the session's `task` calls spawned, which a `task_id` may resume.
+    pub(super) children: HashSet<ThreadId>,
     pub(super) calls: ModelCalls,
     /// The names of the thread's own tools, which the client answers.
     pub(super) thread_tools: HashSet<String>,

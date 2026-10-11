@@ -238,6 +238,7 @@ async fn answer_spawn(
                 .clone()
                 .or(parent.metadata.reasoning_effort),
             forked_through: forked.last().map(|row| row.event_id),
+            depth: parent.metadata.depth + 1,
         },
     };
     let prompt = serde_json::to_value(Response::UserMessage {

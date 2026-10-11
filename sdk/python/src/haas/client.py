@@ -6,7 +6,7 @@ import subprocess
 import tarfile
 import tempfile
 import uuid
-from collections.abc import AsyncGenerator, Iterable
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -421,27 +421,19 @@ class Workspace:
         harness: str = "opencode",
         system_prompt: str | None = None,
         tools: Iterable["Tool"] = (),
-        name: str | None = None,
-        agent: str | None = None,
-        reasoning_effort: str | None = None,
+        harness_options: Mapping[str, str] | None = None,
         idempotency_key: str | None = None,
     ) -> "Thread":
+        """A new thread on this workspace. `harness_options` holds the settings only one harness
+        reads: OpenCode's agent profile as `agent`, and Codex's `reasoning_effort` and `name`.
+        The other harness ignores them."""
         client = self._client
         saved_as = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
         saved = client._saved("threads", saved_as)
         if saved is not None:
             return Thread(client, saved, workspace_id=self.id)
 
-        metadata = {
-            key: value
-            for key, value in (
-                ("name", name),
-                ("agent", agent),
-                ("reasoning_effort", reasoning_effort),
-            )
-            if value is not None
-        }
-        metadata["model"] = model
+        metadata = {**(harness_options or {}), "model": model}
         body = await client._request(
             "POST",
             "/threads",

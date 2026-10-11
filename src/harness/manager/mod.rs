@@ -151,7 +151,9 @@ async fn drive<H: Harness>(
 
 /// Runs one claimed thread: opens its session from the log, then advances it with every new
 /// row and commits what it returns, until nothing it asked for is unanswered. Then it freezes
-/// the session and releases the thread in the same commit.
+/// the session and releases the thread with the final commit. The freeze comes first: a
+/// session's harness state is keyed by its thread, so a freeze after the release could discard
+/// the session a new claim of the thread has just opened.
 ///
 /// # Steps
 /// 1. Read the log. Rows through the harness's last entry rebuild the session; later rows are
@@ -184,6 +186,7 @@ async fn run_session<H: Harness>(
         name: thread.metadata.name.clone(),
         agent: thread.metadata.agent.clone(),
         reasoning_effort: thread.metadata.reasoning_effort.clone(),
+        depth: thread.metadata.depth,
     };
     let mut stored = read_stored(database, thread.id, EventId(0)).await?;
     let mut read_through = stored.last().map_or(EventId(0), |row| row.event_id);
@@ -227,7 +230,16 @@ async fn run_session<H: Harness>(
             .iter()
             .any(|entry| matches!(entry, LogEntry::Request { .. }));
         let idle = unanswered.is_empty() && !asks && wake_at.is_none();
-        let committed = match lease.commit(read_through, batch, idle).await? {
+        if idle {
+            // Dropping the session after a failed freeze is all the cleanup there is.
+            let _ = harness.freeze(session).await;
+            if let Commit::Stale = lease.commit(read_through, batch, true).await? {
+                // Something arrived after the session read the log: the next claim reopens it.
+                lease.release().await?;
+            }
+            return Ok(());
+        }
+        let committed = match lease.commit(read_through, batch, false).await? {
             Commit::Committed { mut ids, through } => {
                 read_through = through;
                 if let Some(index) = checkpoint {
@@ -247,11 +259,6 @@ async fn run_session<H: Harness>(
             Commit::LeaseLost => return Ok(()),
         };
         track(&mut unanswered, &committed);
-        if idle {
-            // Dropping the session after a failed freeze is all the cleanup there is.
-            let _ = harness.freeze(session).await;
-            return Ok(());
-        }
 
         let new = loop {
             let mut stored = wait(database, thread.id, read_through, wake_at).await?;

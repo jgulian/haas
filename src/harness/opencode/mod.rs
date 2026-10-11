@@ -5,8 +5,8 @@
 //!
 //! Children: `session` is a running session, `restore` rebuilds one from the log, `server` runs
 //! the OpenCode process, `native` holds what the harness stores in a log row's `native` and the
-//! view of OpenCode's events, and `tools` maps OpenCode's built-in tools. Start at
-//! [`OpenCodeHarness`].
+//! view of OpenCode's events, `tools` maps OpenCode's built-in tools, and `task` maps `task` onto
+//! subagent requests. Start at [`OpenCodeHarness`].
 //!
 //! # Properties
 //! - After a rollback deletes a tool result and everything after it, a session reopened from
@@ -18,6 +18,7 @@ mod native;
 mod restore;
 mod server;
 mod session;
+mod task;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -27,12 +28,14 @@ use std::{path::PathBuf, sync::Arc};
 use async_trait::async_trait;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 
 use self::{
     native::Native,
     restore::{Restored, replay_event},
     server::Server,
     session::OpenCodeSession,
+    task::Agents,
     tools::{CallOutcome, Plan},
 };
 use super::{
@@ -48,8 +51,8 @@ use crate::{
     file_store::FileStore,
     timing::{OPENCODE_CONNECT_TIMEOUT, unix_millis},
     tools::{
-        AgentResponse, CommandResult, FileError, Fork, ToolCall, WorkspaceRequest, WorkspaceResult,
-        WorkspaceTool,
+        AgentInput, AgentRequest, AgentResponse, CommandResult, FileError, Fork, ToolCall,
+        WorkspaceRequest, WorkspaceResult, WorkspaceTool,
     },
 };
 
@@ -78,6 +81,9 @@ pub(crate) struct OpenCodeHarness {
     gateway: Gateway,
     client: Client,
     file_store: Arc<dyn FileStore>,
+    /// OpenCode's agents, read from the server the first time a `task` call or a child's
+    /// session needs them.
+    agents: OnceCell<Agents>,
 }
 
 enum Next {
@@ -100,7 +106,16 @@ impl OpenCodeHarness {
             gateway,
             client,
             file_store: config.file_store,
+            agents: OnceCell::new(),
         })
+    }
+
+    async fn agents(&self) -> Result<&Agents, ()> {
+        self.agents
+            .get_or_try_init(|| async {
+                Agents::read(&self.call(Method::GET, "/agent", None).await?)
+            })
+            .await
     }
 
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, ()> {
@@ -378,6 +393,23 @@ impl OpenCodeHarness {
         }
         session.parked = None;
         session.redrive = None;
+        // Aborting a `task` call cancels its child, as OpenCode's abort does.
+        for (request, native) in session.requests.values() {
+            if let Request::Agent(AgentRequest::Wait { threads, .. }) = request
+                && native.is_string()
+            {
+                for &thread in threads {
+                    let request = AgentRequest::Interact {
+                        thread,
+                        input: AgentInput::Interrupt,
+                    };
+                    out.push(LogEntry::Request {
+                        request: Request::Agent(request),
+                        native: Value::Null,
+                    });
+                }
+            }
+        }
         // In the order the model made the calls, as OpenCode aborts them.
         let open = std::mem::take(&mut session.requested);
         for call_id in session
@@ -493,7 +525,13 @@ impl OpenCodeHarness {
             let part = session.view.tool(&call_id).ok_or(())?.clone();
             let tool = part["tool"].as_str().unwrap_or_default();
             let input = &part["state"]["input"];
-            let (request, context) = match tools::plan(tool, &call_id, input, &session.place()?) {
+            let plan = if tool == "task" {
+                let agents = self.agents().await?;
+                Some(task::plan(input, session.depth, agents, &session.children))
+            } else {
+                tools::plan(tool, &call_id, input, &session.place()?)
+            };
+            let (request, context) = match plan {
                 Some(Plan::Done(outcome)) => {
                     // Answered here, like a tool that fails before doing anything.
                     self.complete(session, &call_id, outcome).await?;
@@ -507,6 +545,7 @@ impl OpenCodeHarness {
                     }),
                     context,
                 ),
+                Some(Plan::Agent { request, context }) => (Request::Agent(request), context),
                 Some(Plan::Client) => {
                     let call = ToolCall {
                         name: tool.to_owned(),
@@ -543,7 +582,7 @@ impl OpenCodeHarness {
             && !session.waiting_on_model()
             && session.queued.is_empty()
         {
-            let outcome = session.view.outcome();
+            let outcome = session.view.outcome(session.depth > 0);
             session.finish_turn(out, outcome);
         }
         Ok(())
@@ -589,10 +628,19 @@ impl Harness for OpenCodeHarness {
                 id
             }
             None => {
-                let body = json!({
+                let mut body = json!({
                     "title": "HaaS thread",
                     "metadata": { "haas_thread": { "tools": tools } },
                 });
+                if thread.depth > 0 {
+                    // A child's session, as `task` creates one for its subagent.
+                    let agent = thread
+                        .agent
+                        .as_deref()
+                        .expect("an OpenCode child is spawned by `task`, with an agent type");
+                    body["agent"] = json!(agent);
+                    body["permission"] = self.agents().await?.session_permission(agent);
+                }
                 let created = self.call(Method::POST, "/session", Some(body)).await?;
                 created["id"].as_str().ok_or(())?.to_owned()
             }
@@ -601,6 +649,8 @@ impl Harness for OpenCodeHarness {
         Ok(OpenCodeSession {
             calls: self.gateway.calls(&id),
             id,
+            depth: thread.depth,
+            children: restored.children,
             thread_tools,
             tools: Value::Array(tools),
             system_prompt: thread.system_prompt.clone(),
@@ -758,9 +808,49 @@ impl Harness for OpenCodeHarness {
                 }
                 // A message from another thread in the tree reaches OpenCode as a user message.
                 Response::Agent(AgentResponse::Message { text, .. }) => session.queued.push(text),
-                // OpenCode's `task` is off, so no agent request is ever made; a child's notice
-                // has no native form outside background mode.
-                Response::Agent(_) => {}
+                // A `task` call started its child, or resumed it: it waits for it next.
+                Response::Agent(AgentResponse::Spawned { thread: child }) => {
+                    session.children.insert(child);
+                    if let Some(call_id) = call_id {
+                        session.requested.insert(call_id.clone());
+                        out.push(LogEntry::Request {
+                            request: task::wait(child),
+                            native: json!(call_id),
+                        });
+                    }
+                }
+                Response::Agent(AgentResponse::Interacted { .. }) => {
+                    if let (
+                        Some(call_id),
+                        Some((
+                            Request::Agent(AgentRequest::Interact {
+                                thread: child,
+                                input: AgentInput::Message { .. },
+                            }),
+                            _,
+                        )),
+                    ) = (call_id, &target)
+                    {
+                        session.requested.insert(call_id.clone());
+                        out.push(LogEntry::Request {
+                            request: task::wait(*child),
+                            native: json!(call_id),
+                        });
+                    }
+                }
+                Response::Agent(AgentResponse::Waited { mut updates, .. }) => {
+                    if let Some(call_id) = &call_id {
+                        let update = updates
+                            .pop()
+                            .expect("a wait without a timeout has an update");
+                        let context = session.contexts.get(call_id).unwrap_or(&Value::Null);
+                        let outcome = task::finish(update.thread, update.status, context);
+                        self.complete(session, call_id, outcome).await?;
+                    }
+                }
+                // OpenCode has no notice of a finished child outside background mode, and
+                // never lists its children.
+                Response::Agent(AgentResponse::Notify(_) | AgentResponse::Listed { .. }) => {}
                 // A late answer to a request an interrupt abandoned.
                 Response::Model { .. } => {}
             }
