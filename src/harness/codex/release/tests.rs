@@ -1,3 +1,5 @@
+use serde_json::json;
+
 use super::*;
 use crate::harness::{
     codex::{CodexHarness, CodexHarnessConfig},
@@ -51,4 +53,50 @@ fn the_app_server_lists_exec_tools_through_the_code_mode_host() {
         .map(|pair| &pair[1])
         .collect();
     assert_eq!(disabled, ["goals"]);
+}
+
+/// `upstream` with `gpt-5.5`'s catalog entry changed by `change`.
+fn with_entry(upstream: &Upstream, change: impl Fn(&mut Value)) -> Upstream {
+    let mut catalog = upstream.catalog.clone();
+    let models = catalog["models"].as_array_mut().unwrap();
+    change(
+        models
+            .iter_mut()
+            .find(|model| model["slug"] == "gpt-5.5")
+            .unwrap(),
+    );
+    Upstream {
+        catalog,
+        agent_names: Vec::new(),
+    }
+}
+
+#[test]
+fn the_compaction_limit_is_codexs_for_the_model() {
+    let upstream = Upstream::load(root()).unwrap();
+    assert_eq!(upstream.compact_limit("gpt-5.5"), Some(244_800));
+    // A model outside the catalog gets Codex's fallback window.
+    assert_eq!(upstream.compact_limit("unlisted"), Some(244_800));
+    // A configured limit holds below 90% of the window, and is cut to it above.
+    let below = with_entry(&upstream, |entry| {
+        entry["auto_compact_token_limit"] = json!(100_000)
+    });
+    assert_eq!(below.compact_limit("gpt-5.5"), Some(100_000));
+    let above = with_entry(&upstream, |entry| {
+        entry["auto_compact_token_limit"] = json!(900_000)
+    });
+    assert_eq!(above.compact_limit("gpt-5.5"), Some(244_800));
+    // Without a window, only a configured limit compacts.
+    let windowless = |limit: Value| {
+        with_entry(&upstream, move |entry| {
+            entry["context_window"] = Value::Null;
+            entry["max_context_window"] = Value::Null;
+            entry["auto_compact_token_limit"] = limit.clone();
+        })
+    };
+    assert_eq!(
+        windowless(json!(100_000)).compact_limit("gpt-5.5"),
+        Some(100_000)
+    );
+    assert_eq!(windowless(Value::Null).compact_limit("gpt-5.5"), None);
 }

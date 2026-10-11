@@ -5,6 +5,18 @@
 //! from it, `tools` answers each call, and `code_mode` runs `exec` scripts. Uses `contract` and
 //! `gateway`.
 //!
+//! Codex never sees a withheld result's token usage, so it can't compact the history itself.
+//! Instead, when the last result counted at least the model's compaction limit
+//! ([`Upstream::compact_limit`]), the turn's next thread first runs Codex's own compaction
+//! (`thread/compact/start`), whose model request goes through the gateway like any other; the
+//! thread's next request then holds the compacted history, which the log keeps from there on.
+//!
+//! # Deviations
+//! HaaS, not Codex, compares the usage with the limit, and only after a result whose calls it
+//! answered. Codex compacts with its manual compaction, which under the `haas` provider is
+//! local compaction, and puts its initial context after the summary rather than before the
+//! last user message as its mid-turn compaction does.
+//!
 //! Children: `state` is the session state the log rebuilds, `native` what the harness stores in
 //! a log row's `native`, `tools` the native tool mapping, `code_mode` the `exec` cells, `probe`
 //! the code-mode host that lists `exec`'s tools, `release` the pinned Codex release and its
@@ -18,6 +30,10 @@
 //!   with its own database, harness manager and Codex app-server, given the same answers, end
 //!   with the same log, apart from the fields each run measures or Codex generates for itself.
 //!   ([`src/harness/manager/tests.rs::real_codex_forks_of_a_suspended_exec_cell_finish_identically`](https://github.com/jgulian/haas/blob/main/src/harness/manager/tests.rs))
+//! - A turn whose last result counted at least the model's compaction limit compacts the history
+//!   before its next request, and a session reopened from the log, during or after the
+//!   compaction, continues from the compacted history.
+//!   ([`src/harness/codex/tests.rs::real_codex_compacts_past_the_limit_and_reopens_from_the_summary`](https://github.com/jgulian/haas/blob/main/src/harness/codex/tests.rs))
 
 mod code_mode;
 mod native;
@@ -43,7 +59,7 @@ use self::{
     probe::{Probe, exec_call_events},
     release::{Upstream, app_server_args, check_version},
     rpc::{AppServer, Incoming, ThreadEvents},
-    state::{State, output_items},
+    state::{Compaction, State, output_items, without},
     tools::{ACCEPTED, Images, NestedPlan, Place, Plan, Truncation, WaitOutcome},
 };
 use super::{
@@ -99,12 +115,29 @@ struct Live {
     /// Taken by `stop_thread`, so the drop cleanup runs only for a thread nobody stopped.
     server: Option<Arc<AppServer>>,
     thread_id: String,
-    turn_id: String,
+    /// The running turn, once Codex names it: a compaction's turn is named only by its
+    /// `turn/started` notification.
+    turn_id: Option<String>,
     events: ThreadEvents,
     calls: ModelCalls,
-    /// Items given to the thread before its turn: the injected history and the turn's input.
+    /// Items given to the thread that follow Codex's initial context in its model request: the
+    /// injected history and the turn's input, or after a compaction only the turn's input.
     given: usize,
+    /// The thread's turn compacts its history (`thread/compact/start`) before the model request
+    /// that the session waits for.
+    compacting: bool,
+    /// Once the thread compacted its history, the length of Codex's initial context, which its
+    /// next model request puts after the compacted history.
+    compacted: Option<usize>,
     parked: Option<oneshot::Sender<Vec<Value>>>,
+}
+
+/// What a new Codex thread does once it holds the history.
+enum Start {
+    /// Start a turn with this input, which makes Codex call the model.
+    Turn(Vec<String>),
+    /// Compact the history first, then start a turn with the input queued by then.
+    Compact,
 }
 
 /// What watching a live thread ended with.
@@ -141,12 +174,12 @@ impl CodexHarness {
         })
     }
 
-    /// Start a thread holding `items` and a turn with `input`, which makes Codex call the model.
+    /// Start a thread holding `items` that goes on as `start` says.
     async fn start_thread(
         &self,
         session: &mut CodexSession,
         items: Vec<Value>,
-        input: Vec<String>,
+        start: Start,
     ) -> Result<(), ()> {
         let metadata = &session.state.metadata;
         let workspace = metadata.workspace.as_ref().ok_or_else(|| {
@@ -168,7 +201,7 @@ impl CodexHarness {
         let thread_id = started["thread"]["id"].as_str().ok_or(())?.to_owned();
         let events = self.server.subscribe(&thread_id);
         let calls = self.gateway.calls(&thread_id);
-        let given = items.len() + input.len();
+        let given = items.len();
         if !items.is_empty() {
             self.server
                 .call(
@@ -177,24 +210,52 @@ impl CodexHarness {
                 )
                 .await?;
         }
+        let live = session.live.insert(Live {
+            server: Some(self.server.clone()),
+            thread_id,
+            turn_id: None,
+            events,
+            calls,
+            given,
+            compacting: false,
+            compacted: None,
+            parked: None,
+        });
+        match start {
+            Start::Turn(input) => self.start_turn(live, &session.state, input).await,
+            Start::Compact => {
+                live.compacting = true;
+                // The compaction's request also holds Codex's compaction prompt.
+                live.given += 1;
+                self.server
+                    .call(
+                        "thread/compact/start",
+                        json!({ "threadId": live.thread_id }),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+        }
+    }
+
+    /// Start a turn on `live` with `input`, which makes Codex call the model.
+    async fn start_turn(
+        &self,
+        live: &mut Live,
+        state: &State,
+        input: Vec<String>,
+    ) -> Result<(), ()> {
+        live.given += input.len();
         let input: Vec<Value> = input
             .into_iter()
             .map(|text| json!({ "type": "text", "text": text, "text_elements": [] }))
             .collect();
-        let mut params = json!({ "threadId": thread_id, "input": input });
-        if let Some(effort) = &session.state.metadata.reasoning_effort {
+        let mut params = json!({ "threadId": live.thread_id, "input": input });
+        if let Some(effort) = &state.metadata.reasoning_effort {
             params["effort"] = json!(effort);
         }
         let turn = self.server.call("turn/start", params).await?;
-        session.live = Some(Live {
-            server: Some(self.server.clone()),
-            thread_id,
-            turn_id: turn["turn"]["id"].as_str().ok_or(())?.to_owned(),
-            events,
-            calls,
-            given,
-            parked: None,
-        });
+        live.turn_id = Some(turn["turn"]["id"].as_str().ok_or(())?.to_owned());
         Ok(())
     }
 
@@ -205,13 +266,17 @@ impl CodexHarness {
         };
         live.server = None;
         live.parked = None;
-        let interrupt = self
-            .server
-            .call(
-                "turn/interrupt",
-                json!({ "threadId": live.thread_id, "turnId": live.turn_id }),
-            )
-            .await;
+        let interrupt = match &live.turn_id {
+            Some(turn_id) => {
+                self.server
+                    .call(
+                        "turn/interrupt",
+                        json!({ "threadId": live.thread_id, "turnId": turn_id }),
+                    )
+                    .await
+            }
+            None => Ok(Value::Null),
+        };
         let unsubscribe = self
             .server
             .call("thread/unsubscribe", json!({ "threadId": live.thread_id }))
@@ -242,9 +307,41 @@ impl CodexHarness {
                     let input = call.body["input"].as_array().cloned().ok_or_else(|| {
                         tracing::error!("Codex sent a model request without input");
                     })?;
-                    let initial_context = input.len().checked_sub(live.given).ok_or_else(|| {
+                    let context = input.len().checked_sub(live.given).ok_or_else(|| {
                         tracing::error!("Codex sent fewer input items than it was given");
                     })?;
+                    if live.compacting {
+                        live.compacted = Some(context);
+                        if let Some(Compaction::Answered(result)) = &session.state.compaction {
+                            // The logged compaction, asked again by a rebuilt thread.
+                            let _ = call.reply.send(result.clone());
+                            continue;
+                        }
+                        session.state.compaction = Some(Compaction::Requested);
+                        live.parked = Some(call.reply);
+                        let body = session.state.dated(call.body, 0..context);
+                        let marker = Native::Compact {
+                            initial_context: context,
+                        };
+                        out.push(marker.into_log(None));
+                        out.push(LogEntry::Request {
+                            request: Request::Model { body },
+                            native: Value::Null,
+                        });
+                        return Ok(Watched::Waiting);
+                    }
+                    // After a compaction, Codex's initial context follows the compacted history.
+                    let (initial_context, compacted) = match live.compacted {
+                        Some(initial_context) => {
+                            let compacted =
+                                context.checked_sub(initial_context).ok_or_else(|| {
+                                    tracing::error!("Codex sent less than its initial context");
+                                })?;
+                            (initial_context, compacted)
+                        }
+                        None => (context, 0),
+                    };
+                    let range = compacted..compacted + initial_context;
                     if let Some(result) = session.redrive.take() {
                         // The frozen request, asked again by a rebuilt thread.
                         session.state.deliver(&result);
@@ -255,10 +352,15 @@ impl CodexHarness {
                         self.withhold(session, &result, out).await?;
                         return Ok(Watched::Stopped);
                     }
-                    session.state.pending = Some(input[initial_context..].to_vec());
+                    session.state.pending = without(&input, range.clone());
+                    session.state.compaction = None;
                     live.parked = Some(call.reply);
-                    let body = session.state.dated(call.body, initial_context);
-                    out.push(Native::Model { initial_context }.into_log(None));
+                    let body = session.state.dated(call.body, range);
+                    let marker = Native::Model {
+                        initial_context,
+                        compacted,
+                    };
+                    out.push(marker.into_log(None));
                     let request = Request::Model { body };
                     out.push(LogEntry::Request {
                         request,
@@ -278,6 +380,22 @@ impl CodexHarness {
                         if let Some(event) = native.item_event() {
                             out.push(native.into_log(Some(event)));
                         }
+                    }
+                    "turn/started" => {
+                        live.turn_id = params["turn"]["id"].as_str().map(str::to_owned);
+                    }
+                    // The compaction is done: the thread now holds the compacted history.
+                    "turn/completed"
+                        if live.compacting && params["turn"]["status"] == "completed" =>
+                    {
+                        live.compacting = false;
+                        if live.compacted.is_none() {
+                            tracing::error!("Codex compacted without calling the model");
+                            return Err(());
+                        }
+                        live.given = 0;
+                        let input = std::mem::take(&mut session.state.queued);
+                        self.start_turn(live, &session.state, input).await?;
                     }
                     "turn/completed" => {
                         let turn = &params["turn"];
@@ -426,11 +544,7 @@ impl CodexSession {
     /// Where tools act for `model`: the workspace `directory`, Codex's subagent names, and the
     /// model's output budget and image input.
     fn place<'a>(model: &str, directory: &'a str, upstream: &'a Upstream) -> Place<'a> {
-        let entry = upstream.catalog["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|entry| entry["slug"] == model);
+        let entry = upstream.model(model);
         Place {
             directory,
             agent_names: &upstream.agent_names,
@@ -901,6 +1015,15 @@ impl Harness for CodexHarness {
                         session.interrupt_waits(&mut out);
                     }
                 }
+                (Response::Model { events }, Some(_)) if session.state.compaction.is_some() => {
+                    match session.live.as_mut().and_then(|live| live.parked.take()) {
+                        // Codex compacts the history with the result.
+                        Some(reply) => {
+                            let _ = reply.send(events);
+                        }
+                        None => session.state.compaction = Some(Compaction::Answered(events)),
+                    }
+                }
                 (Response::Model { events }, Some(_)) => {
                     match session.live.as_mut().and_then(|live| live.parked.take()) {
                         Some(reply) => {
@@ -976,12 +1099,23 @@ impl Harness for CodexHarness {
                 }
             }
             let state = &mut session.state;
+            match &state.compaction {
+                Some(Compaction::Requested) => break,
+                // A compaction whose thread is gone: a new thread compacts again with its result.
+                Some(Compaction::Answered(_)) => {
+                    let items = state.history.clone();
+                    self.start_thread(session, items, Start::Compact).await?;
+                    continue;
+                }
+                None => {}
+            }
             if let Some(pending) = &state.pending {
                 if session.redrive.is_none() {
                     break;
                 }
                 let items = pending.clone();
-                self.start_thread(session, items, Vec::new()).await?;
+                self.start_thread(session, items, Start::Turn(Vec::new()))
+                    .await?;
                 continue;
             }
             if !state.calls.is_empty() {
@@ -990,8 +1124,14 @@ impl Harness for CodexHarness {
                 }
                 state.close_calls();
                 let items = state.history.clone();
-                let input = std::mem::take(&mut state.queued);
-                self.start_thread(session, items, input).await?;
+                // Past the limit, Codex compacts the history before the turn's next request.
+                let limit = self.upstream.compact_limit(&state.metadata.model);
+                let start = if state.needs_compaction(limit) {
+                    Start::Compact
+                } else {
+                    Start::Turn(std::mem::take(&mut state.queued))
+                };
+                self.start_thread(session, items, start).await?;
                 continue;
             }
             if state.queued.is_empty() {
@@ -1018,7 +1158,8 @@ impl Harness for CodexHarness {
             state.history.append(&mut state.inbox);
             let items = state.history.clone();
             let input = std::mem::take(&mut state.queued);
-            self.start_thread(session, items, input).await?;
+            self.start_thread(session, items, Start::Turn(input))
+                .await?;
         }
 
         if session.state.queued != queued_before {
@@ -1103,12 +1244,14 @@ impl Drop for Live {
         let turn_id = self.turn_id.clone();
         // Best effort: a failure only leaves an idle ephemeral thread in the app-server.
         runtime.spawn(async move {
-            let _ = server
-                .call(
-                    "turn/interrupt",
-                    json!({ "threadId": thread_id, "turnId": turn_id }),
-                )
-                .await;
+            if let Some(turn_id) = turn_id {
+                let _ = server
+                    .call(
+                        "turn/interrupt",
+                        json!({ "threadId": thread_id, "turnId": turn_id }),
+                    )
+                    .await;
+            }
             let _ = server
                 .call("thread/unsubscribe", json!({ "threadId": thread_id }))
                 .await;

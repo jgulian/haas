@@ -14,8 +14,18 @@ use crate::harness::{ContentKind, contract::LogEntry, event::Event};
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(super) enum Native {
-    /// Precedes a model request: how many leading input items are Codex's initial context.
-    Model { initial_context: usize },
+    /// Precedes a model request: how many input items are Codex's initial context, and how many
+    /// items of a compacted history come before them (Codex puts its initial context after the
+    /// history it compacted; otherwise it leads).
+    Model {
+        initial_context: usize,
+        #[serde(default)]
+        compacted: usize,
+    },
+    /// Precedes the model request of a compaction (`thread/compact/start`): how many leading
+    /// input items are Codex's initial context. The request's input is that context, the history
+    /// and Codex's compaction prompt.
+    Compact { initial_context: usize },
     /// Precedes the request for the call it names, requested at `at` (Unix milliseconds): the
     /// call as the model made it, and what formatting its answer needs besides the answer.
     Call {

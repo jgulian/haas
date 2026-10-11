@@ -16,6 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use codex_protocol::openai_models::ModelInfo;
 use serde_json::Value;
 use tokio::process::Command;
 
@@ -31,6 +32,10 @@ const DISABLED_FEATURES: &[&str] = &[
     // each model request, and drives turns from it.
     "goals",
 ];
+
+/// The context window of the metadata Codex gives a model outside its catalog
+/// (`model_info_from_slug`, codex-cli 0.159.0).
+const FALLBACK_CONTEXT_WINDOW: i64 = 272_000;
 
 /// Codex's own files the harness reads, fetched unmodified from the tag `release.json` pins
 /// (`third_party/codex/fetch.py`).
@@ -72,6 +77,31 @@ impl Upstream {
             catalog,
             agent_names,
         })
+    }
+
+    /// The catalog entry for `model`, if Codex's catalog has one.
+    pub(super) fn model(&self, model: &str) -> Option<&Value> {
+        self.catalog["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["slug"] == model)
+    }
+
+    /// The token count at which Codex compacts `model`'s history, by Codex's own
+    /// `ModelInfo::auto_compact_token_limit`; `None` when Codex never compacts it. A model outside
+    /// the catalog gets the context window of Codex's fallback metadata (`model_info_from_slug`).
+    ///
+    /// # Assumptions
+    /// The catalog is Codex's own, so each entry is a `ModelInfo`.
+    pub(super) fn compact_limit(&self, model: &str) -> Option<i64> {
+        let Some(entry) = self.model(model) else {
+            return Some(FALLBACK_CONTEXT_WINDOW * 9 / 10);
+        };
+        let info: ModelInfo = serde_json::from_value(entry.clone()).unwrap_or_else(|error| {
+            panic!("Codex's catalog entry for {model} is a ModelInfo: {error}")
+        });
+        info.auto_compact_token_limit()
     }
 }
 

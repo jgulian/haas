@@ -1193,3 +1193,182 @@ async fn real_codex_shows_the_model_an_image_from_the_workspace() {
         "unable to process image: invalid or unsupported image data"
     );
 }
+
+/// `result` with its usage counting `tokens` in all.
+fn counting(result: Response, tokens: i64) -> Response {
+    let Response::Model { mut events } = result else {
+        panic!("a model result");
+    };
+    let completed = events.last_mut().unwrap();
+    completed["response"]["usage"]["total_tokens"] = json!(tokens);
+    Response::Model { events }
+}
+
+/// The `native` markers among `entries`, by kind.
+fn markers(entries: &[LogEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            LogEntry::Log {
+                native: Some(native),
+                ..
+            } => native["kind"].as_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Answer model request `request` with one `echo` call counting `tokens`, then the call with
+/// `text`, and return what the session does next.
+async fn echo_step(
+    harness: &CodexHarness,
+    session: &mut CodexSession,
+    log: &mut TestLog,
+    request: EventId,
+    text: &str,
+    tokens: i64,
+) -> Vec<LogEntry> {
+    let call_id = format!("call_{text}");
+    let result = call_result(text, &[(&call_id, "echo", json!({ "text": text }))]);
+    let responses = log.deliver(|| vec![answer(request, counting(result.clone(), tokens))]);
+    let out = harness.advance(session, responses).await.unwrap().entries;
+    let tool = log.commit(out)[0];
+    let responses = log.deliver(|| {
+        vec![answer(
+            tool,
+            Response::Client(ToolResult::Output(text.into())),
+        )]
+    });
+    harness.advance(session, responses).await.unwrap().entries
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+async fn real_codex_compacts_past_the_limit_and_reopens_from_the_summary() {
+    let harness = start().await;
+    let thread = thread();
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Echo hello")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let ids = log.commit(out);
+
+    // Under the limit of a model outside the catalog (244,800 tokens), the turn goes on.
+    let out = echo_step(&harness, &mut session, &mut log, ids[0], "one", 244_799).await;
+    assert_eq!(markers(&out), ["model"]);
+    let ids = log.commit(out);
+
+    // At the limit, Codex compacts the history, with the outputs, before the next request.
+    let out = echo_step(&harness, &mut session, &mut log, ids[0], "two", 244_800).await;
+    assert_eq!(markers(&out), ["compact"]);
+    let compaction = transcript(model_body(&out));
+    assert_eq!(
+        compaction[2..7],
+        [
+            "user: Echo hello",
+            r#"call "echo" "{\"text\":\"one\"}""#,
+            r#"output "one""#,
+            r#"call "echo" "{\"text\":\"two\"}""#,
+            r#"output "two""#,
+        ]
+    );
+    assert!(
+        compaction[7].contains("CONTEXT CHECKPOINT COMPACTION"),
+        "{compaction:?}"
+    );
+    let ids = log.commit(out);
+    let responses = log.deliver(|| vec![answer(ids[0], text_result("c1", "Echoed one, two."))]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    // The summary reaches the model, not the client.
+    assert_eq!(markers(&out), ["model"]);
+    let compacted = transcript(model_body(&out));
+    assert_eq!(compacted.len(), 4, "{compacted:?}");
+    assert_eq!(compacted[0], "user: Echo hello");
+    assert!(
+        compacted[1].ends_with("\nEchoed one, two."),
+        "{compacted:?}"
+    );
+    assert_eq!(compacted[2], "developer: Answer briefly.");
+    let ids = log.commit(out);
+
+    // A session reopened from the log continues from the compacted history, and compacts it
+    // again past the limit; one reopened while that compaction waits compacts with its result.
+    drop(session);
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let out = echo_step(&harness, &mut session, &mut log, ids[0], "three", 300_000).await;
+    let compaction = transcript(model_body(&out));
+    assert_eq!(
+        compaction[2..6],
+        [
+            compacted[0].as_str(),
+            compacted[1].as_str(),
+            r#"call "echo" "{\"text\":\"three\"}""#,
+            r#"output "three""#,
+        ]
+    );
+    let ids = log.commit(out);
+    drop(session);
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![answer(ids[0], text_result("c2", "Echoed three."))]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    let compacted = transcript(model_body(&out));
+    assert!(
+        compacted[compacted.len() - 3].ends_with("\nEchoed three."),
+        "{compacted:?}"
+    );
+    assert!(
+        !compacted.iter().any(|item| item.contains("echo")),
+        "{compacted:?}"
+    );
+    let ids = log.commit(out);
+
+    drop(session);
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let out = echo_step(&harness, &mut session, &mut log, ids[0], "four", 10).await;
+    let after = transcript(model_body(&out));
+    assert_eq!(
+        after[2..],
+        [
+            &compacted[..compacted.len() - 2],
+            &[
+                r#"call "echo" "{\"text\":\"four\"}""#.to_owned(),
+                r#"output "four""#.to_owned(),
+            ],
+        ]
+        .concat()[..]
+    );
+    let ids = log.commit(out);
+    let responses = log.deliver(|| vec![answer(ids[0], text_result("r5", "Done."))]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert!(matches!(
+        events(&out).last(),
+        Some(Event::TurnFinished {
+            outcome: TurnOutcome::Completed
+        })
+    ));
+    log.commit(out);
+    harness.freeze(session).await.unwrap();
+}

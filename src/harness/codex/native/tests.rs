@@ -26,3 +26,15 @@ fn completed_items_project_to_content() {
         None
     );
 }
+
+#[test]
+fn a_model_marker_logged_before_compaction_reads_as_leading_context() {
+    let marker = json!({ "kind": "model", "value": { "initial_context": 2 } });
+    assert!(matches!(
+        Native::deserialize(&marker),
+        Ok(Native::Model {
+            initial_context: 2,
+            compacted: 0
+        })
+    ));
+}

@@ -6,7 +6,10 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -60,6 +63,20 @@ pub(super) struct State {
     images: Vec<(String, String)>,
     /// `ToolFinished` events for answers not logged yet. `read` drops them: the log has them.
     ended: Vec<Event>,
+    /// The tokens the last model result counted (its `usage.total_tokens`), which Codex holds
+    /// against the model's compaction limit.
+    tokens: Option<i64>,
+    /// A compaction of [`State::history`] requested and not yet followed by the next model
+    /// request.
+    pub(super) compaction: Option<Compaction>,
+}
+
+/// Where a compaction stands until the model request after it.
+pub(super) enum Compaction {
+    /// Its model request waits for a result.
+    Requested,
+    /// Its model request has this result, which a thread that compacts again is given.
+    Answered(Vec<Value>),
 }
 
 pub(super) struct Call {
@@ -116,6 +133,8 @@ impl State {
         let mut state = Self::default();
         state.agents.set_path(name);
         let mut initial_context = 0;
+        let mut compacted = 0;
+        let mut compacting = false;
         for row in history {
             match &row.entry {
                 LogEntry::Log { event, native } => {
@@ -133,7 +152,13 @@ impl State {
                     match native {
                         Native::Model {
                             initial_context: count,
-                        } => initial_context = count,
+                            compacted: before,
+                        } => {
+                            (initial_context, compacted, compacting) = (count, before, false);
+                        }
+                        Native::Compact {
+                            initial_context: count,
+                        } => (initial_context, compacted, compacting) = (count, 0, true),
                         Native::Call {
                             call_id,
                             context,
@@ -166,7 +191,16 @@ impl State {
                 LogEntry::Request { request, native } => {
                     if let Request::Model { body } = request {
                         let input = body["input"].as_array().ok_or(())?;
-                        state.pending = Some(input.get(initial_context..).ok_or(())?.to_vec());
+                        if compacting {
+                            // The initial context, the history, then Codex's compaction prompt.
+                            let end = input.len().checked_sub(1).ok_or(())?;
+                            state.history = input.get(initial_context..end).ok_or(())?.to_vec();
+                            state.compaction = Some(Compaction::Requested);
+                        } else {
+                            let context = compacted..compacted + initial_context;
+                            state.pending = Some(without(input, context).ok_or(())?);
+                            state.compaction = None;
+                        }
                         // The request's input already holds the last step's calls and outputs,
                         // and everything injected before it.
                         state.calls.clear();
@@ -184,6 +218,9 @@ impl State {
                 } => {
                     let target = responds_to.and_then(|id| state.requests.remove(&id));
                     match (response.clone(), target) {
+                        (Response::Model { events }, Some(_)) if state.compaction.is_some() => {
+                            state.compaction = Some(Compaction::Answered(events));
+                        }
                         (Response::Model { events }, Some(_)) => state.deliver(&events),
                         (
                             Response::Workspace {
@@ -236,10 +273,11 @@ impl State {
         Ok(state)
     }
 
-    /// A model request with the date in Codex's environment context taken from the turn's time:
-    /// Codex writes this host's local date and timezone there, which the model must not see. The
-    /// time is UTC, so the timezone becomes `Etc/UTC`.
-    pub(super) fn dated(&self, mut body: Value, initial_context: usize) -> Value {
+    /// A model request with the date in Codex's environment context, the input items in
+    /// `initial_context`, taken from the turn's time: Codex writes this host's local date and
+    /// timezone there, which the model must not see. The time is UTC, so the timezone becomes
+    /// `Etc/UTC`.
+    pub(super) fn dated(&self, mut body: Value, initial_context: Range<usize>) -> Value {
         let time = self
             .metadata
             .turn_time
@@ -247,7 +285,10 @@ impl State {
         // As Codex formats `current_date`.
         let date = time.format("%Y-%m-%d").to_string();
         let items = body["input"].as_array_mut().into_iter().flatten();
-        for item in items.take(initial_context) {
+        let items = items
+            .skip(initial_context.start)
+            .take(initial_context.len());
+        for item in items {
             let parts = item["content"].as_array_mut().into_iter().flatten();
             for part in parts {
                 let Some(text) = part["text"].as_str() else {
@@ -258,6 +299,12 @@ impl State {
             }
         }
         body
+    }
+
+    /// Whether the last model result counted at least `limit` tokens, past which Codex compacts
+    /// the history before its next model request.
+    pub(super) fn needs_compaction(&self, limit: Option<i64>) -> bool {
+        matches!((self.tokens, limit), (Some(tokens), Some(limit)) if tokens >= limit)
     }
 
     pub(super) fn waiting_on_model(&self) -> bool {
@@ -420,6 +467,10 @@ impl State {
 
     /// The pending request's result arrived: it and its output become history.
     pub(super) fn deliver(&mut self, events: &[Value]) {
+        self.tokens = events
+            .iter()
+            .find(|event| event["type"] == "response.completed")
+            .and_then(|event| event["response"]["usage"]["total_tokens"].as_i64());
         let output = output_items(events);
         self.calls = output
             .iter()
@@ -542,6 +593,7 @@ impl State {
     pub(super) fn end_turn(&mut self) {
         self.in_turn = false;
         self.metadata.turn_time = None;
+        self.compaction = None;
         if let Some(pending) = self.pending.take() {
             self.history = pending;
         }
@@ -577,6 +629,12 @@ fn replace_element(text: &str, name: &str, value: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// `input` without the items in `range`, or `None` when it has no such items.
+pub(super) fn without(input: &[Value], range: Range<usize>) -> Option<Vec<Value>> {
+    let after = input.get(range.end..)?;
+    Some(input[..range.start].iter().chain(after).cloned().collect())
 }
 
 /// The items a model result produced, from its `response.output_item.done` events.

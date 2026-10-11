@@ -86,7 +86,13 @@ fn tool_rows(id: i64, call_id: &str) -> [LogRow; 2] {
 fn first_step() -> Vec<LogRow> {
     vec![
         turn_row(1, Event::TurnStarted),
-        native_row(2, Native::Model { initial_context: 2 }),
+        native_row(
+            2,
+            Native::Model {
+                initial_context: 2,
+                compacted: 0,
+            },
+        ),
         model_row(
             3,
             vec![
@@ -206,7 +212,13 @@ async fn an_interrupt_writes_codex_aborted_outputs_and_survives_a_reopen() {
 async fn an_interrupt_during_a_model_call_keeps_its_input() {
     let history = [
         turn_row(1, Event::TurnStarted),
-        native_row(2, Native::Model { initial_context: 1 }),
+        native_row(
+            2,
+            Native::Model {
+                initial_context: 1,
+                compacted: 0,
+            },
+        ),
         model_row(
             3,
             vec![
@@ -225,7 +237,13 @@ async fn an_interrupt_during_a_model_call_keeps_its_input() {
 #[tokio::test]
 async fn an_unanswered_model_request_is_pending() {
     let history = [
-        native_row(1, Native::Model { initial_context: 1 }),
+        native_row(
+            1,
+            Native::Model {
+                initial_context: 1,
+                compacted: 0,
+            },
+        ),
         model_row(
             2,
             vec![
@@ -350,7 +368,13 @@ async fn an_open_view_image_call_rereads_its_image_from_the_file_store() {
 #[tokio::test]
 async fn an_answered_view_image_call_leaves_the_file_store_alone() {
     let mut history = viewed_image();
-    history.push(native_row(8, Native::Model { initial_context: 2 }));
+    history.push(native_row(
+        8,
+        Native::Model {
+            initial_context: 2,
+            compacted: 0,
+        },
+    ));
     history.push(model_row(
         9,
         vec![
@@ -363,4 +387,72 @@ async fn an_answered_view_image_call_leaves_the_file_store_alone() {
     // The store is empty: reading the image would fail.
     let state = read(&history).await;
     assert!(state.calls.is_empty());
+}
+
+#[tokio::test]
+async fn the_log_rebuilds_a_compaction_and_the_history_it_left() {
+    let context = [
+        message("developer", "instructions"),
+        message("user", "<environment_context>"),
+    ];
+    let compacted = vec![message("user", "hi"), message("user", "summary")];
+    let mut history = first_step();
+    history.extend(tool_rows(5, "c1"));
+    history.extend(tool_rows(7, "c2"));
+    for (id, request) in [(9, 6), (10, 8)] {
+        history.push(result_row(
+            id,
+            request,
+            Response::Client(ToolResult::Output("done".into())),
+        ));
+    }
+    let state = read(&history).await;
+    // The last result counted 15 tokens.
+    assert!(state.needs_compaction(Some(15)));
+    assert!(!state.needs_compaction(Some(16)));
+    assert!(!state.needs_compaction(None));
+
+    history.push(native_row(11, Native::Compact { initial_context: 2 }));
+    let mut input = context.to_vec();
+    input.push(message("user", "hi"));
+    input.push(message("user", "compact"));
+    history.push(model_row(12, input));
+    let state = read(&history).await;
+    assert!(matches!(state.compaction, Some(Compaction::Requested)));
+    assert!(state.waiting_on_model());
+    assert_eq!(state.history, [message("user", "hi")]);
+    assert!(state.pending.is_none() && state.calls.is_empty());
+
+    // Its result leaves the history, and the tokens counted, to the next request.
+    history.push(result_row(13, 12, counting_result()));
+    let state = read(&history).await;
+    assert!(matches!(state.compaction, Some(Compaction::Answered(_))));
+    assert_eq!(state.history, [message("user", "hi")]);
+    assert!(!state.needs_compaction(Some(16)));
+
+    // The next request holds the compacted history, then Codex's initial context.
+    history.push(native_row(
+        14,
+        Native::Model {
+            initial_context: 2,
+            compacted: 2,
+        },
+    ));
+    history.push(model_row(
+        15,
+        [compacted.clone(), context.to_vec()].concat(),
+    ));
+    let state = read(&history).await;
+    assert!(state.compaction.is_none());
+    assert_eq!(state.pending, Some(compacted));
+}
+
+/// A text result counting a million tokens.
+fn counting_result() -> Response {
+    let Response::Model { mut events } = crate::harness::test_support::text_result("c", "summary")
+    else {
+        unreachable!("text_result is a model result");
+    };
+    events.last_mut().unwrap()["response"]["usage"]["total_tokens"] = json!(1_000_000);
+    Response::Model { events }
 }
