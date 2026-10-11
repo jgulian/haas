@@ -48,13 +48,21 @@ pub(super) const IMAGE_MODE: PromptImageMode =
     });
 const IMAGE_READ: &str = "Image read successfully";
 
-/// Runs the command with its output also copied to `$2`, which is removed unless OpenCode
-/// would cut the output (more than 2000 lines or 50 KB).
-const BASH: &str = r#"mkdir -p "$(dirname "$2")"
-bash -c "$1" 2>&1 | tee "$2"
-code=${PIPESTATUS[0]}
-if [ "$(wc -l < "$2")" -lt 2000 ] && [ "$(wc -c < "$2")" -le 51200 ]; then rm -f "$2"; fi
-exit "$code""#;
+/// Runs the command with its output written to `$2`, then prints that file and removes it
+/// unless OpenCode would cut the output (more than 2000 lines or 50 KB). A file rather than a
+/// pipe lets the call end when the command exits even if a background job, such as `cmd &`,
+/// still holds the output open; what that job prints afterwards is lost, as in OpenCode. The
+/// timeout's SIGTERM also prints what the command wrote so far, without bash's notice that it
+/// terminated the command.
+const BASH: &str = r#"file=$2
+mkdir -p "$(dirname "$file")"
+show() {
+  cat "$file"
+  if [ "$(wc -l < "$file")" -lt 2000 ] && [ "$(wc -c < "$file")" -le 51200 ]; then rm -f "$file"; fi
+}
+trap show EXIT
+trap 'exit 143' TERM
+{ bash -c "$1" > "$file" 2>&1; } 2>/dev/null"#;
 /// Lists files as OpenCode's `glob` does. The first line says whether `$1` is a directory (`D`),
 /// a file (`F`) or missing (`M`); ripgrep's exit code and error output follow its results.
 const GLOB: &str = r#"if [ -f "$1" ]; then echo "__haas__ F"; exit 0; fi

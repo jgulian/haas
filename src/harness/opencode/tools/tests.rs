@@ -1,4 +1,11 @@
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    io::Read,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use bytes::Bytes;
 use tempfile::TempDir;
@@ -37,9 +44,11 @@ impl Workspace {
         fs::write(path, contents).unwrap();
     }
 
-    /// Plan the call, run its workspace request here, and format the result.
+    /// Plan the call, run its workspace request here, and format the result. Each call gets its
+    /// own ID, as OpenCode's do, so concurrent tests write different output files.
     fn call(&self, tool: &str, input: Value) -> CallOutcome {
-        self.call_with(tool, "call_1", input)
+        let call_id = format!("test_{}", uuid::Uuid::new_v4().simple());
+        self.call_with(tool, &call_id, input)
     }
 
     fn call_with(&self, tool: &str, call_id: &str, input: Value) -> CallOutcome {
@@ -135,6 +144,53 @@ fn bash_keeps_the_tail_and_saves_the_full_output_in_the_workspace() {
     let call_id = format!("test_{}", uuid::Uuid::new_v4().simple());
     workspace.call_with("bash", &call_id, json!({ "command": "echo hi" }));
     assert!(!Path::new(&format!("{TRUNCATION_DIR}/tool_{call_id}")).exists());
+}
+
+#[test]
+fn bash_ends_when_the_command_exits_though_a_background_job_holds_its_output() {
+    let workspace = Workspace::new();
+    let started = Instant::now();
+    assert_eq!(output_of(&workspace, "sleep 5 & echo started"), "started\n");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_terminated_command_prints_what_it_wrote() {
+    let file = format!(
+        "{TRUNCATION_DIR}/tool_test_{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    // Standard error joins standard output, as in the workspace.
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let mut child = Command::new("bash")
+        .args(["-c", BASH, "bash", "echo partial; sleep 10", &file])
+        .process_group(0)
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let group = format!("-{}", child.id());
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", "--", &group])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut output = String::new();
+    reader.read_to_string(&mut output).unwrap();
+
+    assert_eq!(output, "partial\n");
+    assert_eq!(child.wait().unwrap().code(), Some(143));
+    assert!(
+        !Path::new(&file).exists(),
+        "short output leaves no file behind"
+    );
 }
 
 #[test]
