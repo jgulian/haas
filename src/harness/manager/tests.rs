@@ -450,14 +450,9 @@ async fn a_thread_is_released_only_after_its_session_is_frozen() {
         thread,
         claimed: Mutex::new(None),
     };
-    run_session(
-        &harness,
-        &lease,
-        &database,
-        LogImages::new(TestStore::new().store),
-    )
-    .await
-    .unwrap();
+    run_session(&harness, &lease, &database, &*TestStore::new().store)
+        .await
+        .unwrap();
     assert_eq!(*harness.claimed.lock().unwrap(), Some(false));
     // The message sent while freezing made the final commit stale, which releases the thread.
     assert!(
