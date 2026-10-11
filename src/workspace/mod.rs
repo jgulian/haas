@@ -64,7 +64,8 @@ pub struct WorkspaceArgs {
 
 /// How a held workspace's lifecycle ended, when nothing failed.
 enum End {
-    /// The workspace was deleted and its final save committed: stop it and release it.
+    /// The workspace was deleted and its final save committed: stop it, remove its host
+    /// directory and mark it deleted.
     Dead,
     /// The workspace went idle and the hibernation with this manifest is committed: stop it,
     /// keep its save's files on this host for a later restore and release it.
@@ -107,7 +108,8 @@ pub async fn run(shared: Shared, args: WorkspaceArgs) -> Result<()> {
 
 /// Holds one claimed workspace until it dies, hibernates, its lease is lost, or something
 /// fails, renewing the lease throughout. Whatever ends it, the VM is stopped. A dead
-/// workspace's host directory is then removed and its lease released; a hibernated one's keeps
+/// workspace's host directory is then removed and it is marked deleted, which releases it; if
+/// the removal fails, the lease expires and the next holder cleans up again; a hibernated one's keeps
 /// only its save's files and its lease is released; otherwise the directory keeps the latest
 /// save's files for a later restore on this host.
 async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> Result<()> {
@@ -133,10 +135,9 @@ async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> 
 
     match ended? {
         End::Dead => {
-            let removed = remove_directory(holder.saves.directory()).await;
-            lease.release().await?;
+            remove_directory(holder.saves.directory()).await?;
 
-            removed
+            lease.mark_deleted().await
         }
         End::Hibernated(manifest) => {
             let removed = manifest.remove_unused_disks(holder.saves.directory()).await;
@@ -190,6 +191,7 @@ impl Holder<'_> {
 
                 return Ok(End::Dead);
             }
+            WorkspaceState::Deleted => unreachable!("A deleted workspace is never claimed"),
             WorkspaceState::Requested => {
                 let built = self.build(args, vm).await?;
                 let runner = Runner::default();

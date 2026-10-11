@@ -3,7 +3,7 @@ use clap::Parser;
 use haas::{
     database::{
         Commit, Consistency, Database, EventId, Keyed, NewEntry, NewThread, Target, ThreadId,
-        ThreadMetadata, WorkspaceId,
+        ThreadMetadata, WorkspaceId, WorkspaceState,
     },
     file_store::{FileStore, LocalFileStore, ObjectKey},
     harness::{
@@ -1061,6 +1061,40 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
     ))?;
     let (_, result, _) = control.block_on(answer(database, thread, read))?;
     assert_eq!(command(result)?.output, "kept\n");
+
+    // Deleted while it sleeps, it is claimed once more to clean up its host directory.
+    let rested = control
+        .block_on(database.workspace(workspace))?
+        .unwrap()
+        .checkpoint_pointer;
+    let waited = Instant::now();
+    while control
+        .block_on(database.workspace(workspace))?
+        .unwrap()
+        .checkpoint_pointer
+        == rested
+    {
+        anyhow::ensure!(
+            waited.elapsed() < Duration::from_secs(300),
+            "the woken workspace never hibernated again"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    control.block_on(database.mark_workspace_dead(workspace))?;
+    let waited = Instant::now();
+    while control
+        .block_on(database.workspace(workspace))?
+        .unwrap()
+        .state
+        != WorkspaceState::Deleted
+    {
+        anyhow::ensure!(
+            waited.elapsed() < Duration::from_secs(300),
+            "the sleeping workspace was never cleaned up"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(!host.exists(), "its host directory is removed");
 
     service.shutdown_background();
     Ok(())

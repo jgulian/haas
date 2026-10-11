@@ -185,11 +185,12 @@ impl Database {
         .transpose()
     }
 
-    /// Marks the workspace and every thread on it dead, in one transaction; the workspace's
-    /// owner cleans it up. Repeating it succeeds.
+    /// Marks the workspace and every thread on it dead, in one transaction; the workspace
+    /// service claims it to clean it up. Repeating it succeeds, and a workspace already
+    /// deleted stays deleted.
     pub async fn mark_workspace_dead(&self, id: WorkspaceId) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
-        sqlx::query("UPDATE workspaces SET state = 'dead' WHERE id = $1")
+        sqlx::query("UPDATE workspaces SET state = 'dead' WHERE id = $1 AND state <> 'deleted'")
             .bind(id.0)
             .execute(&mut *transaction)
             .await?;
@@ -212,7 +213,8 @@ impl Database {
     ) -> Result<Option<Keyed<ThreadId>>> {
         let mut transaction = self.pool.begin().await?;
         let alive = sqlx::query(
-            "UPDATE workspaces SET state = state WHERE id = $1 AND state <> 'dead' RETURNING id",
+            "UPDATE workspaces SET state = state \
+             WHERE id = $1 AND state IN ('requested', 'ready') RETURNING id",
         )
         .bind(thread.workspace_id.0)
         .fetch_optional(&mut *transaction)
@@ -441,7 +443,7 @@ impl Database {
         for workspace in workspaces {
             let taken = sqlx::query(
                 "UPDATE workspaces SET responder = $1 \
-                 WHERE id = $2 AND state <> 'dead' RETURNING id",
+                 WHERE id = $2 AND state IN ('requested', 'ready') RETURNING id",
             )
             .bind(connection)
             .bind(workspace.0)
@@ -604,9 +606,9 @@ impl Database {
         )))
     }
 
-    /// Leases a workspace with work: a live one still to build or with requests without
-    /// responses, or any workspace whose previous holder's lease expired without releasing
-    /// it, so a dead one is still stopped and released.
+    /// Leases a workspace with work: one still to build, a ready one with requests without
+    /// responses, a dead one still to clean up, or any workspace whose previous holder's lease
+    /// expired without releasing it. A deleted workspace is never leased again.
     pub async fn claim_workspace(
         &self,
         owner: &str,
@@ -619,13 +621,13 @@ impl Database {
              WHERE id = ( \
                  SELECT w.id FROM workspaces w \
                  WHERE (w.lease_expiration IS NULL OR w.lease_expiration < $3) \
-                   AND (w.lease_owner IS NOT NULL OR (w.state <> 'dead' AND ( \
-                       w.state = 'requested' OR EXISTS ( \
+                   AND (w.lease_owner IS NOT NULL OR w.state IN ('requested', 'dead') \
+                       OR (w.state = 'ready' AND EXISTS ( \
                            SELECT 1 FROM workspace_events e \
                            WHERE e.workspace_id = w.id AND NOT EXISTS ( \
                                SELECT 1 FROM thread_log r \
                                WHERE r.thread_id = e.thread_id \
-                                 AND r.responds_to = e.request_event_id))))) \
+                                 AND r.responds_to = e.request_event_id)))) \
                  ORDER BY w.id LIMIT 1) \
                AND (lease_expiration IS NULL OR lease_expiration < $3) \
              RETURNING {WORKSPACE_COLUMNS}, lease_token"

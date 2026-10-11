@@ -52,6 +52,24 @@ impl WorkspaceLease {
         Ok(renewed.is_some())
     }
 
+    /// Records that the workspace is cleaned up, so nothing claims it again, and ends the
+    /// lease. Does nothing if it's no longer held.
+    ///
+    /// # Assumptions
+    /// - The workspace is dead.
+    pub async fn mark_deleted(self) -> Result<()> {
+        sqlx::query(
+            "UPDATE workspaces SET state = 'deleted', lease_owner = NULL, lease_expiration = NULL \
+             WHERE id = $1 AND lease_token = $2",
+        )
+        .bind(self.workspace.id.0)
+        .bind(self.token)
+        .execute(&self.database.pool)
+        .await?;
+
+        Ok(())
+    }
+
     /// Ends the lease. Does nothing if it's no longer held.
     pub async fn release(self) -> Result<()> {
         sqlx::query(

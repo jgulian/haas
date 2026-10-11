@@ -201,6 +201,10 @@ async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
             "{name}: a dead thread takes no client requests"
         );
         assert!(database.claim_thread("worker", LEASE).await?.is_none());
+        // The dead workspace is claimed once more, to clean it up.
+        let lease = database.claim_workspace("worker", LEASE).await?.unwrap();
+        assert_eq!(lease.workspace().state, WorkspaceState::Dead, "{name}");
+        lease.mark_deleted().await?;
         assert!(database.claim_workspace("worker", LEASE).await?.is_none());
     }
 
@@ -857,13 +861,24 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
         database.mark_workspace_dead(workspace).await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        // The holder died without releasing it, so another one stops and releases it.
+        // The holder died without cleaning it up, so another one cleans it up.
         let lease = database.claim_workspace("other", LEASE).await?.unwrap();
         assert_eq!(lease.workspace().state, WorkspaceState::Dead, "{name}");
-        lease.release().await?;
+        lease.mark_deleted().await?;
         assert!(
             database.claim_workspace("other", LEASE).await?.is_none(),
-            "{name}: a released dead workspace has no more work"
+            "{name}: a deleted workspace has no more work"
+        );
+        // Deleting it again leaves it deleted.
+        database.mark_workspace_dead(workspace).await?;
+        assert_eq!(
+            database.workspace(workspace).await?.unwrap().state,
+            WorkspaceState::Deleted,
+            "{name}"
+        );
+        assert!(
+            database.claim_workspace("other", LEASE).await?.is_none(),
+            "{name}"
         );
         assert_eq!(
             database
@@ -874,6 +889,40 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
                 .as_deref(),
             Some("workspaces/1/saves/1"),
             "{name}: its latest save is kept"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_released_workspace_deleted_later_is_claimed_once_to_clean_it_up() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, _) = thread(&database).await?;
+        let lease = database.claim_workspace("idle", LEASE).await?.unwrap();
+        assert!(
+            lease
+                .mark_ready("workspaces/1/saves/1", &Usage::default())
+                .await?
+        );
+        // It went idle and released its lease, so nothing holds it.
+        lease.release().await?;
+        assert!(
+            database.claim_workspace("other", LEASE).await?.is_none(),
+            "{name}: an idle workspace has no work"
+        );
+
+        database.mark_workspace_dead(workspace).await?;
+        let lease = database.claim_workspace("other", LEASE).await?.unwrap();
+        assert_eq!(lease.workspace().state, WorkspaceState::Dead, "{name}");
+        lease.mark_deleted().await?;
+        assert!(
+            database.claim_workspace("other", LEASE).await?.is_none(),
+            "{name}: a deleted workspace has no more work"
+        );
+        assert!(
+            !database.take_responder(&[workspace], "late").await?,
+            "{name}: a deleted workspace takes no responder"
         );
     }
 

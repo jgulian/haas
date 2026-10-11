@@ -25,8 +25,10 @@ pub enum WorkspaceState {
     /// Created by the API; the workspace service has not built it yet.
     Requested,
     Ready,
-    /// Deleted by the API. Its owner cleans it up.
+    /// Deleted by the API. Whoever claims it next cleans it up and marks it deleted.
     Dead,
+    /// Deleted and cleaned up: only its final save remains, and nothing claims it again.
+    Deleted,
 }
 
 impl WorkspaceState {
@@ -35,6 +37,7 @@ impl WorkspaceState {
             "requested" => Ok(Self::Requested),
             "ready" => Ok(Self::Ready),
             "dead" => Ok(Self::Dead),
+            "deleted" => Ok(Self::Deleted),
             other => bail!("Invalid workspace state: {other}"),
         }
     }

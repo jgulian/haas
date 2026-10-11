@@ -4,7 +4,7 @@
 
 CREATE TABLE IF NOT EXISTS workspaces (
     id {identity},
-    state TEXT NOT NULL CHECK (state IN ('requested', 'ready', 'dead')),
+    state TEXT NOT NULL CHECK (state IN ('requested', 'ready', 'dead', 'deleted')),
     artifact_pointer TEXT,
     -- A shell script the workspace service runs once, after the archive is in place.
     setup TEXT,
