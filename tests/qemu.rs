@@ -930,6 +930,142 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
     Ok(())
 }
 
+#[test]
+#[ignore = "requires QEMU and HAAS_QEMU_IMAGE"]
+fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow::Result<()> {
+    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let root = tempfile::tempdir()?;
+    let control = Runtime::new()?;
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        root.path().join("haas.sqlite").display()
+    );
+    let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
+    let shared = Shared {
+        database: control.block_on(Database::open(&url))?,
+        file_store: store.clone(),
+    };
+    let database = &shared.database;
+    let service = Runtime::new()?;
+    service.spawn(workspace::run(
+        shared.clone(),
+        Flags::try_parse_from([
+            "workspace".into(),
+            "--workspace-image".into(),
+            image.into_os_string(),
+            "--workspace-root".into(),
+            root.path().join("host").into_os_string(),
+            "--workspace-accelerator".into(),
+            accelerator().to_string().into(),
+            "--workspace-idle-timeout-secs".into(),
+            "2".into(),
+        ])?
+        .workspace,
+    ));
+    let (workspace, thread) = control.block_on(workspace_thread(database))?;
+    let shell = |script: &str, yield_time_ms| WorkspaceRequest {
+        tool: WorkspaceTool::Shell(ShellRequest {
+            argv: vec!["sh".into(), "-c".into(), script.into()],
+            workdir: "/".into(),
+            stdin: None,
+            tty: false,
+            yield_time_ms,
+            timeout_ms: None,
+            after_exit: AfterExit::KillGroup,
+        }),
+        checkpoint: false,
+    };
+    // The kind of save the workspace points at.
+    let kind = || -> anyhow::Result<Value> {
+        let pointer = control
+            .block_on(database.workspace(workspace))?
+            .unwrap()
+            .checkpoint_pointer
+            .unwrap();
+        let save: Value = serde_json::from_slice(
+            &control.block_on(store.get_bytes(&ObjectKey::new(pointer.as_str())?))?,
+        )?;
+
+        Ok(save["vm"]["kind"].clone())
+    };
+    let message = control.block_on(database.append_response(thread, None, &json!("hi")))?;
+    let haas::database::Append::Appended(message) = message else {
+        anyhow::bail!("The thread takes a message");
+    };
+
+    // A command still running past the idle timeout keeps the workspace awake.
+    let running = control.block_on(harness_request(
+        database,
+        message,
+        &shell("echo kept > /home/haas/value; sleep 6", Some(500)),
+    ))?;
+    let (answered, result, _) = control.block_on(answer(database, thread, running))?;
+    assert_eq!(command(result)?.session_id, Some(1));
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        kind()?,
+        json!("persist"),
+        "a running command keeps it awake"
+    );
+
+    // Once the command exits and the timeout passes, it hibernates, keeping only that save's
+    // disks on the host.
+    let waited = Instant::now();
+    while kind()? != json!("hibernate") {
+        anyhow::ensure!(
+            waited.elapsed() < Duration::from_secs(300),
+            "the idle workspace never hibernated"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let pointer = control
+        .block_on(database.workspace(workspace))?
+        .unwrap()
+        .checkpoint_pointer
+        .unwrap();
+    assert_eq!(
+        control.block_on(objects(store.as_ref(), workspace))?,
+        control.block_on(save_objects(store.as_ref(), workspace, &pointer))?,
+        "only the hibernation is stored"
+    );
+    let host = root.path().join(format!("host/{}", workspace.0));
+    let save: Value = serde_json::from_slice(
+        &control.block_on(store.get_bytes(&ObjectKey::new(pointer.as_str())?))?,
+    )?;
+    let manifest: Manifest = serde_json::from_value(save["vm"].clone())?;
+    let kept: BTreeSet<String> = manifest
+        .files()
+        .filter_map(|file| file.strip_prefix("disks/").map(str::to_owned))
+        .collect();
+    control.block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let mut disks = BTreeSet::new();
+                for entry in std::fs::read_dir(host.join("disks"))? {
+                    disks.insert(entry?.file_name().to_string_lossy().into_owned());
+                }
+                if disks == kept {
+                    return anyhow::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+    })??;
+
+    // Its next request claims it again and restores it.
+    let read = control.block_on(harness_request(
+        database,
+        answered,
+        &shell("cat /home/haas/value", None),
+    ))?;
+    let (_, result, _) = control.block_on(answer(database, thread, read))?;
+    assert_eq!(command(result)?.output, "kept\n");
+
+    service.shutdown_background();
+    Ok(())
+}
+
 async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, ThreadId)> {
     let consistency = Consistency {
         model: false,
@@ -1034,7 +1170,7 @@ async fn objects(
         .collect())
 }
 
-/// The objects of the save `pointer` names: its manifest, memory image and listed files.
+/// The objects of the save `pointer` names: its manifest and listed files.
 async fn save_objects(
     store: &dyn FileStore,
     workspace: WorkspaceId,
@@ -1042,15 +1178,11 @@ async fn save_objects(
 ) -> anyhow::Result<BTreeSet<String>> {
     let save: Value = serde_json::from_slice(&store.get_bytes(&ObjectKey::new(pointer)?).await?)?;
     let manifest: Manifest = serde_json::from_value(save["vm"].clone())?;
-    let directory = pointer
-        .strip_suffix("/manifest.json")
-        .ok_or_else(|| anyhow::anyhow!("A pointer names a manifest"))?;
     let mut objects: BTreeSet<String> = manifest
         .files()
         .map(|file| format!("workspaces/{}/{file}", workspace.0))
         .collect();
     objects.insert(pointer.to_string());
-    objects.insert(format!("{directory}/memory.bin"));
 
     Ok(objects)
 }

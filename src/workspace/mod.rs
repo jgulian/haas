@@ -1,6 +1,7 @@
 //! The workspace service: claims workspaces, builds or restores each one's VM, runs its
 //! workspace requests in order, saving the VM to the file store after every request that asks
-//! for a checkpoint, and takes a final save once it's deleted. It meets the other units only through the database
+//! for a checkpoint, hibernates and releases a workspace left idle, and takes a final save once
+//! it's deleted. It meets the other units only through the database
 //! and the file store, and drives the QEMU backend directly. Start at [`run`]; [`save`]
 //! names a save's objects and moves them, [`runner`] runs commands inside the guest, and
 //! [`files`] copies files in and out of it.
@@ -13,6 +14,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -36,7 +38,7 @@ use crate::{
     tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
     vm::{
         GUEST_WORKSPACE, Usage,
-        qemu::{Accelerator, CheckpointKind, Image, Qemu, SshConfig},
+        qemu::{Accelerator, CheckpointKind, Image, Manifest, Qemu, SshConfig},
     },
 };
 
@@ -54,12 +56,19 @@ pub struct WorkspaceArgs {
     /// How QEMU runs guests: `kvm`, or `tcg` where KVM isn't available.
     #[arg(long, env = "HAAS_WORKSPACE_ACCELERATOR", value_enum, default_value_t = Accelerator::Kvm)]
     workspace_accelerator: Accelerator,
+    /// How long a workspace waits with no request to answer and no command running before it
+    /// hibernates and releases its lease, in seconds. Its next request restores it.
+    #[arg(long, env = "HAAS_WORKSPACE_IDLE_TIMEOUT_SECS", default_value_t = 300)]
+    workspace_idle_timeout_secs: u64,
 }
 
 /// How a held workspace's lifecycle ended, when nothing failed.
 enum End {
     /// The workspace was deleted and its final save committed: stop it and release it.
     Dead,
+    /// The workspace went idle and the hibernation with this manifest is committed: stop it,
+    /// keep its save's files on this host for a later restore and release it.
+    Hibernated(Box<Manifest>),
     /// Another holder may own it now: stop and write nothing more.
     LeaseLost,
 }
@@ -96,10 +105,11 @@ pub async fn run(shared: Shared, args: WorkspaceArgs) -> Result<()> {
     }
 }
 
-/// Holds one claimed workspace until it dies, its lease is lost, or something fails, renewing
-/// the lease throughout. Whatever ends it, the VM is stopped. A dead workspace's host
-/// directory is then removed and its lease released; otherwise the directory keeps the
-/// latest save's files for a later restore on this host.
+/// Holds one claimed workspace until it dies, hibernates, its lease is lost, or something
+/// fails, renewing the lease throughout. Whatever ends it, the VM is stopped. A dead
+/// workspace's host directory is then removed and its lease released; a hibernated one's keeps
+/// only its save's files and its lease is released; otherwise the directory keeps the latest
+/// save's files for a later restore on this host.
 async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> Result<()> {
     let mut holder = Holder {
         shared,
@@ -128,6 +138,12 @@ async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> 
 
             removed
         }
+        End::Hibernated(manifest) => {
+            let removed = manifest.remove_unused_disks(holder.saves.directory()).await;
+            lease.release().await?;
+
+            removed
+        }
         End::LeaseLost => Ok(()),
     }
 }
@@ -142,8 +158,9 @@ struct Holder<'a> {
 }
 
 impl Holder<'_> {
-    /// Builds or restores the workspace's VM, then runs its requests until it dies. A VM it
-    /// starts is left in `vm` for the caller to stop. A restore first rolls back every answer
+    /// Builds or restores the workspace's VM, then runs its requests until it dies or stays idle
+    /// past the idle timeout with no command running. A VM it starts is left in `vm` for the
+    /// caller to stop. A restore first rolls back every answer
     /// the save doesn't hold, since the VM no longer has its effects.
     ///
     /// # Assumptions
@@ -208,6 +225,8 @@ impl Holder<'_> {
             }
         };
 
+        let idle_timeout = Duration::from_secs(args.workspace_idle_timeout_secs);
+        let mut idle_since = Instant::now();
         loop {
             let current = self
                 .shared
@@ -220,6 +239,13 @@ impl Holder<'_> {
             }
 
             let Some(event) = self.lease.next_event().await? else {
+                if idle_since.elapsed() >= idle_timeout {
+                    if !runner.running(&vm).await? {
+                        return self.rest(&vm, &runner, before, &latest).await;
+                    }
+                    // A running command keeps the workspace awake for another timeout.
+                    idle_since = Instant::now();
+                }
                 sleep(POLL_INTERVAL).await;
                 continue;
             };
@@ -270,6 +296,7 @@ impl Holder<'_> {
             if responded.is_none() {
                 return Ok(End::LeaseLost);
             }
+            idle_since = Instant::now();
             if let Some(save) = save {
                 self.saves
                     .delete_replaced(self.shared.file_store.as_ref(), &latest, &save)
@@ -377,21 +404,59 @@ impl Holder<'_> {
         before: Usage,
         latest: &Save,
     ) -> Result<End> {
-        let save = self
-            .save(vm, runner, before, Some(latest), CheckpointKind::Hibernate)
-            .await?;
-        if !self
-            .lease
-            .set_checkpoint(self.saves.key(&save.manifest())?.as_str(), &save.usage)
-            .await?
-        {
+        let Some(save) = self.hibernate(vm, runner, before, latest).await? else {
             return Ok(End::LeaseLost);
-        }
+        };
         self.saves
             .delete_unreferenced(self.shared.file_store.as_ref(), Some(&save))
             .await?;
 
         Ok(End::Dead)
+    }
+
+    /// Hibernates an idle workspace, points it at the save and deletes the objects the save
+    /// replaces. The VM is left stopped.
+    ///
+    /// # Errors
+    /// - The hibernation, an upload, the database or a deletion fails.
+    async fn rest(
+        &mut self,
+        vm: &Qemu,
+        runner: &Runner,
+        before: Usage,
+        latest: &Save,
+    ) -> Result<End> {
+        let Some(save) = self.hibernate(vm, runner, before, latest).await? else {
+            return Ok(End::LeaseLost);
+        };
+        self.saves
+            .delete_replaced(self.shared.file_store.as_ref(), latest, &save)
+            .await?;
+
+        Ok(End::Hibernated(Box::new(save.vm)))
+    }
+
+    /// Hibernates the VM and commits the save as the workspace's checkpoint, returning it, or
+    /// `None` when the lease is lost first. The VM is left stopped.
+    ///
+    /// # Errors
+    /// - The hibernation, an upload or the database fails.
+    async fn hibernate(
+        &mut self,
+        vm: &Qemu,
+        runner: &Runner,
+        before: Usage,
+        latest: &Save,
+    ) -> Result<Option<Save>> {
+        let save = self
+            .save(vm, runner, before, Some(latest), CheckpointKind::Hibernate)
+            .await?;
+        let committed = self
+            .lease
+            .set_checkpoint(self.saves.key(&save.manifest())?.as_str(), &save.usage)
+            .await?;
+
+        Ok(committed.then_some(save))
     }
 
     /// Saves the VM with the runner's sessions and its usage, `before` plus what the running

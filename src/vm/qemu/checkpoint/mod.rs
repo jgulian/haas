@@ -16,7 +16,7 @@ use super::{
     super::fs::sync_file,
     config::Config,
     disk::{OfflineDisk, overlays},
-    layout::{DiskChains, DiskFiles, ImageFiles, Runtime},
+    layout::{self, DiskChains, DiskFiles, ImageFiles, Runtime},
 };
 
 pub(super) use migration::{load, save_memory, snapshot};
@@ -62,6 +62,18 @@ impl Manifest {
     /// The guest platform from the image's metadata.
     pub fn platform(&self) -> &str {
         &self.platform
+    }
+
+    /// Deletes every disk file in `directory` this save doesn't use, such as the chain a
+    /// hibernation flattened.
+    ///
+    /// # Assumptions
+    /// - No VM runs in `directory`.
+    ///
+    /// # Errors
+    /// - File system errors while listing or removing files.
+    pub async fn remove_unused_disks(&self, directory: &Path) -> Result<()> {
+        layout::remove_unreferenced_disks(directory, &self.disks).await
     }
 
     /// Opens the save's workspace disk in `directory` for reading without starting QEMU.

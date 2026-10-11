@@ -164,6 +164,46 @@ impl Runner {
     /// # Errors
     /// - The runner keeps failing over SSH.
     pub(super) async fn command_time(&mut self, vm: &Qemu, thread: i64) -> Result<CommandTime> {
+        let now = self.refresh(vm).await?;
+        let open: Vec<Duration> = self
+            .sessions
+            .values()
+            .filter(|session| session.thread == thread && session.ended.is_none())
+            .map(|session| session.started)
+            .collect();
+        let time = self.threads.entry(thread).or_default();
+        let total_ms = time.total(&open, now).as_millis() as u64;
+        // A command that exits while `status` runs can end a moment before the `now` it was
+        // counted up to, so the total may dip by under a millisecond; it is reported as it was.
+        let step_ms = total_ms.saturating_sub(time.reported_ms);
+        time.reported_ms += step_ms;
+
+        Ok(CommandTime {
+            step_ms,
+            total_ms: time.reported_ms,
+        })
+    }
+
+    /// Whether any command still runs in the guest, as far as its sessions show; a command's
+    /// background jobs that outlive it don't count.
+    ///
+    /// # Errors
+    /// - The runner keeps failing over SSH.
+    pub(super) async fn running(&mut self, vm: &Qemu) -> Result<bool> {
+        self.refresh(vm).await?;
+
+        Ok(self
+            .sessions
+            .values()
+            .any(|session| session.ended.is_none()))
+    }
+
+    /// Learns which running sessions have exited and records their ends, returning the guest's
+    /// clock now.
+    ///
+    /// # Errors
+    /// - The runner keeps failing over SSH.
+    async fn refresh(&mut self, vm: &Qemu) -> Result<Duration> {
         let running: Vec<u64> = self
             .sessions
             .iter()
@@ -175,25 +215,7 @@ impl Runner {
             self.end(name, Duration::from_secs_f64(ended));
         }
 
-        let open: Vec<Duration> = self
-            .sessions
-            .values()
-            .filter(|session| session.thread == thread && session.ended.is_none())
-            .map(|session| session.started)
-            .collect();
-        let time = self.threads.entry(thread).or_default();
-        let total_ms = time
-            .total(&open, Duration::from_secs_f64(status.now))
-            .as_millis() as u64;
-        // A command that exits while `status` runs can end a moment before the `now` it was
-        // counted up to, so the total may dip by under a millisecond; it is reported as it was.
-        let step_ms = total_ms.saturating_sub(time.reported_ms);
-        time.reported_ms += step_ms;
-
-        Ok(CommandTime {
-            step_ms,
-            total_ms: time.reported_ms,
-        })
+        Ok(Duration::from_secs_f64(status.now))
     }
 
     /// Records that session `name` exited at `ended`, moving its interval to its thread.
