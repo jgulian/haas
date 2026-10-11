@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS workspaces (
     external_tool_consistency BIGINT NOT NULL CHECK (external_tool_consistency IN (0, 1)),
     workspace_consistency BIGINT NOT NULL CHECK (workspace_consistency IN (0, 1)),
     next_sequence_index BIGINT NOT NULL DEFAULT 1,
+    -- What the workspace's VM has used on the host as of its newest answer or save, as JSON
+    -- `vm::Usage`; zero until the VM first runs.
+    vm_usage TEXT NOT NULL,
     -- Identifies one create call, so a retry finds the workspace it already made.
     idempotency_key TEXT UNIQUE,
     -- The API connection that answers this workspace's model and client requests. Each

@@ -1,16 +1,10 @@
-use std::{
-    collections::HashMap,
-    path::Path,
-    process::Stdio,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, process::Command};
 
-use super::{RUNNER, Runner, Session};
-use crate::tools::CommandTime;
+use super::{RUNNER, Runner, Session, ThreadTime};
 
 async fn call(sessions: &Path, operation: Value) -> Result<Value> {
     let mut child = Command::new("python3")
@@ -52,21 +46,45 @@ async fn a_command_runs_to_completion_with_merged_output_and_its_exit_code() -> 
     let sessions = tempfile::tempdir()?;
     let request = json!({
         "tool": "shell",
+        "after_exit": "kill_group",
         "argv": ["sh", "-c", "echo out; echo err >&2; pwd; exit 3"],
         "workdir": "/tmp",
     });
-    let reply = run_to_exit(sessions.path(), request.clone()).await?;
-    assert_eq!(
-        reply,
-        json!({ "output": "out\nerr\n/tmp\n", "end": 13, "exit_code": 3, "timed_out": false })
-    );
-
-    // Starting the same session again finds it instead of running the command twice.
-    call(
+    let started = call(
         sessions.path(),
         json!({ "op": "start", "session": 1, "request": request }),
     )
     .await?;
+    call(
+        sessions.path(),
+        json!({ "op": "wait", "session": 1, "ms": 5000 }),
+    )
+    .await?;
+    let reply = call(
+        sessions.path(),
+        json!({ "op": "read", "session": 1, "offset": 0 }),
+    )
+    .await?;
+    let ended = reply["ended"].as_f64().unwrap();
+    assert!(ended >= started.as_f64().unwrap());
+    assert_eq!(
+        reply,
+        json!({
+            "output": "out\nerr\n/tmp\n",
+            "end": 13,
+            "exit_code": 3,
+            "timed_out": false,
+            "ended": ended,
+        })
+    );
+
+    // Starting the same session again finds it instead of running the command twice.
+    let restarted = call(
+        sessions.path(),
+        json!({ "op": "start", "session": 1, "request": request }),
+    )
+    .await?;
+    assert_eq!(restarted, started);
     let again = call(
         sessions.path(),
         json!({ "op": "read", "session": 1, "offset": 0 }),
@@ -86,7 +104,13 @@ async fn stdin_is_written_then_closed() -> Result<()> {
     let sessions = tempfile::tempdir()?;
     let reply = run_to_exit(
         sessions.path(),
-        json!({ "tool": "shell", "argv": ["cat"], "workdir": "/", "stdin": "hello" }),
+        json!({
+            "tool": "shell",
+            "after_exit": "kill_group",
+            "argv": ["cat"],
+            "workdir": "/",
+            "stdin": "hello",
+        }),
     )
     .await?;
 
@@ -106,6 +130,7 @@ async fn a_yielded_command_keeps_running_and_takes_each_write_once() -> Result<(
             "session": 1,
             "request": {
                 "tool": "shell",
+                "after_exit": "kill_group",
                 "argv": ["sh", "-c", "echo ready; read a; read b; echo got $a $b"],
                 "workdir": "/",
                 "yield_time_ms": 300,
@@ -126,6 +151,17 @@ async fn a_yielded_command_keeps_running_and_takes_each_write_once() -> Result<(
     .await?;
     assert_eq!(first["output"], "ready\n");
     assert_eq!(first["exit_code"], Value::Null);
+    assert_eq!(first["ended"], Value::Null);
+    let status = call(
+        sessions.path(),
+        json!({ "op": "status", "sessions": [1, 2] }),
+    )
+    .await?;
+    assert_eq!(
+        status["ended"],
+        json!([]),
+        "a running session has not ended"
+    );
 
     for (seq, chars) in [(2, "x\n"), (2, "x\n"), (3, "y\n")] {
         call(
@@ -146,21 +182,98 @@ async fn a_yielded_command_keeps_running_and_takes_each_write_once() -> Result<(
     .await?;
     assert_eq!(finished["output"], "got x y\n");
     assert_eq!(finished["exit_code"], 0);
+    let status = call(
+        sessions.path(),
+        json!({ "op": "status", "sessions": [1, 2] }),
+    )
+    .await?;
+    assert_eq!(status["ended"], json!([[1, finished["ended"]]]));
+    assert!(status["now"].as_f64().unwrap() >= finished["ended"].as_f64().unwrap());
 
     Ok(())
 }
 
 #[tokio::test]
-async fn a_command_past_its_timeout_is_killed() -> Result<()> {
+async fn a_command_past_its_timeout_is_terminated_then_killed() -> Result<()> {
     let sessions = tempfile::tempdir()?;
     let reply = run_to_exit(
         sessions.path(),
-        json!({ "tool": "shell", "argv": ["sleep", "10"], "workdir": "/", "timeout_ms": 200 }),
+        json!({
+            "tool": "shell",
+            "after_exit": "kill_group",
+            "argv": ["sleep", "10"],
+            "workdir": "/",
+            "timeout_ms": 200,
+        }),
     )
     .await?;
+    assert_eq!(reply["timed_out"], true);
+    assert_eq!(reply["exit_code"], 143, "SIGTERM ends it");
 
+    // A command that ignores SIGTERM is killed once the grace period passes.
+    let sessions = tempfile::tempdir()?;
+    let reply = run_to_exit(
+        sessions.path(),
+        json!({
+            "tool": "shell",
+            "after_exit": "kill_group",
+            "argv": ["sh", "-c", "trap '' TERM; sleep 10"],
+            "workdir": "/",
+            "timeout_ms": 200,
+        }),
+    )
+    .await?;
     assert_eq!(reply["timed_out"], true);
     assert_eq!(reply["exit_code"], 137);
+
+    Ok(())
+}
+
+/// Whether process `pid` is running: it exists and is not a zombie waiting to be reaped.
+fn running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| !stat.rsplit_once(") ").unwrap().1.starts_with('Z'))
+}
+
+/// Runs a shell that starts `sleep` in the background and exits with `code` under `rule`, and
+/// returns whether that `sleep` still runs a moment later.
+async fn background_survives(rule: &str, code: i32) -> Result<bool> {
+    let sessions = tempfile::tempdir()?;
+    let reply = run_to_exit(
+        sessions.path(),
+        json!({
+            "tool": "shell",
+            "after_exit": rule,
+            "argv": ["sh", "-c", format!("sleep 30 & echo $!; exit {code}")],
+            "workdir": "/",
+        }),
+    )
+    .await?;
+    assert_eq!(reply["exit_code"], code);
+    let pid: u32 = reply["output"].as_str().unwrap().trim().parse()?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let survives = running(pid);
+    if survives {
+        std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status()?;
+    }
+
+    Ok(survives)
+}
+
+#[tokio::test]
+async fn kill_group_ends_background_processes_however_the_command_exits() -> Result<()> {
+    assert!(!background_survives("kill_group", 0).await?);
+    assert!(!background_survives("kill_group", 1).await?);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn kill_group_on_failure_ends_background_processes_only_after_a_failure() -> Result<()> {
+    assert!(background_survives("kill_group_on_failure", 0).await?);
+    assert!(!background_survives("kill_group_on_failure", 1).await?);
 
     Ok(())
 }
@@ -172,6 +285,7 @@ async fn a_tty_command_sees_a_terminal() -> Result<()> {
         sessions.path(),
         json!({
             "tool": "shell",
+            "after_exit": "kill_group",
             "argv": ["sh", "-c", "test -t 0 && test -t 1 && echo tty"],
             "workdir": "/",
             "tty": true,
@@ -191,7 +305,7 @@ async fn a_command_that_cannot_start_exits_127() -> Result<()> {
         let sessions = tempfile::tempdir()?;
         let reply = run_to_exit(
             sessions.path(),
-            json!({ "tool": "shell", "argv": argv, "workdir": "/" }),
+            json!({ "tool": "shell", "after_exit": "kill_group", "argv": argv, "workdir": "/" }),
         )
         .await?;
 
@@ -228,73 +342,83 @@ async fn the_git_root_is_the_nearest_directory_holding_git_or_none() -> Result<(
     Ok(())
 }
 
-fn session(thread: i64, exited: bool) -> Session {
-    Session {
-        thread,
-        offset: 0,
-        exited,
-    }
-}
-
-/// A runner last counted `ago`, holding `sessions`.
-fn counted(ago: Duration, sessions: HashMap<u64, Session>) -> Runner {
-    Runner {
-        sessions,
-        threads: HashMap::new(),
-        counted_until: Some(Instant::now() - ago),
-    }
+fn seconds(seconds: u64) -> Duration {
+    Duration::from_secs(seconds)
 }
 
 #[test]
-fn a_thread_accrues_command_time_once_however_many_of_its_sessions_run() {
-    let mut runner = counted(
-        Duration::from_secs(10),
-        HashMap::from([
-            (1, session(1, false)),
-            (2, session(1, false)),
-            (3, session(2, false)),
-            (4, session(3, true)),
+fn overlapping_commands_count_once_and_running_ones_count_up_to_now() {
+    let mut time = ThreadTime::default();
+    time.finish((seconds(10), seconds(20)));
+    time.finish((seconds(15), seconds(30)));
+    time.finish((seconds(40), seconds(45)));
+
+    // Commands running since 42 and 55: the first overlaps the last finished one.
+    assert_eq!(
+        time.total(&[seconds(42), seconds(55)], seconds(60)),
+        seconds(20 + 20)
+    );
+    // Both finish; the total keeps counting each moment once.
+    time.finish((seconds(42), seconds(70)));
+    time.finish((seconds(55), seconds(65)));
+    assert_eq!(time.total(&[], seconds(80)), seconds(20 + 30));
+}
+
+#[test]
+fn finished_commands_settle_once_nothing_running_can_overlap_them() {
+    let mut time = ThreadTime::default();
+    time.finish((seconds(10), seconds(20)));
+    time.finish((seconds(30), seconds(40)));
+    assert_eq!(time.total(&[seconds(35)], seconds(50)), seconds(10 + 20));
+    assert_eq!(
+        time.settled,
+        seconds(10),
+        "only the command before 35 settles"
+    );
+    assert_eq!(time.finished, vec![(seconds(30), seconds(40))]);
+
+    // The running command finishes and nothing runs any more.
+    time.finish((seconds(35), seconds(55)));
+    assert_eq!(time.total(&[], seconds(60)), seconds(10 + 25));
+    assert_eq!(time.settled, seconds(35));
+    assert!(time.finished.is_empty());
+}
+
+#[test]
+fn an_ended_session_moves_its_interval_to_its_thread() -> Result<()> {
+    let mut runner = Runner {
+        sessions: HashMap::from([
+            (
+                1,
+                Session {
+                    thread: 7,
+                    offset: 0,
+                    started: seconds(5),
+                    ended: None,
+                },
+            ),
+            (
+                2,
+                Session {
+                    thread: 8,
+                    offset: 0,
+                    started: seconds(6),
+                    ended: None,
+                },
+            ),
         ]),
-    );
+        threads: HashMap::new(),
+    };
+    runner.end(1, seconds(9));
 
-    let first = runner.command_time(1);
-    assert!((10_000..11_000).contains(&first.total_ms), "{first:?}");
-    assert_eq!(first.step_ms, first.total_ms);
-    assert!((10_000..11_000).contains(&runner.command_time(2).total_ms));
-    assert_eq!(
-        runner.command_time(3),
-        CommandTime {
-            step_ms: 0,
-            total_ms: 0
-        },
-        "a session seen to exit accrues nothing"
-    );
+    assert_eq!(runner.sessions[&1].ended, Some(seconds(9)));
+    assert_eq!(runner.threads[&7].finished, vec![(seconds(5), seconds(9))]);
+    assert!(!runner.threads.contains_key(&8));
 
-    runner.sessions.clear();
-    runner.counted_until = Some(Instant::now() - Duration::from_secs(5));
-    assert_eq!(
-        runner.command_time(1),
-        CommandTime {
-            step_ms: 0,
-            total_ms: first.total_ms
-        },
-        "nothing accrues once no session runs"
-    );
-}
+    // A saved runner restores with the same sessions and time.
+    let restored: Runner = serde_json::from_value(serde_json::to_value(&runner)?)?;
+    assert_eq!(restored.threads[&7].finished, runner.threads[&7].finished);
+    assert_eq!(restored.sessions[&2].started, seconds(6));
 
-#[test]
-fn a_restored_runner_does_not_count_the_time_it_spent_saved() {
-    let mut runner = counted(
-        Duration::from_secs(10),
-        HashMap::from([(1, session(1, false))]),
-    );
-    let before = runner.command_time(1);
-
-    let mut restored: Runner =
-        serde_json::from_value(serde_json::to_value(&runner).unwrap()).unwrap();
-    assert_eq!(restored.command_time(1).total_ms, before.total_ms);
-    restored.counted_until = Some(Instant::now() - Duration::from_secs(3));
-    let after = restored.command_time(1);
-    assert!((3_000..4_000).contains(&after.step_ms), "{after:?}");
-    assert_eq!(after.total_ms, before.total_ms + after.step_ms);
+    Ok(())
 }

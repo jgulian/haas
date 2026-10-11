@@ -15,6 +15,7 @@ use haas::{
     },
     file_store::ObjectKey,
     harness::HarnessType,
+    vm::Usage,
 };
 use support::{Server, harness_writes, request};
 
@@ -328,7 +329,13 @@ async fn only_model_and_client_requests_are_delivered_and_answers_are_checked() 
         vec![
             request(
                 Target::Workspace,
-                json!({ "type": "workspace", "tool": "shell", "argv": ["ls"], "workdir": "/" }),
+                json!({
+                    "type": "workspace",
+                    "tool": "shell",
+                    "argv": ["ls"],
+                    "workdir": "/",
+                    "after_exit": "kill_group",
+                }),
             ),
             request(
                 Target::Client,
@@ -506,12 +513,13 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
             &json!({ "type": "workspace", "error": "none" }),
             None,
             None,
+            &Usage::default(),
         )
         .await?
         .unwrap();
     let rolled_back = harness_writes(&server.database, ThreadId(thread), vec![tool()]).await?[0];
     assert_eq!(socket.next_json().await?["request_id"], rolled_back.0);
-    assert!(lease.rollback().await?);
+    assert!(lease.rollback(&Usage::default()).await?);
     assert_eq!(
         socket.next_json().await?,
         json!({ "type": "withdrawn", "thread_id": thread, "request_id": rolled_back.0 })

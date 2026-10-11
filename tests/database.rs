@@ -10,6 +10,7 @@ use haas::{
         LogRow, NewEntry, NewThread, Target, ThreadId, ThreadMetadata, WorkspaceId, WorkspaceState,
     },
     harness::HarnessType,
+    vm::Usage,
 };
 use serde_json::{Value, json};
 use sqlx::{AnyConnection, AssertSqlSafe, Connection, any::install_default_drivers, raw_sql};
@@ -256,6 +257,7 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
                 &json!({ "output": "hello" }),
                 Some(&json!({ "ms": 5 })),
                 Some("workspaces/1/saves/1-2/manifest.json"),
+                &Usage::default(),
             )
             .await?
             .unwrap();
@@ -334,7 +336,13 @@ async fn a_clients_workspace_work_is_queued_in_order_but_never_work_for_the_harn
             let event = workspace_lease.next_event().await?.unwrap();
             assert_eq!(event.request, expected, "{name}");
             workspace_lease
-                .respond(&event, &json!({ "done": true }), None, None)
+                .respond(
+                    &event,
+                    &json!({ "done": true }),
+                    None,
+                    None,
+                    &Usage::default(),
+                )
                 .await?
                 .unwrap();
         }
@@ -452,10 +460,21 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
         // The workspace answers speculatively and the harness moves on.
         let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
         let event = workspace.next_event().await?.unwrap();
+        let answered = Usage {
+            cpu_ms: 900,
+            memory_peak_bytes: 1 << 28,
+            ..Usage::default()
+        };
         let speculative = workspace
-            .respond(&event, &json!("speculative"), None, None)
+            .respond(&event, &json!("speculative"), None, None, &answered)
             .await?
             .unwrap();
+        let id = workspace.workspace().id;
+        assert_eq!(
+            database.workspace_usage(id).await?,
+            Some(answered),
+            "{name}"
+        );
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
         let second = committed(
             lease
@@ -471,7 +490,13 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
 
         // Rolling back from the speculative result deletes it and everything after it, and leaves
         // a marker naming what it deleted.
-        assert!(workspace.rollback().await?);
+        // The rollback also takes the VM's usage back to the checkpoint's.
+        let checkpointed = Usage {
+            cpu_ms: 400,
+            ..Usage::default()
+        };
+        assert!(workspace.rollback(&checkpointed).await?);
+        assert_eq!(database.workspace_usage(id).await?, Some(checkpointed));
         let log = database.read_log(thread, EventId(0), 100).await?;
         assert_eq!(
             kinds(&log),
@@ -501,7 +526,7 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
         let event = workspace.next_event().await?.unwrap();
         assert_eq!(event.request, first[0]);
         let replacement = workspace
-            .respond(&event, &json!("replacement"), None, None)
+            .respond(&event, &json!("replacement"), None, None, &Usage::default())
             .await?
             .unwrap();
         assert_eq!(replacement, EventId(6), "{name}");
@@ -732,15 +757,27 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
             .claim_workspace("first", Duration::from_millis(1))
             .await?
             .unwrap();
-        assert!(first.mark_ready("saves/1").await?);
+        assert!(first.mark_ready("saves/1", &Usage::default()).await?);
         let event = first.next_event().await?.unwrap();
         let answered = first
-            .respond(&event, &json!("ran"), None, Some("saves/2"))
+            .respond(
+                &event,
+                &json!("ran"),
+                None,
+                Some("saves/2"),
+                &Usage::default(),
+            )
             .await?
             .unwrap();
         assert!(
             first
-                .respond(&event, &json!("again"), None, Some("saves/3"))
+                .respond(
+                    &event,
+                    &json!("again"),
+                    None,
+                    Some("saves/3"),
+                    &Usage::default()
+                )
                 .await
                 .is_err(),
             "{name}: one response per request"
@@ -769,13 +806,19 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
         let event = second.next_event().await?.unwrap();
         assert_eq!(
             first
-                .respond(&event, &json!("stale"), None, Some("stale"))
+                .respond(
+                    &event,
+                    &json!("stale"),
+                    None,
+                    Some("stale"),
+                    &Usage::default()
+                )
                 .await?,
             None,
             "{name}"
         );
-        assert!(!first.mark_ready("stale").await?);
-        assert!(!first.set_checkpoint("stale").await?);
+        assert!(!first.mark_ready("stale", &Usage::default()).await?);
+        assert!(!first.set_checkpoint("stale", &Usage::default()).await?);
         assert_eq!(
             database
                 .workspace(workspace)
@@ -789,7 +832,7 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
 
         // A workspace deleted while it was built stays dead, keeping its first save.
         database.mark_workspace_dead(workspace).await?;
-        assert!(second.mark_ready("saves/4").await?);
+        assert!(second.mark_ready("saves/4", &Usage::default()).await?);
         let record = database.workspace(workspace).await?.unwrap();
         assert_eq!(record.state, WorkspaceState::Dead, "{name}");
         assert_eq!(record.checkpoint_pointer.as_deref(), Some("saves/4"));
@@ -806,7 +849,11 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
             .claim_workspace("crashed", Duration::from_millis(1))
             .await?
             .unwrap();
-        assert!(lease.mark_ready("workspaces/1/saves/1").await?);
+        assert!(
+            lease
+                .mark_ready("workspaces/1/saves/1", &Usage::default())
+                .await?
+        );
         database.mark_workspace_dead(workspace).await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -950,10 +997,10 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
         let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
         let event = workspace.next_event().await?.unwrap();
         let speculative = workspace
-            .respond(&event, &json!("first"), None, None)
+            .respond(&event, &json!("first"), None, None, &Usage::default())
             .await?
             .unwrap();
-        assert!(workspace.rollback().await?);
+        assert!(workspace.rollback(&Usage::default()).await?);
 
         // The marker isn't a harness entry, so the model result is still new work.
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
@@ -1003,12 +1050,18 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
         let lease = database.claim_workspace("workspace", LEASE).await?.unwrap();
         let event = lease.next_event().await?.unwrap();
         let durable = lease
-            .respond(&event, &json!("durable"), None, Some("saves/1"))
+            .respond(
+                &event,
+                &json!("durable"),
+                None,
+                Some("saves/1"),
+                &Usage::default(),
+            )
             .await?
             .unwrap();
         let event = lease.next_event().await?.unwrap();
         let speculative = lease
-            .respond(&event, &json!("speculative"), None, None)
+            .respond(&event, &json!("speculative"), None, None, &Usage::default())
             .await?
             .unwrap();
         let harness = database.claim_thread("harness", LEASE).await?.unwrap();
@@ -1024,13 +1077,13 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
         );
         let event = lease.next_event().await?.unwrap();
         let later = lease
-            .respond(&event, &json!("later"), None, None)
+            .respond(&event, &json!("later"), None, None, &Usage::default())
             .await?
             .unwrap();
 
         // Each thread loses its answers past the checkpoint, and their requests run again in
         // their original order.
-        assert!(lease.rollback().await?);
+        assert!(lease.rollback(&Usage::default()).await?);
         assert_eq!(
             kinds(&database.read_log(first, EventId(0), 100).await?),
             [
@@ -1054,20 +1107,20 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
         let event = lease.next_event().await?.unwrap();
         assert_eq!((event.thread_id, event.request), (second, requests[1]));
         lease
-            .respond(&event, &json!("again"), None, None)
+            .respond(&event, &json!("again"), None, None, &Usage::default())
             .await?
             .unwrap();
         let event = lease.next_event().await?.unwrap();
         assert_eq!((event.thread_id, event.request), (first, third[0]));
         lease
-            .respond(&event, &json!("again"), None, None)
+            .respond(&event, &json!("again"), None, None, &Usage::default())
             .await?
             .unwrap();
 
         // A checkpoint taken without an answer holds every answered request.
-        assert!(lease.set_checkpoint("saves/2").await?);
+        assert!(lease.set_checkpoint("saves/2", &Usage::default()).await?);
         let before = database.read_log(first, EventId(0), 100).await?;
-        assert!(lease.rollback().await?);
+        assert!(lease.rollback(&Usage::default()).await?);
         assert_eq!(
             database.read_log(first, EventId(0), 100).await?,
             before,
@@ -1109,7 +1162,7 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
         let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
         let event = workspace.next_event().await?.unwrap();
         let speculative = workspace
-            .respond(&event, &json!("first"), None, None)
+            .respond(&event, &json!("first"), None, None, &Usage::default())
             .await?
             .unwrap();
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
@@ -1148,7 +1201,13 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
         let event = workspace.next_event().await?.unwrap();
         assert_eq!(event.request, asked[0], "{name}");
         workspace
-            .respond(&event, &json!("checkpoint"), None, Some("saves/1"))
+            .respond(
+                &event,
+                &json!("checkpoint"),
+                None,
+                Some("saves/1"),
+                &Usage::default(),
+            )
             .await?
             .unwrap();
         assert_eq!(pending(Target::Thread).await?, [asked[1]], "{name}");
@@ -1198,7 +1257,7 @@ async fn a_request_after_a_speculative_result_waits_until_a_checkpoint_holds_it(
         let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
         let event = workspace.next_event().await?.unwrap();
         let speculative = workspace
-            .respond(&event, &json!("bash"), None, None)
+            .respond(&event, &json!("bash"), None, None, &Usage::default())
             .await?
             .unwrap();
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
@@ -1238,7 +1297,13 @@ async fn a_request_after_a_speculative_result_waits_until_a_checkpoint_holds_it(
         let event = workspace.next_event().await?.unwrap();
         assert_eq!(event.request, after[2], "{name}");
         workspace
-            .respond(&event, &json!("checkpoint"), None, Some("saves/1"))
+            .respond(
+                &event,
+                &json!("checkpoint"),
+                None,
+                Some("saves/1"),
+                &Usage::default(),
+            )
             .await?
             .unwrap();
         assert_eq!(

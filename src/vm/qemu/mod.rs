@@ -46,7 +46,10 @@ use std::{
 };
 use tracing::instrument;
 
-use crate::{network::NetworkAttachment, vm::CommandOutput};
+use crate::{
+    network::NetworkAttachment,
+    vm::{CommandOutput, Usage},
+};
 
 pub use builder::QemuBuilder;
 pub use checkpoint::{CheckpointKind, Manifest};
@@ -180,6 +183,15 @@ impl Qemu {
     /// - Resuming a stopped guest fails, or the guest agent fails.
     pub async fn time(&self) -> Result<SystemTime> {
         self.machine.time().await
+    }
+
+    /// What this VM's QEMU process has used on the host since it started; a restored VM starts
+    /// again from zero.
+    ///
+    /// # Errors
+    /// - The process's cgroup or `/proc` files can't be read.
+    pub async fn usage(&self) -> Result<Usage> {
+        self.machine.usage().await
     }
 
     pub async fn kill(self) -> Result<()> {

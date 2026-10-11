@@ -34,6 +34,8 @@ pub use thread_lease::{Commit, ThreadLease};
 use thread_lease::{insert_row, queue_workspace_request, reserve_sequence};
 pub use workspace_lease::WorkspaceLease;
 
+use crate::vm::Usage;
+
 const SCHEMA: &str = include_str!("schema.sql");
 
 const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, checkpoint_pointer, \
@@ -127,8 +129,8 @@ impl Database {
     ) -> Result<Keyed<WorkspaceId>> {
         let created = sqlx::query(
             "INSERT INTO workspaces (state, artifact_pointer, setup, model_consistency, \
-             external_tool_consistency, workspace_consistency, idempotency_key) \
-             VALUES ('requested', $1, $2, $3, $4, $5, $6) \
+             external_tool_consistency, workspace_consistency, idempotency_key, vm_usage) \
+             VALUES ('requested', $1, $2, $3, $4, $5, $6, $7) \
              ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",
         )
         .bind(artifact_pointer)
@@ -137,6 +139,7 @@ impl Database {
         .bind(i64::from(consistency.external_tool))
         .bind(i64::from(consistency.workspace))
         .bind(idempotency_key)
+        .bind(serde_json::to_string(&Usage::default())?)
         .fetch_optional(&self.pool)
         .await?;
         if let Some(row) = created {
@@ -149,6 +152,23 @@ impl Database {
             .await?;
 
         Ok(Keyed::Existing(WorkspaceId(existing.try_get("id")?)))
+    }
+
+    /// What workspace `id`'s VM has used on the host, as its newest answer or save recorded
+    /// it, or `None` when there is no such workspace.
+    pub async fn workspace_usage(&self, id: WorkspaceId) -> Result<Option<Usage>> {
+        let row = sqlx::query("SELECT vm_usage FROM workspaces WHERE id = $1")
+            .bind(id.0)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let usage = row.try_get::<String, _>("vm_usage")?;
+
+        Ok(Some(
+            serde_json::from_str(&usage).expect("vm_usage holds the Usage haas wrote"),
+        ))
     }
 
     pub async fn workspace(&self, id: WorkspaceId) -> Result<Option<WorkspaceRecord>> {

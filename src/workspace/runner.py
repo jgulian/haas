@@ -1,9 +1,10 @@
 """Runs one operation on a guest command session and prints its reply as JSON.
 
 Invoked as `python3 -c <this script> <sessions directory>` with the operation's JSON on stdin.
-The `git_root` operation names no session and only reads the filesystem.
+The `git_root` and `status` operations name no single session and only read the filesystem.
 Every command runs under a detached supervisor that owns its stdin, merges its output into
-`<sessions>/<id>/output` and writes `exit` when it ends. Each operation returns quickly and is
+`<sessions>/<id>/output` and writes `exit` when it ends. Times are the guest's `CLOCK_MONOTONIC`
+in seconds, which skips the time the VM spends saved. Each operation returns quickly and is
 safe to repeat, so the caller can retry one whose SSH connection failed. Standard library
 only, Python 3.9 or newer.
 """
@@ -22,6 +23,8 @@ import time
 
 CHUNK = 65536
 POLL_SECONDS = 0.01
+# How long a command killed at its timeout gets after SIGTERM before SIGKILL.
+GRACE_SECONDS = 3
 
 
 def main():
@@ -29,6 +32,9 @@ def main():
     kind = operation["op"]
     if kind == "git_root":
         json.dump(git_root(operation["directory"]), sys.stdout)
+        return
+    if kind == "status":
+        json.dump(status(sys.argv[1], operation["sessions"]), sys.stdout)
         return
     directory = os.path.join(sys.argv[1], str(operation["session"]))
     if kind == "start":
@@ -57,13 +63,31 @@ def git_root(directory):
         current = parent
 
 
+def status(sessions, names):
+    """Returns the time now and, for each session in `names` that has exited, when it ended."""
+    now = time.monotonic()
+    ended = []
+    for name in names:
+        path = os.path.join(sessions, str(name), "exit")
+        if os.path.exists(path):
+            with open(path) as file:
+                ended.append([name, json.load(file)["ended"]])
+
+    return {"now": now, "ended": ended}
+
+
 def start(directory, request):
-    """Starts the command, unless this session already exists."""
+    """Starts the command, unless this session already exists, and returns when it started."""
     os.makedirs(os.path.dirname(directory), exist_ok=True)
+    started = os.path.join(directory, "started")
     try:
         os.mkdir(directory)
     except FileExistsError:
-        return
+        with open(started) as file:
+            return float(file.read())
+    now = time.monotonic()
+    with open(started, "w") as file:
+        file.write(repr(now))
     os.mkfifo(os.path.join(directory, "stdin"))
     open(os.path.join(directory, "output"), "wb").close()
     child = os.fork()
@@ -79,7 +103,7 @@ def start(directory, request):
             os._exit(0)
     os.waitpid(child, 0)
 
-    return
+    return now
 
 
 def write(directory, seq, chars):
@@ -117,8 +141,8 @@ def wait(directory, ms):
 
 
 def read(directory, offset):
-    """Returns the output after `offset` and, once the command exited, how it ended."""
-    reply = {"exit_code": None, "timed_out": False}
+    """Returns the output after `offset` and, once the command exited, how and when it ended."""
+    reply = {"exit_code": None, "timed_out": False, "ended": None}
     # Reading the exit first means the output read next is complete.
     ended = os.path.join(directory, "exit")
     if os.path.exists(ended):
@@ -191,14 +215,43 @@ def supervise(directory, request):
         code = process.wait(None if timeout_ms is None else timeout_ms / 1000)
         timed_out = False
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
-        code = process.wait()
+        code = terminate(process)
         timed_out = True
+    else:
+        after_exit(process.pid, code, request["after_exit"])
     if copier is not None:
         # Background processes may still hold the terminal open.
         copier.join(1)
 
     finish(directory, 128 - code if code < 0 else code, timed_out)
+
+
+def terminate(process):
+    """SIGTERMs the command's process group, SIGKILLs it if the command still runs after
+    `GRACE_SECONDS`, and returns the command's exit code."""
+    signal_group(process.pid, signal.SIGTERM)
+    try:
+        return process.wait(GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        signal_group(process.pid, signal.SIGKILL)
+        return process.wait()
+
+
+def after_exit(group, code, rule):
+    """Applies the request's `after_exit` rule to what is left of the process group once the
+    command exited with `code`, negative when a signal ended it."""
+    if rule == "kill_group":
+        signal_group(group, signal.SIGKILL)
+    elif code > 0:
+        signal_group(group, signal.SIGTERM)
+
+
+def signal_group(group, number):
+    try:
+        os.killpg(group, number)
+    except ProcessLookupError:
+        # Every process in the group already exited.
+        pass
 
 
 def forward(fifo, sink, initial, closes, process):
@@ -232,9 +285,10 @@ def copy(master, output):
 
 
 def finish(directory, code, timed_out):
+    ended = time.monotonic()
     staged = os.path.join(directory, "exit.tmp")
     with open(staged, "w") as file:
-        json.dump({"exit_code": code, "timed_out": timed_out}, file)
+        json.dump({"exit_code": code, "timed_out": timed_out, "ended": ended}, file)
     os.rename(staged, os.path.join(directory, "exit"))
 
 

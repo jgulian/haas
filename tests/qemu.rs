@@ -13,8 +13,8 @@ use haas::{
     network::{LocalNetworkManager, NetworkManager, NetworkSession},
     service::Shared,
     tools::{
-        CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest, WorkspaceResult,
-        WorkspaceTool, WriteStdinRequest,
+        AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
+        WorkspaceResult, WorkspaceTool, WriteStdinRequest,
     },
     vm::qemu::{Accelerator, Manifest, OfflineFile, Qemu, SshConfig},
     workspace::{self, WorkspaceArgs},
@@ -415,6 +415,13 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .await?;
     vm.wait_until_ready().await?;
 
+    // The VM's cgroup has measured the boot.
+    let booted = vm.usage().await?;
+    anyhow::ensure!(
+        booted.cpu_ms > 0 && booted.memory_peak_bytes > 0,
+        "a booted VM used nothing: {booted:?}"
+    );
+
     // A save pauses the guest while it captures memory.
     vm.persist(&root.path().join("persisted.bin")).await?;
     let skew = clock_skew(&vm).await?;
@@ -424,6 +431,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     );
 
     // A restore resumes the guest long after the save captured its clock.
+    let before = guest_monotonic(&vm).await?;
     let memory = root.path().join("hibernated.bin");
     let manifest = vm.hibernate(&memory).await?;
     vm.kill().await?;
@@ -433,6 +441,20 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     anyhow::ensure!(
         skew < Duration::from_secs(2),
         "after a restore the guest clock is {skew:?} off"
+    );
+
+    // A restored VM is a new QEMU process, measured from zero.
+    let restored_usage = restored.usage().await?;
+    anyhow::ensure!(
+        restored_usage.cpu_ms < booted.cpu_ms,
+        "the restored VM's usage {restored_usage:?} carried over from {booted:?}"
+    );
+
+    // The monotonic clock, which command time is measured on, skips the time spent saved.
+    let elapsed = guest_monotonic(&restored).await? - before;
+    anyhow::ensure!(
+        elapsed < Duration::from_secs(5),
+        "the guest's monotonic clock advanced {elapsed:?} across a 10 s save"
     );
     restored.kill().await?;
 
@@ -447,6 +469,20 @@ async fn clock_skew(vm: &Qemu) -> anyhow::Result<Duration> {
     Ok(guest
         .duration_since(host)
         .unwrap_or_else(|behind| behind.duration()))
+}
+
+/// The guest's `CLOCK_MONOTONIC`.
+async fn guest_monotonic(vm: &Qemu) -> anyhow::Result<Duration> {
+    let output = vm
+        .exec("python3 -c 'import time; print(time.monotonic())'")
+        .await?;
+    anyhow::ensure!(
+        output.success(),
+        "reading the guest clock failed: {}",
+        output.stderr
+    );
+
+    Ok(Duration::from_secs_f64(output.stdout.trim().parse()?))
 }
 
 async fn qmp(vm: &Qemu, command: &str, arguments: Value) -> anyhow::Result<Value> {
@@ -671,6 +707,7 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
             tty: false,
             yield_time_ms: Some(2000),
             timeout_ms: None,
+            after_exit: AfterExit::KillGroup,
         }),
         checkpoint: true,
     };
@@ -876,6 +913,7 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
         tty: false,
         yield_time_ms: None,
         timeout_ms: None,
+        after_exit: AfterExit::KillGroup,
     };
     command(ask(WorkspaceTool::Shell(shell))?)?;
     // A FIFO is refused instead of blocking the workspace until the transfer limit.

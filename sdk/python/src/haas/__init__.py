@@ -16,6 +16,7 @@ from .models import (
     ToolContext,
     TurnFailed,
     TurnResult,
+    VmUsage,
 )
 from .responder import Responder
 from .tools import Tool, tool
@@ -41,6 +42,7 @@ __all__ = [
     "ToolContext",
     "TurnFailed",
     "TurnResult",
+    "VmUsage",
     "Workspace",
     "tool",
 ]

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 
 use super::{Database, EventId, ThreadId, UNCHECKPOINTED, WorkspaceEvent, WorkspaceRecord, millis};
+use crate::vm::Usage;
 
 /// The right to run one workspace. Every write checks that the lease is still held, so a
 /// worker whose lease was taken over can't record results or move the checkpoint.
@@ -84,8 +85,9 @@ impl WorkspaceLease {
     }
 
     /// Records an event's response in its thread's log, optional implementation details on
-    /// the event and, with `checkpoint`, points the workspace at the save that holds the
-    /// effects of the event and every earlier one, all in one transaction. Returns the response's event ID, or `None`
+    /// the event, the VM's `usage` as of the answer and, with `checkpoint`, points the
+    /// workspace at the save that holds the effects of the event and every earlier one, all in
+    /// one transaction. Returns the response's event ID, or `None`
     /// when the lease is no longer held, in which case nothing is written.
     ///
     /// # Errors
@@ -97,12 +99,14 @@ impl WorkspaceLease {
         data: &Value,
         metadata: Option<&Value>,
         checkpoint: Option<&str>,
+        usage: &Usage,
     ) -> Result<Option<EventId>> {
         let mut transaction = self.database.pool.begin().await?;
         if !self.fence(&mut transaction).await? {
             return Ok(None);
         }
 
+        self.set_usage(&mut transaction, usage).await?;
         if let Some(pointer) = checkpoint {
             sqlx::query(
                 "UPDATE workspaces SET checkpoint_pointer = $1, checkpoint_through = $2 \
@@ -159,29 +163,33 @@ impl WorkspaceLease {
         Ok(Some(EventId(event_id)))
     }
 
-    /// Marks a requested workspace ready with its first save, which holds no request. A
-    /// workspace deleted meanwhile stays dead but still points at the save. Returns `false` when the lease is no longer
-    /// held, in which case nothing changes.
-    pub async fn mark_ready(&self, checkpoint: &str) -> Result<bool> {
+    /// Marks a requested workspace ready with its first save, which holds no request, and the
+    /// VM's `usage` at that save. A workspace deleted meanwhile stays dead but still points at
+    /// the save. Returns `false` when the lease is no longer held, in which case nothing
+    /// changes.
+    pub async fn mark_ready(&self, checkpoint: &str, usage: &Usage) -> Result<bool> {
         let updated = sqlx::query(
-            "UPDATE workspaces SET checkpoint_pointer = $1, \
+            "UPDATE workspaces SET checkpoint_pointer = $1, vm_usage = $4, \
                  state = CASE WHEN state = 'requested' THEN 'ready' ELSE state END \
              WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL RETURNING id",
         )
         .bind(checkpoint)
         .bind(self.workspace.id.0)
         .bind(self.token)
+        .bind(serde_json::to_string(usage)?)
         .fetch_optional(&self.database.pool)
         .await?;
 
         Ok(updated.is_some())
     }
 
-    /// Points the workspace at a newly published checkpoint holding every answered request;
-    /// this is the checkpoint's commit. Returns `false` when the lease is no longer held.
-    pub async fn set_checkpoint(&self, pointer: &str) -> Result<bool> {
+    /// Points the workspace at a newly published checkpoint holding every answered request,
+    /// with the VM's `usage` at that save; this is the checkpoint's commit. Returns `false`
+    /// when the lease is no longer held.
+    pub async fn set_checkpoint(&self, pointer: &str, usage: &Usage) -> Result<bool> {
         let updated = sqlx::query(
-            "UPDATE workspaces SET checkpoint_pointer = $1, checkpoint_through = COALESCE(( \
+            "UPDATE workspaces SET checkpoint_pointer = $1, vm_usage = $4, \
+                 checkpoint_through = COALESCE(( \
                  SELECT MAX(e.sequence_index) FROM workspace_events e \
                  JOIN thread_log r \
                    ON r.thread_id = e.thread_id AND r.responds_to = e.request_event_id \
@@ -191,6 +199,7 @@ impl WorkspaceLease {
         .bind(pointer)
         .bind(self.workspace.id.0)
         .bind(self.token)
+        .bind(serde_json::to_string(usage)?)
         .fetch_optional(&self.database.pool)
         .await?;
 
@@ -202,14 +211,16 @@ impl WorkspaceLease {
     /// answer, deletes the first one and every later event of the thread, with the workspace
     /// events of deleted requests, appends a `rollback` row naming the deleted range so log
     /// readers can drop it, and takes the thread's lease away so its current worker can't
-    /// write anymore. The answered requests themselves are kept and queued again. Returns
-    /// `false` when this lease is no longer held, in which case nothing changes.
-    pub async fn rollback(&self) -> Result<bool> {
+    /// write anymore. The answered requests themselves are kept and queued again, and the VM's
+    /// usage goes back to the checkpoint's `usage`. Returns `false` when this lease is no
+    /// longer held, in which case nothing changes.
+    pub async fn rollback(&self, usage: &Usage) -> Result<bool> {
         let mut transaction = self.database.pool.begin().await?;
         if !self.fence(&mut transaction).await? {
             return Ok(false);
         }
 
+        self.set_usage(&mut transaction, usage).await?;
         let cuts = sqlx::query(AssertSqlSafe(format!(
             "SELECT ue.thread_id, MIN(ur.event_id) AS cut {UNCHECKPOINTED} \
              AND ue.workspace_id = $1 GROUP BY ue.thread_id"
@@ -247,6 +258,16 @@ impl WorkspaceLease {
         transaction.commit().await?;
 
         Ok(true)
+    }
+
+    async fn set_usage(&self, transaction: &mut Transaction<'_, Any>, usage: &Usage) -> Result<()> {
+        sqlx::query("UPDATE workspaces SET vm_usage = $1 WHERE id = $2")
+            .bind(serde_json::to_string(usage)?)
+            .bind(self.workspace.id.0)
+            .execute(&mut **transaction)
+            .await?;
+
+        Ok(())
     }
 
     /// Checks the lease inside `transaction` and locks the workspace row for its duration.

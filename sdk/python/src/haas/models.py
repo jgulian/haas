@@ -53,12 +53,29 @@ class Consistency:
 @dataclass(frozen=True)
 class CommandTime:
     """How long a thread's commands have run in its workspace, counting time when several run
-    at once only once, on the host clock: a command counts from its `shell` request until the
-    workspace sees it exit."""
+    at once only once: a command counts from when it started in the guest until it exited, and
+    time the workspace spends saved adds nothing."""
 
     step_ms: int
     """How much `total_ms` grew since the thread's previous workspace response."""
     total_ms: int
+
+
+@dataclass(frozen=True)
+class VmUsage:
+    """What a workspace's whole VM has used on the host, measured from outside the guest across
+    every thread on the workspace; a rollback rewinds it with the workspace."""
+
+    cpu_ms: int
+    """CPU time of the VM's process, its virtual CPUs included."""
+    cpu_stall_ms: int
+    """How long some of the VM's work waited for a host CPU."""
+    memory_stall_ms: int
+    """How long some of the VM's work waited on host memory reclaim."""
+    io_stall_ms: int
+    """How long some of the VM's work waited on host IO."""
+    memory_peak_bytes: int
+    """The most resident memory the VM's process held at once."""
 
 
 @dataclass(frozen=True)

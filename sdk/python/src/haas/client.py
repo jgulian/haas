@@ -28,6 +28,7 @@ from .models import (
     ThreadBusy,
     TurnFailed,
     TurnResult,
+    VmUsage,
 )
 from .responder import Responder
 from .retry import Retryable, retry
@@ -455,6 +456,12 @@ class Workspace:
         )
         client._save("threads", saved_as, body["thread_id"])
         return Thread(client, body["thread_id"], workspace_id=self.id)
+
+    async def vm_usage(self) -> VmUsage:
+        """What the workspace's VM has used on the host, as of its newest answer or save; zero
+        before the VM first runs."""
+        body = await self._client._request("GET", f"/workspaces/{self.id}/usage")
+        return VmUsage(**body)
 
     async def delete(self) -> None:
         """Mark the workspace and its threads dead. Deleting again succeeds."""

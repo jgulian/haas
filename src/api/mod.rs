@@ -48,6 +48,7 @@ impl ApiConfig {
         Router::new()
             .route("/workspaces", post(workspaces::create))
             .route("/workspaces/{id}", delete(workspaces::delete))
+            .route("/workspaces/{id}/usage", get(workspaces::usage))
             .route("/threads", post(threads::create))
             .route("/threads/{id}", delete(threads::delete))
             .route("/threads/{id}/messages", post(threads::send))

@@ -3,6 +3,12 @@
 //! wall clock the harnesses and their manager share. Timings that copy an upstream harness's own
 //! limits stay with that harness's tools. Imports nothing from the crate.
 
+// TODO: these are all very bad, and we should not be using timing a lot.
+// We should hope for more things to have triggers and events, so we don't
+// keep checking things.
+// Timeouts are generally ok, but we should be making sure we test either side
+// of a timeout, not whether the timeout is correct.
+
 use std::time::Duration;
 
 use chrono::Utc;
@@ -34,10 +40,6 @@ pub(crate) const GUEST_SETUP_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The longest a workspace's setup script may run.
 pub(crate) const WORKSPACE_SETUP_LIMIT: Duration = Duration::from_secs(1800);
-
-/// How often a workspace checks whether its running commands have exited, so one that exits
-/// while nobody is waiting on it stops costing its thread command time.
-pub(crate) const COMMAND_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The longest one workspace runner call waits for a command to exit.
 pub(crate) const RUNNER_WAIT_SLICE: Duration = Duration::from_secs(5);

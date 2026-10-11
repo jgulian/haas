@@ -23,6 +23,7 @@ fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
         directory: Save::directory(token, generation),
         vm: serde_json::from_value(vm).unwrap(),
         sessions: Runner::default(),
+        usage: Usage::default(),
     }
 }
 
@@ -125,9 +126,25 @@ fn only_objects_of_the_workspace_outside_the_latest_save_are_unreferenced() {
 fn a_save_manifest_carries_the_runner_sessions() {
     let first = save(3, 1, &["os-3-1.qcow2"], &["workspace-3-1.raw"]);
     let mut stored: Value = serde_json::to_value(&first).unwrap();
+    stored["usage"] = json!({
+        "cpu_ms": 1500,
+        "cpu_stall_ms": 20,
+        "memory_stall_ms": 0,
+        "io_stall_ms": 7,
+        "memory_peak_bytes": 268_435_456,
+    });
     stored["sessions"] = json!({
-        "sessions": { "7": { "thread": 2, "offset": 120, "exited": false } },
-        "threads": { "2": { "total": { "secs": 4, "nanos": 500_000_000 }, "reported_ms": 4000 } },
+        "sessions": { "7": {
+            "thread": 2,
+            "offset": 120,
+            "started": { "secs": 30, "nanos": 0 },
+            "ended": null,
+        } },
+        "threads": { "2": {
+            "settled": { "secs": 4, "nanos": 500_000_000 },
+            "finished": [[{ "secs": 31, "nanos": 0 }, { "secs": 33, "nanos": 0 }]],
+            "reported_ms": 4000,
+        } },
     });
 
     let restored: Save = serde_json::from_value(stored.clone()).unwrap();

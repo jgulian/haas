@@ -39,7 +39,7 @@ use crate::{
     database::ThreadId,
     harness::image::Image,
     tools::{
-        AgentInput, AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus,
+        AfterExit, AgentInput, AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus,
         CommandResult, FileError, Fork, ShellRequest, ToolCall, WorkspaceTool, WriteStdinRequest,
     },
 };
@@ -742,6 +742,7 @@ fn apply_patch(arguments: &str, place: &Place) -> Plan {
             tty: false,
             yield_time_ms: None,
             timeout_ms: None,
+            after_exit: AfterExit::KillGroup,
         }),
         context: json!({ "truncation_policy": place.truncation.policy() }),
     }
@@ -1188,6 +1189,7 @@ fn exec_command(arguments: &str, place: &Place) -> Result<Plan, String> {
             tty: args.tty,
             yield_time_ms: Some(yield_time_ms),
             timeout_ms: None,
+            after_exit: AfterExit::KillGroup,
         }),
         context: exec_context(args.max_output_tokens, place),
     })

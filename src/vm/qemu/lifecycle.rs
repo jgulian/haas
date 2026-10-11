@@ -11,7 +11,10 @@ use tokio::{
 };
 use tracing::{Instrument, info_span, instrument};
 
-use crate::{network::NetworkAttachment, vm::CommandOutput};
+use crate::{
+    network::NetworkAttachment,
+    vm::{CommandOutput, Usage},
+};
 
 use super::{
     checkpoint::{self, CheckpointKind, Manifest},
@@ -324,6 +327,10 @@ impl Machine {
         let nanos = self.guest_agent.time().await?;
 
         Ok(UNIX_EPOCH + Duration::from_nanos(nanos))
+    }
+
+    pub(super) async fn usage(&self) -> Result<Usage> {
+        self.process.lock().await.usage()
     }
 
     pub(super) async fn kill(&self) -> Result<()> {

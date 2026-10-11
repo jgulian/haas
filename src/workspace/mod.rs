@@ -13,7 +13,6 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
 };
 
 use anyhow::{Context, Result, bail};
@@ -31,12 +30,12 @@ use crate::{
     harness::contract::{Request, Response},
     service::Shared,
     timing::{
-        COMMAND_POLL_INTERVAL, GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_LEASE,
-        WORKSPACE_RENEW_INTERVAL, WORKSPACE_SETUP_LIMIT,
+        GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL,
+        WORKSPACE_SETUP_LIMIT,
     },
     tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
     vm::{
-        GUEST_WORKSPACE,
+        GUEST_WORKSPACE, Usage,
         qemu::{Accelerator, CheckpointKind, Image, Qemu, SshConfig},
     },
 };
@@ -157,7 +156,8 @@ impl Holder<'_> {
     ///   fails to run, or the database or file store fails.
     async fn lifecycle(&mut self, args: &WorkspaceArgs, vm: &mut Option<Qemu>) -> Result<End> {
         let workspace = self.lease.workspace();
-        let (vm, mut runner, mut latest) = match workspace.state {
+        // What the VM's earlier QEMU processes used, before the one now running.
+        let (vm, mut runner, before, mut latest) = match workspace.state {
             WorkspaceState::Dead => {
                 let latest = match &workspace.checkpoint_pointer {
                     Some(pointer) => Some(
@@ -176,18 +176,19 @@ impl Holder<'_> {
             WorkspaceState::Requested => {
                 let built = self.build(args, vm).await?;
                 let runner = Runner::default();
+                let before = Usage::default();
                 let save = self
-                    .save(&built, &runner, None, CheckpointKind::Persist)
+                    .save(&built, &runner, before, None, CheckpointKind::Persist)
                     .await?;
                 if !self
                     .lease
-                    .mark_ready(self.saves.key(&save.manifest())?.as_str())
+                    .mark_ready(self.saves.key(&save.manifest())?.as_str(), &save.usage)
                     .await?
                 {
                     return Ok(End::LeaseLost);
                 }
 
-                (built, runner, save)
+                (built, runner, before, save)
             }
             WorkspaceState::Ready => {
                 let pointer = workspace
@@ -198,16 +199,15 @@ impl Holder<'_> {
                     .saves
                     .fetch(self.shared.file_store.as_ref(), pointer)
                     .await?;
-                if !self.lease.rollback().await? {
+                if !self.lease.rollback(&save.usage).await? {
                     return Ok(End::LeaseLost);
                 }
                 let restored = self.restore(&save, vm).await?;
 
-                (restored, save.sessions.clone(), save)
+                (restored, save.sessions.clone(), save.usage, save)
             }
         };
 
-        let mut polled: Option<Instant> = None;
         loop {
             let current = self
                 .shared
@@ -216,14 +216,9 @@ impl Holder<'_> {
                 .await?
                 .expect("The workspace row is never deleted");
             if current.state == WorkspaceState::Dead {
-                return self.die(&vm, &runner, &latest).await;
+                return self.die(&vm, &runner, before, &latest).await;
             }
 
-            // The first poll also starts the runner's clock after a build or restore.
-            if polled.is_none_or(|polled| polled.elapsed() >= COMMAND_POLL_INTERVAL) {
-                runner.poll(&vm).await?;
-                polled = Some(Instant::now());
-            }
             let Some(event) = self.lease.next_event().await? else {
                 sleep(POLL_INTERVAL).await;
                 continue;
@@ -243,10 +238,11 @@ impl Holder<'_> {
                 request.tool,
             )
             .await?;
-            let command_time = runner.command_time(event.thread_id.0);
+            let command_time = runner.command_time(&vm, event.thread_id.0).await?;
+            let vm_usage = before.then(vm.usage().await?);
             let save = if checkpoint {
                 Some(
-                    self.save(&vm, &runner, Some(&latest), CheckpointKind::Persist)
+                    self.save(&vm, &runner, before, Some(&latest), CheckpointKind::Persist)
                         .await?,
                 )
             } else {
@@ -268,6 +264,7 @@ impl Holder<'_> {
                     &response,
                     None,
                     pointer.as_ref().map(ObjectKey::as_str),
+                    &vm_usage,
                 )
                 .await?;
             if responded.is_none() {
@@ -374,13 +371,19 @@ impl Holder<'_> {
     ///
     /// # Errors
     /// - The hibernation, an upload, the database or a deletion fails.
-    async fn die(&mut self, vm: &Qemu, runner: &Runner, latest: &Save) -> Result<End> {
+    async fn die(
+        &mut self,
+        vm: &Qemu,
+        runner: &Runner,
+        before: Usage,
+        latest: &Save,
+    ) -> Result<End> {
         let save = self
-            .save(vm, runner, Some(latest), CheckpointKind::Hibernate)
+            .save(vm, runner, before, Some(latest), CheckpointKind::Hibernate)
             .await?;
         if !self
             .lease
-            .set_checkpoint(self.saves.key(&save.manifest())?.as_str())
+            .set_checkpoint(self.saves.key(&save.manifest())?.as_str(), &save.usage)
             .await?
         {
             return Ok(End::LeaseLost);
@@ -392,19 +395,23 @@ impl Holder<'_> {
         Ok(End::Dead)
     }
 
-    /// Saves the VM with the runner's sessions and uploads what `previous` didn't already
-    /// store. A `Persist` save leaves the VM running; a `Hibernate` one leaves it stopped. The
-    /// save isn't committed until the database points at it.
+    /// Saves the VM with the runner's sessions and its usage, `before` plus what the running
+    /// QEMU process used, and uploads what `previous` didn't already store. A `Persist` save
+    /// leaves the VM running; a `Hibernate` one leaves it stopped. The save isn't committed
+    /// until the database points at it.
     ///
     /// # Errors
-    /// - The VM fails to save or the file store fails; uploaded objects are then garbage.
+    /// - The VM's usage can't be read, the VM fails to save or the file store fails; uploaded
+    ///   objects are then garbage.
     async fn save(
         &mut self,
         vm: &Qemu,
         runner: &Runner,
+        before: Usage,
         previous: Option<&Save>,
         kind: CheckpointKind,
     ) -> Result<Save> {
+        let usage = before.then(vm.usage().await?);
         let directory = self.next_save().await?;
         let memory = self.saves.local(&Save::memory_in(&directory));
         let manifest = match kind {
@@ -415,6 +422,7 @@ impl Holder<'_> {
             directory,
             vm: manifest,
             sessions: runner.clone(),
+            usage,
         };
         self.saves
             .upload(self.shared.file_store.as_ref(), &save, previous)

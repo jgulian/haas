@@ -1,4 +1,5 @@
-//! Creating and deleting workspaces. The workspace manager builds and cleans them up.
+//! Creating and deleting workspaces, and reading what their VMs used. The workspace manager
+//! builds and cleans them up.
 
 use axum::{
     Json,
@@ -16,6 +17,7 @@ use crate::{
     database::{Consistency, Keyed, WorkspaceId},
     file_store::ObjectKey,
     service::Shared,
+    vm::Usage,
 };
 
 /// The `config` part of a create request.
@@ -97,6 +99,21 @@ async fn receive(mut field: Field<'_>) -> Result<NamedTempFile, ApiError> {
     file.sync_all().await?;
 
     Ok(temporary)
+}
+
+/// `GET /workspaces/{id}/usage`: what the workspace's VM has used on the host, as of its newest
+/// answer or save, across every thread on it.
+pub(super) async fn usage(
+    State(shared): State<Shared>,
+    Path(id): Path<WorkspaceId>,
+) -> Result<Json<Usage>, ApiError> {
+    let usage = shared
+        .database
+        .workspace_usage(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No such workspace"))?;
+
+    Ok(Json(usage))
 }
 
 /// `DELETE /workspaces/{id}`: marks the workspace and its threads dead.

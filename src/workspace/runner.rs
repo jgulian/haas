@@ -1,5 +1,5 @@
 //! Runs `shell` and `write_stdin` inside the guest through `runner.py`, sent with `python3 -c`
-//! over SSH, and measures each thread's command time on the host clock. Every call is safe to
+//! over SSH, and measures each thread's command time on the guest's clock. Every call is safe to
 //! repeat, so a failed SSH call is retried, and no runner call lasts as long as the command.
 //! Start at [`Runner`].
 
@@ -7,7 +7,7 @@
 mod tests;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     time::{Duration, Instant},
 };
@@ -33,18 +33,14 @@ const SESSIONS: &str = "/run/haas/sessions";
 /// instead of running the command twice. It is saved with the VM, whose memory holds the
 /// sessions themselves, so a rollback rewinds command time with them.
 ///
-/// Command time is measured on the host clock, where the agent can't touch it: a thread accrues
-/// it whenever one of its sessions is running as far as the host knows, from the `shell`
-/// request that started it until the host sees it exit, counting overlapping sessions once.
-/// The host sees an exit while a request waits on the session, or from [`Self::poll`].
+/// Command time is measured on the guest's monotonic clock, which skips the time the VM spends
+/// saved: a thread accrues it from when one of its commands started until it exited, counting
+/// overlapping commands once. The guest stamps both ends, so learning of an exit late costs
+/// nothing.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Runner {
     sessions: HashMap<u64, Session>,
     threads: HashMap<i64, ThreadTime>,
-    /// When command time was last brought up to date. Never saved, so a restored runner starts
-    /// counting afresh and the time the VM spent saved, or haas spent down, adds nothing.
-    #[serde(skip)]
-    counted_until: Option<Instant>,
 }
 
 /// A live session.
@@ -54,15 +50,21 @@ struct Session {
     thread: i64,
     /// Its output already returned, in bytes.
     offset: u64,
-    /// [`Runner::poll`] saw it exit, so it no longer accrues command time, but no request has
-    /// returned its exit yet.
-    exited: bool,
+    /// When the command started, on the guest's clock.
+    started: Duration,
+    /// When the command exited, once the host learned it. Its interval then belongs to its
+    /// thread's [`ThreadTime`], though no request has returned its exit yet.
+    ended: Option<Duration>,
 }
 
-/// One thread's command time.
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+/// One thread's command time: the union of its commands' intervals on the guest's clock.
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ThreadTime {
-    total: Duration,
+    /// The length of finished intervals that end before anything still running started, so
+    /// nothing can overlap them any more.
+    settled: Duration,
+    /// The other finished intervals, as `(start, end)`, disjoint and sorted.
+    finished: Vec<(Duration, Duration)>,
     /// The `total_ms` of the thread's last workspace response.
     reported_ms: u64,
 }
@@ -74,6 +76,16 @@ struct Output {
     end: u64,
     exit_code: Option<i32>,
     timed_out: bool,
+    /// When the command exited, in seconds on the guest's clock.
+    ended: Option<f64>,
+}
+
+/// What a `status` call returns: the guest's clock now, and when each exited session ended, all
+/// in seconds.
+#[derive(Deserialize)]
+struct Status {
+    now: f64,
+    ended: Vec<(u64, f64)>,
 }
 
 impl Runner {
@@ -93,18 +105,18 @@ impl Runner {
         }
 
         let started = Instant::now();
-        call::<Value>(
+        let guest_started: f64 = call(
             vm,
             json!({ "op": "start", "session": session, "request": request }),
         )
         .await?;
-        self.count();
         self.sessions.insert(
             session,
             Session {
                 thread,
                 offset: 0,
-                exited: false,
+                started: Duration::from_secs_f64(guest_started),
+                ended: None,
             },
         );
 
@@ -148,58 +160,53 @@ impl Runner {
 
     /// `thread`'s command time so far, and how much it grew since the last call for `thread`,
     /// which answered its previous workspace response.
-    pub(super) fn command_time(&mut self, thread: i64) -> CommandTime {
-        self.count();
-        let time = self.threads.entry(thread).or_default();
-        let total_ms = time.total.as_millis() as u64;
-        let step_ms = total_ms - time.reported_ms;
-        time.reported_ms = total_ms;
-
-        CommandTime { step_ms, total_ms }
-    }
-
-    /// Checks whether each session still running has exited, so one nobody is waiting on stops
-    /// accruing command time.
     ///
     /// # Errors
     /// - The runner keeps failing over SSH.
-    pub(super) async fn poll(&mut self, vm: &Qemu) -> Result<()> {
-        self.count();
+    pub(super) async fn command_time(&mut self, vm: &Qemu, thread: i64) -> Result<CommandTime> {
         let running: Vec<u64> = self
             .sessions
             .iter()
-            .filter(|(_, session)| !session.exited)
+            .filter(|(_, session)| session.ended.is_none())
             .map(|(name, _)| *name)
             .collect();
-        for name in running {
-            let exited: bool = call(vm, json!({ "op": "wait", "session": name, "ms": 0 })).await?;
-            if exited {
-                self.count();
-                self.sessions
-                    .get_mut(&name)
-                    .expect("Only collect removes a session")
-                    .exited = true;
-            }
+        let status: Status = call(vm, json!({ "op": "status", "sessions": running })).await?;
+        for (name, ended) in status.ended {
+            self.end(name, Duration::from_secs_f64(ended));
         }
 
-        Ok(())
+        let open: Vec<Duration> = self
+            .sessions
+            .values()
+            .filter(|session| session.thread == thread && session.ended.is_none())
+            .map(|session| session.started)
+            .collect();
+        let time = self.threads.entry(thread).or_default();
+        let total_ms = time
+            .total(&open, Duration::from_secs_f64(status.now))
+            .as_millis() as u64;
+        // A command that exits while `status` runs can end a moment before the `now` it was
+        // counted up to, so the total may dip by under a millisecond; it is reported as it was.
+        let step_ms = total_ms.saturating_sub(time.reported_ms);
+        time.reported_ms += step_ms;
+
+        Ok(CommandTime {
+            step_ms,
+            total_ms: time.reported_ms,
+        })
     }
 
-    /// Adds the time since the last count to every thread with a session still running.
-    fn count(&mut self) {
-        let now = Instant::now();
-        if let Some(since) = self.counted_until {
-            let running: HashSet<i64> = self
-                .sessions
-                .values()
-                .filter(|session| !session.exited)
-                .map(|session| session.thread)
-                .collect();
-            for thread in running {
-                self.threads.entry(thread).or_default().total += now - since;
-            }
-        }
-        self.counted_until = Some(now);
+    /// Records that session `name` exited at `ended`, moving its interval to its thread.
+    fn end(&mut self, name: u64, ended: Duration) {
+        let session = self
+            .sessions
+            .get_mut(&name)
+            .expect("Only collect removes a session");
+        session.ended = Some(ended);
+        self.threads
+            .entry(session.thread)
+            .or_default()
+            .finish((session.started, ended));
     }
 
     /// The nearest directory at or above `directory` in the guest that holds `.git`.
@@ -242,7 +249,10 @@ impl Runner {
         )
         .await?;
         if read.exit_code.is_some() {
-            self.count();
+            if self.sessions[&session].ended.is_none() {
+                let ended = read.ended.expect("An exited command has an end");
+                self.end(session, Duration::from_secs_f64(ended));
+            }
             call::<Value>(vm, json!({ "op": "remove", "session": session })).await?;
             self.sessions.remove(&session);
         } else {
@@ -311,4 +321,45 @@ where
 
 pub(super) fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+impl ThreadTime {
+    /// Adds a finished command's `(start, end)` interval.
+    fn finish(&mut self, interval: (Duration, Duration)) {
+        self.finished.push(interval);
+        self.finished = union(std::mem::take(&mut self.finished));
+    }
+
+    /// The thread's command time at `now`, with its commands still running since `open`. Settles
+    /// the finished intervals nothing can overlap any more.
+    fn total(&mut self, open: &[Duration], now: Duration) -> Duration {
+        let horizon = open.iter().copied().fold(now, Duration::min);
+        let unsettled = self.finished.partition_point(|(_, end)| *end <= horizon);
+        for (start, end) in self.finished.drain(..unsettled) {
+            self.settled += end - start;
+        }
+
+        let mut intervals = self.finished.clone();
+        intervals.extend(open.iter().map(|started| (*started, now.max(*started))));
+
+        self.settled
+            + union(intervals)
+                .into_iter()
+                .map(|(start, end)| end - start)
+                .sum::<Duration>()
+    }
+}
+
+/// `intervals` merged into disjoint ones, sorted by start.
+fn union(mut intervals: Vec<(Duration, Duration)>) -> Vec<(Duration, Duration)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(Duration, Duration)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+
+    merged
 }

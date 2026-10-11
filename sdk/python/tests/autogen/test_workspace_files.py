@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
-from haas import CommandTime, Conflict, Haas, HaasError
+from haas import CommandTime, Conflict, Haas, HaasError, NotFound, VmUsage
 
 
 async def next_request(harness, thread_id):
@@ -109,7 +109,12 @@ def test_the_route_takes_only_file_work_and_not_mid_step(server, harness):
             async with httpx.AsyncClient(base_url=server.url) as http:
                 shell = await http.post(
                     f"/threads/{thread.id}/workspace",
-                    json={"tool": "shell", "argv": ["ls"], "workdir": "/workspace"},
+                    json={
+                        "tool": "shell",
+                        "argv": ["ls"],
+                        "workdir": "/workspace",
+                        "after_exit": "kill_group",
+                    },
                 )
                 assert shell.status_code == 400
                 forged = await http.post(
@@ -160,5 +165,34 @@ def test_command_time_is_the_newest_surviving_workspace_answer(server, harness):
 
             harness.rollback(thread.id, answered[1])
             assert await thread.command_time() == 1200
+
+    asyncio.run(scenario())
+
+
+def test_a_workspace_reports_its_vm_usage(server, harness):
+    async def scenario():
+        async with Haas(server.url) as haas:
+            thread = await thread_with_workspace(haas)
+            workspace = thread.workspace
+            assert await workspace.vm_usage() == VmUsage(
+                cpu_ms=0,
+                cpu_stall_ms=0,
+                memory_stall_ms=0,
+                io_stall_ms=0,
+                memory_peak_bytes=0,
+            )
+
+            usage = VmUsage(
+                cpu_ms=1500,
+                cpu_stall_ms=20,
+                memory_stall_ms=3,
+                io_stall_ms=7,
+                memory_peak_bytes=268435456,
+            )
+            harness.set_vm_usage(workspace.id, usage)
+            assert await workspace.vm_usage() == usage
+
+            with pytest.raises(NotFound):
+                await haas.workspace(workspace.id + 1000).vm_usage()
 
     asyncio.run(scenario())

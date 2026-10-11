@@ -19,7 +19,7 @@ use super::{remove_directory, runner::Runner};
 use crate::{
     database::WorkspaceId,
     file_store::{FileStore, ObjectKey},
-    vm::qemu::Manifest,
+    vm::{Usage, qemu::Manifest},
 };
 
 const MEMORY: &str = "memory.bin";
@@ -37,6 +37,8 @@ pub(super) struct Save {
     pub(super) directory: String,
     pub(super) vm: Manifest,
     pub(super) sessions: Runner,
+    /// What the VM used on the host up to this save, across all its earlier restores.
+    pub(super) usage: Usage,
 }
 
 impl Save {

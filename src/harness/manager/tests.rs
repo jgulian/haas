@@ -20,7 +20,8 @@ use crate::{
             workspace_answer,
         },
     },
-    tools::{CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
+    tools::{AfterExit, CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
+    vm::Usage,
 };
 
 fn stored(
@@ -351,7 +352,10 @@ async fn answer_turn(database: &Database, workspace: WorkspaceId) {
             tool => panic!("these threads ask the workspace for no {tool:?}"),
         };
         let answer = serde_json::to_value(answer).unwrap();
-        lease.respond(&next, &answer, None, None).await.unwrap();
+        lease
+            .respond(&next, &answer, None, None, &Usage::default())
+            .await
+            .unwrap();
         event = lease.next_event().await.unwrap();
     }
     lease.release().await.unwrap();
@@ -529,6 +533,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
             tty: false,
             yield_time_ms: None,
             timeout_ms: None,
+            after_exit: AfterExit::KillGroup,
         }),
         checkpoint: false,
     });
@@ -577,7 +582,13 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
         wall_time_ms: 1,
     }));
     workspace_lease
-        .respond(&event, &serde_json::to_value(ran).unwrap(), None, None)
+        .respond(
+            &event,
+            &serde_json::to_value(ran).unwrap(),
+            None,
+            None,
+            &Usage::default(),
+        )
         .await
         .unwrap();
     let checkpoint = next_event(&workspace_lease).await;
@@ -603,6 +614,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
             &serde_json::to_value(checkpointed).unwrap(),
             None,
             Some("saves/1"),
+            &Usage::default(),
         )
         .await
         .unwrap();

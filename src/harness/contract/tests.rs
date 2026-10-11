@@ -43,7 +43,10 @@ fn harness_only_variants_encode_like_the_shared_ones() {
     let requests = serde_json::json!([
         { "type": "workspace", "tool": "metadata" },
         { "type": "workspace", "tool": "clock" },
-        { "type": "workspace", "tool": "shell", "argv": ["bash", "-c", "ls"], "workdir": "/workspace" },
+        {
+            "type": "workspace", "tool": "shell", "argv": ["bash", "-c", "ls"], "workdir": "/workspace",
+            "after_exit": "kill_group",
+        },
         { "type": "workspace", "tool": "write_stdin", "session_id": 3, "yield_time_ms": 250 },
         { "type": "agent", "agent": "spawn", "prompt": "Say hi", "fork": "all" },
         { "type": "agent", "agent": "list" },

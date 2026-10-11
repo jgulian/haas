@@ -75,9 +75,24 @@ pub struct ShellRequest {
     pub tty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yield_time_ms: Option<u64>,
-    /// Kill the command once this has passed.
+    /// Kill the command once this has passed: SIGTERM to its process group, then SIGKILL if it
+    /// still runs 3 s later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    pub after_exit: AfterExit,
+}
+
+/// What happens to the rest of a command's process group, such as `cmd &`, once the command
+/// itself exits. Each harness picks the rule its upstream follows; processes that left the group
+/// are never touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterExit {
+    /// SIGKILL the group, as Codex does when it drops a finished session.
+    KillGroup,
+    /// SIGTERM the group only if the command exited non-zero, as OpenCode's process library
+    /// does; after a zero exit the group keeps running.
+    KillGroupOnFailure,
 }
 
 /// Write to a running command's standard input, or poll it when `chars` is empty. It returns
@@ -162,9 +177,9 @@ impl fmt::Display for FileError {
 }
 
 /// How long a thread's commands have run in the workspace, counting time when several run at
-/// once only once, on the host clock: a command counts from its `shell` request until the
-/// workspace sees it exit, and a saved or restored VM adds nothing. Every workspace response
-/// carries it; the harness never shows it to the model.
+/// once only once: a command counts from when it started in the guest until it exited, and the
+/// time a VM spends saved adds nothing. Every workspace response carries it; the harness never
+/// shows it to the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandTime {

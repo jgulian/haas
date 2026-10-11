@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::{
     harness::image::Image,
-    tools::{AgentRequest, CommandResult, FileError, ShellRequest, WorkspaceTool},
+    tools::{AfterExit, AgentRequest, CommandResult, FileError, ShellRequest, WorkspaceTool},
 };
 
 /// OpenCode's `bash` default timeout, in milliseconds.
@@ -232,6 +232,7 @@ fn files(tool: &str, input: &Value, place: &Place) -> Plan {
             tty: false,
             yield_time_ms: None,
             timeout_ms: None,
+            after_exit: AfterExit::KillGroup,
         }),
         context: json!({}),
     }
@@ -292,6 +293,7 @@ fn bash(call_id: &str, input: &Value, place: &Place) -> Plan {
             yield_time_ms: None,
             // OpenCode kills the command 100 ms after its timeout.
             timeout_ms: Some(timeout_ms + 100),
+            after_exit: AfterExit::KillGroupOnFailure,
         }),
         context: json!({ "timeout_ms": timeout_ms, "file": file }),
     }
@@ -549,6 +551,7 @@ fn shell<const N: usize>(argv: [&str; N], place: &Place, context: Value) -> Plan
             tty: false,
             yield_time_ms: None,
             timeout_ms: None,
+            after_exit: AfterExit::KillGroup,
         }),
         context,
     }
