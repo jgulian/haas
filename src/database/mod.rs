@@ -36,7 +36,7 @@ pub use workspace_lease::WorkspaceLease;
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, checkpoint_pointer, \
+const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, checkpoint_pointer, \
                                  model_consistency, external_tool_consistency, \
                                  workspace_consistency";
 
@@ -113,16 +113,18 @@ impl Database {
     pub async fn create_workspace(
         &self,
         artifact_pointer: Option<&str>,
+        setup: Option<&str>,
         consistency: Consistency,
         idempotency_key: Option<&str>,
     ) -> Result<Keyed<WorkspaceId>> {
         let created = sqlx::query(
-            "INSERT INTO workspaces (state, artifact_pointer, model_consistency, \
+            "INSERT INTO workspaces (state, artifact_pointer, setup, model_consistency, \
              external_tool_consistency, workspace_consistency, idempotency_key) \
-             VALUES ('requested', $1, $2, $3, $4, $5) \
+             VALUES ('requested', $1, $2, $3, $4, $5, $6) \
              ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",
         )
         .bind(artifact_pointer)
+        .bind(setup)
         .bind(i64::from(consistency.model))
         .bind(i64::from(consistency.external_tool))
         .bind(i64::from(consistency.workspace))

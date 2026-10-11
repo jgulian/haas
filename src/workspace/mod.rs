@@ -19,7 +19,10 @@ use bytes::Bytes;
 use tokio::{process::Command, time::sleep};
 use uuid::Uuid;
 
-use self::{runner::Runner, save::Save};
+use self::{
+    runner::{Runner, quote},
+    save::Save,
+};
 
 use crate::{
     database::{WorkspaceEvent, WorkspaceLease, WorkspaceState},
@@ -28,7 +31,7 @@ use crate::{
     service::Shared,
     timing::{
         COMMAND_POLL_INTERVAL, GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_LEASE,
-        WORKSPACE_RENEW_INTERVAL,
+        WORKSPACE_RENEW_INTERVAL, WORKSPACE_SETUP_LIMIT,
     },
     tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
     vm::{
@@ -265,11 +268,14 @@ impl Holder<'_> {
     }
 
     /// Downloads the workspace's archive into a fresh host directory and starts its VM,
-    /// waiting until the runner can use it.
+    /// waiting until the runner can use it, then runs the workspace's setup script as root in
+    /// the workspace directory, which by then holds the archive's files.
     ///
     /// # Errors
     /// - The archive can't be downloaded or created, QEMU fails to start, or the guest never
     ///   answers SSH.
+    /// - The setup script exits non-zero or outlives its limit. The workspace stays requested,
+    ///   so the next holder builds it again.
     async fn build(&self, args: &WorkspaceArgs, vm: &mut Option<Qemu>) -> Result<Qemu> {
         // Whatever an earlier holder left here belongs to no save.
         remove_directory(&self.directory).await?;
@@ -301,6 +307,25 @@ impl Holder<'_> {
         // Cloud-init can still be installing packages when SSH first accepts connections.
         while !started.exec("command -v python3").await?.success() {
             sleep(GUEST_SETUP_POLL_INTERVAL).await;
+        }
+
+        if let Some(setup) = &self.lease.workspace().setup {
+            // Cloud-init can still hold the package database after `python3` appears.
+            let command = format!(
+                "cloud-init status --wait >/dev/null; cd {GUEST_WORKSPACE} && doas sh -c {}",
+                quote(setup)
+            );
+            let output = started
+                .exec_with_input(&command, &[], Some(WORKSPACE_SETUP_LIMIT))
+                .await?;
+            if !output.success() {
+                bail!(
+                    "The workspace's setup exited with {}:\n{}{}",
+                    output.exit_code,
+                    output.stdout,
+                    output.stderr
+                );
+            }
         }
 
         Ok(started)

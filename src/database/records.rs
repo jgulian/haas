@@ -161,6 +161,7 @@ pub struct WorkspaceRecord {
     pub id: WorkspaceId,
     pub state: WorkspaceState,
     pub artifact_pointer: Option<String>,
+    pub setup: Option<String>,
     pub checkpoint_pointer: Option<String>,
     pub consistency: Consistency,
 }
@@ -171,6 +172,7 @@ impl WorkspaceRecord {
             id: WorkspaceId(row.try_get("id")?),
             state: WorkspaceState::from_sql(&row.try_get::<String, _>("state")?)?,
             artifact_pointer: row.try_get("artifact_pointer")?,
+            setup: row.try_get("setup")?,
             checkpoint_pointer: row.try_get("checkpoint_pointer")?,
             consistency: Consistency {
                 model: row.try_get::<i64, _>("model_consistency")? == 1,

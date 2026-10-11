@@ -124,7 +124,7 @@ async fn parent() -> (TempDir, Database, WorkspaceId, ThreadLease) {
     );
     let database = Database::open(&url).await.unwrap();
     let Keyed::Created(workspace) = database
-        .create_workspace(None, Consistency::default(), None)
+        .create_workspace(None, None, Consistency::default(), None)
         .await
         .unwrap()
     else {

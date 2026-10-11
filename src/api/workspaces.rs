@@ -25,6 +25,7 @@ struct WorkspaceConfig {
     #[serde(default)]
     consistency: Consistency,
     idempotency_key: Option<String>,
+    setup: Option<String>,
 }
 
 /// `POST /workspaces`: a multipart body with a `config` part, then an optional `archive` part.
@@ -62,6 +63,7 @@ pub(super) async fn create(
         .database
         .create_workspace(
             key.as_ref().map(ObjectKey::as_str),
+            config.setup.as_deref(),
             config.consistency,
             config.idempotency_key.as_deref(),
         )

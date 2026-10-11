@@ -6,6 +6,8 @@ CREATE TABLE IF NOT EXISTS workspaces (
     id {identity},
     state TEXT NOT NULL CHECK (state IN ('requested', 'ready', 'dead')),
     artifact_pointer TEXT,
+    -- A shell script the workspace service runs once, after the archive is in place.
+    setup TEXT,
     checkpoint_pointer TEXT,
     -- The last sequence index whose request the checkpoint holds the effects of. Answers
     -- after it are speculative.

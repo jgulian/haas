@@ -32,7 +32,7 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
     async def scenario():
         async with Haas(server.url) as haas:
             workspace = await haas.create_workspace(
-                archive, consistency=Consistency(model=True)
+                archive, setup="true", consistency=Consistency(model=True)
             )
 
             @tool

@@ -65,6 +65,7 @@ async fn thread(database: &Database) -> Result<(WorkspaceId, ThreadId)> {
     let workspace = database
         .create_workspace(
             Some("workspaces/1/archive.tar.gz"),
+            None,
             Consistency {
                 model: true,
                 external_tool: false,
@@ -640,14 +641,14 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
     for TestDatabase { database, name, .. } in databases().await? {
         let consistency = Consistency::default();
         let Keyed::Created(workspace) = database
-            .create_workspace(None, consistency, Some("repo"))
+            .create_workspace(None, None, consistency, Some("repo"))
             .await?
         else {
             panic!("{name}: the first use of a key creates");
         };
         assert_eq!(
             database
-                .create_workspace(None, consistency, Some("repo"))
+                .create_workspace(None, None, consistency, Some("repo"))
                 .await?,
             Keyed::Existing(workspace),
             "{name}"
@@ -665,7 +666,9 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
                 .await?,
             Some(Keyed::Existing(thread))
         );
-        let Keyed::Created(other) = database.create_workspace(None, consistency, None).await?
+        let Keyed::Created(other) = database
+            .create_workspace(None, None, consistency, None)
+            .await?
         else {
             panic!("{name}: a workspace without a key is created");
         };
@@ -1078,7 +1081,7 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
 async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
     for TestDatabase { database, name, .. } in databases().await? {
         let Keyed::Created(workspace) = database
-            .create_workspace(None, Consistency::default(), None)
+            .create_workspace(None, None, Consistency::default(), None)
             .await?
         else {
             panic!("a workspace without a key is always created");

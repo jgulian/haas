@@ -124,7 +124,11 @@ async fn a_long_poll_returns_when_a_row_arrives_or_the_wait_ends() -> Result<()>
 #[tokio::test]
 async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> Result<()> {
     let server = Server::start().await?;
-    let config = json!({ "consistency": { "model": true }, "idempotency_key": "repo" });
+    let config = json!({
+        "consistency": { "model": true },
+        "idempotency_key": "repo",
+        "setup": "apk add python3",
+    });
     let (status, body) = server
         .post_workspace(config.clone(), Some(b"archive bytes"))
         .await?;
@@ -134,6 +138,7 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
     let record = server.database.workspace(WorkspaceId(id)).await?.unwrap();
     assert!(record.consistency.model);
     assert!(!record.consistency.workspace);
+    assert_eq!(record.setup.as_deref(), Some("apk add python3"));
     let pointer = ObjectKey::new(record.artifact_pointer.unwrap())?;
     assert!(pointer.as_str().starts_with("archives/"), "{pointer}");
     assert_eq!(

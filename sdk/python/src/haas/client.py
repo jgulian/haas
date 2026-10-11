@@ -84,12 +84,15 @@ class Haas:
         self,
         source: str | Path | Git | None = None,
         *,
+        setup: str | None = None,
         idempotency_key: str | None = None,
         consistency: Consistency | None = None,
     ) -> "Workspace":
         """Asks for a workspace holding `source`, uploaded from this machine: a local directory,
         everything in it included; a gzip tarball of one; or a `Git` repository. Without one the
-        workspace starts empty.
+        workspace starts empty. `setup` is a shell script run once as root in the workspace
+        directory, after `source` is in place and before any thread runs; a failing script
+        leaves the workspace being built again until it succeeds.
 
         Errors:
         - HaasError: the API refused, or cloning the repository failed.
@@ -102,6 +105,7 @@ class Haas:
         config = {
             "consistency": asdict(consistency or Consistency()),
             "idempotency_key": idempotency_key or new_key(),
+            "setup": setup,
         }
         files: list[tuple[str, Any]] = [
             ("config", (None, json.dumps(config), "application/json"))

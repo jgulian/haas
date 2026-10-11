@@ -892,7 +892,9 @@ async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, T
         external_tool: false,
         workspace: false,
     };
-    let Keyed::Created(workspace) = database.create_workspace(None, consistency, None).await?
+    let Keyed::Created(workspace) = database
+        .create_workspace(None, None, consistency, None)
+        .await?
     else {
         anyhow::bail!("A workspace without a key is always created");
     };
