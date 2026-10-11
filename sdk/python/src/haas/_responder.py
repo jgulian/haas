@@ -1,3 +1,7 @@
+"""The websocket that answers the model and client-tool requests of every thread on some
+workspaces, one task per request. Start at `Responder`.
+"""
+
 import asyncio
 import base64
 import json
@@ -10,12 +14,12 @@ from typing import TYPE_CHECKING, Any, Self
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
-from .models import InvalidRequest, Model, ModelCall, ToolContext
-from .retry import Retryable, retry
+from ._models import InvalidRequest, Model, ModelCall, ToolContext
+from ._retry import Retryable, retry
 
 if TYPE_CHECKING:
-    from .client import Haas
-    from .tools import Tool
+    from ._client import Haas
+    from ._tools import Tool
 
 logger = logging.getLogger("haas")
 

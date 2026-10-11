@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Build the Rust API docs, including private items, and optionally serve them locally."""
+"""Build the Rust API docs, including private items, and the Python SDK reference, and optionally
+serve them locally."""
 
 import argparse
 import functools
@@ -11,9 +12,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from check import PYTHON
+
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "target/doc"
 HEADER = ROOT / "scripts/rustdoc-header.html"
+# Builds the Python SDK reference into `target/doc/python`, beside the Rust docs so one server
+# serves both.
+SDK_CONFIG = ROOT / "sdk/python/mkdocs.yml"
 # A `# Properties` entry names its test as `path/to/file.rs::test_name`.
 TEST_REFERENCE = re.compile(r"`((?:src|tests)/[\w/]+\.rs)::(\w+)`")
 
@@ -48,6 +54,11 @@ def build():
             f"--html-in-header {HEADER}",
         },
     )
+    subprocess.run(
+        [*PYTHON, "mkdocs", "build", "--strict", "--config-file", SDK_CONFIG],
+        cwd=ROOT,
+        check=True,
+    )
 
 
 def main():
@@ -67,7 +78,8 @@ def main():
             http.server.SimpleHTTPRequestHandler, directory=DOCS
         )
         with http.server.ThreadingHTTPServer((args.host, args.port), handler) as server:
-            print(f"Serving http://{args.host}:{args.port}/haas/vm/qemu/", flush=True)
+            url = f"http://{args.host}:{args.port}"
+            print(f"Serving {url}/haas/ and {url}/python/", flush=True)
             server.serve_forever()
 
 

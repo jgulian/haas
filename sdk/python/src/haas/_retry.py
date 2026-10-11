@@ -1,3 +1,7 @@
+"""Retrying API calls with backoff while the API is unreachable or failing with a 5xx, until a
+client's `give_up_after`. Start at `retry`.
+"""
+
 import logging
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
@@ -12,7 +16,7 @@ from tenacity import (
     wait_random_exponential,
 )
 
-from .models import ApiUnavailable
+from ._models import ApiUnavailable
 
 logger = logging.getLogger("haas")
 

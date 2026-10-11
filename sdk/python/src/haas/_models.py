@@ -1,3 +1,8 @@
+"""The values and errors the rest of the SDK shares: log rows and pages, turn results, workspace
+settings, the `Model` protocol a responder calls, and the `HaasError` hierarchy. Imports only
+`events` at runtime. Start at `LogRow`.
+"""
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -7,7 +12,7 @@ from pydantic import TypeAdapter
 from .events import Completed, Event, Interrupted
 
 if TYPE_CHECKING:
-    from .client import Workspace
+    from ._client import Workspace
 
 EVENTS = TypeAdapter(Event)
 

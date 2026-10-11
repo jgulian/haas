@@ -1,10 +1,14 @@
+"""The client's local state file, which lets a restarted program resume where it left off.
+Start at `State`.
+"""
+
 import fcntl
 import json
 import os
 from pathlib import Path
 from typing import Any
 
-from .models import HaasError
+from ._models import HaasError
 
 
 class State:

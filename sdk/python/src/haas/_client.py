@@ -1,3 +1,8 @@
+"""The HTTP client: `Haas`, the `Workspace` and `Thread` handles it returns, and the long polls
+that follow a thread's log. Imports the other private modules; the package re-exports its public
+names. Start at `Haas`.
+"""
+
 import asyncio
 import io
 import json
@@ -14,8 +19,7 @@ from typing import TYPE_CHECKING, Any, Self, overload
 
 import httpx
 
-from .events import Content, Failed, TurnFinished, TurnStarted
-from .models import (
+from ._models import (
     Conflict,
     Consistency,
     Git,
@@ -30,12 +34,13 @@ from .models import (
     TurnResult,
     VmUsage,
 )
-from .responder import Responder
-from .retry import Retryable, retry
-from .state import State
+from ._responder import Responder
+from ._retry import Retryable, retry
+from ._state import State
+from .events import Content, Failed, TurnFinished, TurnStarted
 
 if TYPE_CHECKING:
-    from .tools import Tool
+    from ._tools import Tool
 
 # How long each long poll waits on the server for new rows.
 FOLLOW_WAIT_MS = 30_000

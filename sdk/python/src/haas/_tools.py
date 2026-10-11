@@ -12,7 +12,7 @@ from typing import Any, get_type_hints
 
 from pydantic import BaseModel, create_model
 
-from .models import ToolContext
+from ._models import ToolContext
 
 
 @dataclass(frozen=True)

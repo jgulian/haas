@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import httpx
 from openai import AsyncOpenAI, AsyncStream
 
-from .models import ModelCall
+from ._models import ModelCall
 
 AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
 TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
