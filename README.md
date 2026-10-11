@@ -5,9 +5,7 @@
 > of Harnesses?
 
 Future features
- * Image attachments
  * Analytics
- * LLM Provider Multiplexing
  * Live tool call prediction and scaling
  * Codex
    * Steering (kind of implemented)
