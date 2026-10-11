@@ -1156,3 +1156,101 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn a_request_after_a_speculative_result_waits_until_a_checkpoint_holds_it() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, first) = thread(&database).await?;
+        let message = append(&database, first, None, json!("hi")).await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        let before = committed(
+            lease
+                .commit(
+                    message,
+                    vec![
+                        request(Target::Model, json!({ "call": 1 })),
+                        request(Target::Workspace, json!({ "tool": "bash" })),
+                    ],
+                    true,
+                )
+                .await?,
+        );
+        let Some(Keyed::Created(second)) = database
+            .create_thread(&new_thread(workspace, None), None)
+            .await?
+        else {
+            panic!("a thread on a live workspace is created");
+        };
+        let message = append(&database, second, None, json!("hi")).await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert_eq!(lease.thread().id, second, "{name}");
+        let other = committed(
+            lease
+                .commit(
+                    message,
+                    vec![request(Target::Model, json!({ "call": 2 }))],
+                    true,
+                )
+                .await?,
+        );
+
+        let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let event = workspace.next_event().await?.unwrap();
+        let speculative = workspace
+            .respond(&event, &json!("bash"), None, None)
+            .await?
+            .unwrap();
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert_eq!(lease.thread().id, first, "{name}");
+        let after = committed(
+            lease
+                .commit(
+                    speculative,
+                    vec![
+                        request(Target::Model, json!({ "call": 3 })),
+                        request(Target::Client, json!({ "tool": "open" })),
+                        request(Target::Workspace, json!({ "tool": "checkpoint" })),
+                    ],
+                    true,
+                )
+                .await?,
+        );
+        let pending = || async {
+            Ok::<_, anyhow::Error>(
+                database
+                    .pending_requests(None, &[Target::Model, Target::Client])
+                    .await?
+                    .into_iter()
+                    .map(|pending| (pending.thread_id, pending.request))
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        // Under model consistency only the model request after the speculative result waits;
+        // the one before it, the client request, and the other thread's are pending.
+        assert_eq!(
+            pending().await?,
+            [(first, before[0]), (first, after[1]), (second, other[0]),],
+            "{name}"
+        );
+
+        let event = workspace.next_event().await?.unwrap();
+        assert_eq!(event.request, after[2], "{name}");
+        workspace
+            .respond(&event, &json!("checkpoint"), None, Some("saves/1"))
+            .await?
+            .unwrap();
+        assert_eq!(
+            pending().await?,
+            [
+                (first, before[0]),
+                (first, after[0]),
+                (first, after[1]),
+                (second, other[0]),
+            ],
+            "{name}: the checkpoint holds the result"
+        );
+    }
+
+    Ok(())
+}

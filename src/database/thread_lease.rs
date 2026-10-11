@@ -81,8 +81,9 @@ impl ThreadLease {
     pub async fn waits_for_checkpoint(&self, target: Target) -> Result<bool> {
         let waits = sqlx::query(AssertSqlSafe(format!(
             "{} LIMIT 1",
-            checkpoint_waits("$1", &format!("'{}'", target.as_sql()))
+            checkpoint_waits("$1", "$2", &format!("'{}'", target.as_sql()))
         )))
+        .bind(self.thread.workspace_id.0)
         .bind(self.thread.id.0)
         .fetch_optional(&self.database.pool)
         .await?;

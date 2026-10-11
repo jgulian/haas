@@ -40,21 +40,29 @@ const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, checkpoint_
                                  model_consistency, external_tool_consistency, \
                                  workspace_consistency";
 
-/// The workspace results the checkpoint doesn't hold, as `ue` (the workspace event), `uw`
-/// (its workspace) and `ur` (the result row). Callers append `AND` conditions.
-const UNCHECKPOINTED: &str = "FROM workspace_events ue \
-                              JOIN workspaces uw ON uw.id = ue.workspace_id \
-                              JOIN thread_log ur ON ur.thread_id = ue.thread_id \
-                                AND ur.responds_to = ue.request_event_id \
-                              WHERE ue.sequence_index > uw.checkpoint_through";
+/// The workspace results the checkpoint doesn't hold, as `uw` (the workspace), `ue` (its
+/// workspace event) and `ur` (the result row). Callers append `AND` conditions, including one
+/// that fixes `uw`. `CROSS JOIN` pins this join order on SQLite, so the workspace's
+/// uncheckpointed queue tail drives the lookup instead of every earlier event of a thread.
+const UNCHECKPOINTED: &str = "FROM workspaces uw \
+                              CROSS JOIN workspace_events ue \
+                              CROSS JOIN thread_log ur \
+                              WHERE ue.workspace_id = uw.id \
+                                AND ue.sequence_index > uw.checkpoint_through \
+                                AND ur.thread_id = ue.thread_id \
+                                AND ur.responds_to = ue.request_event_id";
 
 /// Selects the results in `thread` that a request with `target` waits for: those the checkpoint
 /// doesn't hold, when the workspace's consistency makes model or client requests wait, and
-/// always for a subagent request, whose effects on other threads a rollback can't undo. Both
-/// arguments are SQL expressions.
-fn checkpoint_waits(thread: &str, target: &str) -> String {
+/// always for a subagent request, whose effects on other threads a rollback can't undo. All
+/// arguments are SQL expressions; `workspace` is `thread`'s workspace.
+///
+/// # Assumptions
+/// - Every workspace event of a thread is queued in the thread's own workspace, so only that
+///   workspace's queue is searched.
+fn checkpoint_waits(workspace: &str, thread: &str, target: &str) -> String {
     format!(
-        "SELECT 1 {UNCHECKPOINTED} AND ue.thread_id = {thread} \
+        "SELECT 1 {UNCHECKPOINTED} AND uw.id = {workspace} AND ue.thread_id = {thread} \
          AND (({target} = 'model' AND uw.model_consistency = 1) \
            OR ({target} = 'client' AND uw.external_tool_consistency = 1) \
            OR {target} = 'thread')"
@@ -472,7 +480,7 @@ impl Database {
                    WHERE r.thread_id = l.thread_id AND r.responds_to = l.event_id) \
                AND NOT EXISTS ({waits} AND ur.event_id < l.event_id) \
              ORDER BY l.thread_id, l.event_id",
-            waits = checkpoint_waits("l.thread_id", "l.target"),
+            waits = checkpoint_waits("t.workspace_id", "l.thread_id", "l.target"),
         )));
         if let Some(connection) = connection {
             query = query.bind(connection);
