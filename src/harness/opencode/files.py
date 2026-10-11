@@ -13,11 +13,13 @@ counts string lengths in UTF-16 units; `read` does too, where its output depends
 """
 
 import difflib
+import errno
 import json
 import os
 import re
+import stat
 import sys
-import tempfile
+from contextlib import contextmanager
 
 DEFAULT_READ_LIMIT = 2000
 MAX_LINE_LENGTH = 2000
@@ -44,8 +46,49 @@ EMPTY_OLD_STRING = (
 IDENTICAL = "No changes to apply: oldString and newString are identical."
 
 
+# The tag Effect's Node file system gives each errno (`handleErrnoException`); any other is
+# `Unknown`.
+EFFECT_TAGS = {
+    errno.ENOENT: "NotFound",
+    errno.EACCES: "PermissionDenied",
+    errno.EEXIST: "AlreadyExists",
+    errno.EISDIR: "BadResource",
+    errno.ENOTDIR: "BadResource",
+    errno.EBUSY: "Busy",
+    errno.ELOOP: "BadResource",
+}
+# libuv's descriptions, which Node's error messages use.
+LIBUV_DESCRIPTIONS = {
+    errno.ENOENT: "no such file or directory",
+    errno.EACCES: "permission denied",
+    errno.EPERM: "operation not permitted",
+    errno.ENOTDIR: "not a directory",
+    errno.ELOOP: "too many symbolic links encountered",
+    errno.ENAMETOOLONG: "name too long",
+    errno.EIO: "i/o error",
+}
+
+
 class ToolError(Exception):
     """A call OpenCode fails; the message is what the model sees."""
+
+
+class FileSystemFailure(ToolError):
+    """A failed call to Effect's file system, worded as Effect words it."""
+
+    def __init__(self, error, method, path):
+        tag = EFFECT_TAGS.get(error.errno, "Unknown")
+        super().__init__(f"{tag}: FileSystem.{method} ({path})")
+        self.errno = error.errno
+
+
+@contextmanager
+def file_system(method, path):
+    """Fails what fails inside as Effect's file system `method` on `path` fails."""
+    try:
+        yield
+    except OSError as error:
+        raise FileSystemFailure(error, method, path) from None
 
 
 def main():
@@ -100,30 +143,32 @@ def join_bom(text, bom):
 
 
 def read_bom(path):
-    with open(path, "rb") as file:
+    """`Bom.readFile`: the file's text and whether it starts with a byte order mark."""
+    with file_system("readFile", path), open(path, "rb") as file:
         return split_bom(file.read().decode("utf-8", "replace"))
 
 
 def write_with_dirs(path, text):
-    """Replace the file's contents in one step, creating missing directories."""
-    target = os.path.realpath(path)
-    directory = os.path.dirname(target)
-    os.makedirs(directory, exist_ok=True)
+    """`FSUtil.writeWithDirs`: write the file in place, and if its directory is missing, create
+    it and write again."""
     try:
-        mode = os.stat(target).st_mode & 0o7777
-    except FileNotFoundError:
-        umask = os.umask(0)
-        os.umask(umask)
-        mode = 0o666 & ~umask
-    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".opencode-")
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as file:
-            file.write(text)
-        os.chmod(temporary, mode)
-        os.replace(temporary, target)
-    except BaseException:
-        os.unlink(temporary)
-        raise
+        write_file(path, text)
+    except FileSystemFailure as failure:
+        if failure.errno != errno.ENOENT:
+            raise
+        directory = os.path.dirname(path)
+        with file_system("makeDirectory", directory):
+            os.makedirs(directory, exist_ok=True)
+        write_file(path, text)
+
+
+def write_file(path, text):
+    """Node's `writeFile`, which truncates the file and writes it in place."""
+    with (
+        file_system("writeFile", path),
+        open(path, "w", encoding="utf-8", newline="") as file,
+    ):
+        file.write(text)
 
 
 def unified_diff(path, old, new):
@@ -170,17 +215,21 @@ def read(request):
     limit = args.get("limit")
     limit = DEFAULT_READ_LIMIT if limit is None else limit
     offset = args.get("offset") or 1
-    if not os.path.exists(path):
-        raise ToolError(missing(path))
-    if os.path.isdir(path):
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        raise ToolError(missing(path)) from None
+    except OSError as error:
+        raise FileSystemFailure(error, "stat", path) from None
+    if stat.S_ISDIR(mode):
         return read_directory(path, offset, limit)
 
-    with open(path, "rb") as file:
+    with file_system("open", path), open(path, "rb") as file:
         sample = file.read(SAMPLE_BYTES)
     if is_binary(path, sample):
         raise ToolError(f"Cannot read binary file: {path}")
     loaded = instructions(request, path)
-    with open(path, "rb") as file:
+    with file_system("open", path), open(path, "rb") as file:
         text = file.read().decode("utf-8", "replace")
     raw, count, cut, more = read_lines(split_bom(text)[1], offset, limit)
     if count < offset and not (count == 0 and offset == 1):
@@ -256,7 +305,19 @@ def collation_key(name):
 
 def read_directory(path, offset, limit):
     entries = []
-    with os.scandir(path) as scan:
+    try:
+        scan = os.scandir(path)
+    # `FSUtil.readDirectoryEntries` wraps Node's error in its own.
+    except OSError as error:
+        code = errno.errorcode.get(error.errno, "UNKNOWN")
+        description = LIBUV_DESCRIPTIONS.get(
+            error.errno, os.strerror(error.errno).lower()
+        )
+        raise ToolError(
+            "Filesystem operation failed: readDirectoryEntries: "
+            f"{code}: {description}, scandir '{path}'"
+        ) from None
+    with scan:
         for entry in scan:
             directory = (
                 entry.is_dir()
@@ -938,6 +999,11 @@ def verification_failed(error):
     return ToolError(f"apply_patch verification failed: Error: {error}")
 
 
+def remove(path):
+    with file_system("remove", path):
+        os.remove(path)
+
+
 def apply_patch(request):
     directory = request["directory"]
     worktree = request["worktree"]
@@ -992,8 +1058,8 @@ def apply_patch(request):
         else:
             try:
                 bom, old = read_bom(path)
-            except OSError as error:
-                raise ToolError(f"apply_patch verification failed: {error}") from None
+            except FileSystemFailure as failure:
+                raise ToolError(f"apply_patch verification failed: {failure}") from None
             changes.append(
                 {"type": "delete", "path": path, "old": old, "new": "", "bom": bom}
             )
@@ -1003,9 +1069,9 @@ def apply_patch(request):
             write_with_dirs(change["path"], join_bom(change["new"], change["bom"]))
         elif change["type"] == "move":
             write_with_dirs(change["move"], join_bom(change["new"], change["bom"]))
-            os.remove(change["path"])
+            remove(change["path"])
         else:
-            os.remove(change["path"])
+            remove(change["path"])
 
     summary = []
     files = []

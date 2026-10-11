@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use tempfile::TempDir;
 
@@ -297,6 +297,75 @@ fn write_and_edit_change_files_like_opencode() {
 }
 
 #[test]
+fn file_tools_fail_as_effects_file_system_fails() {
+    let workspace = Workspace::new();
+    workspace.write("a.txt", "alpha\n");
+    workspace.write("dir/b.txt", "beta\n");
+    let file = workspace.path("a.txt");
+    let directory = workspace.path("dir");
+
+    assert_eq!(
+        error(workspace.call("read", json!({ "filePath": format!("{file}/inner") }))),
+        format!("BadResource: FileSystem.stat ({file}/inner)")
+    );
+    assert_eq!(
+        error(workspace.call(
+            "write",
+            json!({ "filePath": format!("{file}/inner"), "content": "x" })
+        )),
+        format!("BadResource: FileSystem.writeFile ({file}/inner)")
+    );
+    assert_eq!(
+        error(workspace.call("write", json!({ "filePath": directory, "content": "x" }))),
+        format!("BadResource: FileSystem.readFile ({directory})")
+    );
+    assert_eq!(
+        error(workspace.call(
+            "apply_patch",
+            json!({ "patchText": "*** Begin Patch\n*** Delete File: gone.txt\n*** End Patch" })
+        )),
+        format!(
+            "apply_patch verification failed: NotFound: FileSystem.readFile ({})",
+            workspace.path("gone.txt")
+        )
+    );
+
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    // Permissions don't bind root.
+    if fs::read(&file).is_err() {
+        assert_eq!(
+            error(workspace.call("read", json!({ "filePath": file }))),
+            format!("PermissionDenied: FileSystem.open ({file})")
+        );
+        assert_eq!(
+            error(workspace.call(
+                "edit",
+                json!({ "filePath": file, "oldString": "alpha", "newString": "beta" })
+            )),
+            format!("PermissionDenied: FileSystem.readFile ({file})")
+        );
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        assert_eq!(
+            error(workspace.call("write", json!({ "filePath": file, "content": "x" }))),
+            format!("PermissionDenied: FileSystem.writeFile ({file})")
+        );
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            error(workspace.call("read", json!({ "filePath": directory }))),
+            format!(
+                "Filesystem operation failed: readDirectoryEntries: EACCES: permission denied, \
+                 scandir '{directory}'"
+            )
+        );
+        assert_eq!(
+            error(workspace.call("read", json!({ "filePath": format!("{directory}/b.txt") }))),
+            format!("PermissionDenied: FileSystem.stat ({directory}/b.txt)")
+        );
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
 fn apply_patch_applies_every_file_or_none() {
     let workspace = Workspace::new();
     workspace.write("a.txt", "one\ntwo\n");
@@ -466,4 +535,52 @@ async fn reading_an_image_attaches_it() {
         "Image read successfully\n\n[1 image omitted: could not be resized below the image size limit.]"
     );
     assert!(attachment.is_none());
+}
+
+#[test]
+fn a_refused_image_read_fails_as_opencode_fails_it() {
+    let place = Place {
+        directory: "/work",
+        worktree: "/work",
+        loaded: Vec::new(),
+    };
+    let input = json!({ "filePath": "frame.png" });
+    let refused = |refused| error(refuse_image(&input, refused, &place));
+
+    assert_eq!(
+        refused(FileError::Missing),
+        "File not found: /work/frame.png"
+    );
+    assert_eq!(
+        refused(FileError::NotDirectory),
+        "BadResource: FileSystem.stat (/work/frame.png)"
+    );
+    assert_eq!(
+        refused(FileError::SymlinkLoop),
+        "BadResource: FileSystem.stat (/work/frame.png)"
+    );
+    assert_eq!(
+        refused(FileError::NameTooLong),
+        "Unknown: FileSystem.stat (/work/frame.png)"
+    );
+    assert_eq!(
+        refused(FileError::SearchDenied),
+        "PermissionDenied: FileSystem.stat (/work/frame.png)"
+    );
+    assert_eq!(
+        refused(FileError::PermissionDenied),
+        "PermissionDenied: FileSystem.open (/work/frame.png)"
+    );
+    assert_eq!(
+        refused(FileError::NotPermitted),
+        "Unknown: FileSystem.open (/work/frame.png)"
+    );
+    assert_eq!(
+        refused(FileError::IsDirectory),
+        "BadResource: FileSystem.readFile (/work/frame.png)"
+    );
+    assert_eq!(
+        refused(FileError::NotRegularFile),
+        "Unknown: FileSystem.readFile (/work/frame.png)"
+    );
 }

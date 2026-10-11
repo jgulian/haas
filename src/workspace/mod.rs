@@ -2,8 +2,10 @@
 //! workspace requests in order, saving the VM to the file store after every request that asks
 //! for a checkpoint, and takes a final save once it's deleted. It meets the other units only through the database
 //! and the file store, and drives the QEMU backend directly. Start at [`run`]; [`save`]
-//! names a save's objects and [`runner`] executes tools inside the guest.
+//! names a save's objects and moves them, [`runner`] runs commands inside the guest, and
+//! [`files`] copies files in and out of it.
 
+mod files;
 mod runner;
 mod save;
 
@@ -15,13 +17,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
 use tokio::{process::Command, time::sleep};
 use uuid::Uuid;
 
 use self::{
     runner::{Runner, quote},
-    save::Save,
+    save::{Save, Saves},
 };
 
 use crate::{
@@ -104,7 +105,10 @@ async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> 
     let mut holder = Holder {
         shared,
         lease: &lease,
-        directory: args.workspace_root.join(lease.workspace().id.0.to_string()),
+        saves: Saves::new(
+            lease.workspace().id,
+            args.workspace_root.join(lease.workspace().id.0.to_string()),
+        ),
         generation: 0,
     };
     let mut vm = None;
@@ -120,7 +124,7 @@ async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> 
 
     match ended? {
         End::Dead => {
-            let removed = remove_directory(&holder.directory).await;
+            let removed = remove_directory(holder.saves.directory()).await;
             lease.release().await?;
 
             removed
@@ -129,12 +133,12 @@ async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> 
     }
 }
 
-/// One claimed workspace: the lease, the host directory mirroring its objects, and how many
-/// saves this claim has taken.
+/// One claimed workspace: the lease, where its saves live, and how many saves this claim has
+/// taken.
 struct Holder<'a> {
     shared: &'a Shared,
     lease: &'a WorkspaceLease,
-    directory: PathBuf,
+    saves: Saves,
     generation: u64,
 }
 
@@ -156,10 +160,16 @@ impl Holder<'_> {
         let (vm, mut runner, mut latest) = match workspace.state {
             WorkspaceState::Dead => {
                 let latest = match &workspace.checkpoint_pointer {
-                    Some(pointer) => Some(self.fetch(pointer).await?),
+                    Some(pointer) => Some(
+                        self.saves
+                            .fetch(self.shared.file_store.as_ref(), pointer)
+                            .await?,
+                    ),
                     None => None,
                 };
-                self.delete_unreferenced(latest.as_ref()).await?;
+                self.saves
+                    .delete_unreferenced(self.shared.file_store.as_ref(), latest.as_ref())
+                    .await?;
 
                 return Ok(End::Dead);
             }
@@ -171,7 +181,7 @@ impl Holder<'_> {
                     .await?;
                 if !self
                     .lease
-                    .mark_ready(self.key(&save.manifest())?.as_str())
+                    .mark_ready(self.saves.key(&save.manifest())?.as_str())
                     .await?
                 {
                     return Ok(End::LeaseLost);
@@ -184,7 +194,10 @@ impl Holder<'_> {
                     .checkpoint_pointer
                     .as_deref()
                     .expect("A ready workspace has a save");
-                let save = self.fetch(pointer).await?;
+                let save = self
+                    .saves
+                    .fetch(self.shared.file_store.as_ref(), pointer)
+                    .await?;
                 if !self.lease.rollback().await? {
                     return Ok(End::LeaseLost);
                 }
@@ -246,7 +259,7 @@ impl Holder<'_> {
             })?;
             let pointer = save
                 .as_ref()
-                .map(|save| self.key(&save.manifest()))
+                .map(|save| self.saves.key(&save.manifest()))
                 .transpose()?;
             let responded = self
                 .lease
@@ -261,7 +274,9 @@ impl Holder<'_> {
                 return Ok(End::LeaseLost);
             }
             if let Some(save) = save {
-                self.delete_replaced(&latest, &save).await?;
+                self.saves
+                    .delete_replaced(self.shared.file_store.as_ref(), &latest, &save)
+                    .await?;
                 latest = save;
             }
         }
@@ -278,9 +293,10 @@ impl Holder<'_> {
     ///   so the next holder builds it again.
     async fn build(&self, args: &WorkspaceArgs, vm: &mut Option<Qemu>) -> Result<Qemu> {
         // Whatever an earlier holder left here belongs to no save.
-        remove_directory(&self.directory).await?;
-        tokio::fs::create_dir_all(&self.directory).await?;
-        let archive = self.directory.join("archive.tar.gz");
+        let directory = self.saves.directory();
+        remove_directory(directory).await?;
+        tokio::fs::create_dir_all(directory).await?;
+        let archive = directory.join("archive.tar.gz");
         match &self.lease.workspace().artifact_pointer {
             Some(pointer) => {
                 self.shared
@@ -299,7 +315,7 @@ impl Holder<'_> {
                 ..SshConfig::default()
             })
             .accelerator(args.workspace_accelerator)
-            .spawn(&archive, &self.directory, self.lease.token(), None)
+            .spawn(&archive, directory, self.lease.token(), None)
             .await?;
         let started = vm.insert(started).clone();
         tokio::fs::remove_file(&archive).await?;
@@ -336,26 +352,13 @@ impl Holder<'_> {
     /// # Errors
     /// - A download fails, or the VM fails to restore or answer SSH.
     async fn restore(&self, save: &Save, vm: &mut Option<Qemu>) -> Result<Qemu> {
-        for file in save.files() {
-            let local = self.local(&file);
-            if tokio::fs::try_exists(&local).await? {
-                continue;
-            }
-
-            let parent = local
-                .parent()
-                .context("A save's files sit in directories")?;
-            tokio::fs::create_dir_all(parent).await?;
-            self.shared
-                .file_store
-                .get_file(&self.key(&file)?, &local)
-                .await?;
-        }
-
+        self.saves
+            .download(self.shared.file_store.as_ref(), save)
+            .await?;
         let restored = Qemu::restore(
             save.vm.clone(),
-            &self.directory,
-            &self.local(&save.memory()),
+            self.saves.directory(),
+            &self.saves.local(&save.memory()),
             self.lease.token(),
             None,
         )
@@ -377,12 +380,14 @@ impl Holder<'_> {
             .await?;
         if !self
             .lease
-            .set_checkpoint(self.key(&save.manifest())?.as_str())
+            .set_checkpoint(self.saves.key(&save.manifest())?.as_str())
             .await?
         {
             return Ok(End::LeaseLost);
         }
-        self.delete_unreferenced(Some(&save)).await?;
+        self.saves
+            .delete_unreferenced(self.shared.file_store.as_ref(), Some(&save))
+            .await?;
 
         Ok(End::Dead)
     }
@@ -401,7 +406,7 @@ impl Holder<'_> {
         kind: CheckpointKind,
     ) -> Result<Save> {
         let directory = self.next_save().await?;
-        let memory = self.local(&Save::memory_in(&directory));
+        let memory = self.saves.local(&Save::memory_in(&directory));
         let manifest = match kind {
             CheckpointKind::Persist => vm.persist(&memory).await?,
             CheckpointKind::Hibernate => vm.hibernate(&memory).await?,
@@ -411,7 +416,9 @@ impl Holder<'_> {
             vm: manifest,
             sessions: runner.clone(),
         };
-        self.upload(&save, previous).await?;
+        self.saves
+            .upload(self.shared.file_store.as_ref(), &save, previous)
+            .await?;
 
         Ok(save)
     }
@@ -420,79 +427,9 @@ impl Holder<'_> {
     async fn next_save(&mut self) -> Result<String> {
         self.generation += 1;
         let directory = Save::directory(self.lease.token(), self.generation);
-        tokio::fs::create_dir_all(self.local(&directory)).await?;
+        tokio::fs::create_dir_all(self.saves.local(&directory)).await?;
 
         Ok(directory)
-    }
-
-    /// Uploads `save`'s files that `previous` didn't already store, then its manifest.
-    ///
-    /// # Errors
-    /// - The file store fails; the save isn't committed, so its uploads are only garbage.
-    async fn upload(&self, save: &Save, previous: Option<&Save>) -> Result<()> {
-        let store = &self.shared.file_store;
-        for file in save.uploads(previous) {
-            store
-                .put_file(&self.key(&file)?, &self.local(&file))
-                .await?;
-        }
-
-        store
-            .put_bytes(
-                &self.key(&save.manifest())?,
-                Bytes::from(serde_json::to_vec(save)?),
-            )
-            .await
-    }
-
-    /// Deletes the objects of `previous` that the newly committed `latest` doesn't use, and
-    /// its memory image on this host. Disk files the VM no longer uses are removed by its
-    /// next save.
-    async fn delete_replaced(&self, previous: &Save, latest: &Save) -> Result<()> {
-        for object in latest.replaces(previous) {
-            self.shared.file_store.delete(&self.key(&object)?).await?;
-        }
-
-        remove_directory(&self.local(&previous.directory)).await
-    }
-
-    /// Deletes every object of the workspace the `latest` save doesn't use, including any an
-    /// earlier holder uploaded but never committed.
-    async fn delete_unreferenced(&self, latest: Option<&Save>) -> Result<()> {
-        let prefix = self.prefix();
-        let listed = self
-            .shared
-            .file_store
-            .list(&ObjectKey::new(prefix.as_str())?)
-            .await?;
-        for key in Save::unreferenced(latest, &prefix, &listed) {
-            self.shared.file_store.delete(key).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Reads the save `pointer` names.
-    async fn fetch(&self, pointer: &str) -> Result<Save> {
-        let bytes = self
-            .shared
-            .file_store
-            .get_bytes(&ObjectKey::new(pointer)?)
-            .await?;
-
-        serde_json::from_slice(&bytes).context("Read the workspace's save manifest")
-    }
-
-    fn prefix(&self) -> String {
-        format!("workspaces/{}", self.lease.workspace().id.0)
-    }
-
-    fn key(&self, relative: &str) -> Result<ObjectKey> {
-        ObjectKey::new(format!("{}/{relative}", self.prefix()))
-    }
-
-    fn local(&self, relative: &str) -> PathBuf {
-        self.directory.join(relative)
     }
 }
 
@@ -549,13 +486,13 @@ async fn answer(
         }
         WorkspaceTool::WriteStdin(write) => runner.write_stdin(vm, sequence_index, &write).await?,
         WorkspaceTool::ReadFile { path } => {
-            Runner::read_file(vm, file_store, GUEST_WORKSPACE, &path).await?
+            files::read_file(vm, file_store, GUEST_WORKSPACE, &path).await?
         }
         WorkspaceTool::WriteFile { path, key } => {
-            Runner::write_file(vm, file_store, GUEST_WORKSPACE, &path, &key).await?
+            files::write_file(vm, file_store, GUEST_WORKSPACE, &path, &key).await?
         }
         WorkspaceTool::Snapshot { include, exclude } => {
-            Runner::snapshot(vm, file_store, GUEST_WORKSPACE, &include, &exclude).await?
+            files::snapshot(vm, file_store, GUEST_WORKSPACE, &include, &exclude).await?
         }
         WorkspaceTool::Checkpoint => WorkspaceResult::Checkpoint,
         WorkspaceTool::Clock => WorkspaceResult::Clock(vm.time().await?.into()),

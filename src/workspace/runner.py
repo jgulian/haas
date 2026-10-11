@@ -1,8 +1,7 @@
 """Runs one operation on a guest command session and prints its reply as JSON.
 
 Invoked as `python3 -c <this script> <sessions directory>` with the operation's JSON on stdin.
-The `git_root` and `snapshot` operations name no session and only read the filesystem;
-`snapshot` prints a gzip tarball instead of JSON.
+The `git_root` operation names no session and only reads the filesystem.
 Every command runs under a detached supervisor that owns its stdin, merges its output into
 `<sessions>/<id>/output` and writes `exit` when it ends. Each operation returns quickly and is
 safe to repeat, so the caller can retry one whose SSH connection failed. Standard library
@@ -13,12 +12,10 @@ import fcntl
 import json
 import os
 import pty
-import re
 import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import termios
 import threading
 import time
@@ -32,9 +29,6 @@ def main():
     kind = operation["op"]
     if kind == "git_root":
         json.dump(git_root(operation["directory"]), sys.stdout)
-        return
-    if kind == "snapshot":
-        snapshot(operation["directory"], operation["include"], operation["exclude"])
         return
     directory = os.path.join(sys.argv[1], str(operation["session"]))
     if kind == "start":
@@ -61,93 +55,6 @@ def git_root(directory):
         if parent == current:
             return None
         current = parent
-
-
-def snapshot(directory, include, exclude):
-    """Writes a gzip tarball of the files `files` selects to stdout, named relative to
-    `directory`."""
-    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|gz") as archive:
-        for path in files(directory, include, exclude):
-            archive.add(os.path.join(directory, path), arcname=path, recursive=False)
-
-
-def files(directory, include, exclude):
-    """Returns the paths, relative to `directory` and sorted, of its files and symbolic links
-    that an `include` glob selects, or every one without any, and no `exclude` glob does.
-
-    Globs follow `.gitignore`: `*` and `?` stay within one path segment, `**` crosses them, a
-    glob with a slash before its end is anchored at `directory`, and a trailing slash matches
-    only directories. A glob that matches a directory covers everything inside it.
-    """
-    included = [glob_pattern(glob) for glob in include]
-    excluded = [glob_pattern(glob) for glob in exclude]
-    found = []
-    for root, directories, names in os.walk(directory):
-        relative = os.path.relpath(root, directory)
-        prefix = "" if relative == "." else relative.replace(os.sep, "/") + "/"
-        directories[:] = [
-            name
-            for name in directories
-            if not os.path.islink(os.path.join(root, name))
-            and not matches(excluded, prefix + name, True)
-        ]
-        names += [
-            name
-            for name in os.listdir(root)
-            if os.path.islink(os.path.join(root, name))
-        ]
-        for name in names:
-            path = prefix + name
-            if matches(excluded, path, False):
-                continue
-            if included and not covered(included, path):
-                continue
-            found.append(path)
-    return sorted(set(found))
-
-
-def glob_pattern(glob):
-    """Compiles one `.gitignore`-style glob into (regex, directories only)."""
-    directories_only = glob.endswith("/")
-    glob = glob.rstrip("/")
-    anchored = "/" in glob
-    glob = glob.lstrip("/")
-    regex = ""
-    index = 0
-    while index < len(glob):
-        if glob.startswith("**/", index):
-            regex += "(?:.*/)?"
-            index += 3
-        elif glob.startswith("**", index):
-            regex += ".*"
-            index += 2
-        elif glob[index] == "*":
-            regex += "[^/]*"
-            index += 1
-        elif glob[index] == "?":
-            regex += "[^/]"
-            index += 1
-        else:
-            regex += re.escape(glob[index])
-            index += 1
-    prefix = "" if anchored else "(?:.*/)?"
-    return re.compile(prefix + regex), directories_only
-
-
-def matches(patterns, path, is_directory):
-    return any(
-        regex.fullmatch(path) and (is_directory or not directories_only)
-        for regex, directories_only in patterns
-    )
-
-
-def covered(patterns, path):
-    """Whether a pattern matches `path` or one of the directories above it."""
-    parts = path.split("/")
-    ancestors = ["/".join(parts[:end]) for end in range(1, len(parts))]
-    return matches(patterns, path, False) or any(
-        matches(patterns, ancestor, True) for ancestor in ancestors
-    )
 
 
 def start(directory, request):

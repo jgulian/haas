@@ -8,7 +8,10 @@
 //! - A `read` is an image read by its file's extension alone, where OpenCode also sniffs the
 //!   file's first bytes, so an image with another extension fails as a binary file.
 //! - An image read attaches no instruction files, so its metadata's `loaded` is empty, and a
-//!   path the workspace can't read fails with the workspace's error rather than `File not found`.
+//!   missing image's `File not found` suggests no similar names.
+//! - An image read of a directory fails as reading a directory does, where OpenCode lists it, and
+//!   one of a FIFO or device fails as reading a socket does, where OpenCode waits or reads
+//!   forever.
 //! - An image is downscaled to OpenCode's 2000 pixels a side as Codex resizes images, not with
 //!   OpenCode's resizer, and OpenCode's 5 MB cap on its encoded size is not applied.
 
@@ -20,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::{
     harness::image::Image,
-    tools::{CommandResult, ShellRequest, WorkspaceTool},
+    tools::{CommandResult, FileError, ShellRequest, WorkspaceTool},
 };
 
 /// OpenCode's `bash` default timeout, in milliseconds.
@@ -175,6 +178,28 @@ pub(super) fn finish_image(
         metadata: json!({ "preview": IMAGE_READ, "truncated": false, "loaded": [] }),
         attachment,
     }
+}
+
+/// A refused image read's outcome, failing as OpenCode's `read` fails: `File not found` for a
+/// missing path, and otherwise the message of the Effect file system call that failed, `stat`
+/// while finding the path and `open` once found, tagged as Effect tags its errno.
+pub(super) fn refuse_image(input: &Value, refused: FileError, place: &Place) -> CallOutcome {
+    let path = resolve(place.directory, str_field(input, "filePath"));
+    let (tag, method) = match refused {
+        FileError::Missing => return CallOutcome::Failed(format!("File not found: {path}")),
+        FileError::NotDirectory | FileError::SymlinkLoop => ("BadResource", "stat"),
+        FileError::NameTooLong => ("Unknown", "stat"),
+        FileError::SearchDenied => ("PermissionDenied", "stat"),
+        FileError::PermissionDenied => ("PermissionDenied", "open"),
+        FileError::NotPermitted => ("Unknown", "open"),
+        FileError::IsDirectory => ("BadResource", "readFile"),
+        FileError::NotRegularFile => ("Unknown", "readFile"),
+        FileError::NoSpace | FileError::ReadOnly => {
+            panic!("A read is never refused for a full or read-only disk")
+        }
+    };
+
+    CallOutcome::Failed(format!("{tag}: FileSystem.{method} ({path})"))
 }
 
 fn is_image(path: &str) -> bool {

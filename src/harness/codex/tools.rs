@@ -15,11 +15,11 @@
 //! - v2 `list_agents` lists only the caller's children, where Codex lists the whole agent tree,
 //!   root included.
 //! - A tool the model was never offered.
-//! - `view_image` of a path the workspace can't read answers `unable to read image at` with the
-//!   workspace's error, where Codex tells a missing path from one that isn't a file.
 
 #[cfg(test)]
 mod tests;
+
+use std::io;
 
 use chrono::{DateTime, Utc};
 use codex_code_mode_protocol::CodeModeToolKind;
@@ -30,6 +30,7 @@ use codex_utils_string::{
     approx_bytes_for_tokens, approx_token_count, approx_tokens_from_byte_count,
     truncate_middle_chars, truncate_middle_with_token_budget,
 };
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -39,7 +40,7 @@ use crate::{
     harness::image::Image,
     tools::{
         AgentInput, AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus,
-        CommandResult, Fork, ShellRequest, ToolCall, WorkspaceTool, WriteStdinRequest,
+        CommandResult, FileError, Fork, ShellRequest, ToolCall, WorkspaceTool, WriteStdinRequest,
     },
 };
 
@@ -73,6 +74,8 @@ const COMPLETION_ERROR_NEXT_ACTION: &str = "This agent's turn failed. If you sti
 const APPLY_PATCH: &str = include_str!("apply_patch.py");
 const VIEW_IMAGE_UNSUPPORTED: &str =
     "view_image is not allowed because you do not support image inputs";
+/// The most Codex's file system reads of one file (`MAX_READ_FILE_BYTES` in its exec server).
+const MAX_READ_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Codex's `TruncationPolicy`: the model's budget for tool output.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -528,16 +531,16 @@ pub(super) fn finish_nested_workspace(
     context: &Value,
     result: Result<CommandResult, String>,
 ) -> Result<String, String> {
-    if name == "view_image" {
-        let error = result.expect_err("a read_file answer is a file or an error");
-        return Err(unreadable_image(context, &error));
-    }
+    assert_ne!(
+        name, "view_image",
+        "A view_image answer is a file or a refusal"
+    );
     let result = result.map_err(|error| format!("{name} failed: {error}"))?;
     if name == "apply_patch" {
         let answer = serde_json::from_str::<Value>(&result.output)
             .map_err(|_| format!("apply_patch failed: {}", result.output))?;
-        if let Some(error) = answer["error"].as_str() {
-            return Err(error.to_owned());
+        if let Some(rejection) = rejection(&answer) {
+            return Err(rejection);
         }
         return Ok(Value::String(patch_output(context, &result)).to_string());
     }
@@ -607,10 +610,12 @@ pub(super) fn finish_workspace(
     context: &Value,
     result: Result<CommandResult, String>,
 ) -> String {
+    assert_ne!(
+        name, "view_image",
+        "A view_image answer is a file or a refusal"
+    );
     let result = match result {
-        Ok(_) if name == "view_image" => panic!("a read_file answer is a file or an error"),
         Ok(result) => result,
-        Err(error) if name == "view_image" => return unreadable_image(context, &error),
         Err(error) => return format!("{name} failed: {error}"),
     };
     if name == "apply_patch" {
@@ -685,10 +690,41 @@ pub(super) fn view_image_result(
     Ok(json!({ "image_url": image.url, "detail": context["detail"] }).to_string())
 }
 
-/// What the model sees for a `view_image` path the workspace couldn't read.
-fn unreadable_image(context: &Value, error: &str) -> String {
+/// What the model sees for a `view_image` path the workspace refused, worded as Codex words it:
+/// a path it can't find is "locate", one that isn't a regular file says so, and a file it can't
+/// open is "read", each with the OS error as Rust prints it.
+pub(super) fn refused_image(context: &Value, refused: FileError) -> String {
     let path = str_field(context, "path");
-    format!("unable to read image at `{path}`: {error}")
+    let (step, errno) = match refused {
+        FileError::IsDirectory | FileError::NotRegularFile => {
+            return format!("image path `{path}` is not a file");
+        }
+        FileError::Missing => ("locate", Errno::NOENT),
+        FileError::NotDirectory => ("locate", Errno::NOTDIR),
+        FileError::SymlinkLoop => ("locate", Errno::LOOP),
+        FileError::NameTooLong => ("locate", Errno::NAMETOOLONG),
+        FileError::SearchDenied => ("locate", Errno::ACCESS),
+        FileError::PermissionDenied => ("read", Errno::ACCESS),
+        FileError::NotPermitted => ("read", Errno::PERM),
+        FileError::NoSpace | FileError::ReadOnly => {
+            panic!("A read is never refused for a full or read-only disk")
+        }
+    };
+    let error = io::Error::from_raw_os_error(errno.raw_os_error());
+
+    format!("unable to {step} image at `{path}`: {error}")
+}
+
+/// Codex's error for a `view_image` file of `size` bytes, if that is over the most its file
+/// system reads.
+pub(super) fn oversized_image(context: &Value, size: u64) -> Option<String> {
+    let path = str_field(context, "path");
+    (size > MAX_READ_FILE_BYTES).then(|| {
+        format!(
+            "unable to read image at `{path}`: file is too large to read: limit is \
+             {MAX_READ_FILE_BYTES} bytes"
+        )
+    })
 }
 
 /// Runs the patch in the workspace. `arguments` is the custom call's input, or the function form's
@@ -711,14 +747,25 @@ fn apply_patch(arguments: &str, place: &Place) -> Plan {
     }
 }
 
+/// The rejection `apply_patch.py` answered, if it rejected the patch, ending in its OS error as
+/// Rust words it on this host, where the guest's C library words it differently.
+fn rejection(answer: &Value) -> Option<String> {
+    let error = answer["error"].as_str()?;
+
+    Some(match answer["os_error"].as_i64() {
+        Some(code) => format!("{error}: {}", io::Error::from_raw_os_error(code as i32)),
+        None => error.to_owned(),
+    })
+}
+
 /// Codex's output for an `apply_patch` call: the rejection, or `format_exec_output_for_model` of
 /// the applied patch's report.
 fn patch_output(context: &Value, result: &CommandResult) -> String {
     let Ok(answer) = serde_json::from_str::<Value>(&result.output) else {
         return format!("apply_patch failed: {}", result.output);
     };
-    if let Some(error) = answer["error"].as_str() {
-        return error.to_owned();
+    if let Some(rejection) = rejection(&answer) {
+        return rejection;
     }
     let content = str_field(&answer, "output");
     let truncated = Truncation::from_policy(&context["truncation_policy"]).truncate(content);

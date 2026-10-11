@@ -354,8 +354,18 @@ impl State {
                         panic!("The harness manager never shows a harness a checkpoint result")
                     }
                     // Only `view_image` reads a file; its image is read from the file store later.
-                    WorkspaceResult::File { key, .. } => {
-                        self.images.push((call_id.to_owned(), key));
+                    WorkspaceResult::File { key, size } => {
+                        let context = self.contexts.get(call_id).unwrap_or(&Value::Null);
+                        match tools::oversized_image(context, size) {
+                            Some(error) => self.answer(call_id, error, true),
+                            None => self.images.push((call_id.to_owned(), key)),
+                        }
+                        return;
+                    }
+                    WorkspaceResult::FileError(refused) => {
+                        let context = self.contexts.get(call_id).unwrap_or(&Value::Null);
+                        let output = tools::refused_image(context, refused);
+                        self.answer(call_id, output, true);
                         return;
                     }
                     WorkspaceResult::Written => {

@@ -829,16 +829,23 @@ impl CodexSession {
                 ..
             } => tools::finish_nested_workspace(&tool.tool, context, Err(error)),
             Response::Workspace {
+                result: WorkspaceResult::FileError(refused),
+                ..
+            } => Err(tools::refused_image(context, refused)),
+            Response::Workspace {
                 result: WorkspaceResult::Clock(time),
                 ..
             } => Ok(tools::current_time(time)),
             Response::Workspace {
-                result: WorkspaceResult::File { key, .. },
+                result: WorkspaceResult::File { key, size },
                 ..
-            } => {
-                let image = Image::read(store, &key, tools::image_mode(context)).await?;
-                tools::view_image_result(context, image)
-            }
+            } => match tools::oversized_image(context, size) {
+                Some(error) => Err(error),
+                None => {
+                    let image = Image::read(store, &key, tools::image_mode(context)).await?;
+                    tools::view_image_result(context, image)
+                }
+            },
             Response::Client(ToolResult::Output(text) | ToolResult::Error(text)) => {
                 Ok(Value::String(text).to_string())
             }

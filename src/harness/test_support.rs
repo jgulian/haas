@@ -20,7 +20,9 @@ use super::contract::{
 use crate::{
     database::EventId,
     file_store::{FileStore, LocalFileStore, ObjectKey},
-    tools::{CommandResult, CommandTime, WorkspaceMetadata, WorkspaceResult, WorkspaceTool},
+    tools::{
+        CommandResult, CommandTime, FileError, WorkspaceMetadata, WorkspaceResult, WorkspaceTool,
+    },
 };
 
 /// Run a `shell` request on this machine to completion, as the workspace would in its VM.
@@ -72,13 +74,13 @@ impl TestStore {
     }
 
     /// Copy the file a `read_file` request names on this machine into the store, as the
-    /// workspace would; a missing file is answered with an error.
+    /// workspace would; a missing file is refused.
     pub(super) async fn read_locally(&self, request: &WorkspaceTool) -> WorkspaceResult {
         let WorkspaceTool::ReadFile { path } = request else {
             panic!("only read_file requests are read locally: {request:?}");
         };
         let Ok(bytes) = std::fs::read(path) else {
-            return WorkspaceResult::Error(format!("cat: {path}: No such file or directory"));
+            return WorkspaceResult::FileError(FileError::Missing);
         };
         let key = format!("files/{}", uuid::Uuid::new_v4());
         let size = bytes.len() as u64;

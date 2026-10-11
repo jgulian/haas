@@ -3,6 +3,8 @@
 //! only a checkpoint, each optionally checkpointed. `tests/fixtures/tools.json` pins the JSON.
 //! Types only: the workspace service answers them. Start at [`WorkspaceRequest`].
 
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -98,9 +100,10 @@ pub enum WorkspaceResult {
     Clock(#[serde(with = "chrono::serde::ts_milliseconds")] DateTime<Utc>),
     /// The command ran, whatever its exit code.
     Command(CommandResult),
-    /// The workspace could not run it, for example because the session is unknown or the file
-    /// is missing.
+    /// The workspace could not run it, for example because the session is unknown.
     Error(String),
+    /// The workspace's files refused a `read_file` or `write_file`.
+    FileError(FileError),
     /// A file or snapshot copied into the file store, at `key`, `size` bytes long.
     File {
         key: String,
@@ -111,6 +114,51 @@ pub enum WorkspaceResult {
     /// The answer to [`WorkspaceTool::Checkpoint`]: the save holding every earlier request is
     /// committed.
     Checkpoint,
+}
+
+/// Why the workspace's files refused a `read_file` or `write_file`. Each depends only on what
+/// the workspace holds, so asking again gets the same answer until something changes it. A
+/// `read_file` finds the path before it opens the file, and the kinds keep the two apart, since
+/// harnesses word them differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileError {
+    /// Nothing is at the path.
+    Missing,
+    /// A directory on the way to the path is something else.
+    NotDirectory,
+    /// The path loops through symbolic links.
+    SymlinkLoop,
+    NameTooLong,
+    /// A directory on the way to the path may not be searched.
+    SearchDenied,
+    IsDirectory,
+    /// `read_file` reads only regular files; a FIFO, device or socket is refused unread.
+    NotRegularFile,
+    /// The guest user may not read or write the file.
+    PermissionDenied,
+    /// The file system forbids it whatever the permissions, as for an immutable file.
+    NotPermitted,
+    /// The disk, or the user's quota, is full.
+    NoSpace,
+    ReadOnly,
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Missing => "No such file or directory",
+            Self::NotDirectory => "Not a directory",
+            Self::SymlinkLoop => "Too many levels of symbolic links",
+            Self::NameTooLong => "File name too long",
+            Self::SearchDenied | Self::PermissionDenied => "Permission denied",
+            Self::IsDirectory => "Is a directory",
+            Self::NotRegularFile => "Not a regular file",
+            Self::NotPermitted => "Operation not permitted",
+            Self::NoSpace => "No space left on device",
+            Self::ReadOnly => "Read-only file system",
+        })
+    }
 }
 
 /// How long a thread's commands have run in the workspace, counting time when several run at

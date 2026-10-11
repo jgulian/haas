@@ -82,8 +82,8 @@ def test_reads_writes_snapshots_and_the_clock_are_client_workspace_requests(
 
             missing = asyncio.create_task(workspace.read("missing.txt"))
             event_id, _, _ = await next_request(harness, thread.id)
-            harness.answer_workspace(thread.id, event_id, {"error": "No such file"})
-            with pytest.raises(HaasError, match="No such file"):
+            harness.answer_workspace(thread.id, event_id, {"file_error": "missing"})
+            with pytest.raises(HaasError, match="read_file failed: missing"):
                 await missing
 
     asyncio.run(scenario())

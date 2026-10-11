@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, os::unix::fs::PermissionsExt};
 
 use tempfile::TempDir;
 
@@ -589,6 +589,46 @@ fn apply_patch_rejects_a_patch_before_touching_any_file() {
 }
 
 #[test]
+fn an_apply_patch_rejection_words_its_os_error_as_rust_does_here() {
+    // The guest's musl words this "Symbolic link loop"; Codex prints the host's wording.
+    let answer =
+        json!({ "error": "apply_patch verification failed: Failed to read /a", "os_error": 40 });
+    assert_eq!(
+        rejection(&answer).unwrap(),
+        "apply_patch verification failed: Failed to read /a: Too many levels of symbolic links \
+         (os error 40)"
+    );
+    assert_eq!(
+        rejection(&json!({ "error": "apply_patch verification failed: no hunks" })).unwrap(),
+        "apply_patch verification failed: no hunks"
+    );
+    assert_eq!(rejection(&json!({ "exit_code": 0 })), None);
+}
+
+#[test]
+fn apply_patch_reports_parents_it_cannot_create_as_codex_does() {
+    let dir = TempDir::new().unwrap();
+    let locked = dir.path().join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = apply_patch_in(
+        &dir,
+        "*** Begin Patch\n*** Add File: locked/sub/new.txt\n+hello\n*** End Patch",
+    );
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    // Permissions don't bind root.
+    if !dir.path().join("locked/sub").exists() {
+        assert!(
+            output.ends_with(&format!(
+                "Failed to create parent directories for {}\n",
+                locked.join("sub/new.txt").display()
+            )),
+            "{output}"
+        );
+    }
+}
+
+#[test]
 fn apply_patch_matches_lines_as_loosely_as_codex() {
     let dir = TempDir::new().unwrap();
     fs::write(
@@ -1029,9 +1069,55 @@ fn view_image_reads_the_file_into_the_file_store() {
         view_image_output(&context, Err(crate::harness::image::INVALID)).unwrap_err(),
         crate::harness::image::INVALID
     );
+}
+
+#[test]
+fn a_refused_view_image_is_worded_as_codex_words_it() {
+    let context = json!({ "path": "/work/frame.png", "detail": "high" });
+    let refused = |refused| refused_image(&context, refused);
+
     assert_eq!(
-        finish_workspace("view_image", &context, Err("cat: no such file".into())),
-        "unable to read image at `/work/frame.png`: cat: no such file"
+        refused(FileError::Missing),
+        "unable to locate image at `/work/frame.png`: No such file or directory (os error 2)"
+    );
+    assert_eq!(
+        refused(FileError::NotDirectory),
+        "unable to locate image at `/work/frame.png`: Not a directory (os error 20)"
+    );
+    assert_eq!(
+        refused(FileError::SymlinkLoop),
+        "unable to locate image at `/work/frame.png`: Too many levels of symbolic links (os error \
+         40)"
+    );
+    assert_eq!(
+        refused(FileError::NameTooLong),
+        "unable to locate image at `/work/frame.png`: File name too long (os error 36)"
+    );
+    assert_eq!(
+        refused(FileError::SearchDenied),
+        "unable to locate image at `/work/frame.png`: Permission denied (os error 13)"
+    );
+    assert_eq!(
+        refused(FileError::IsDirectory),
+        "image path `/work/frame.png` is not a file"
+    );
+    assert_eq!(
+        refused(FileError::NotRegularFile),
+        "image path `/work/frame.png` is not a file"
+    );
+    assert_eq!(
+        refused(FileError::PermissionDenied),
+        "unable to read image at `/work/frame.png`: Permission denied (os error 13)"
+    );
+    assert_eq!(
+        refused(FileError::NotPermitted),
+        "unable to read image at `/work/frame.png`: Operation not permitted (os error 1)"
+    );
+    assert_eq!(oversized_image(&context, MAX_READ_FILE_BYTES), None);
+    assert_eq!(
+        oversized_image(&context, MAX_READ_FILE_BYTES + 1).unwrap(),
+        "unable to read image at `/work/frame.png`: file is too large to read: limit is \
+         536870912 bytes"
     );
 }
 

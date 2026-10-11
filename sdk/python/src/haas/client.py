@@ -407,6 +407,10 @@ class Workspace:
                     answer = row.data["result"]
                     if isinstance(answer, dict) and "error" in answer:
                         raise HaasError(f"{tool['tool']} failed: {answer['error']}")
+                    if isinstance(answer, dict) and "file_error" in answer:
+                        raise HaasError(
+                            f"{tool['tool']} failed: {answer['file_error']}"
+                        )
                     return answer
             after = page.next
 

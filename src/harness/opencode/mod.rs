@@ -48,7 +48,7 @@ use crate::{
     file_store::FileStore,
     timing::{OPENCODE_CONNECT_TIMEOUT, unix_millis},
     tools::{
-        AgentResponse, CommandResult, Fork, ToolCall, WorkspaceRequest, WorkspaceResult,
+        AgentResponse, CommandResult, FileError, Fork, ToolCall, WorkspaceRequest, WorkspaceResult,
         WorkspaceTool,
     },
 };
@@ -247,6 +247,21 @@ impl OpenCodeHarness {
         let context = session.contexts.get(call_id).unwrap_or(&Value::Null);
         let place = session.place()?;
         let outcome = tools::finish(tool, &part["state"]["input"], context, result, &place);
+        self.complete(session, call_id, outcome).await
+    }
+
+    /// Fail an image read the workspace refused, as OpenCode's `read` fails it.
+    ///
+    /// # Errors
+    /// Fails when OpenCode refuses the part.
+    async fn refuse_image(
+        &self,
+        session: &OpenCodeSession,
+        call_id: &str,
+        refused: FileError,
+    ) -> Result<(), ()> {
+        let part = session.view.tool(call_id).ok_or(())?;
+        let outcome = tools::refuse_image(&part["state"]["input"], refused, &session.place()?);
         self.complete(session, call_id, outcome).await
     }
 
@@ -725,6 +740,15 @@ impl Harness for OpenCodeHarness {
                 } => {
                     if let Some(call_id) = &call_id {
                         self.finish(session, call_id, Err(error)).await?;
+                    }
+                }
+                // Only an image read reads a file.
+                Response::Workspace {
+                    result: WorkspaceResult::FileError(refused),
+                    ..
+                } => {
+                    if let Some(call_id) = &call_id {
+                        self.refuse_image(session, call_id, refused).await?;
                     }
                 }
                 // A message from another thread in the tree reaches OpenCode as a user message.

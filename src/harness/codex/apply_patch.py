@@ -1,7 +1,8 @@
 """Codex 0.159.0's `apply_patch` tool, run inside the workspace by `python3 -c`.
 
 Reads `{"patch", "cwd"}` as JSON on stdin and writes one JSON answer to stdout: `{"error"}` for a
-patch Codex rejects before touching any file, or `{"exit_code", "output", "duration_ms"}` once it
+patch Codex rejects before touching any file, with `os_error` when the error ends in an OS
+error's text, which the host words as Codex's C library does, or `{"exit_code", "output", "duration_ms"}` once it
 applied, as Codex's runtime reports it. Ported from `codex-rs/apply-patch` (`parser.rs`,
 `streaming_parser.rs`, `invocation.rs`, `file_update.rs`, `seek_sequence.rs`, `lib.rs`) and the
 handler in `codex-rs/core/src/tools/handlers/apply_patch.rs`, with the default file update mode,
@@ -48,7 +49,22 @@ PUNCTUATION = {
 
 
 class Rejected(Exception):
-    """A patch Codex refuses before applying anything; the message is its whole output."""
+    """A patch Codex refuses before applying anything. The message is its whole output, followed
+    by `os_error`'s text when it has one."""
+
+    def __init__(self, message, os_error=None):
+        super().__init__(message)
+        self.os_error = os_error
+
+    def guest_text(self):
+        """The whole output, with the OS error as this guest's C library words it."""
+        if self.os_error is None:
+            return str(self)
+        return f"{self}: {os.strerror(self.os_error)} (os error {self.os_error})"
+
+
+class ParentsFailed(Exception):
+    """The missing directories above a file to write could not be created."""
 
 
 class ParseError(Exception):
@@ -63,11 +79,11 @@ def invalid_hunk(message, line_number):
     return ParseError(f"invalid hunk at line {line_number}, {message}")
 
 
-def io_message(error):
-    """Rust's `io::Error` display."""
+def read_failure(message, error):
+    """A rejection for a file that couldn't be read, ending in Rust's `io::Error` display."""
     if isinstance(error, UnicodeDecodeError):
-        return "stream did not contain valid UTF-8"
-    return f"{os.strerror(error.errno)} (os error {error.errno})"
+        return Rejected(f"{message}: stream did not contain valid UTF-8")
+    return Rejected(message, error.errno)
 
 
 def trim(text):
@@ -309,9 +325,7 @@ def new_contents(path, chunks):
     try:
         original = read_text(path)
     except (OSError, UnicodeDecodeError) as error:
-        raise Rejected(
-            f"Failed to read file to update {path}: {io_message(error)}"
-        ) from None
+        raise read_failure(f"Failed to read file to update {path}", error) from None
     lines = original.split("\n")
     if lines[-1] == "":
         lines.pop()
@@ -365,19 +379,27 @@ def verify(parser, cwd):
             try:
                 read_text(path)
             except (OSError, UnicodeDecodeError) as error:
-                raise Rejected(f"Failed to read {path}: {io_message(error)}") from None
+                raise read_failure(f"Failed to read {path}", error) from None
         elif hunk.kind == "update":
             new_contents(path, hunk.chunks)
 
 
 def write_file(path, contents):
+    """Write the file, and if its directory is missing, create it and write again, as
+    `write_file_with_missing_parent_retry`."""
     try:
-        with open(path, "w", encoding="utf-8", newline="") as file:
-            file.write(contents)
+        write_text(path, contents)
     except FileNotFoundError:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="") as file:
-            file.write(contents)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError:
+            raise ParentsFailed from None
+        write_text(path, contents)
+
+
+def write_text(path, contents):
+    with open(path, "w", encoding="utf-8", newline="") as file:
+        file.write(contents)
 
 
 def remove_file(path):
@@ -396,6 +418,8 @@ def apply(parser, cwd):
         if hunk.kind == "add":
             try:
                 write_file(path, hunk.contents)
+            except ParentsFailed:
+                return 1, f"Failed to create parent directories for {path}\n"
             except OSError:
                 return 1, f"Failed to write file {path}\n"
             added.append(hunk.affected_path())
@@ -408,17 +432,20 @@ def apply(parser, cwd):
         else:
             try:
                 contents = new_contents(path, hunk.chunks)
+            # Verifying read the file moments ago, so only a race with another writer gets here.
             except Rejected as error:
-                return 1, f"{error}\n"
+                return 1, f"{error.guest_text()}\n"
             if hunk.move_path is None:
                 try:
-                    write_file(path, contents)
+                    write_text(path, contents)
                 except OSError:
                     return 1, f"Failed to write file {path}\n"
             else:
                 destination = os.path.join(cwd, hunk.move_path)
                 try:
                     write_file(destination, contents)
+                except ParentsFailed:
+                    return 1, f"Failed to create parent directories for {destination}\n"
                 except OSError:
                     return 1, f"Failed to write file {destination}\n"
                 try:
@@ -445,7 +472,10 @@ def run(request):
     try:
         verify(parser, request["cwd"])
     except Rejected as error:
-        return {"error": f"apply_patch verification failed: {error}"}
+        answer = {"error": f"apply_patch verification failed: {error}"}
+        if error.os_error is not None:
+            answer["os_error"] = error.os_error
+        return answer
     started = time.monotonic()
     exit_code, output = apply(parser, request["cwd"])
     duration_ms = (time.monotonic() - started) * 1000

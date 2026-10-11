@@ -13,8 +13,8 @@ use haas::{
     network::{LocalNetworkManager, NetworkManager, NetworkSession},
     service::Shared,
     tools::{
-        CommandResult, CommandTime, ShellRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool,
-        WriteStdinRequest,
+        CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest, WorkspaceResult,
+        WorkspaceTool, WriteStdinRequest,
     },
     vm::qemu::{Accelerator, Manifest, OfflineFile, Qemu, SshConfig},
     workspace::{self, WorkspaceArgs},
@@ -849,18 +849,26 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
     };
     assert_eq!(size, binary.len() as u64);
     assert_eq!(stored(&key)?, binary, "the bytes come back unchanged");
-    assert!(matches!(
+    assert_eq!(
         ask(WorkspaceTool::ReadFile {
             path: "missing.txt".into(),
         })?,
-        WorkspaceResult::Error(_)
-    ));
+        WorkspaceResult::FileError(FileError::Missing)
+    );
+    assert_eq!(
+        ask(WorkspaceTool::WriteFile {
+            path: "data/blob.bin/inner".into(),
+            key: "files/input".into(),
+        })?,
+        WorkspaceResult::FileError(FileError::NotDirectory)
+    );
 
     let shell = ShellRequest {
         argv: vec![
             "sh".into(),
             "-c".into(),
-            "mkdir -p src/a && echo 1 > src/a/b.py && echo 2 > src/run.log && echo 3 > top.md"
+            "mkdir -p src/a && echo 1 > src/a/b.py && echo 2 > src/run.log && echo 3 > top.md \
+             && mkfifo pipe"
                 .into(),
         ],
         workdir: "/workspace".into(),
@@ -870,6 +878,13 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
         timeout_ms: None,
     };
     command(ask(WorkspaceTool::Shell(shell))?)?;
+    // A FIFO is refused instead of blocking the workspace until the transfer limit.
+    assert_eq!(
+        ask(WorkspaceTool::ReadFile {
+            path: "pipe".into(),
+        })?,
+        WorkspaceResult::FileError(FileError::NotRegularFile)
+    );
     let WorkspaceResult::File { key, .. } = ask(WorkspaceTool::Snapshot {
         include: vec!["src".into()],
         exclude: vec!["*.log".into()],
