@@ -20,10 +20,15 @@ pub struct ThreadId(pub i64);
 #[serde(transparent)]
 pub struct EventId(pub i64);
 
+/// Where a workspace is in its life. It only moves forward: `Requested` becomes `Ready` when
+/// [`WorkspaceLease::mark_ready`](super::WorkspaceLease::mark_ready) stores its first save, and
+/// either state becomes `Dead` through
+/// [`Database::mark_workspace_dead`](super::Database::mark_workspace_dead).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceState {
     /// Created by the API; the workspace service has not built it yet.
     Requested,
+    /// Built, with a save to run from.
     Ready,
     /// Deleted by the API. Whoever claims it next cleans it up and marks it deleted.
     Dead,

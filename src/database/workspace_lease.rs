@@ -232,6 +232,29 @@ impl WorkspaceLease {
     /// write anymore. The answered requests themselves are kept and queued again, and the VM's
     /// usage goes back to the checkpoint's `usage`. Returns `false` when this lease is no
     /// longer held, in which case nothing changes.
+    ///
+    /// A new holder calls it after taking over a ready workspace whose previous holder's lease
+    /// expired, before restoring the VM from the checkpoint:
+    ///
+    /// ```mermaid
+    /// sequenceDiagram
+    ///     participant Old as Previous holder
+    ///     participant WS as Workspace service
+    ///     participant DB as Database
+    ///     participant HM as Harness manager
+    ///     participant API
+    ///     participant SDK
+    ///     Old-xDB: lease expires after a crash, an error or a failed renewal
+    ///     WS->>DB: claim the workspace, raising lease_token
+    ///     WS->>DB: rollback, in one transaction
+    ///     Note over DB: per thread, delete from the first answer after checkpoint_through onward,<br/>revoke the thread lease and append a rollback row;<br/>reset the VM's usage to the checkpoint's
+    ///     Old-xDB: late writes fail the lease_token fence
+    ///     HM-xDB: next commit returns LeaseLost, so the session is dropped
+    ///     API->>SDK: withdraw model and client requests that were deleted
+    ///     WS->>DB: restore the VM, then answer the kept requests again
+    ///     HM->>DB: reclaim the thread and reopen the session from the shortened log
+    ///     SDK->>API: read the rollback row and drop the events it names
+    /// ```
     pub async fn rollback(&self, usage: &Usage) -> Result<bool> {
         let mut transaction = self.database.pool.begin().await?;
         if !self.fence(&mut transaction).await? {

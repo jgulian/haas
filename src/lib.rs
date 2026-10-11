@@ -24,6 +24,45 @@
         "```"
     )
 )]
+//!
+//! A turn, end to end. The units never call each other: each one polls the database every
+//! [`timing::POLL_INTERVAL`] for work and writes its answer back. `thread` requests, a subagent's
+//! spawn or wait, take the same path as model requests but are answered by the harness manager.
+//!
+//! ```mermaid
+//! sequenceDiagram
+//!     participant SDK
+//!     participant API
+//!     participant DB as Database
+//!     participant HM as Harness manager
+//!     participant H as Harness
+//!     participant WS as Workspace service
+//!     participant VM
+//!     SDK->>API: POST /threads/{id}/messages
+//!     API->>DB: append the message as a response row
+//!     SDK->>API: GET /threads/{id}/log, long polled until the turn finishes
+//!     HM->>DB: claim the thread and take its lease
+//!     HM->>H: open the session from the log, then advance it with new rows
+//!     loop until the harness has no request pending
+//!         H-->>HM: requests for the workspace, the model or a client tool
+//!         HM->>DB: commit request rows, and a workspace_events row for each workspace request
+//!         alt workspace request
+//!             WS->>DB: claim the workspace and take the next event in sequence order
+//!             WS->>VM: run the request
+//!             WS->>DB: write the response row, with the checkpoint if one was taken
+//!         else model or client request
+//!             API->>DB: the responder finds the pending request
+//!             API->>SDK: send it over the /responder websocket
+//!             SDK->>API: answer from the model or client tool
+//!             API->>DB: write the response row
+//!         end
+//!         HM->>DB: see the response rows
+//!         HM->>H: advance the session with them
+//!     end
+//!     H-->>HM: TurnFinished
+//!     HM->>DB: commit it and release the thread lease
+//!     API-->>SDK: log rows through TurnFinished
+//! ```
 pub mod api;
 pub mod database;
 pub mod file_store;
