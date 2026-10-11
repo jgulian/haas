@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import re
+from collections import OrderedDict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Self
 
@@ -24,8 +25,11 @@ SUPERSEDED = 4000
 Key = tuple[int, int]
 
 # A reference, `haas-file:<mime>;files/<uuid>`, that stands in a model request where an image
-# `data:` URL stood; the harness manager's `images` module writes them.
+# `data:` URL would; the server's `harness::image` module writes them.
 IMAGE_REFERENCE = re.compile(r"haas-file:(image/[^;,]+);(files/[0-9a-f-]{36})")
+
+# How many characters of image `data:` URLs a responder keeps for the requests that follow.
+IMAGE_CACHE_LIMIT = 256 * 2**20
 
 
 class Responder:
@@ -67,6 +71,10 @@ class Responder:
             self._state.answers() if self._state is not None else {}
         )
         self._task: asyncio.Task[None] | None = None
+        # The `data:` URL of each image recently referenced, least recently used first, as each
+        # model request repeats the images of the requests before it.
+        self._images: OrderedDict[str, str] = OrderedDict()
+        self._images_size = 0
 
     async def __aenter__(self) -> Self:
         self._task = asyncio.create_task(self.run())
@@ -178,8 +186,8 @@ class Responder:
         await self._send_answer(key, answer)
 
     async def _attach_images(self, body: Any) -> Any:
-        """`body` with each image reference replaced by the `data:` URL it stood for, downloading
-        each image once.
+        """`body` with each image reference replaced by the `data:` URL it stands for,
+        downloading each image not in the responder's cache once.
 
         Errors:
         - HaasError: an image couldn't be downloaded.
@@ -207,13 +215,33 @@ class Responder:
 
         references(body)
         for reference in urls:
-            parts = IMAGE_REFERENCE.fullmatch(reference)
-            assert parts is not None
-            mime, key = parts.groups()
-            data = await self._client._download(key, None)
-            assert data is not None
-            urls[reference] = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+            urls[reference] = await self._image(reference)
         return attach(body)
+
+    async def _image(self, reference: str) -> str:
+        """The `data:` URL `reference` stands for, from the cache or downloaded into it.
+
+        Errors:
+        - HaasError: the image couldn't be downloaded.
+        """
+        url = self._images.get(reference)
+        if url is not None:
+            self._images.move_to_end(reference)
+            return url
+        parts = IMAGE_REFERENCE.fullmatch(reference)
+        assert parts is not None
+        mime, key = parts.groups()
+        data = await self._client._download(key, None)
+        assert data is not None
+        url = f"data:{mime};base64,{base64.b64encode(data).decode()}"
+        # Another request may have downloaded it meanwhile.
+        if reference not in self._images:
+            self._images[reference] = url
+            self._images_size += len(url)
+        while self._images_size > IMAGE_CACHE_LIMIT:
+            _, evicted = self._images.popitem(last=False)
+            self._images_size -= len(evicted)
+        return url
 
     async def _answer(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Runs the request's model handler or tool. Returns None when there is none for it."""

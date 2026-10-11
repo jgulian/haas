@@ -350,6 +350,26 @@ text("unreachable");
 }
 
 #[tokio::test]
+async fn image_takes_a_view_image_result_that_holds_a_reference() {
+    let code = r#"
+image({ image_url: "haas-file:image/png;files/00000000-0000-0000-0000-000000000000", detail: "original" });
+image("file:///image.png");
+"#;
+    let (_, outcome) = start(code, 1).await;
+    assert_eq!(
+        outcome.effects[0],
+        Effect::Item(FunctionCallOutputContentItem::InputImage {
+            image_url: "haas-file:image/png;files/00000000-0000-0000-0000-000000000000".into(),
+            detail: Some(ImageDetail::Original),
+        })
+    );
+    assert_eq!(
+        finished(&outcome.effects),
+        Some(&Some(INVALID_IMAGE_URL_ERROR.to_owned()))
+    );
+}
+
+#[tokio::test]
 async fn nested_calls_carry_their_tool_and_input() {
     let (_, outcome) = start("tools.slow({ x: 1 }); await tools.echo();", 1).await;
     assert_eq!(

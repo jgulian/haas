@@ -43,7 +43,7 @@ use tokio::{
 };
 
 use super::NestedTool;
-use crate::timing::CODE_MODE_STEP_BUDGET;
+use crate::{harness::image, timing::CODE_MODE_STEP_BUDGET};
 
 /// V8 flags for every isolate in the process: no JIT and no background threads, so execution
 /// (including where a deep recursion overflows) depends only on the script and its inputs.
@@ -1236,7 +1236,8 @@ fn normalize_output_image(
         if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
             return Err(REMOTE_IMAGE_URL_ERROR.to_owned());
         }
-        if !scheme.eq_ignore_ascii_case("data") {
+        // HaaS: a `view_image` result holds a reference to the stored image, not its bytes.
+        if !scheme.eq_ignore_ascii_case("data") && !image_url.starts_with(image::SCHEME) {
             return Err(INVALID_IMAGE_URL_ERROR.to_owned());
         }
         let detail = match detail_override.or(detail) {

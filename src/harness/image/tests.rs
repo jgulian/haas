@@ -1,7 +1,6 @@
 use std::io::Cursor;
 
 use bytes::Bytes;
-use codex_utils_image::load_data_url_for_prompt_uncached;
 use image::{ImageBuffer, ImageFormat, Rgb};
 use tempfile::TempDir;
 
@@ -27,10 +26,23 @@ async fn stored(bytes: Vec<u8>) -> (TempDir, LocalFileStore) {
     (directory, store)
 }
 
-/// The dimensions of the image a data URL holds.
-fn dimensions(url: &str) -> (u32, u32) {
-    let image = load_data_url_for_prompt_uncached(url, PromptImageMode::Original).unwrap();
-    (image.width, image.height)
+/// The bytes an image's reference stands for, as the store holds them.
+async fn bytes(store: &LocalFileStore, image: &Image) -> Vec<u8> {
+    let (mime, key) = image
+        .url
+        .strip_prefix(SCHEME)
+        .unwrap()
+        .split_once(';')
+        .unwrap();
+    assert_eq!(mime, image.mime);
+    let key = ObjectKey::new(key).unwrap();
+    store.get_bytes(&key).await.unwrap().to_vec()
+}
+
+/// The dimensions of the image a reference stands for.
+async fn dimensions(store: &LocalFileStore, image: &Image) -> (u32, u32) {
+    let image = image::load_from_memory(&bytes(store, image).await).unwrap();
+    (image.width(), image.height())
 }
 
 #[tokio::test]
@@ -43,8 +55,8 @@ async fn an_image_within_its_limits_keeps_its_bytes() {
         .unwrap();
 
     assert_eq!(image.mime, "image/png");
-    let original = codex_utils_image::data_url_from_bytes("image/png", &png);
-    assert_eq!(image.url, original);
+    assert!(image.url.starts_with("haas-file:image/png;files/"));
+    assert_eq!(bytes(&store, &image).await, png);
 }
 
 #[tokio::test]
@@ -56,7 +68,7 @@ async fn a_jpeg_stays_a_jpeg() {
         .unwrap();
 
     assert_eq!(image.mime, "image/jpeg");
-    assert!(image.url.starts_with("data:image/jpeg;base64,"));
+    assert!(image.url.starts_with("haas-file:image/jpeg;files/"));
 }
 
 #[tokio::test]
@@ -71,8 +83,8 @@ async fn an_oversized_image_is_downscaled_to_its_limits() {
         .unwrap()
         .unwrap();
 
-    assert_eq!(dimensions(&high.url), (2048, 512));
-    assert_eq!(dimensions(&original.url), (4096, 1024));
+    assert_eq!(dimensions(&store, &high).await, (2048, 512));
+    assert_eq!(dimensions(&store, &original).await, (4096, 1024));
 }
 
 #[tokio::test]

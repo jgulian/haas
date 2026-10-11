@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use bytes::Bytes;
 use serde_json::{Value, json};
 
 use self::state::Call;
@@ -1129,7 +1130,9 @@ async fn real_codex_shows_the_model_an_image_from_the_workspace() {
         .await
         .unwrap()
         .entries;
-    let url = codex_utils_image::data_url_from_bytes("image/png", png);
+    // Codex keeps the image's reference as it is, so the model request carries no image bytes.
+    let stored = Image::store(&*store.store, "image/png".into(), Bytes::from_static(png));
+    let url = stored.await.unwrap().url;
     assert!(
         tool_events(&out).contains(&&Event::ToolFinished {
             call_id: "call_view".into(),
@@ -1152,6 +1155,10 @@ async fn real_codex_shows_the_model_an_image_from_the_workspace() {
         "{body}"
     );
     let ids = log.commit(out);
+
+    // A session reopened from a request that holds the reference keeps it.
+    harness.freeze(session).await.unwrap();
+    let mut session = log.open(&harness, &thread).await.unwrap();
 
     // A file that is not an image is the model's mistake.
     let text = directory.path().join("notes.txt");
@@ -1182,14 +1189,20 @@ async fn real_codex_shows_the_model_an_image_from_the_workspace() {
         .unwrap()
         .entries;
     let body = model_body(&out);
-    let output = body["input"]
+    let outputs = body["input"]
         .as_array()
         .unwrap()
         .iter()
-        .rfind(|item| item["type"] == "function_call_output")
-        .unwrap();
+        .filter(|item| item["type"] == "function_call_output")
+        .collect::<Vec<_>>();
+    // The image's reference comes back through Codex's history unchanged.
     assert_eq!(
-        output["output"],
+        outputs[0]["output"],
+        json!([{ "type": "input_image", "image_url": url, "detail": "high" }]),
+        "{body}"
+    );
+    assert_eq!(
+        outputs[1]["output"],
         "unable to process image: invalid or unsupported image data"
     );
 }

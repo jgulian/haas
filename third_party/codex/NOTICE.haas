@@ -13,8 +13,8 @@ Modified files
   `timers.rs`, `module_loader.rs`, `value.rs`) and `codex-rs/code-mode-runtime/src/v8_init.rs`.
   HaaS changed it: the runtime is stepped one logged input at a time instead of running its own
   event loop, timers are effects the harness fires instead of tokio sleeps, steps have a time
-  budget and a heap limit, the WAV duration check on audio output is removed, and V8 runs
-  without its JIT and background threads.
+  budget and a heap limit, the WAV duration check on audio output is removed, `image` also takes
+  HaaS's `haas-file:` image references, and V8 runs without its JIT and background threads.
 
 Files that reproduce Codex's text and formats
 ---------------------------------------------

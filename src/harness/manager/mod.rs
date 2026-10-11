@@ -1,8 +1,8 @@
 //! The harness manager: claims threads with work, runs each one's harness session, and commits
 //! what the harness returns. It meets the other units through the database, where it reads
 //! thread logs and writes harness entries, and the file store, where its harnesses read the
-//! images the workspace copied out and `images` keeps the log's images. It uses `harness` for
-//! the sessions and `database` for the log. Start at [`run`].
+//! images the workspace copied out and `images` stores the images a runtime put in the log. It
+//! uses `harness` for the sessions and `database` for the log. Start at [`run`].
 
 mod agents;
 mod images;
@@ -22,6 +22,7 @@ use crate::{
     database::{
         self, Commit, Database, EntryType, EventId, NewEntry, Target, ThreadId, ThreadLease,
     },
+    file_store::FileStore,
     harness::{
         Event, HarnessType,
         codex::{CodexHarness, CodexHarnessConfig},
@@ -113,15 +114,15 @@ async fn claim(shared: &Shared, harnesses: &Harnesses, owner: &str) -> Result<()
             continue;
         };
         let database = shared.database.clone();
-        let images = LogImages::new(shared.file_store.clone());
+        let store = shared.file_store.clone();
         let harnesses = harnesses.clone();
         tokio::spawn(async move {
             let thread = lease.thread().id;
             let driven = match lease.thread().harness {
                 HarnessType::OpenCode => {
-                    drive(&*harnesses.opencode, lease, &database, images).await
+                    drive(&*harnesses.opencode, lease, &database, &*store).await
                 }
-                HarnessType::Codex => drive(&*harnesses.codex, lease, &database, images).await,
+                HarnessType::Codex => drive(&*harnesses.codex, lease, &database, &*store).await,
             };
             if let Err(error) = driven {
                 tracing::error!("Thread {}: {error:#}", thread.0);
@@ -140,11 +141,11 @@ async fn drive<H: Harness>(
     harness: &H,
     lease: ThreadLease,
     database: &Database,
-    images: LogImages,
+    store: &dyn FileStore,
 ) -> Result<()> {
     tokio::select! {
         biased;
-        ran = run_session(harness, &lease, database, images) => ran,
+        ran = run_session(harness, &lease, database, store) => ran,
         lost = keep_alive(&lease, THREAD_RENEW_INTERVAL, THREAD_LEASE) => lost,
     }
 }
@@ -165,8 +166,8 @@ async fn drive<H: Harness>(
 ///    their answers are never shown to the harness, so a checkpoint's answer alone isn't new.
 ///
 /// A stale commit, a lost lease or a harness error drops the session; the next claim reopens
-/// it from the log. Images in the harness's entries are committed as references (see
-/// [`LogImages`]), and the harness reads them back as they were.
+/// it from the log. Image `data:` URLs in the harness's entries are stored in `store` and
+/// committed as references (see [`LogImages`]), which the harness reads back as they are.
 ///
 /// # Errors
 /// - The database or file store fails, or the log holds a row the harness contract can't read.
@@ -175,7 +176,7 @@ async fn run_session<H: Harness>(
     harness: &H,
     lease: &ThreadLease,
     database: &Database,
-    mut images: LogImages,
+    store: &dyn FileStore,
 ) -> Result<()> {
     let thread = lease.thread().clone();
     let configuration = ThreadConfiguration {
@@ -188,13 +189,13 @@ async fn run_session<H: Harness>(
         reasoning_effort: thread.metadata.reasoning_effort.clone(),
         depth: thread.metadata.depth,
     };
-    let mut stored = read_stored(database, thread.id, EventId(0)).await?;
+    let stored = read_stored(database, thread.id, EventId(0)).await?;
     let mut read_through = stored.last().map_or(EventId(0), |row| row.event_id);
-    images.attach(&mut stored).await?;
     let (history, mut rows): (Vec<_>, Vec<_>) = harness_rows(stored)?
         .into_iter()
         .partition(|row| row.id <= lease.consumed_through());
     let mut unanswered = HashMap::new();
+    let mut images = LogImages::default();
     track(&mut unanswered, &history);
     let Ok(mut session) = harness.open(&configuration, &history).await else {
         lease.release().await?;
@@ -211,7 +212,7 @@ async fn run_session<H: Harness>(
         for entry in &entries {
             let mut new = new_entry(entry)?;
             let (NewEntry::Log(data) | NewEntry::Request { data, .. }) = &mut new;
-            images.detach(data).await?;
+            images.detach(store, data).await?;
             batch.push(new);
         }
         let checkpoint = checkpoint_position(lease, &batch).await?;
@@ -261,13 +262,12 @@ async fn run_session<H: Harness>(
         track(&mut unanswered, &committed);
 
         let new = loop {
-            let mut stored = wait(database, thread.id, read_through, wake_at).await?;
+            let stored = wait(database, thread.id, read_through, wake_at).await?;
             let Some(last) = stored.last() else {
                 // Nothing new: the session's wake time passed.
                 break Vec::new();
             };
             read_through = last.event_id;
-            images.attach(&mut stored).await?;
             let new = harness_rows(stored)?;
             if !new.is_empty() {
                 break new;

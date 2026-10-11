@@ -1,5 +1,6 @@
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
+use bytes::Bytes;
 use tempfile::TempDir;
 
 use super::*;
@@ -520,10 +521,12 @@ async fn reading_an_image_attaches_it() {
         json!({ "preview": "Image read successfully", "truncated": false, "loaded": [] })
     );
     assert_eq!(image.mime, "image/png");
-    assert_eq!(
-        image.url,
-        codex_utils_image::data_url_from_bytes("image/png", png)
+    let stored = Image::store(
+        &*store.store,
+        "image/png".into(),
+        Bytes::copy_from_slice(png),
     );
+    assert_eq!(image.url, stored.await.unwrap().url);
 
     let CallOutcome::Completed {
         output, attachment, ..

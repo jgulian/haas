@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use bytes::Bytes;
 use serde_json::json;
 
 use super::*;
@@ -822,10 +823,12 @@ async fn real_opencode_attaches_an_image_it_reads_for_the_model() {
         .await
         .unwrap()
         .entries;
+    // OpenCode passes the image's reference to the model request as it is.
+    let stored = Image::store(&*store.store, "image/png".into(), Bytes::from_static(png));
+    let reference = stored.await.unwrap().url;
     let body = model_body(&out).to_string();
-    let base64 = codex_utils_image::data_url_from_bytes("image/png", png);
-    let base64 = base64.split_once(',').unwrap().1;
-    assert!(body.contains(base64), "{body}");
+    let image = json!({ "type": "input_image", "image_url": reference }).to_string();
+    assert!(body.contains(&image), "{body}");
     assert!(body.contains("Image read successfully"), "{body}");
     log.commit(out);
 
@@ -837,6 +840,7 @@ async fn real_opencode_attaches_an_image_it_reads_for_the_model() {
         part["state"]["attachments"][0]["mime"], "image/png",
         "{part}"
     );
+    assert_eq!(part["state"]["attachments"][0]["url"], reference, "{part}");
 }
 
 /// The tools a session's first model request offers, sorted.

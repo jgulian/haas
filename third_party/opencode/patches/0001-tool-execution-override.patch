@@ -127,6 +127,50 @@ index 6625850..c2993bc 100644
        .handle("command", command)
        .handle("shell", shell)
        .handle("revert", revert)
+diff --git a/packages/opencode/src/session/message-v2.ts b/packages/opencode/src/session/message-v2.ts
+index 9b3f2c4..cf4c9d9 100644
+--- a/packages/opencode/src/session/message-v2.ts
++++ b/packages/opencode/src/session/message-v2.ts
+@@ -169,22 +169,30 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
+         text: string
+         attachments?: Array<{ mime: string; url: string }>
+       }
++      // HaaS: an image HaaS stored is a `haas-file:` reference, which the client that calls the
++      // model replaces with the image's bytes.
+       const attachments = (outputObject.attachments ?? []).filter((attachment) => {
+-        return attachment.url.startsWith("data:") && attachment.url.includes(",")
++        return (
++          attachment.url.startsWith("haas-file:") || (attachment.url.startsWith("data:") && attachment.url.includes(","))
++        )
+       })
+ 
+       return {
+         type: "content",
+         value: [
+           ...(outputObject.text ? [{ type: "text", text: outputObject.text }] : []),
+-          ...attachments.map((attachment) => ({
+-            type: "media",
+-            mediaType: attachment.mime,
+-            data: iife(() => {
+-              const commaIndex = attachment.url.indexOf(",")
+-              return commaIndex === -1 ? attachment.url : attachment.url.slice(commaIndex + 1)
+-            }),
+-          })),
++          ...attachments.map((attachment) =>
++            attachment.url.startsWith("haas-file:")
++              ? { type: "image-url", url: attachment.url }
++              : {
++                  type: "media",
++                  mediaType: attachment.mime,
++                  data: iife(() => {
++                    const commaIndex = attachment.url.indexOf(",")
++                    return commaIndex === -1 ? attachment.url : attachment.url.slice(commaIndex + 1)
++                  }),
++                },
++          ),
+         ],
+       }
+     }
 diff --git a/packages/opencode/src/session/processor.ts b/packages/opencode/src/session/processor.ts
 index 9f85309..c2aef6e 100644
 --- a/packages/opencode/src/session/processor.ts
@@ -304,6 +348,76 @@ index 99f7aec..f533174 100644
  })
  
  function toRecord(value: unknown) {
+diff --git a/packages/opencode/test/session/message-v2.test.ts b/packages/opencode/test/session/message-v2.test.ts
+index 734a30e..cbc122e 100644
+--- a/packages/opencode/test/session/message-v2.test.ts
++++ b/packages/opencode/test/session/message-v2.test.ts
+@@ -411,6 +411,65 @@ describe("session.message-v2.toModelMessage", () => {
+     ])
+   })
+ 
++  test("passes haas-file image references through as image urls", async () => {
++    const userID = "m-user"
++    const assistantID = "m-assistant"
++    const reference = "haas-file:image/png;files/00000000-0000-0000-0000-000000000000"
++
++    const input: SessionV1.WithParts[] = [
++      {
++        info: userInfo(userID),
++        parts: [{ ...basePart(userID, "u1"), type: "text", text: "run tool" }] as SessionV1.Part[],
++      },
++      {
++        info: assistantInfo(assistantID, userID),
++        parts: [
++          {
++            ...basePart(assistantID, "a1"),
++            type: "tool",
++            callID: "call-1",
++            tool: "read",
++            state: {
++              status: "completed",
++              input: { filePath: "frame.png" },
++              output: "Image read successfully",
++              title: "frame.png",
++              metadata: {},
++              time: { start: 0, end: 1 },
++              attachments: [
++                {
++                  ...basePart(assistantID, "file-1"),
++                  type: "file",
++                  mime: "image/png",
++                  url: reference,
++                },
++              ],
++            },
++          },
++        ] as SessionV1.Part[],
++      },
++    ]
++
++    const messages = await MessageV2.toModelMessages(input, model)
++    expect(messages[2]).toStrictEqual({
++      role: "tool",
++      content: [
++        {
++          type: "tool-result",
++          toolCallId: "call-1",
++          toolName: "read",
++          output: {
++            type: "content",
++            value: [
++              { type: "text", text: "Image read successfully" },
++              { type: "image-url", url: reference },
++            ],
++          },
++        },
++      ],
++    })
++  })
++
+   test("preserves jpeg tool-result media for anthropic models", async () => {
+     const anthropicModel: Provider.Model = {
+       ...model,
 diff --git a/packages/opencode/test/tool/code-mode-integration.test.ts b/packages/opencode/test/tool/code-mode-integration.test.ts
 index 671acd8..fa35907 100644
 --- a/packages/opencode/test/tool/code-mode-integration.test.ts

@@ -71,7 +71,7 @@ pub(crate) struct OpenCodeHarnessConfig {
     /// comes from its configuration.
     pub(crate) context_limit: u64,
     pub(crate) output_limit: u64,
-    /// Where the workspace copies the images `read` attaches.
+    /// Where the workspace copies the images `read` attaches, and their prepared copies go.
     pub(crate) file_store: Arc<dyn FileStore>,
 }
 

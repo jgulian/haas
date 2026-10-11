@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use serde_json::json;
 
 use super::*;
@@ -356,7 +357,8 @@ async fn an_open_view_image_call_rereads_its_image_from_the_file_store() {
         .await
         .unwrap();
 
-    let url = codex_utils_image::data_url_from_bytes("image/png", PNG);
+    let stored = Image::store(&*store.store, "image/png".into(), Bytes::from_static(PNG));
+    let url = stored.await.unwrap().url;
     assert_eq!(
         state.calls[0].output,
         Some(json!([{ "type": "input_image", "image_url": url, "detail": "high" }]))

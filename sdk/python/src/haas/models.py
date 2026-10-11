@@ -117,7 +117,7 @@ class TurnResult:
 class ModelCall:
     """A model request: body is the OpenAI Responses API request the harness built. The log and
     the responder's websocket carry its images as file-store references; the responder downloads
-    them, so body holds them as `data:` URLs again."""
+    them, so body holds them as `data:` URLs."""
 
     workspace_id: int
     thread_id: int

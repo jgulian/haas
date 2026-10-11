@@ -248,28 +248,29 @@ def test_the_model_gets_images_in_place_of_their_references(server, harness):
         key = uploaded.json()["key"]
         reference = f"haas-file:image/png;{key}"
         url = f"data:image/png;base64,{base64.b64encode(b'png bytes').decode()}"
+        body = {
+            "input": [
+                {"type": "input_image", "image_url": reference},
+                {"type": "input_text", "text": reference + " no"},
+            ]
+        }
         model = Records()
         async with Haas(server.url) as haas:
             workspace, thread = await thread_on_new_workspace(haas)
             async with haas.responder([workspace], model=model):
-                request = harness.request_model(
-                    thread.id,
-                    {
-                        "input": [
-                            {"type": "input_image", "image_url": reference},
-                            {"type": "input_text", "text": reference + " no"},
-                        ]
-                    },
-                )
+                request = harness.request_model(thread.id, body)
                 await response(harness, thread.id, request)
-        assert model.bodies == [
-            {
-                "input": [
-                    {"type": "input_image", "image_url": url},
-                    {"type": "input_text", "text": reference + " no"},
-                ]
-            }
-        ]
+                # A later request that repeats the image takes it from the responder's cache.
+                (server.store / key).unlink()
+                request = harness.request_model(thread.id, body)
+                await response(harness, thread.id, request)
+        expanded = {
+            "input": [
+                {"type": "input_image", "image_url": url},
+                {"type": "input_text", "text": reference + " no"},
+            ]
+        }
+        assert model.bodies == [expanded, expanded]
 
     run(scenario)
 

@@ -84,7 +84,7 @@ pub(crate) struct CodexHarnessConfig {
     /// Where `bun run setup` ran: the directory `release.json` names for Codex's files is
     /// relative to it.
     pub(crate) root: PathBuf,
-    /// Where the workspace copies the files `view_image` reads.
+    /// Where the workspace copies the files `view_image` reads, and their prepared images go.
     pub(crate) file_store: Arc<dyn FileStore>,
 }
 
