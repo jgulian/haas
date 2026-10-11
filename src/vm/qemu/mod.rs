@@ -3,8 +3,9 @@
 //!
 //! A VM is spawned by [`QemuBuilder::spawn`], saved with [`Qemu::persist`] (keeps running on
 //! new overlays) or [`Qemu::hibernate`] (leaves it stopped for `kill`), and started again
-//! from a save's [`Manifest`] with [`Qemu::restore`]. Callers decide where a save's files
-//! go; the workspace service uploads them to the file store.
+//! from a save's [`Manifest`] with [`Qemu::restore`]. Callers name the directory a save's own
+//! files go in, and the manifest lists every file; the workspace service uploads them to the
+//! file store.
 //!
 //! Start with [`lifecycle::Machine`], which orchestrates everything else:
 //! - [`checkpoint`]: save manifests, syncing a save's files, and QMP disk and memory capture.
@@ -84,38 +85,39 @@ impl Qemu {
         }
     }
 
-    /// Takes a crash-consistent save and keeps running. Writes the memory image to the new
-    /// file `memory` and returns the manifest naming the save's files in the VM directory.
-    /// The guest resumes even if the save fails, and cancellation detaches.
+    /// Takes a crash-consistent save and keeps running. Writes the save's own files, such as
+    /// its memory image, into `save`, a new `/`-separated path relative to the VM directory,
+    /// and returns the manifest naming every file of the save. The guest resumes even if the
+    /// save fails, and cancellation detaches.
     ///
     /// # Errors
-    /// - QMP, migration, `qemu-img` or file system failures; `memory` may hold a partial image.
-    pub async fn persist(&self, memory: &Path) -> Result<Manifest> {
+    /// - QMP, migration, `qemu-img` or file system failures; `save` may hold a partial memory
+    ///   image.
+    pub async fn persist(&self, save: &str) -> Result<Manifest> {
         let machine = self.machine.clone();
-        let memory = memory.to_path_buf();
+        let save = save.to_owned();
 
-        tokio::spawn(async move { machine.persist(&memory).await }).await?
+        tokio::spawn(async move { machine.persist(&save).await }).await?
     }
 
     /// Takes a flat-disk save as `persist` does, then leaves the guest stopped and frozen for
     /// `kill`. Failure resumes and thaws it, and cancellation detaches.
     ///
     /// # Errors
-    /// - Guest, QMP, migration, `qemu-img` or file system failures; `memory` may hold a
-    ///   partial image.
-    pub async fn hibernate(&self, memory: &Path) -> Result<Manifest> {
+    /// - Guest, QMP, migration, `qemu-img` or file system failures; `save` may hold a partial
+    ///   memory image.
+    pub async fn hibernate(&self, save: &str) -> Result<Manifest> {
         let machine = self.machine.clone();
-        let memory = memory.to_path_buf();
+        let save = save.to_owned();
 
-        tokio::spawn(async move { machine.hibernate(&memory).await }).await?
+        tokio::spawn(async move { machine.hibernate(&save).await }).await?
     }
 
     /// Starts a new runtime from a save, writing to new overlays on its disks. Disk files it
     /// creates are named with `token`, so VMs with different tokens can share `directory`.
     ///
     /// # Assumptions
-    /// - `directory` holds every file `manifest` lists, `memory` is the save's memory image,
-    ///   and no VM still runs in `directory`.
+    /// - `directory` holds every file `manifest` lists, and no VM still runs in `directory`.
     /// - `attachment` is `Some` exactly when the saved VM was spawned with one.
     ///
     /// # Errors
@@ -125,12 +127,11 @@ impl Qemu {
     pub async fn restore(
         manifest: Manifest,
         directory: &Path,
-        memory: &Path,
         token: i64,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
         Ok(Self::new(
-            Machine::restore(manifest, directory, memory, token, attachment).await?,
+            Machine::restore(manifest, directory, token, attachment).await?,
         ))
     }
 

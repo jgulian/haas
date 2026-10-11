@@ -17,6 +17,7 @@ fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
         },
         "qemu_version": {},
         "platform": "alpine",
+        "memory": format!("{}/memory.bin", Save::directory(token, generation)),
     });
 
     Save {
@@ -38,10 +39,9 @@ fn a_save_names_its_objects_by_token_and_generation() {
     let first = save(3, 1, &["os-3-1.qcow2"], &["workspace-3-1.raw"]);
 
     assert_eq!(first.directory, "saves/3-1");
-    assert_eq!(first.memory(), "saves/3-1/memory.bin");
     assert_eq!(first.manifest(), "saves/3-1/manifest.json");
     assert_eq!(
-        first.files().collect::<Vec<_>>(),
+        first.vm.files().collect::<Vec<_>>(),
         [
             "disks/os-3-1.qcow2",
             "disks/workspace-3-1.raw",

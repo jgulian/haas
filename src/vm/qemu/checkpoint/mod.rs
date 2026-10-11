@@ -1,7 +1,7 @@
 //! Saves: their manifest, making their files durable, and preparing a restore from one.
 //!
-//! A save is the memory image plus the files its [`Manifest`] lists. Each file is complete
-//! and synced before persist or hibernate returns the manifest, and is never modified again.
+//! A save is the files its [`Manifest`] lists. Each file is complete and synced before persist
+//! or hibernate returns the manifest, and is never modified again.
 mod migration;
 
 use std::{fs::Permissions, io::ErrorKind, os::unix::fs::PermissionsExt, path::Path};
@@ -30,24 +30,33 @@ pub enum CheckpointKind {
     Hibernate,
 }
 
-/// Everything besides its files needed to restart a VM from a save: both disk chains, the
-/// image files, the QEMU configuration and version, and the guest platform.
+/// Everything needed to restart a VM from a save: both disk chains, the image files, the
+/// memory image, the QEMU configuration and version, and the guest platform.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
     pub(super) kind: CheckpointKind,
     pub(super) disks: DiskChains,
     /// Image files as paths relative to the VM directory.
     pub(super) image: Vec<String>,
+    /// The memory image as a path relative to the VM directory.
+    pub(super) memory: String,
     pub(super) config: Config,
     pub(super) qemu_version: Value,
     pub(super) platform: String,
 }
 
 impl Manifest {
-    /// Every file of the save besides its memory image, as `/`-separated paths relative to the
-    /// VM directory.
+    /// Every file of the save, as `/`-separated paths relative to the VM directory.
     pub fn files(&self) -> impl Iterator<Item = String> + '_ {
-        self.disks.relative().chain(self.image.iter().cloned())
+        self.disks
+            .relative()
+            .chain(self.image.iter().cloned())
+            .chain([self.memory.clone()])
+    }
+
+    /// The memory image, as a path relative to the VM directory.
+    pub fn memory(&self) -> &str {
+        &self.memory
     }
 
     /// The guest platform from the image's metadata.

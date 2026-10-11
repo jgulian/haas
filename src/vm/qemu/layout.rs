@@ -22,8 +22,9 @@
 //!     workspace-<token>-<n>.raw     flat sparse ext4 workspace disk, labelled WORKSPACE_LABEL
 //!     workspace-<token>-<n>.qcow2   workspace overlay on the previous position
 //!
-//! <memory path>                     chosen by the caller of persist or hibernate: saved RAM and
-//!                                   device state, beside a `.done` marker while it is written
+//!   <save>/                         chosen by the caller of persist or hibernate, one per save
+//!     memory.bin                    MEMORY: saved RAM and device state, beside a `.done`
+//!                                   marker while it is written
 //!
 //! /tmp/haas-qmp-XXXXXX/             per QEMU process, removed with it
 //!   qmp.sock
@@ -33,8 +34,8 @@
 //!   GUEST_WORKSPACE (/workspace)    the workspace disk, mounted by label
 //! ```
 //!
-//! A save is the memory image plus the files its manifest lists: the chain positions and image
-//! files, named by their paths relative to the VM directory.
+//! A save is the files its manifest lists: the chain positions, the image files and the memory
+//! image, named by their paths relative to the VM directory.
 #[cfg(test)]
 mod tests;
 
@@ -54,6 +55,8 @@ pub(super) const IMAGE_DISK: &str = "base.qcow2";
 pub(super) const IMAGE_SEED: &str = "seed.img";
 
 pub(super) const IMAGE_IDENTITY: &str = "id_ed25519";
+
+const MEMORY: &str = "memory.bin";
 
 /// Disk names, used both as file-name prefixes in `disks/` and as QEMU drive IDs.
 pub(super) const OS_DISK: &str = "os";
@@ -154,6 +157,11 @@ impl ImageFiles {
 
         Ok(names)
     }
+}
+
+/// The memory image of the save in `save`, both relative to the VM directory.
+pub(super) fn memory(save: &str) -> String {
+    format!("{save}/{MEMORY}")
 }
 
 /// Chain positions of the OS and workspace disks, named `<disk>-<token>-<number>.<format>`.

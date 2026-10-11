@@ -22,13 +22,11 @@ use crate::{
     vm::{Usage, qemu::Manifest},
 };
 
-const MEMORY: &str = "memory.bin";
-
 const MANIFEST: &str = "manifest.json";
 
 /// One save of a workspace's VM, stored as its `manifest.json`, which `checkpoint_pointer`
-/// names. The VM manifest lists the disk and image files; the memory image sits beside the
-/// manifest. The runner's sessions travel with the save, so a restored VM's command sessions
+/// names. The VM manifest lists every file the save needs on the host to restore; the VM's
+/// own files for this save sit beside the manifest. The runner's sessions travel with the save, so a restored VM's command sessions
 /// keep returning output from where their last answered request stopped.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Save {
@@ -46,27 +44,13 @@ impl Save {
         format!("saves/{token}-{generation}")
     }
 
-    /// The memory image of the save in `directory`.
-    pub(super) fn memory_in(directory: &str) -> String {
-        format!("{directory}/{MEMORY}")
-    }
-
-    pub(super) fn memory(&self) -> String {
-        Self::memory_in(&self.directory)
-    }
-
     pub(super) fn manifest(&self) -> String {
         format!("{}/{MANIFEST}", self.directory)
     }
 
-    /// Every file the save needs on the host to restore: the VM's files and the memory image.
-    pub(super) fn files(&self) -> impl Iterator<Item = String> + '_ {
-        self.vm.files().chain([self.memory()])
-    }
-
     /// Every object of the save, its manifest included.
     fn objects(&self) -> BTreeSet<String> {
-        self.files().chain([self.manifest()]).collect()
+        self.vm.files().chain([self.manifest()]).collect()
     }
 
     /// The files to upload for this save when `previous` is already stored: objects are
@@ -74,7 +58,10 @@ impl Save {
     pub(super) fn uploads(&self, previous: Option<&Self>) -> Vec<String> {
         let stored = previous.map(Self::objects).unwrap_or_default();
 
-        self.files().filter(|file| !stored.contains(file)).collect()
+        self.vm
+            .files()
+            .filter(|file| !stored.contains(file))
+            .collect()
     }
 
     /// The objects of `previous` this save doesn't use, to delete once this save is committed.
@@ -151,7 +138,7 @@ impl Saves {
     /// # Errors
     /// - The file store or the host file system fails.
     pub(super) async fn download(&self, store: &dyn FileStore, save: &Save) -> Result<()> {
-        for file in save.files() {
+        for file in save.vm.files() {
             let local = self.local(&file);
             if tokio::fs::try_exists(&local).await? {
                 continue;

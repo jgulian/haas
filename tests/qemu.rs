@@ -157,20 +157,12 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         boot.stderr
     );
     exchange_arp(&vm, &mut session).await?;
-    vm.persist(&root.path().join("persisted.bin")).await?;
+    vm.persist("saves/persisted").await?;
     exchange_arp(&vm, &mut session).await?;
 
-    let memory = root.path().join("hibernated.bin");
-    let manifest = vm.hibernate(&memory).await?;
+    let manifest = vm.hibernate("saves/hibernated").await?;
     vm.kill().await?;
-    let restored = Qemu::restore(
-        manifest,
-        &directory,
-        &memory,
-        2,
-        Some(manager.attach(id).await?),
-    )
-    .await?;
+    let restored = Qemu::restore(manifest, &directory, 2, Some(manager.attach(id).await?)).await?;
     restored.wait_until_ready().await?;
     exchange_arp(&restored, &mut session).await?;
     restored.kill().await?;
@@ -331,7 +323,7 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .await?;
     vm.wait_until_ready().await?;
     assert!(vm.exec("true").await?.success());
-    vm.persist(&root.path().join("memory.bin")).await?;
+    vm.persist("saves/persisted").await?;
     vm.kill().await?;
 
     Ok(())
@@ -423,7 +415,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     );
 
     // A save pauses the guest while it captures memory.
-    vm.persist(&root.path().join("persisted.bin")).await?;
+    vm.persist("saves/persisted").await?;
     let skew = clock_skew(&vm).await?;
     anyhow::ensure!(
         skew < Duration::from_secs(2),
@@ -432,11 +424,10 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
 
     // A restore resumes the guest long after the save captured its clock.
     let before = guest_monotonic(&vm).await?;
-    let memory = root.path().join("hibernated.bin");
-    let manifest = vm.hibernate(&memory).await?;
+    let manifest = vm.hibernate("saves/hibernated").await?;
     vm.kill().await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let restored = Qemu::restore(manifest, &directory, &memory, 2, None).await?;
+    let restored = Qemu::restore(manifest, &directory, 2, None).await?;
     let skew = clock_skew(&restored).await?;
     anyhow::ensure!(
         skew < Duration::from_secs(2),
@@ -588,7 +579,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     // Multifd needs a multi-channel transport, so the exec: migration fails after the freeze.
     let multifd = |state| json!({ "capabilities": [{ "capability": "multifd", "state": state }] });
     qmp(&vm, "migrate-set-capabilities", multifd(true)).await?;
-    assert!(vm.hibernate(&root.path().join("failed.bin")).await.is_err());
+    assert!(vm.hibernate("saves/failed").await.is_err());
     qmp(&vm, "migrate-set-capabilities", multifd(false)).await?;
     let thawed = vm
         .exec_with_input(
@@ -604,7 +595,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .exec("echo offline-value > /home/haas/offline-value && echo workspace-value > /workspace/value")
         .await?;
     assert!(written.success(), "{}", written.stderr);
-    let manifest = vm.hibernate(&root.path().join("memory.bin")).await?;
+    let manifest = vm.hibernate("saves/hibernated").await?;
     vm.kill().await?;
     let (os, workspace) = chains(&directory, &manifest)?;
     assert_eq!((os.len(), workspace.len()), (1, 1));

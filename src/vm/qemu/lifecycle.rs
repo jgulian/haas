@@ -109,8 +109,7 @@ impl Machine {
     /// Starts a new runtime from a save, resuming the guest where it was captured.
     ///
     /// # Assumptions
-    /// - `directory` holds every file `manifest` lists, `memory` is the save's memory image,
-    ///   and no VM runs in `directory`.
+    /// - `directory` holds every file `manifest` lists, and no VM runs in `directory`.
     /// - No disk file in `directory` is named with `token` yet.
     /// - `attachment` is `Some` exactly when the saved VM was spawned with one.
     ///
@@ -128,11 +127,11 @@ impl Machine {
     pub(super) async fn restore(
         mut manifest: Manifest,
         directory: &Path,
-        memory: &Path,
         token: i64,
         attachment: Option<NetworkAttachment>,
     ) -> Result<Self> {
         let directory = tokio::fs::canonicalize(directory).await?;
+        let memory = directory.join(&manifest.memory);
         let disks = checkpoint::unpack(&mut manifest, &directory, token).await?;
         let machine = Self::launch(
             manifest.config,
@@ -144,7 +143,7 @@ impl Machine {
             attachment,
         )
         .await?;
-        checkpoint::load(&machine.qmp, memory).await?;
+        checkpoint::load(&machine.qmp, &memory).await?;
 
         if manifest.kind == CheckpointKind::Hibernate {
             machine
@@ -163,24 +162,26 @@ impl Machine {
     }
 
     /// Takes a crash-consistent save, pausing only while disks and RAM are captured, and
-    /// keeps running on new overlays.
+    /// keeps running on new overlays. The save's own files go in `save`, a path relative to
+    /// the VM directory, which it creates.
     ///
     /// # Assumptions
-    /// - `memory` does not exist and its directory does.
+    /// - No earlier save used `save`.
     ///
     /// # Errors
     /// - QMP, migration, `qemu-img` or file system failures. The guest is always resumed;
-    ///   a resume failure is attached. `memory` may hold a partial image.
+    ///   a resume failure is attached. `save` may hold a partial memory image.
     ///
     /// # Steps
     /// 1. Remove unreferenced disk files and prepare new overlays on the current chains.
-    /// 2. Stop CPUs, switch both drives to the overlays, stream RAM into `memory`, resume and
-    ///    set the guest's clock.
+    /// 2. Stop CPUs, switch both drives to the overlays, stream RAM into the memory image,
+    ///    resume and set the guest's clock.
     /// 3. Sync the frozen chains and memory.
     #[instrument(name = "persist", skip_all)]
-    pub(super) async fn persist(&self, memory: &Path) -> Result<Manifest> {
+    pub(super) async fn persist(&self, save: &str) -> Result<Manifest> {
         let mut process = self.running().await?;
         let directory = &self.directory;
+        let (relative, memory) = self.memory_in(save).await?;
         layout::remove_unreferenced_disks(directory, &process.disks)
             .await
             .context("Remove unreferenced disk files")?;
@@ -199,7 +200,7 @@ impl Machine {
                 checkpoint::snapshot(&self.qmp, &disks, &overlays).await?;
                 process.disks = overlays;
 
-                checkpoint::save_memory(&self.qmp, memory).await
+                checkpoint::save_memory(&self.qmp, &memory).await
             }
             .await;
             let resumed = self.cont(&mut process).await;
@@ -210,29 +211,32 @@ impl Machine {
         .await;
         finish(saved, resumed)?;
 
-        checkpoint::sync(directory, &frozen, memory).await?;
-        self.manifest(CheckpointKind::Persist, frozen).await
+        checkpoint::sync(directory, &frozen, &memory).await?;
+        self.manifest(CheckpointKind::Persist, frozen, relative)
+            .await
     }
 
-    /// Takes a flat-disk save and leaves the guest stopped and frozen for `kill`.
+    /// Takes a flat-disk save and leaves the guest stopped and frozen for `kill`. The save's own
+    /// files go in `save`, as for [`Self::persist`].
     ///
     /// # Assumptions
-    /// - `memory` does not exist and its directory does.
+    /// - No earlier save used `save`.
     /// - The guest agent is running; the image starts it before SSH becomes ready.
     ///
     /// # Errors
     /// - Guest `sync`, guest agent, QMP, migration, `qemu-img` or file system failures.
-    ///   The guest is resumed and thawed; a resume failure is attached. `memory` may hold a
-    ///   partial image.
+    ///   The guest is resumed and thawed; a resume failure is attached. `save` may hold a
+    ///   partial memory image.
     ///
     /// # Steps
     /// 1. Sync the guest, freeze its filesystems and stop CPUs.
-    /// 2. Stream RAM into `memory` and flatten both disk chains.
+    /// 2. Stream RAM into the memory image and flatten both disk chains.
     /// 3. Sync the flat disks and memory.
     #[instrument(name = "hibernate", skip_all)]
-    pub(super) async fn hibernate(&self, memory: &Path) -> Result<Manifest> {
+    pub(super) async fn hibernate(&self, save: &str) -> Result<Manifest> {
         let mut process = self.running().await?;
         let directory = &self.directory;
+        let (relative, memory) = self.memory_in(save).await?;
         layout::remove_unreferenced_disks(directory, &process.disks)
             .await
             .context("Remove unreferenced disk files")?;
@@ -253,7 +257,7 @@ impl Machine {
                 .execute("stop", json!({}))
                 .instrument(info_span!("stop"))
                 .await?;
-            checkpoint::save_memory(&self.qmp, memory).await?;
+            checkpoint::save_memory(&self.qmp, &memory).await?;
             let disks = DiskFiles::of(directory);
             let flat = disk::flatten(
                 &disks,
@@ -262,9 +266,10 @@ impl Machine {
                 disks.next_number().await?,
             )
             .await?;
-            checkpoint::sync(directory, &flat, memory).await?;
+            checkpoint::sync(directory, &flat, &memory).await?;
 
-            self.manifest(CheckpointKind::Hibernate, flat).await
+            self.manifest(CheckpointKind::Hibernate, flat, relative)
+                .await
         }
         .await;
         if saved.is_err() {
@@ -337,7 +342,22 @@ impl Machine {
         self.process.lock().await.terminate().await
     }
 
-    async fn manifest(&self, kind: CheckpointKind, disks: DiskChains) -> Result<Manifest> {
+    /// Creates `save` in the VM directory and returns its memory image, relative to the VM
+    /// directory and as a full path.
+    async fn memory_in(&self, save: &str) -> Result<(String, PathBuf)> {
+        tokio::fs::create_dir_all(self.directory.join(save)).await?;
+        let relative = layout::memory(save);
+        let memory = self.directory.join(&relative);
+
+        Ok((relative, memory))
+    }
+
+    async fn manifest(
+        &self,
+        kind: CheckpointKind,
+        disks: DiskChains,
+        memory: String,
+    ) -> Result<Manifest> {
         let mut config = self.config.clone();
         config.ssh.identity_file = None;
 
@@ -345,6 +365,7 @@ impl Machine {
             kind,
             disks,
             image: ImageFiles::of(&self.directory).relative().await?,
+            memory,
             config,
             qemu_version: self.version.clone(),
             platform: self.platform.clone(),

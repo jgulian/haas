@@ -328,10 +328,9 @@ impl TrialRecord {
         self.guest_flush_seconds = Some(timer.elapsed().as_secs_f64());
 
         generation += 1;
-        let memory = memory_path(directory, generation).await?;
         let timer = Instant::now();
         spans.clear();
-        let hibernated = vm.hibernate(&memory).await;
+        let hibernated = vm.hibernate(&save_name(generation)).await;
         self.guest_sync_seconds = spans.seconds("guest_sync");
         self.fsfreeze_seconds = spans.seconds("fsfreeze");
         self.freeze_to_stop_seconds = spans.seconds("stop");
@@ -341,15 +340,15 @@ impl TrialRecord {
         let hibernated = hibernated?;
         vm.kill().await?;
         self.hibernate_seconds = Some(timer.elapsed().as_secs_f64());
-        self.hibernated_slot = Some(save_size(directory, &memory, &hibernated).await?);
-        self.memory = Some(file_size(&memory).await?);
+        self.hibernated_slot = Some(save_size(directory, &hibernated).await?);
+        self.memory = Some(file_size(&directory.join(hibernated.memory())).await?);
 
         let runtime = directory.join("runtime");
         tokio::fs::rename(&runtime, directory.join("initial-runtime")).await?;
 
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(hibernated, directory, &memory, 2, None).await;
+        let restored = Qemu::restore(hibernated, directory, 2, None).await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
@@ -374,11 +373,7 @@ impl TrialRecord {
         tokio::fs::rename(&runtime, directory.join("restored-runtime")).await?;
 
         let timer = Instant::now();
-        let memory = directory
-            .join("saves")
-            .join(generation.to_string())
-            .join("memory.bin");
-        let recovered = Qemu::restore(persisted, directory, &memory, 3, None).await?;
+        let recovered = Qemu::restore(persisted, directory, 3, None).await?;
         self.recover_seconds = Some(timer.elapsed().as_secs_f64());
         recovered.wait_until_ready().await?;
         self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());
@@ -393,12 +388,9 @@ impl TrialRecord {
 
 const CHURN: &str = "dd if=/dev/urandom of=/workspace/churn bs=1M count=8 status=none && dd if=/dev/urandom of=/home/haas/churn bs=1M count=8 status=none";
 
-/// A new directory for one save's memory image, under `saves/<generation>`.
-async fn memory_path(directory: &Path, generation: u64) -> Result<PathBuf> {
-    let save = directory.join("saves").join(generation.to_string());
-    tokio::fs::create_dir_all(&save).await?;
-
-    Ok(save.join("memory.bin"))
+/// Where one save's own files go, relative to the VM directory.
+fn save_name(generation: u64) -> String {
+    format!("saves/{generation}")
 }
 
 async fn persist(
@@ -407,10 +399,9 @@ async fn persist(
     generation: u64,
     spans: &SpanTimings,
 ) -> Result<(PersistRecord, Manifest)> {
-    let memory = memory_path(directory, generation).await?;
     spans.clear();
     let timer = Instant::now();
-    let manifest = vm.persist(&memory).await?;
+    let manifest = vm.persist(&save_name(generation)).await?;
     let seconds = timer.elapsed().as_secs_f64();
 
     let chains = chains(&manifest)?;
@@ -435,7 +426,9 @@ async fn persist(
         migrate_seconds: spans.seconds("migrate"),
         cont_seconds: spans.seconds("cont"),
         publish_seconds: spans.seconds("publish"),
-        memory_bytes: file_size(&memory).await?.allocated_bytes,
+        memory_bytes: file_size(&directory.join(manifest.memory()))
+            .await?
+            .allocated_bytes,
         frozen_disk_allocated_bytes,
     };
 
@@ -455,8 +448,8 @@ fn chains(manifest: &Manifest) -> Result<Value> {
 }
 
 /// The save's memory and the disk files its manifest references, as earlier runs measured.
-async fn save_size(directory: &Path, memory: &Path, manifest: &Manifest) -> Result<FileSize> {
-    let mut total = file_size(memory).await?;
+async fn save_size(directory: &Path, manifest: &Manifest) -> Result<FileSize> {
+    let mut total = file_size(&directory.join(manifest.memory())).await?;
     for file in manifest.files().filter(|file| file.starts_with("disks/")) {
         let size = file_size(&directory.join(file)).await?;
         total.logical_bytes += size.logical_bytes;

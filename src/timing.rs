@@ -7,7 +7,9 @@
 // We should hope for more things to have triggers and events, so we don't
 // keep checking things.
 // Timeouts are generally ok, but we should be making sure we test either side
-// of a timeout, not whether the timeout is correct.
+// of a timeout, not whether the timeout is correct. An idle timeout, such as
+// hibernating a workspace with no work for a while, is close to a timeout and
+// is fine too.
 
 use std::time::Duration;
 

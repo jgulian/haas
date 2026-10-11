@@ -355,7 +355,6 @@ impl Holder<'_> {
         let restored = Qemu::restore(
             save.vm.clone(),
             self.saves.directory(),
-            &self.saves.local(&save.memory()),
             self.lease.token(),
             None,
         )
@@ -412,11 +411,11 @@ impl Holder<'_> {
         kind: CheckpointKind,
     ) -> Result<Save> {
         let usage = before.then(vm.usage().await?);
-        let directory = self.next_save().await?;
-        let memory = self.saves.local(&Save::memory_in(&directory));
+        self.generation += 1;
+        let directory = Save::directory(self.lease.token(), self.generation);
         let manifest = match kind {
-            CheckpointKind::Persist => vm.persist(&memory).await?,
-            CheckpointKind::Hibernate => vm.hibernate(&memory).await?,
+            CheckpointKind::Persist => vm.persist(&directory).await?,
+            CheckpointKind::Hibernate => vm.hibernate(&directory).await?,
         };
         let save = Save {
             directory,
@@ -429,15 +428,6 @@ impl Holder<'_> {
             .await?;
 
         Ok(save)
-    }
-
-    /// Creates the host directory for this claim's next save and returns its path.
-    async fn next_save(&mut self) -> Result<String> {
-        self.generation += 1;
-        let directory = Save::directory(self.lease.token(), self.generation);
-        tokio::fs::create_dir_all(self.saves.local(&directory)).await?;
-
-        Ok(directory)
     }
 }
 
