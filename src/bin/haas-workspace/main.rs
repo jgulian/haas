@@ -3,6 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 use haas::{
+    network::NetworkManager,
     service::{SharedArgs, shutdown_signal},
     workspace::{self, WorkspaceArgs},
 };
@@ -27,9 +28,9 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
-    let shared = cli.shared.open().await?;
+    let (database, file_store) = cli.shared.open().await?;
     tokio::select! {
-        ran = workspace::run(shared, cli.workspace) => ran?,
+        ran = workspace::run(database, file_store, NetworkManager, cli.workspace) => ran?,
         stopped = shutdown_signal() => stopped?,
     }
 

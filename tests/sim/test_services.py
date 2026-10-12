@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from sim import answers
 from sim.api import Api, Row
-from sim.database import Database, metadata
+from sim.database import Database, clock, metadata
 from sim.process import Process
 
 ECHO = {
@@ -100,7 +100,9 @@ def test_the_harness_manager_runs_a_turn_with_a_mocked_api_and_workspace(
             workspace, harness=harness, model="gpt-5.1-codex", tools=[ECHO]
         )
         database.append(thread, {"type": "user_message", "text": "Echo hello"})
+        # The harness asks for the metadata, then the clock, before its first turn.
         await database.answer(thread, ["workspace"], metadata())
+        await database.answer(thread, ["workspace"], clock())
         await database.answer(
             thread,
             ["model"],
@@ -134,6 +136,7 @@ def test_the_workspace_service_answers_a_mocked_harness(tmp_path: Path):
             "tool": "shell",
             "argv": ["echo", "hello"],
             "workdir": "/workspace",
+            "after_exit": "kill_group",
             "native": None,
         }
         requests = database.commit(
@@ -150,6 +153,6 @@ def test_the_workspace_service_answers_a_mocked_harness(tmp_path: Path):
     finally:
         process.stop()
     assert not process.panicked()
-    assert meta.data["metadata"]["directory"] == "/workspace"
-    assert command.data["command"]["output"] == "hello\n"
-    assert command.data["command"]["exit_code"] == 0
+    assert meta.data["result"]["metadata"]["directory"] == "/workspace"
+    assert command.data["result"]["command"]["output"] == "hello\n"
+    assert command.data["result"]["command"]["exit_code"] == 0

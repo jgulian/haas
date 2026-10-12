@@ -15,6 +15,16 @@ from typing import Any
 
 from .api import Row
 
+# A new workspace's VM usage: every measure of the API's `VmUsage` at zero.
+NO_USAGE = json.dumps(
+    dict.fromkeys(
+        json.loads((Path(__file__).parents[2] / "fixtures/openapi.json").read_text())[
+            "components"
+        ]["schemas"]["VmUsage"]["properties"],
+        0,
+    )
+)
+
 
 class Database:
     """The SQLite file of a HaaS deployment.
@@ -58,11 +68,14 @@ class Database:
         with self._transaction() as cursor:
             cursor.execute(
                 "INSERT INTO workspaces (state, model_consistency, "
-                "external_tool_consistency, workspace_consistency) "
-                "VALUES ('requested', ?, ?, ?) RETURNING id",
-                tuple(
-                    int(consistency.get(kind, False))
-                    for kind in ("model", "external_tool", "workspace")
+                "external_tool_consistency, workspace_consistency, vm_usage) "
+                "VALUES ('requested', ?, ?, ?, ?) RETURNING id",
+                (
+                    *(
+                        int(consistency.get(kind, False))
+                        for kind in ("model", "external_tool", "workspace")
+                    ),
+                    NO_USAGE,
                 ),
             )
             return cursor.fetchone()[0]
@@ -183,12 +196,20 @@ class Database:
 
 def metadata() -> dict[str, Any]:
     """A mocked workspace's answer to the metadata request."""
+    return workspace_answer(
+        {"metadata": {"directory": "/workspace", "git_root": None, "platform": "linux"}}
+    )
+
+
+def clock() -> dict[str, Any]:
+    """A mocked workspace's answer to the clock request: this machine's time."""
+    return workspace_answer({"clock": int(time.time() * 1000)})
+
+
+def workspace_answer(result: dict[str, Any]) -> dict[str, Any]:
+    """A mocked workspace's answer carrying `result`, after commands that took no time."""
     return {
         "type": "workspace",
-        "metadata": {
-            "directory": "/workspace",
-            "git_root": None,
-            "platform": "linux",
-            "time": int(time.time() * 1000),
-        },
+        "result": result,
+        "command_time": {"step_ms": 0, "total_ms": 0},
     }

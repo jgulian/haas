@@ -13,6 +13,9 @@ from websockets.asyncio.client import ClientConnection, connect
 
 T = TypeVar("T")
 
+# How long `finish_turn` waits before reading the log again when nothing new arrived.
+POLL_INTERVAL = 0.1
+
 
 @dataclass(frozen=True)
 class Row:
@@ -83,11 +86,10 @@ class Api:
         body = {"text": text}
         return (await self._post(f"/threads/{thread}/messages", json=body))["event_id"]
 
-    async def read(self, thread: int, after: int = 0, wait_ms: int = 0) -> list[Row]:
-        """Rows after `after`, waiting up to `wait_ms` for the first."""
+    async def read(self, thread: int, after: int = 0) -> list[Row]:
+        """Rows after `after`, none when the log has nothing newer."""
         response = await self._http.get(
-            f"/threads/{thread}/log",
-            params={"after": after, "limit": 1000, "wait_ms": wait_ms},
+            f"/threads/{thread}/log", params={"after": after, "limit": 1000}
         )
         response.raise_for_status()
         return [Row(**row) for row in response.json()["rows"]]
@@ -104,11 +106,14 @@ class Api:
         turn. Waits as long as the turn takes."""
         rows: list[Row] = []
         while True:
-            for row in await self.read(thread, after, wait_ms=30_000):
+            page = await self.read(thread, after)
+            for row in page:
                 rows.append(row)
                 after = row.event_id
                 if row.event is not None and row.event.get("type") == "turn_finished":
                     return rows
+            if not page:
+                await asyncio.sleep(POLL_INTERVAL)
 
     def responder(
         self, workspaces: Iterable[int], targets: Iterable[str] = ("model", "client")
