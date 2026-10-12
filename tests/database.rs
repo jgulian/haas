@@ -7,7 +7,8 @@ use anyhow::Result;
 use haas::{
     database::{
         Append, ClientRequest, Commit, Consistency, Database, EntryType, EventId, Issuer, Keyed,
-        LogRow, NewEntry, NewThread, Target, ThreadId, ThreadMetadata, WorkspaceId, WorkspaceState,
+        LogRow, NewEntry, NewThread, SequenceIndex, Target, ThreadId, ThreadMetadata, WorkspaceId,
+        WorkspaceState,
     },
     harness::HarnessType,
     vm::Usage,
@@ -253,7 +254,7 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
         assert_eq!(workspace_lease.workspace().id, workspace);
         let event = workspace_lease.next_event().await?.unwrap();
         assert_eq!(event.request, EventId(3), "{name}");
-        assert_eq!(event.sequence_index, 1);
+        assert_eq!(event.sequence_index, SequenceIndex(1));
         assert_eq!(event.data, json!({ "tool": "echo" }));
         let response = workspace_lease
             .respond(

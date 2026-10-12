@@ -1,5 +1,8 @@
 //! Row types and column values shared by the database's operations.
 
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -26,6 +29,29 @@ pub struct ThreadId(pub i64);
 )]
 #[serde(transparent)]
 pub struct EventId(pub i64);
+
+/// A request's place in its workspace's queue: the workspace runs its requests in this order.
+/// Places start at 1 and only increase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SequenceIndex(pub u64);
+
+impl SequenceIndex {
+    /// The place after this one.
+    pub(super) fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+
+    /// Reads a place from a `BIGINT` column, which holds only places this crate wrote.
+    pub(super) fn from_sql(value: i64) -> Self {
+        Self(u64::try_from(value).expect("A stored sequence index is never negative"))
+    }
+
+    /// The place as a `BIGINT` column holds it.
+    pub(super) fn to_sql(self) -> i64 {
+        i64::try_from(self.0).expect("A sequence index fits in a BIGINT")
+    }
+}
 
 /// Where a workspace is in its life. It only moves forward: `Requested` becomes `Ready` when
 /// [`WorkspaceLease::mark_ready`](super::WorkspaceLease::mark_ready) stores its first save, and
@@ -337,7 +363,7 @@ pub enum NewEntry {
 /// A workspace request waiting for its response, in the workspace's order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkspaceEvent {
-    pub sequence_index: i64,
+    pub sequence_index: SequenceIndex,
     pub thread_id: ThreadId,
     pub request: EventId,
     pub data: Value,
@@ -346,7 +372,7 @@ pub struct WorkspaceEvent {
 impl WorkspaceEvent {
     pub(super) fn from_row(row: &AnyRow) -> Result<Self> {
         Ok(Self {
-            sequence_index: row.try_get("sequence_index")?,
+            sequence_index: SequenceIndex::from_sql(row.try_get("sequence_index")?),
             thread_id: ThreadId(row.try_get("thread_id")?),
             request: EventId(row.try_get("request_event_id")?),
             data: serde_json::from_str(&row.try_get::<String, _>("event_data")?)

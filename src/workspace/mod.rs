@@ -63,7 +63,7 @@ use self::{
 };
 
 use crate::{
-    database::{Database, WorkspaceEvent, WorkspaceLease, WorkspaceState},
+    database::{Database, SequenceIndex, WorkspaceEvent, WorkspaceLease, WorkspaceState},
     file_store::{FileStore, ObjectKey},
     harness::contract::{Request, Response},
     network::NetworkManager,
@@ -601,7 +601,7 @@ fn parse(event: &WorkspaceEvent) -> Result<WorkspaceRequest> {
     let (Request::Workspace(request), _) = Request::from_stored(event.data.clone())? else {
         bail!(
             "Workspace event {} isn't a workspace request",
-            event.sequence_index
+            event.sequence_index.0
         );
     };
 
@@ -619,16 +619,12 @@ async fn answer(
     runner: &mut Runner,
     file_store: &dyn FileStore,
     platform: &str,
-    sequence_index: i64,
+    sequence_index: SequenceIndex,
     thread: i64,
     tool: WorkspaceTool,
 ) -> Result<WorkspaceResult> {
     Ok(match tool {
-        WorkspaceTool::Shell(shell) => {
-            runner
-                .shell(vm, sequence_index as u64, thread, &shell)
-                .await?
-        }
+        WorkspaceTool::Shell(shell) => runner.shell(vm, sequence_index.0, thread, &shell).await?,
         WorkspaceTool::WriteStdin(write) => runner.write_stdin(vm, sequence_index, &write).await?,
         WorkspaceTool::ReadFile { path } => {
             files::read_file(vm, file_store, GUEST_WORKSPACE, &path).await?

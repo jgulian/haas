@@ -8,8 +8,8 @@ use serde_json::Value;
 use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 
 use super::{
-    Database, EventId, Issuer, NewEntry, Target, ThreadId, ThreadRecord, WorkspaceId,
-    checkpoint_waits, millis, records::EntryType,
+    Database, EventId, Issuer, NewEntry, SequenceIndex, Target, ThreadId, ThreadRecord,
+    WorkspaceId, checkpoint_waits, millis, records::EntryType,
 };
 
 /// The right to run one thread's harness. Every write checks that the lease is still held: a
@@ -137,14 +137,16 @@ impl ThreadLease {
             })
             .count() as i64;
         let mut next_sequence = if workspace_requests == 0 {
-            0
+            None
         } else {
-            reserve_sequence(
-                &mut transaction,
-                self.thread.workspace_id,
-                workspace_requests,
+            Some(
+                reserve_sequence(
+                    &mut transaction,
+                    self.thread.workspace_id,
+                    workspace_requests,
+                )
+                .await?,
             )
-            .await?
         };
 
         let mut ids = Vec::with_capacity(entries.len());
@@ -175,15 +177,17 @@ impl ThreadLease {
                     )
                     .await?;
                     if target == Target::Workspace {
+                        let sequence = next_sequence
+                            .expect("Places were reserved for every workspace request");
                         queue_workspace_request(
                             &mut transaction,
                             self.thread.workspace_id,
-                            next_sequence,
+                            sequence,
                             self.thread.id,
                             event_id,
                         )
                         .await?;
-                        next_sequence += 1;
+                        next_sequence = Some(sequence.next());
                     }
                 }
             }
@@ -244,7 +248,7 @@ pub(super) async fn reserve_sequence(
     transaction: &mut Transaction<'_, Any>,
     workspace: WorkspaceId,
     count: i64,
-) -> Result<i64> {
+) -> Result<SequenceIndex> {
     let reserved = sqlx::query(
         "UPDATE workspaces SET next_sequence_index = next_sequence_index + $1 \
          WHERE id = $2 RETURNING next_sequence_index",
@@ -254,7 +258,9 @@ pub(super) async fn reserve_sequence(
     .fetch_one(&mut **transaction)
     .await?;
 
-    Ok(reserved.try_get::<i64, _>("next_sequence_index")? - count)
+    Ok(SequenceIndex::from_sql(
+        reserved.try_get::<i64, _>("next_sequence_index")? - count,
+    ))
 }
 
 /// Inserts one row into `thread`'s log.
@@ -288,7 +294,7 @@ pub(super) async fn insert_row(
 pub(super) async fn queue_workspace_request(
     transaction: &mut Transaction<'_, Any>,
     workspace: WorkspaceId,
-    sequence: i64,
+    sequence: SequenceIndex,
     thread: ThreadId,
     event_id: i64,
 ) -> Result<()> {
@@ -298,7 +304,7 @@ pub(super) async fn queue_workspace_request(
          VALUES ($1, $2, $3, $4)",
     )
     .bind(workspace.0)
-    .bind(sequence)
+    .bind(sequence.to_sql())
     .bind(thread.0)
     .bind(event_id)
     .execute(&mut **transaction)

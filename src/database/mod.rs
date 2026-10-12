@@ -37,8 +37,8 @@ use sqlx::{
 
 pub use records::{
     Append, ClientRequest, Consistency, EntryType, EventId, Issuer, Keyed, LogRow, NewEntry,
-    NewThread, PendingRequest, Target, ThreadId, ThreadMetadata, ThreadRecord, WorkspaceEvent,
-    WorkspaceId, WorkspaceRecord, WorkspaceState,
+    NewThread, PendingRequest, SequenceIndex, Target, ThreadId, ThreadMetadata, ThreadRecord,
+    WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
 };
 pub use thread_lease::{Commit, ThreadLease};
 use thread_lease::{insert_row, queue_workspace_request, reserve_sequence};

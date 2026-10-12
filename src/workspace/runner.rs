@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::{
+    database::SequenceIndex,
     timing::{RUNNER_ATTEMPTS, RUNNER_CALL_LIMIT, RUNNER_RETRY_DELAY, RUNNER_WAIT_SLICE},
     tools::{CommandResult, CommandTime, ShellRequest, WorkspaceResult, WriteStdinRequest},
     vm::qemu::Qemu,
@@ -132,7 +133,7 @@ impl Runner {
     pub(super) async fn write_stdin(
         &mut self,
         vm: &Qemu,
-        sequence_index: i64,
+        sequence_index: SequenceIndex,
         request: &WriteStdinRequest,
     ) -> Result<WorkspaceResult> {
         let session = request.session_id;

@@ -131,7 +131,7 @@ impl WorkspaceLease {
                  WHERE id = $3",
             )
             .bind(pointer)
-            .bind(event.sequence_index)
+            .bind(event.sequence_index.to_sql())
             .bind(self.workspace.id.0)
             .execute(&mut *transaction)
             .await?;
@@ -172,7 +172,7 @@ impl WorkspaceLease {
             )
             .bind(metadata.to_string())
             .bind(self.workspace.id.0)
-            .bind(event.sequence_index)
+            .bind(event.sequence_index.to_sql())
             .execute(&mut *transaction)
             .await?;
         }
