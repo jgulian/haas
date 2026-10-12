@@ -7,7 +7,10 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use sqlx::{Any, AssertSqlSafe, Row, Transaction};
 
-use super::{Database, EventId, ThreadId, UNCHECKPOINTED, WorkspaceEvent, WorkspaceRecord, millis};
+use super::{
+    Database, EventId, SequenceIndex, ThreadId, UNCHECKPOINTED, WorkspaceEvent, WorkspaceRecord,
+    millis,
+};
 use crate::vm::Usage;
 
 /// The right to run one workspace. Every write checks that the lease is still held, so a
@@ -102,10 +105,44 @@ impl WorkspaceLease {
         .transpose()
     }
 
+    /// The workspace's answered requests after `sequence_index`, in order, each with its
+    /// response's data.
+    ///
+    /// # Errors
+    /// - The database fails, or a stored request or response isn't JSON.
+    pub async fn answered_after(
+        &self,
+        sequence_index: SequenceIndex,
+    ) -> Result<Vec<(WorkspaceEvent, Value)>> {
+        let rows = sqlx::query(
+            "SELECT e.sequence_index, e.thread_id, e.request_event_id, l.event_data, \
+                 r.event_data AS response_data \
+             FROM workspace_events e \
+             JOIN thread_log l ON l.thread_id = e.thread_id AND l.event_id = e.request_event_id \
+             JOIN thread_log r ON r.thread_id = e.thread_id AND r.responds_to = e.request_event_id \
+             WHERE e.workspace_id = $1 AND e.sequence_index > $2 \
+             ORDER BY e.sequence_index",
+        )
+        .bind(self.workspace.id.0)
+        .bind(sequence_index.to_sql())
+        .fetch_all(&self.database.pool)
+        .await?;
+
+        rows.iter()
+            .map(|row| {
+                let response = row.try_get::<String, _>("response_data")?;
+                Ok((
+                    WorkspaceEvent::from_row(row)?,
+                    serde_json::from_str(&response).context("Parse response data")?,
+                ))
+            })
+            .collect()
+    }
+
     /// Records an event's response in its thread's log, optional implementation details on
     /// the event, the VM's `usage` as of the answer and, with `checkpoint`, points the
-    /// workspace at the save that holds the effects of the event and every earlier one, all in
-    /// one transaction. Returns the response's event ID, or `None`
+    /// workspace at the save that, with the writes answered offline after it, holds the effects
+    /// of the event and every earlier one, all in one transaction. Returns the response's event ID, or `None`
     /// when the lease is no longer held, in which case nothing is written.
     ///
     /// # Errors

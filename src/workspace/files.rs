@@ -142,7 +142,7 @@ fn refusal(output: CommandOutput) -> Result<Result<(), FileError>> {
 ///
 /// # Errors
 /// - The file store or the host file fails.
-async fn stored(store: &dyn FileStore, path: &Path) -> Result<WorkspaceResult> {
+pub(super) async fn stored(store: &dyn FileStore, path: &Path) -> Result<WorkspaceResult> {
     let size = std::fs::metadata(path)?.len();
     let key = ObjectKey::new(format!("files/{}", Uuid::new_v4()))?;
     store.put_file(&key, path).await?;

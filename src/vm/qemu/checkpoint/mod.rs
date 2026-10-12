@@ -54,6 +54,10 @@ impl Manifest {
             .chain([self.memory.clone()])
     }
 
+    pub fn kind(&self) -> CheckpointKind {
+        self.kind
+    }
+
     /// The memory image, as a path relative to the VM directory.
     pub fn memory(&self) -> &str {
         &self.memory

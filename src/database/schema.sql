@@ -9,8 +9,9 @@ CREATE TABLE IF NOT EXISTS workspaces (
     -- A shell script the workspace service runs once, after the archive is in place.
     setup TEXT,
     checkpoint_pointer TEXT,
-    -- The last sequence index whose request the checkpoint holds the effects of. Answers
-    -- after it are speculative.
+    -- The last sequence index whose request the checkpoint holds the effects of, together
+    -- with the file writes answered offline after its save, which its restore replays.
+    -- Answers after it are speculative.
     checkpoint_through BIGINT NOT NULL DEFAULT 0,
     -- because sqlx's Any driver can't read SQLite's BOOLEAN.
     model_consistency BIGINT NOT NULL CHECK (model_consistency IN (0, 1)),

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{remove_directory, runner::Runner};
 use crate::{
-    database::WorkspaceId,
+    database::{SequenceIndex, WorkspaceId},
     file_store::{FileStore, ObjectKey},
     vm::{Usage, qemu::Manifest},
 };
@@ -37,6 +37,9 @@ pub(super) struct Save {
     pub(super) sessions: Runner,
     /// What the VM used on the host up to this save, across all its earlier restores.
     pub(super) usage: Usage,
+    /// The last sequence index whose request the VM in this save holds the effects of. Writes
+    /// answered offline after it are replayed on its restore.
+    pub(super) through: SequenceIndex,
 }
 
 impl Save {

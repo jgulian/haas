@@ -14,7 +14,7 @@ use haas::{
         AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool, WriteStdinRequest,
     },
-    vm::qemu::{Accelerator, Manifest, OfflineFile, Qemu, SshConfig},
+    vm::qemu::{Accelerator, InodeKind, Manifest, OfflineDisk, Qemu, SshConfig},
     workspace::{self, WorkspaceArgs},
 };
 use serde_json::{Value, json};
@@ -544,11 +544,8 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     let (os, workspace) = chains(&directory, &manifest)?;
     assert_eq!((os.len(), workspace.len()), (1, 1));
     assert_eq!(
-        manifest
-            .offline_disk(&directory)
-            .read_file(Path::new("/value"))
-            .await?,
-        OfflineFile::Regular(b"workspace-value\n".to_vec())
+        offline_read(&manifest.offline_disk(&directory), "value").await?,
+        b"workspace-value\n"
     );
 
     // The Alpine cloud image puts its ext4 root on the whole disk, without a partition table.
@@ -743,8 +740,8 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
         ))?;
     }
     assert_eq!(
-        control.block_on(manifest.offline_disk(&local).read_file(Path::new("/value")))?,
-        OfflineFile::Regular(b"saved\n".to_vec())
+        control.block_on(offline_read(&manifest.offline_disk(&local), "value"))?,
+        b"saved\n"
     );
 
     Ok(())
@@ -1036,6 +1033,171 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
 
     service.shutdown_background();
     Ok(())
+}
+
+#[test]
+#[ignore = "requires QEMU, HAAS_QEMU_IMAGE and e2fsprogs"]
+fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::Result<()> {
+    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let root = tempfile::tempdir()?;
+    let control = Runtime::new()?;
+    let url = format!(
+        "sqlite:{}?mode=rwc",
+        root.path().join("haas.sqlite").display()
+    );
+    let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
+    let database = &control.block_on(Database::open(&url))?;
+    let service = Runtime::new()?;
+    service.spawn(workspace::run(
+        database.clone(),
+        store.clone(),
+        NetworkManager,
+        Flags::try_parse_from([
+            "workspace".into(),
+            "--workspace-image".into(),
+            image.into_os_string(),
+            "--workspace-root".into(),
+            root.path().join("host").into_os_string(),
+            "--workspace-accelerator".into(),
+            accelerator().to_string().into(),
+            "--workspace-idle-timeout-secs".into(),
+            "2".into(),
+        ])?
+        .workspace,
+    ));
+    let (workspace, thread) = control.block_on(workspace_thread(database))?;
+    let host = root.path().join(format!("host/{}", workspace.0));
+    let request = |tool| WorkspaceRequest {
+        tool,
+        checkpoint: false,
+    };
+    let shell = |script: &str| {
+        request(WorkspaceTool::Shell(ShellRequest {
+            argv: vec!["sh".into(), "-c".into(), script.into()],
+            workdir: "/workspace".into(),
+            stdin: None,
+            tty: false,
+            yield_time_ms: None,
+            timeout_ms: None,
+            after_exit: AfterExit::KillGroup,
+        }))
+    };
+    let read = |path: &str| request(WorkspaceTool::ReadFile { path: path.into() });
+    let hibernated = || -> anyhow::Result<()> {
+        let waited = Instant::now();
+        loop {
+            let pointer = control
+                .block_on(database.workspace(workspace))?
+                .unwrap()
+                .checkpoint_pointer
+                .unwrap();
+            let save: Value = serde_json::from_slice(
+                &control.block_on(store.get_bytes(&ObjectKey::new(pointer.as_str())?))?,
+            )?;
+            if save["vm"]["kind"] == json!("hibernate") {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                waited.elapsed() < Duration::from_secs(300),
+                "the idle workspace never hibernated"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    // Whether a QEMU process runs from the workspace's host directory.
+    let running = || -> anyhow::Result<bool> {
+        let host = host.to_string_lossy().into_owned();
+        for entry in std::fs::read_dir("/proc")? {
+            let command = std::fs::read(entry?.path().join("cmdline")).unwrap_or_default();
+            if String::from_utf8_lossy(&command).contains(&host) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut after = control
+        .block_on(database.append_response(thread, None, &json!("hi")))
+        .map(|appended| match appended {
+            haas::database::Append::Appended(id) => id,
+            other => panic!("The thread takes a message: {other:?}"),
+        })?;
+    let mut ask = |request: &WorkspaceRequest| -> anyhow::Result<WorkspaceResult> {
+        let asked = control.block_on(harness_request(database, after, request))?;
+        let (answered, result, _) = control.block_on(answer(database, thread, asked))?;
+        after = answered;
+        Ok(result)
+    };
+
+    let made = ask(&shell(
+        "echo saved > old && mkdir locked && chmod 555 locked && ln -s old link",
+    ))?;
+    assert_eq!(command(made)?.exit_code, Some(0));
+    hibernated()?;
+    let fetch = |result: WorkspaceResult| -> anyhow::Result<Vec<u8>> {
+        let WorkspaceResult::File { key, size } = result else {
+            anyhow::bail!("Expected a file, got {result:?}");
+        };
+        let bytes = control.block_on(store.get_bytes(&ObjectKey::new(key)?))?;
+        anyhow::ensure!(bytes.len() as u64 == size);
+        Ok(bytes.to_vec())
+    };
+
+    // Reads and writes the guest's permissions decide are answered from the saved disk.
+    let key = ObjectKey::new(format!("files/{}", uuid::Uuid::new_v4()))?;
+    control.block_on(store.put_bytes(&key, Bytes::from_static(b"written offline\n")))?;
+    let write = |path: &str| {
+        request(WorkspaceTool::WriteFile {
+            path: path.into(),
+            key: key.as_str().into(),
+        })
+    };
+    assert_eq!(fetch(ask(&read("old"))?)?, b"saved\n");
+    assert_eq!(
+        ask(&read("/workspace/missing"))?,
+        WorkspaceResult::FileError(FileError::Missing)
+    );
+    assert_eq!(ask(&write("new/deep/file"))?, WorkspaceResult::Written);
+    assert_eq!(fetch(ask(&read("new/deep/file"))?)?, b"written offline\n");
+    assert_eq!(ask(&write("old"))?, WorkspaceResult::Written);
+    assert_eq!(
+        ask(&write("locked/file"))?,
+        WorkspaceResult::FileError(FileError::PermissionDenied)
+    );
+    assert_eq!(
+        ask(&read("new/deep"))?,
+        WorkspaceResult::FileError(FileError::IsDirectory)
+    );
+    assert!(!running()?, "the hibernated VM stays stopped");
+
+    // A symbolic link needs the guest, which wakes holding every write answered offline.
+    assert_eq!(fetch(ask(&read("link"))?)?, b"written offline\n");
+    assert!(running()?, "the read woke the VM");
+    let listed = ask(&shell("cat new/deep/file old; ls locked"))?;
+    assert_eq!(
+        command(listed)?.output,
+        "written offline\nwritten offline\n"
+    );
+
+    service.shutdown_background();
+    Ok(())
+}
+
+/// Reads the regular file `name` at the root of an offline disk.
+async fn offline_read(disk: &OfflineDisk, name: &str) -> anyhow::Result<Vec<u8>> {
+    let names = [name.to_owned()];
+    let walk = disk.walk(&names).await?;
+    let [_, file] = walk.as_slice() else {
+        anyhow::bail!("{name} is missing: {walk:?}");
+    };
+    anyhow::ensure!(
+        file.kind == InodeKind::Regular,
+        "{name} is a {:?}",
+        file.kind
+    );
+    let copy = tempfile::NamedTempFile::new()?;
+    disk.copy_out(&names, file.size, copy.path()).await?;
+
+    Ok(std::fs::read(copy.path())?)
 }
 
 async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, ThreadId)> {

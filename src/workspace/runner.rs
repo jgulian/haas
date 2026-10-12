@@ -185,6 +185,15 @@ impl Runner {
         })
     }
 
+    /// `thread`'s command time as its last workspace response reported it, for an answer given
+    /// without the VM: nothing ran meanwhile, and an exit learned later counts then.
+    pub(super) fn reported(&self, thread: i64) -> CommandTime {
+        CommandTime {
+            step_ms: 0,
+            total_ms: self.threads.get(&thread).map_or(0, |time| time.reported_ms),
+        }
+    }
+
     /// Whether any command still runs in the guest, as far as its sessions show; a command's
     /// background jobs that outlive it don't count.
     ///

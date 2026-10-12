@@ -55,7 +55,7 @@ use crate::{
 pub use builder::QemuBuilder;
 pub use checkpoint::{CheckpointKind, Manifest};
 pub use config::{Accelerator, SshConfig};
-pub use disk::{OfflineDisk, OfflineFile};
+pub use disk::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
 pub use image::{Image, alpine};
 use lifecycle::Machine;
 

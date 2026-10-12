@@ -25,6 +25,7 @@ fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
         vm: serde_json::from_value(vm).unwrap(),
         sessions: Runner::default(),
         usage: Usage::default(),
+        through: SequenceIndex(0),
     }
 }
 

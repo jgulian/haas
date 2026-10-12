@@ -1,10 +1,11 @@
 //! The workspace service: claims workspaces, builds or restores each one's VM, runs its
 //! workspace requests in order, saving the VM to the file store after every request that asks
-//! for a checkpoint, hibernates and releases a workspace left idle, and takes a final save once
-//! it's deleted. It meets the other units only through the database
-//! and the file store, and drives the QEMU backend directly. Start at [`run`]; [`save`]
-//! names a save's objects and moves them, [`runner`] runs commands inside the guest, and
-//! [`files`] copies files in and out of it.
+//! for a checkpoint, hibernates and releases a workspace left idle, answers what file reads and
+//! writes it can while hibernated, and takes a final save once it's deleted. It meets the other
+//! units only through the database and the file store, and drives the QEMU backend directly.
+//! Start at [`run`]; [`save`] names a save's objects and moves them, [`runner`] runs commands
+//! inside the guest, [`files`] copies files in and out of it, and [`offline`] answers file
+//! requests from a hibernation's disk.
 //!
 //! A workspace's life under one holder. A holder that loses its lease or fails kills the VM
 //! without saving and lets the lease expire, so the next holder restores from the checkpoint.
@@ -41,8 +42,91 @@
 //!     WS->>FS: upload the final save
 //!     WS->>DB: point the checkpoint at it and release the lease
 //! ```
+//!
+//! A `read_file` request. A running workspace reads through the guest; a hibernated one answers
+//! from its saved disk when the guest's answer is certain, finding the writes answered that way
+//! first, and restores otherwise.
+//!
+//! ```mermaid
+//! sequenceDiagram
+//!     participant HM as Harness manager
+//!     participant DB as Database
+//!     participant WS as Workspace service
+//!     participant Disk as Saved disk
+//!     participant VM as QEMU VM
+//!     participant FS as File store
+//!     HM->>DB: commit the read_file request and its workspace_events row
+//!     alt the workspace is running
+//!         WS->>DB: take the next event
+//!         WS->>VM: files.py read over SSH
+//!         VM-->>WS: the file's bytes, or the refusal
+//!         WS->>FS: put the bytes under files/{uuid}
+//!         WS->>DB: write the response
+//!     else the workspace is hibernated
+//!         WS->>DB: claim it, roll back past checkpoint_through, take the next event
+//!         WS->>FS: download the hibernation's files missing locally
+//!         WS->>DB: read the writes answered offline since the save, as pending
+//!         WS->>Disk: debugfs stat of each name on the way to the path
+//!         alt a pending write put the file there
+//!             WS->>DB: write the response with that write's key
+//!         else the guest's answer is certain
+//!             opt a readable regular file
+//!                 WS->>Disk: debugfs dump of the file
+//!                 WS->>FS: put it under files/{uuid}
+//!             end
+//!             WS->>DB: write the response, moving checkpoint_through without a new save
+//!         else only the guest can say: a symbolic link, odd permissions or flags
+//!             WS->>VM: restore, replay the pending writes, then read as when running
+//!         end
+//!         opt no request is left
+//!             WS->>DB: release the lease, leaving the VM stopped
+//!         end
+//!     end
+//! ```
+//!
+//! A `write_file` request. A hibernated workspace never changes its saved disk: a write it
+//! answers there stays pending until a restore replays it through the guest, before any other
+//! request runs.
+//!
+//! ```mermaid
+//! sequenceDiagram
+//!     participant HM as Harness manager
+//!     participant DB as Database
+//!     participant WS as Workspace service
+//!     participant Disk as Saved disk
+//!     participant VM as QEMU VM
+//!     participant FS as File store
+//!     HM->>DB: commit the write_file request, naming an uploaded files/{uuid} object
+//!     alt the workspace is running
+//!         WS->>DB: take the next event
+//!         WS->>FS: download the object
+//!         WS->>VM: files.py write: create directories, stage beside the file, rename over it
+//!         WS->>DB: write the response
+//!     else the workspace is hibernated
+//!         WS->>DB: claim it, roll back past checkpoint_through, take the next event
+//!         WS->>FS: download the hibernation's files missing locally
+//!         WS->>DB: read the writes answered offline since the save, as pending
+//!         WS->>Disk: debugfs stat of each name on the way to the path
+//!         alt the guest's answer is certain, and a write that lands fits
+//!             opt the write lands
+//!                 WS->>FS: download the object for its size
+//!                 WS->>Disk: debugfs stats for the free space
+//!                 Note over WS,Disk: the disk is unchanged and the write is pending
+//!             end
+//!             WS->>DB: write the response, moving checkpoint_through without a new save
+//!         else only the guest can say
+//!             WS->>VM: restore from the hibernation
+//!             loop each write answered offline since the save, in order
+//!                 WS->>VM: files.py write
+//!                 Note over WS,VM: a different answer from the one given panics
+//!             end
+//!             WS->>VM: write as when running
+//!         end
+//!     end
+//! ```
 
 mod files;
+mod offline;
 mod runner;
 mod save;
 
@@ -54,10 +138,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 use tokio::{process::Command, time::sleep};
 use uuid::Uuid;
 
 use self::{
+    offline::Pending,
     runner::{Runner, quote},
     save::{Save, Saves},
 };
@@ -166,6 +252,7 @@ async fn serve(
             args.workspace_root.join(lease.workspace().id.0.to_string()),
         ),
         generation: 0,
+        through: SequenceIndex(0),
     };
     let mut vm = None;
     let ended = tokio::select! {
@@ -194,19 +281,22 @@ async fn serve(
     }
 }
 
-/// One claimed workspace: the lease, where its saves live, and how many saves this claim has
-/// taken.
+/// One claimed workspace: the lease, where its saves live, how many saves this claim has
+/// taken, and the last request its VM holds the effects of.
 struct Holder<'a> {
     lease: &'a WorkspaceLease,
     saves: Saves,
     generation: u64,
+    through: SequenceIndex,
 }
 
 impl Holder<'_> {
     /// Builds or restores the workspace's VM, then runs its requests until it dies or stays idle
     /// past the idle timeout with no command running. A VM it starts is left in `vm` for the
-    /// caller to stop. A restore first rolls back every answer
-    /// the save doesn't hold, since the VM no longer has its effects.
+    /// caller to stop. A restore first rolls back every answer the checkpoint doesn't hold,
+    /// since the VM no longer has its effects. A hibernated workspace answers what it can
+    /// without its VM first, and is released again if nothing needs the VM; a restore replays
+    /// the writes answered that way.
     ///
     /// # Assumptions
     /// - A ready workspace has a `checkpoint_pointer`: `mark_ready` sets both together, and
@@ -272,7 +362,13 @@ impl Holder<'_> {
                 if !self.lease.rollback(&save.usage).await? {
                     return Ok(End::LeaseLost);
                 }
+                if save.vm.kind() == CheckpointKind::Hibernate
+                    && let Some(end) = self.offline(database, file_store, &save).await?
+                {
+                    return Ok(end);
+                }
                 let restored = self.restore(file_store, network, &save, vm).await?;
+                self.through = self.replay(file_store, &restored, &save).await?;
 
                 (restored, save.sessions.clone(), save.usage, save)
             }
@@ -315,6 +411,7 @@ impl Holder<'_> {
                 request.tool,
             )
             .await?;
+            self.through = event.sequence_index;
             let command_time = runner.command_time(&vm, event.thread_id.0).await?;
             let vm_usage = before.then(vm.usage().await?);
             let save = if checkpoint {
@@ -459,6 +556,103 @@ impl Holder<'_> {
         Ok(restored)
     }
 
+    /// Answers the workspace's requests from the disk of `save`, a hibernation, for as long as
+    /// each can be, without restoring its VM. Each answer moves the checkpoint past its request
+    /// without a new save, so a later restore replays it instead of rolling it back. Returns
+    /// how the claim ends once no request is left, or `None` when the next request, or the
+    /// workspace's deletion, needs the VM.
+    ///
+    /// # Errors
+    /// - A download, `debugfs`, the file store or the database fails.
+    async fn offline(
+        &self,
+        database: &Database,
+        file_store: &dyn FileStore,
+        save: &Save,
+    ) -> Result<Option<End>> {
+        self.saves.download(file_store, save).await?;
+        let disk = save.vm.offline_disk(self.saves.directory());
+        let mut pending = Pending::default();
+        for (event, response) in self.lease.answered_after(save.through).await? {
+            if let (WorkspaceTool::WriteFile { path, key }, WorkspaceResult::Written) =
+                (parse(&event)?.tool, recorded(response))
+            {
+                let size = offline::object_size(file_store, &key).await?;
+                pending.insert(&path, key, size);
+            }
+        }
+
+        let workspace = self.lease.workspace().id;
+        let pointer = self.saves.key(&save.manifest())?;
+        loop {
+            let current = database
+                .workspace(workspace)
+                .await?
+                .expect("The workspace row is never deleted");
+            if current.state == WorkspaceState::Dead {
+                return Ok(None);
+            }
+
+            let Some(event) = self.lease.next_event().await? else {
+                return Ok(Some(End::Hibernated(Box::new(save.vm.clone()))));
+            };
+            let tool = parse(&event)?.tool;
+            let Some(result) = offline::answer(&disk, file_store, &mut pending, &tool).await?
+            else {
+                return Ok(None);
+            };
+            let response = serde_json::to_value(Response::Workspace {
+                result,
+                command_time: save.sessions.reported(event.thread_id.0),
+            })?;
+            let responded = self
+                .lease
+                .respond(&event, &response, None, Some(pointer.as_str()), &save.usage)
+                .await?;
+            if responded.is_none() {
+                return Ok(Some(End::LeaseLost));
+            }
+        }
+    }
+
+    /// Replays through `vm`, restored from `save`, the writes answered offline after it, in
+    /// order, so the VM holds every answered request. Returns the last answered request's
+    /// sequence index.
+    ///
+    /// # Assumptions
+    /// - The rollback left only the answers the checkpoint holds, so every answer after `save`
+    ///   was given offline.
+    ///
+    /// # Errors
+    /// - A write fails to run, or the database or file store fails.
+    async fn replay(
+        &self,
+        file_store: &dyn FileStore,
+        vm: &Qemu,
+        save: &Save,
+    ) -> Result<SequenceIndex> {
+        let mut through = save.through;
+        for (event, response) in self.lease.answered_after(save.through).await? {
+            through = event.sequence_index;
+            match parse(&event)?.tool {
+                WorkspaceTool::ReadFile { .. } => {}
+                WorkspaceTool::WriteFile { path, key } => {
+                    let replayed =
+                        files::write_file(vm, file_store, GUEST_WORKSPACE, &path, &key).await?;
+                    assert_eq!(
+                        replayed,
+                        recorded(response),
+                        "Replaying workspace request {} must reach the answer given offline",
+                        event.sequence_index.0
+                    );
+                }
+                other => unreachable!("Only file reads and writes are answered offline: {other:?}"),
+            }
+        }
+
+        Ok(through)
+    }
+
     /// Takes the final save of a deleted workspace, a hibernation, points the workspace at
     /// it and deletes every other object of the workspace. The VM is left stopped.
     ///
@@ -542,8 +736,9 @@ impl Holder<'_> {
         Ok(committed.then_some(save))
     }
 
-    /// Saves the VM with the runner's sessions and its usage, `before` plus what the running
-    /// QEMU process used, and uploads what `previous` didn't already store. A `Persist` save
+    /// Saves the VM, holding every request through [`Holder::through`], with the runner's
+    /// sessions and its usage, `before` plus what the running QEMU process used, and uploads
+    /// what `previous` didn't already store. A `Persist` save
     /// leaves the VM running; a `Hibernate` one leaves it stopped. The save isn't committed
     /// until the database points at it.
     ///
@@ -571,6 +766,7 @@ impl Holder<'_> {
             vm: manifest,
             sessions: runner.clone(),
             usage,
+            through: self.through,
         };
         self.saves.upload(file_store, &save, previous).await?;
 
@@ -606,6 +802,20 @@ fn parse(event: &WorkspaceEvent) -> Result<WorkspaceRequest> {
     };
 
     Ok(request)
+}
+
+/// The workspace's answer recorded in `response`.
+///
+/// # Assumptions
+/// - `response` is a workspace response this service recorded.
+fn recorded(response: Value) -> WorkspaceResult {
+    let Response::Workspace { result, .. } = serde_json::from_value(response)
+        .expect("A workspace request's answer is a workspace response")
+    else {
+        panic!("A workspace request's answer is a workspace response");
+    };
+
+    result
 }
 
 /// Runs the workspace request at `sequence_index`, sent by `thread`, and returns its answer. A
