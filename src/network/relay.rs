@@ -4,7 +4,7 @@ mod tests;
 use std::{
     collections::{HashMap, hash_map::RandomState},
     hash::{BuildHasher, Hasher},
-    net::SocketAddrV4,
+    net::{SocketAddr, SocketAddrV4},
     sync::Arc,
     time::Duration,
 };
@@ -13,23 +13,31 @@ use bytes::{Buf, Bytes};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
-    socket::tcp,
+    socket::{tcp, udp},
     time::Instant,
     wire::{
-        EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpProtocol,
-        Ipv4Address, Ipv4Packet, TcpPacket,
+        EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpEndpoint,
+        IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
     },
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpStream, UdpSocket},
     sync::{Notify, mpsc},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 
 const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 128;
 const GATEWAY: Ipv4Address = Ipv4Address::new(192, 0, 2, 1);
+/// The DNS port, both where the gateway answers the guest and where the host's resolver listens.
+pub(super) const DNS_PORT: u16 = 53;
+/// DNS queries forwarded at once; the guest's resolver retries any dropped beyond this.
+const MAX_DNS_QUERIES: usize = 64;
+/// The largest UDP payload one frame carries: the MTU less the IPv4 and UDP headers.
+const MAX_DATAGRAM: usize = 1500 - 20 - 8;
+/// How long a forwarded query waits for the host's resolver.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct FrameDevice {
     incoming: Option<Bytes>,
@@ -145,7 +153,7 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(handle: SocketHandle, destination: SocketAddrV4, wake: Arc<Notify>) -> Self {
+    fn new(handle: SocketHandle, destination: SocketAddr, wake: Arc<Notify>) -> Self {
         let (upstream, mut outgoing) = mpsc::channel::<Bytes>(1);
         let (incoming, downstream) = mpsc::channel(1);
 
@@ -253,9 +261,99 @@ impl Drop for Connection {
     }
 }
 
-/// Relays the guest's IPv4 TCP connections through host sockets until either end of the VM's
-/// attachment is dropped.
-pub(super) async fn run(mut from_guest: mpsc::Receiver<Bytes>, to_guest: mpsc::Sender<Bytes>) {
+/// The guest's DNS server on UDP: each query to the gateway is forwarded unchanged to the
+/// host's resolver from its own host socket, and the reply returns from the gateway.
+struct Dns {
+    handle: SocketHandle,
+    resolver: SocketAddr,
+    queries: JoinSet<()>,
+    replies: mpsc::Receiver<(Bytes, IpEndpoint)>,
+    reply: mpsc::Sender<(Bytes, IpEndpoint)>,
+}
+
+impl Dns {
+    fn new(sockets: &mut SocketSet<'static>, resolver: SocketAddr) -> Self {
+        let buffer = || {
+            udp::PacketBuffer::new(
+                vec![udp::PacketMetadata::EMPTY; MAX_DNS_QUERIES],
+                vec![0; MAX_DNS_QUERIES * MAX_DATAGRAM],
+            )
+        };
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        socket
+            .bind((GATEWAY, DNS_PORT))
+            .expect("A new socket binds to the gateway's DNS port");
+        let (reply, replies) = mpsc::channel(MAX_DNS_QUERIES);
+
+        Self {
+            handle: sockets.add(socket),
+            resolver,
+            queries: JoinSet::new(),
+            replies,
+            reply,
+        }
+    }
+
+    /// Starts forwarding the queries the guest sent, while fewer than [`MAX_DNS_QUERIES`] are
+    /// in flight, and sends the replies that have come back.
+    fn poll(&mut self, socket: &mut udp::Socket<'_>, wake: &Arc<Notify>) {
+        while self.queries.try_join_next().is_some() {}
+        while self.queries.len() < MAX_DNS_QUERIES
+            && let Ok((query, metadata)) = socket.recv()
+        {
+            let query = Bytes::copy_from_slice(query);
+            let resolver = self.resolver;
+            let reply = self.reply.clone();
+            let wake = wake.clone();
+            self.queries.spawn(async move {
+                // A query the resolver doesn't answer is dropped, as on any lossy network.
+                if let Ok(answer) = forward(query, resolver).await
+                    && reply.send((answer, metadata.endpoint)).await.is_ok()
+                {
+                    wake.notify_one();
+                }
+            });
+        }
+
+        while socket.can_send()
+            && let Ok((answer, endpoint)) = self.replies.try_recv()
+        {
+            // An answer too large for one frame, or one the socket has no room for, is dropped
+            // as a lossy network would. Resolvers ask for answers that fit in a frame.
+            if answer.len() <= MAX_DATAGRAM {
+                let _ = socket.send_slice(&answer, endpoint);
+            }
+        }
+    }
+}
+
+/// Sends `query` to `resolver` from a new host socket and returns its answer.
+///
+/// # Errors
+/// - The socket fails, or the resolver doesn't answer within [`DNS_TIMEOUT`].
+async fn forward(query: Bytes, resolver: SocketAddr) -> anyhow::Result<Bytes> {
+    let local: SocketAddr = match resolver {
+        SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let socket = UdpSocket::bind(local).await?;
+    socket.connect(resolver).await?;
+    socket.send(&query).await?;
+    let mut answer = vec![0; u16::MAX.into()];
+    let length = tokio::time::timeout(DNS_TIMEOUT, socket.recv(&mut answer)).await??;
+    answer.truncate(length);
+
+    Ok(answer.into())
+}
+
+/// Relays the guest's IPv4 TCP connections through host sockets, and its DNS to `resolver`,
+/// until either end of the VM's attachment is dropped. TCP to the gateway's DNS port reaches
+/// `resolver` too.
+pub(super) async fn run(
+    mut from_guest: mpsc::Receiver<Bytes>,
+    to_guest: mpsc::Sender<Bytes>,
+    resolver: SocketAddr,
+) {
     let mut device = FrameDevice {
         incoming: None,
         outgoing: to_guest.clone(),
@@ -279,6 +377,7 @@ pub(super) async fn run(mut from_guest: mpsc::Receiver<Bytes>, to_guest: mpsc::S
     let mut sockets = SocketSet::new(vec![]);
     let mut connections: HashMap<Flow, Connection> = HashMap::new();
 
+    let mut dns = Dns::new(&mut sockets, resolver);
     let wake = Arc::new(Notify::new());
     let started = std::time::Instant::now();
 
@@ -300,14 +399,17 @@ pub(super) async fn run(mut from_guest: mpsc::Receiver<Bytes>, to_guest: mpsc::S
                 .is_ok()
             {
                 let handle = sockets.add(socket);
-                connections.insert(
-                    flow,
-                    Connection::new(handle, flow.destination, wake.clone()),
-                );
+                let upstream = if flow.destination == SocketAddrV4::new(GATEWAY, DNS_PORT) {
+                    resolver
+                } else {
+                    flow.destination.into()
+                };
+                connections.insert(flow, Connection::new(handle, upstream, wake.clone()));
             }
         }
 
         interface.poll_ingress_single(now, &mut device, &mut sockets);
+        dns.poll(sockets.get_mut::<udp::Socket>(dns.handle), &wake);
         for connection in connections.values_mut() {
             connection.poll(sockets.get_mut::<tcp::Socket>(connection.handle));
         }

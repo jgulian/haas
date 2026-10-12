@@ -38,6 +38,7 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     let (database, file_store) = cli.shared.open().await?;
+    let network = NetworkManager::new()?;
     let router = Router::new().merge(api::router(database.clone(), file_store.clone()));
 
     let listen = cli.api.api_listen;
@@ -47,7 +48,7 @@ async fn main() -> Result<()> {
     tokio::select! {
         served = axum::serve(listener, router) => served?,
         managed = manager::run(database.clone(), file_store.clone(), cli.harness) => managed?,
-        ran = workspace::run(database, file_store, NetworkManager, cli.workspace) => ran?,
+        ran = workspace::run(database, file_store, network, cli.workspace) => ran?,
         stopped = shutdown_signal() => stopped?,
     }
 

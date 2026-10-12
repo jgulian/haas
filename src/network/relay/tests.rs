@@ -1,7 +1,10 @@
 use super::*;
 use crate::network::{CHANNEL_CAPACITY, NetworkAttachment};
 use anyhow::Result;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
+
+/// A resolver for tests that never use DNS.
+const NO_RESOLVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9));
 
 struct Guest {
     device: FrameDevice,
@@ -57,6 +60,17 @@ impl Guest {
         self.sockets.get_mut(handle)
     }
 
+    fn bind_udp(&mut self, port: u16) -> SocketHandle {
+        let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 4096]);
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        socket.bind(port).unwrap();
+        self.sockets.add(socket)
+    }
+
+    fn udp(&mut self, handle: SocketHandle) -> &mut udp::Socket<'static> {
+        self.sockets.get_mut(handle)
+    }
+
     async fn tick(&mut self) {
         let now = Instant::from_millis(self.started.elapsed().as_millis() as i64);
         for _ in 0..64 {
@@ -74,10 +88,10 @@ impl Guest {
     }
 }
 
-fn setup() -> (Guest, JoinHandle<()>) {
+fn setup(resolver: SocketAddr) -> (Guest, JoinHandle<()>) {
     let (outbound, from_guest) = mpsc::channel(CHANNEL_CAPACITY);
     let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
-    let relay = tokio::spawn(run(from_guest, to_guest));
+    let relay = tokio::spawn(run(from_guest, to_guest, resolver));
     (Guest::new(NetworkAttachment { outbound, inbound }), relay)
 }
 
@@ -105,7 +119,7 @@ async fn concurrent_streams_backpressure_and_guest_half_close() -> Result<()> {
             }
             Ok::<_, anyhow::Error>(())
         });
-        let (mut guest, relay) = setup();
+        let (mut guest, relay) = setup(NO_RESOLVER);
         let handles = [
             guest.connect(destination, 40001),
             guest.connect(destination, 40002),
@@ -154,7 +168,7 @@ async fn upstream_refusal_resets_guest() -> Result<()> {
             unreachable!()
         };
         drop(listener);
-        let (mut guest, relay) = setup();
+        let (mut guest, relay) = setup(NO_RESOLVER);
         let handle = guest.connect(destination, 40003);
         while guest.socket(handle).state() != tcp::State::Closed {
             guest.tick().await;
@@ -173,7 +187,7 @@ async fn dropping_the_attachment_closes_upstream() -> Result<()> {
         let std::net::SocketAddr::V4(destination) = listener.local_addr()? else {
             unreachable!()
         };
-        let (mut guest, relay) = setup();
+        let (mut guest, relay) = setup(NO_RESOLVER);
         let handle = guest.connect(destination, 40004);
         while guest.socket(handle).state() != tcp::State::Established {
             guest.tick().await;
@@ -208,7 +222,7 @@ async fn duplicate_syn_and_upstream_half_close() -> Result<()> {
             );
             Ok::<_, anyhow::Error>(())
         });
-        let (mut guest, relay) = setup();
+        let (mut guest, relay) = setup(NO_RESOLVER);
         let (sender, mut receiver) = mpsc::channel::<Bytes>(64);
         let outgoing = std::mem::replace(&mut guest.device.outgoing, sender);
         let duplicate = tokio::spawn(async move {
@@ -244,6 +258,64 @@ async fn duplicate_syn_and_upstream_half_close() -> Result<()> {
         drop(guest);
         relay.await?;
         duplicate.abort();
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn udp_dns_reaches_the_resolver_and_answers_from_the_gateway() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let resolver = UdpSocket::bind("127.0.0.1:0").await?;
+        let address = resolver.local_addr()?;
+        let server = tokio::spawn(async move {
+            let mut query = [0; 64];
+            let (length, client) = resolver.recv_from(&mut query).await?;
+            assert_eq!(&query[..length], b"query");
+            resolver.send_to(b"answer", client).await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let (mut guest, relay) = setup(address);
+        let handle = guest.bind_udp(40006);
+        guest
+            .udp(handle)
+            .send_slice(b"query", (GATEWAY, DNS_PORT))?;
+        let answer = loop {
+            guest.tick().await;
+            if let Ok((answer, metadata)) = guest.udp(handle).recv() {
+                assert_eq!(metadata.endpoint, (GATEWAY, DNS_PORT).into());
+                break answer.to_vec();
+            }
+        };
+        assert_eq!(answer, b"answer");
+        server.await??;
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn tcp_dns_to_the_gateway_reaches_the_resolver() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let resolver = TcpListener::bind("127.0.0.1:0").await?;
+        let (mut guest, relay) = setup(resolver.local_addr()?);
+        let handle = guest.connect(SocketAddrV4::new(GATEWAY, DNS_PORT), 40007);
+        let accepted = resolver.accept();
+        tokio::pin!(accepted);
+        loop {
+            tokio::select! {
+                accepted = &mut accepted => {
+                    accepted?;
+                    break;
+                }
+                () = guest.tick() => {}
+            }
+        }
+        assert!(guest.socket(handle).is_active());
+        drop(guest);
+        relay.await?;
         Ok::<_, anyhow::Error>(())
     })
     .await?

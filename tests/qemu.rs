@@ -35,7 +35,7 @@ use tokio::{
 };
 
 #[tokio::test]
-async fn rejects_invalid_configuration_before_launch() {
+async fn rejects_invalid_configuration_before_launch() -> anyhow::Result<()> {
     assert!(
         Qemu::builder("/unused-disk.qcow2")
             .memory_mib(0)
@@ -43,11 +43,13 @@ async fn rejects_invalid_configuration_before_launch() {
                 "/unused-archive.tar.gz",
                 Path::new("/unused-invalid-vm"),
                 1,
-                NetworkManager.attach()
+                NetworkManager::new()?.attach()
             )
             .await
             .is_err()
     );
+
+    Ok(())
 }
 
 #[tokio::test]
@@ -66,7 +68,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
                 "/unused-archive.tar.gz",
                 root.path(),
                 1,
-                NetworkManager.attach()
+                NetworkManager::new()?.attach()
             )
             .await
             .is_err()
@@ -78,7 +80,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
                 "/unused-archive.tar.gz",
                 &root.path().join("missing"),
                 1,
-                NetworkManager.attach()
+                NetworkManager::new()?.attach()
             )
             .await
             .is_err()
@@ -238,7 +240,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
             &archive,
             &vm_directory(root.path(), "vm")?,
             1,
-            NetworkManager.attach(),
+            NetworkManager::new()?.attach(),
         )
         .await?;
     // Wait for cloud-init: SSH readiness alone does not imply boot setup is finished.
@@ -294,10 +296,12 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
             .count(),
         1
     );
-    let dns = vm.exec("nslookup example.com 10.0.2.3").await?;
+    let dns = vm
+        .exec("grep -qx 'nameserver 192.0.2.1' /etc/resolv.conf && nslookup example.com")
+        .await?;
     anyhow::ensure!(
         dns.success(),
-        "DNS fallback failed: {} {}",
+        "DNS through the relay failed: {} {}",
         dns.stdout,
         dns.stderr
     );
@@ -335,7 +339,7 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, 1, NetworkManager.attach())
+        .spawn(&archive, &directory, 1, NetworkManager::new()?.attach())
         .await?;
     vm.wait_until_ready().await?;
     assert!(vm.exec("true").await?.success());
@@ -364,7 +368,7 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
             &archive,
             &vm_directory(root.path(), "vm")?,
             1,
-            NetworkManager.attach(),
+            NetworkManager::new()?.attach(),
         )
         .await?;
     vm.wait_until_ready().await?;
@@ -397,7 +401,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, 1, NetworkManager.attach())
+        .spawn(&archive, &directory, 1, NetworkManager::new()?.attach())
         .await?;
     vm.wait_until_ready().await?;
 
@@ -421,7 +425,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     let manifest = vm.hibernate("saves/hibernated").await?;
     vm.kill().await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let restored = Qemu::restore(manifest, &directory, 2, NetworkManager.attach()).await?;
+    let restored = Qemu::restore(manifest, &directory, 2, NetworkManager::new()?.attach()).await?;
     let skew = clock_skew(&restored).await?;
     anyhow::ensure!(
         skew < Duration::from_secs(2),
@@ -566,7 +570,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
             ..Default::default()
         })
         .accelerator(accelerator())
-        .spawn(&archive, &directory, 1, NetworkManager.attach())
+        .spawn(&archive, &directory, 1, NetworkManager::new()?.attach())
         .await?;
     vm.wait_until_ready().await?;
 
@@ -661,7 +665,7 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
         runtime.spawn(workspace::run(
             database.clone(),
             store.clone(),
-            NetworkManager,
+            NetworkManager::new()?,
             Flags::try_parse_from([
                 "workspace".into(),
                 "--workspace-image".into(),
@@ -818,7 +822,7 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
     service.spawn(workspace::run(
         database.clone(),
         store.clone(),
-        NetworkManager,
+        NetworkManager::new()?,
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image".into(),
@@ -936,7 +940,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
     service.spawn(workspace::run(
         database.clone(),
         store.clone(),
-        NetworkManager,
+        NetworkManager::new()?,
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image".into(),

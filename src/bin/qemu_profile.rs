@@ -250,6 +250,7 @@ impl TrialRecord {
     async fn run(
         &mut self,
         options: &Options,
+        network: &NetworkManager,
         directory: &Path,
         spans: &SpanTimings,
     ) -> Result<()> {
@@ -275,7 +276,7 @@ impl TrialRecord {
                 ..Default::default()
             })
             .accelerator(options.accelerator)
-            .spawn(&archive, directory, 1, NetworkManager.attach())
+            .spawn(&archive, directory, 1, network.attach())
             .await?;
         self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
 
@@ -351,7 +352,7 @@ impl TrialRecord {
 
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(hibernated, directory, 2, NetworkManager.attach()).await;
+        let restored = Qemu::restore(hibernated, directory, 2, network.attach()).await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
@@ -376,7 +377,7 @@ impl TrialRecord {
         tokio::fs::rename(&runtime, directory.join("restored-runtime")).await?;
 
         let timer = Instant::now();
-        let recovered = Qemu::restore(persisted, directory, 3, NetworkManager.attach()).await?;
+        let recovered = Qemu::restore(persisted, directory, 3, network.attach()).await?;
         self.recover_seconds = Some(timer.elapsed().as_secs_f64());
         recovered.wait_until_ready().await?;
         self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());
@@ -639,6 +640,7 @@ async fn main() -> Result<()> {
 
     let mut output = tokio::fs::File::create(options.output.join("trials.jsonl")).await?;
     let mut records = Vec::new();
+    let network = NetworkManager::new()?;
 
     for index in 0..options.warmups + options.trials {
         tracing::info!("Trial {index}: starting fresh VM ({})", options.accelerator);
@@ -654,6 +656,7 @@ async fn main() -> Result<()> {
         let result = record
             .run(
                 &options,
+                &network,
                 &options.output.join(format!("trial-{index}")),
                 &spans,
             )
