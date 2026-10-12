@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use clap::Parser;
 use haas::{
     database::{
@@ -20,6 +21,7 @@ use haas::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
+    net::SocketAddr,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
@@ -147,17 +149,22 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
-async fn socket_network_tcp_download() -> anyhow::Result<()> {
-    // Discover a host address reachable through the guest's data-NIC route.
-    let probe = UdpSocket::bind("0.0.0.0:0").await?;
-    probe.connect("192.0.2.1:80").await?;
-    let host = probe.local_addr()?.ip();
-    let listener = TcpListener::bind((host, 0)).await?;
-    let port = listener.local_addr()?.port();
-    let body = "relay-data-0123456789\n".repeat(16384);
-    let expected = body.clone();
+/// Serves `body` at `/payload` to one HTTP client on a listener at a host address the relay
+/// reaches, in the IP version of `route`; returns the address and the server's task.
+async fn serve_payload(
+    route: &str,
+    body: String,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)> {
+    // The host's source address toward `route` is one the relay can dial.
+    let unspecified = if route.starts_with('[') {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let probe = UdpSocket::bind(unspecified).await?;
+    probe.connect(route).await?;
+    let listener = TcpListener::bind((probe.local_addr()?.ip(), 0)).await?;
+    let address = listener.local_addr()?;
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
         let mut request = Vec::new();
@@ -176,6 +183,16 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         stream.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     });
+
+    Ok((address, server))
+}
+
+#[tokio::test]
+#[ignore = "requires QEMU, a freshly generated HAAS_QEMU_IMAGE and host IPv6"]
+async fn socket_network_tcp_download() -> anyhow::Result<()> {
+    let body = "relay-data-0123456789\n".repeat(16384);
+    let (address, server) = serve_payload("192.0.2.1:80", body.clone()).await?;
+    let (address_v6, server_v6) = serve_payload("[2001:db8::1]:80", body.clone()).await?;
     let root = tempfile::tempdir()?;
     let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
@@ -211,7 +228,9 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     .await?;
     vm.wait_until_ready().await?;
     let routes = vm
-        .exec("ip -4 route get 198.51.100.10; ip -4 route get 10.0.2.2")
+        .exec(
+            "ip -4 route get 198.51.100.10; ip -4 route get 10.0.2.2; ip -6 route get 2001:db8::10",
+        )
         .await?;
     anyhow::ensure!(routes.success(), "{}", routes.stderr);
     let lines: Vec<_> = routes
@@ -225,6 +244,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         routes.stdout
     );
     assert!(lines[1].contains("dev eth0"), "{}", routes.stdout);
+    assert!(lines[2].contains("dev eth1"), "{}", routes.stdout);
 
     // QEMU's network reaches neither the host's loopback services nor its DNS.
     let loopback = TcpListener::bind("127.0.0.1:0").await?;
@@ -251,14 +271,17 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         dns.stdout,
         dns.stderr
     );
-    let result = tokio::time::timeout(
-        Duration::from_secs(45),
-        vm.exec(&format!("wget -q -O - http://{host}:{port}/payload")),
-    )
-    .await??;
-    anyhow::ensure!(result.success(), "{}", result.stderr);
-    assert_eq!(result.stdout, expected);
+    for address in [address, address_v6] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(45),
+            vm.exec(&format!("wget -q -O - http://{address}/payload")),
+        )
+        .await??;
+        anyhow::ensure!(result.success(), "{address}: {}", result.stderr);
+        assert_eq!(result.stdout, body, "{address}");
+    }
     server.await??;
+    server_v6.await??;
     vm.kill().await?;
     Ok(())
 }
@@ -1051,7 +1074,7 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
     service.spawn(workspace::run(
         database.clone(),
         store.clone(),
-        NetworkManager,
+        NetworkManager::new()?,
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image".into(),

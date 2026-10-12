@@ -4,7 +4,7 @@ mod tests;
 use std::{
     collections::{HashMap, hash_map::RandomState},
     hash::{BuildHasher, Hasher},
-    net::{SocketAddr, SocketAddrV4},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
@@ -16,8 +16,8 @@ use smoltcp::{
     socket::{tcp, udp},
     time::Instant,
     wire::{
-        EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpEndpoint,
-        IpProtocol, Ipv4Address, Ipv4Packet, TcpPacket,
+        EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpProtocol,
+        Ipv4Address, Ipv4Packet, Ipv6Address, Ipv6Packet, TcpPacket,
     },
 };
 use tokio::{
@@ -30,12 +30,16 @@ use tokio::{
 const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 128;
 const GATEWAY: Ipv4Address = Ipv4Address::new(192, 0, 2, 1);
-/// The DNS port, both where the gateway answers the guest and where the host's resolver listens.
+/// The gateway's IPv6 address, in a unique local prefix. Guests prefer IPv4 over a unique local
+/// source for destinations that have both, so they use IPv6 mainly where it's the only way.
+const GATEWAY_V6: Ipv6Address = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+/// The DNS port, both where the relay answers the guest and where the host's resolver listens.
 pub(super) const DNS_PORT: u16 = 53;
 /// DNS queries forwarded at once; the guest's resolver retries any dropped beyond this.
 const MAX_DNS_QUERIES: usize = 64;
-/// The largest UDP payload one frame carries: the MTU less the IPv4 and UDP headers.
-const MAX_DATAGRAM: usize = 1500 - 20 - 8;
+/// The largest UDP payload one frame carries in either IP version: the MTU less the IPv6 and
+/// UDP headers.
+const MAX_DATAGRAM: usize = 1500 - 40 - 8;
 /// How long a forwarded query waits for the host's resolver.
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -95,45 +99,56 @@ impl TxToken for Transmit {
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Flow {
-    source: SocketAddrV4,
-    destination: SocketAddrV4,
+    source: SocketAddr,
+    destination: SocketAddr,
 }
 
 impl Flow {
+    /// The flow a frame opens, when it holds a valid TCP SYN over IPv4 or IPv6. IPv6 packets
+    /// with extension headers before TCP are ignored.
     fn syn(frame: &[u8]) -> Option<Self> {
         let ethernet = EthernetFrame::new_checked(frame).ok()?;
-        if ethernet.ethertype() != EthernetProtocol::Ipv4 {
-            return None;
-        }
+        let (source, destination, payload): (IpAddress, IpAddress, &[u8]) =
+            match ethernet.ethertype() {
+                EthernetProtocol::Ipv4 => {
+                    let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+                    if ip.version() != 4
+                        || ip.next_header() != IpProtocol::Tcp
+                        || !ip.verify_checksum()
+                        || ip.more_frags()
+                        || ip.frag_offset() != 0
+                    {
+                        return None;
+                    }
 
-        let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
-        if ip.version() != 4
-            || ip.next_header() != IpProtocol::Tcp
-            || !ip.verify_checksum()
-            || ip.more_frags()
-            || ip.frag_offset() != 0
-        {
-            return None;
-        }
+                    (ip.src_addr().into(), ip.dst_addr().into(), ip.payload())
+                }
+                EthernetProtocol::Ipv6 => {
+                    let ip = Ipv6Packet::new_checked(ethernet.payload()).ok()?;
+                    if ip.version() != 6 || ip.next_header() != IpProtocol::Tcp {
+                        return None;
+                    }
 
-        let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+                    (ip.src_addr().into(), ip.dst_addr().into(), ip.payload())
+                }
+                _ => return None,
+            };
+
+        let tcp = TcpPacket::new_checked(payload).ok()?;
         if !tcp.syn()
             || tcp.ack()
             || tcp.rst()
             || tcp.fin()
             || tcp.src_port() == 0
             || tcp.dst_port() == 0
-            || !tcp.verify_checksum(
-                &IpAddress::Ipv4(ip.src_addr()),
-                &IpAddress::Ipv4(ip.dst_addr()),
-            )
+            || !tcp.verify_checksum(&source, &destination)
         {
             return None;
         }
 
         Some(Self {
-            source: SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
-            destination: SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
+            source: SocketAddr::new(source.into(), tcp.src_port()),
+            destination: SocketAddr::new(destination.into(), tcp.dst_port()),
         })
     }
 }
@@ -261,14 +276,15 @@ impl Drop for Connection {
     }
 }
 
-/// The guest's DNS server on UDP: each query to the gateway is forwarded unchanged to the
-/// host's resolver from its own host socket, and the reply returns from the gateway.
+/// The guest's DNS server on UDP: each query to port 53, on any address, is forwarded unchanged
+/// to the host's resolver from its own host socket, and the reply returns from the address the
+/// guest asked.
 struct Dns {
     handle: SocketHandle,
     resolver: SocketAddr,
     queries: JoinSet<()>,
-    replies: mpsc::Receiver<(Bytes, IpEndpoint)>,
-    reply: mpsc::Sender<(Bytes, IpEndpoint)>,
+    replies: mpsc::Receiver<(Bytes, udp::UdpMetadata)>,
+    reply: mpsc::Sender<(Bytes, udp::UdpMetadata)>,
 }
 
 impl Dns {
@@ -281,8 +297,8 @@ impl Dns {
         };
         let mut socket = udp::Socket::new(buffer(), buffer());
         socket
-            .bind((GATEWAY, DNS_PORT))
-            .expect("A new socket binds to the gateway's DNS port");
+            .bind(DNS_PORT)
+            .expect("A new socket binds to the DNS port");
         let (reply, replies) = mpsc::channel(MAX_DNS_QUERIES);
 
         Self {
@@ -308,7 +324,7 @@ impl Dns {
             self.queries.spawn(async move {
                 // A query the resolver doesn't answer is dropped, as on any lossy network.
                 if let Ok(answer) = forward(query, resolver).await
-                    && reply.send((answer, metadata.endpoint)).await.is_ok()
+                    && reply.send((answer, reply_metadata(metadata))).await.is_ok()
                 {
                     wake.notify_one();
                 }
@@ -316,15 +332,23 @@ impl Dns {
         }
 
         while socket.can_send()
-            && let Ok((answer, endpoint)) = self.replies.try_recv()
+            && let Ok((answer, metadata)) = self.replies.try_recv()
         {
             // An answer too large for one frame, or one the socket has no room for, is dropped
             // as a lossy network would. Resolvers ask for answers that fit in a frame.
             if answer.len() <= MAX_DATAGRAM {
-                let _ = socket.send_slice(&answer, endpoint);
+                let _ = socket.send_slice(&answer, metadata);
             }
         }
     }
+}
+
+/// Where an answer to the query that `query` describes goes, and the address it comes from.
+fn reply_metadata(query: udp::UdpMetadata) -> udp::UdpMetadata {
+    let mut reply = udp::UdpMetadata::from(query.endpoint);
+    reply.local_address = query.local_address;
+
+    reply
 }
 
 /// Sends `query` to `resolver` from a new host socket and returns its answer.
@@ -346,9 +370,10 @@ async fn forward(query: Bytes, resolver: SocketAddr) -> anyhow::Result<Bytes> {
     Ok(answer.into())
 }
 
-/// Relays the guest's IPv4 TCP connections through host sockets, and its DNS to `resolver`,
-/// until either end of the VM's attachment is dropped. TCP to port 53 on any address reaches
-/// `resolver` too, so all of the guest's plain DNS uses the host's resolver.
+/// Relays the guest's IPv4 and IPv6 TCP connections through host sockets, and its DNS to
+/// `resolver`, until either end of the VM's attachment is dropped. DNS to port 53 on any
+/// address, over UDP or TCP, reaches `resolver`, so all of the guest's plain DNS uses the host's
+/// resolver.
 pub(super) async fn run(
     mut from_guest: mpsc::Receiver<Bytes>,
     to_guest: mpsc::Sender<Bytes>,
@@ -367,11 +392,18 @@ pub(super) async fn run(
         addresses
             .push(IpCidr::new(GATEWAY.into(), 24))
             .expect("A new interface has room for the gateway's address");
+        addresses
+            .push(IpCidr::new(GATEWAY_V6.into(), 64))
+            .expect("A new interface has room for the gateway's IPv6 address");
     });
     interface
         .routes_mut()
         .add_default_ipv4_route(GATEWAY)
         .expect("A new interface has room for the default route");
+    interface
+        .routes_mut()
+        .add_default_ipv6_route(GATEWAY_V6)
+        .expect("A new interface has room for the default IPv6 route");
     interface.set_any_ip(true);
 
     let mut sockets = SocketSet::new(vec![]);
@@ -395,14 +427,17 @@ pub(super) async fn run(
             );
 
             if socket
-                .listen((*flow.destination.ip(), flow.destination.port()))
+                .listen((
+                    IpAddress::from(flow.destination.ip()),
+                    flow.destination.port(),
+                ))
                 .is_ok()
             {
                 let handle = sockets.add(socket);
                 let upstream = if flow.destination.port() == DNS_PORT {
                     resolver
                 } else {
-                    flow.destination.into()
+                    flow.destination
                 };
                 connections.insert(flow, Connection::new(handle, upstream, wake.clone()));
             }

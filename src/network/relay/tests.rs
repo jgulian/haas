@@ -1,10 +1,11 @@
 use super::*;
 use crate::network::{CHANNEL_CAPACITY, NetworkAttachment};
 use anyhow::Result;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use tokio::net::{TcpListener, UdpSocket};
 
 /// A resolver for tests that never use DNS.
-const NO_RESOLVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9));
+const NO_RESOLVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9));
 
 struct Guest {
     device: FrameDevice,
@@ -27,10 +28,20 @@ impl Guest {
             addresses
                 .push(IpCidr::new(Ipv4Address::new(192, 0, 2, 2).into(), 24))
                 .unwrap();
+            addresses
+                .push(IpCidr::new(
+                    Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2).into(),
+                    64,
+                ))
+                .unwrap();
         });
         interface
             .routes_mut()
             .add_default_ipv4_route(GATEWAY)
+            .unwrap();
+        interface
+            .routes_mut()
+            .add_default_ipv6_route(GATEWAY_V6)
             .unwrap();
         Self {
             device,
@@ -41,7 +52,8 @@ impl Guest {
         }
     }
 
-    fn connect(&mut self, destination: SocketAddrV4, port: u16) -> SocketHandle {
+    fn connect(&mut self, destination: impl Into<SocketAddr>, port: u16) -> SocketHandle {
+        let destination = destination.into();
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; 4096]),
             tcp::SocketBuffer::new(vec![0; 4096]),
@@ -49,7 +61,7 @@ impl Guest {
         socket
             .connect(
                 self.interface.context(),
-                (*destination.ip(), destination.port()),
+                (IpAddress::from(destination.ip()), destination.port()),
                 port,
             )
             .unwrap();
@@ -263,8 +275,26 @@ async fn duplicate_syn_and_upstream_half_close() -> Result<()> {
     .await?
 }
 
+/// DNS destinations a guest may use: the gateway and an outside server, in each IP version.
+fn dns_destinations() -> [SocketAddr; 4] {
+    [
+        SocketAddrV4::new(GATEWAY, DNS_PORT).into(),
+        SocketAddr::new(GATEWAY_V6.into(), DNS_PORT),
+        SocketAddrV4::new([198, 51, 100, 1].into(), DNS_PORT).into(),
+        SocketAddr::new("2001:db8::1".parse::<Ipv6Addr>().unwrap().into(), DNS_PORT),
+    ]
+}
+
 #[tokio::test]
-async fn udp_dns_reaches_the_resolver_and_answers_from_the_gateway() -> Result<()> {
+async fn udp_dns_to_any_address_reaches_the_resolver_and_answers_from_that_address() -> Result<()> {
+    for destination in dns_destinations() {
+        udp_dns_reaches_the_resolver(destination).await?;
+    }
+
+    Ok(())
+}
+
+async fn udp_dns_reaches_the_resolver(destination: SocketAddr) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let resolver = UdpSocket::bind("127.0.0.1:0").await?;
         let address = resolver.local_addr()?;
@@ -277,13 +307,12 @@ async fn udp_dns_reaches_the_resolver_and_answers_from_the_gateway() -> Result<(
         });
         let (mut guest, relay) = setup(address);
         let handle = guest.bind_udp(40006);
-        guest
-            .udp(handle)
-            .send_slice(b"query", (GATEWAY, DNS_PORT))?;
+        let endpoint = (IpAddress::from(destination.ip()), destination.port());
+        guest.udp(handle).send_slice(b"query", endpoint)?;
         let answer = loop {
             guest.tick().await;
             if let Ok((answer, metadata)) = guest.udp(handle).recv() {
-                assert_eq!(metadata.endpoint, (GATEWAY, DNS_PORT).into());
+                assert_eq!(metadata.endpoint, endpoint.into());
                 break answer.to_vec();
             }
         };
@@ -298,21 +327,18 @@ async fn udp_dns_reaches_the_resolver_and_answers_from_the_gateway() -> Result<(
 
 #[tokio::test]
 async fn tcp_dns_to_any_address_reaches_the_resolver() -> Result<()> {
-    for (destination, port) in [
-        (SocketAddrV4::new(GATEWAY, DNS_PORT), 40007),
-        (SocketAddrV4::new([198, 51, 100, 1].into(), DNS_PORT), 40008),
-    ] {
-        tcp_dns_reaches_the_resolver(destination, port).await?;
+    for destination in dns_destinations() {
+        tcp_dns_reaches_the_resolver(destination).await?;
     }
 
     Ok(())
 }
 
-async fn tcp_dns_reaches_the_resolver(destination: SocketAddrV4, port: u16) -> Result<()> {
+async fn tcp_dns_reaches_the_resolver(destination: SocketAddr) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let resolver = TcpListener::bind("127.0.0.1:0").await?;
         let (mut guest, relay) = setup(resolver.local_addr()?);
-        let handle = guest.connect(destination, port);
+        let handle = guest.connect(destination, 40007);
         let accepted = resolver.accept();
         tokio::pin!(accepted);
         loop {
@@ -325,6 +351,70 @@ async fn tcp_dns_reaches_the_resolver(destination: SocketAddrV4, port: u16) -> R
             }
         }
         assert!(guest.socket(handle).is_active());
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+/// An IPv6 address the host reaches without IPv6 egress: IPv4's loopback, mapped into IPv6.
+fn mapped_loopback(port: u16) -> SocketAddr {
+    SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), port)
+}
+
+#[tokio::test]
+async fn ipv6_streams_round_trip() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let destination = mapped_loopback(listener.local_addr()?.port());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).await?;
+            assert_eq!(&request, b"ping");
+            stream.write_all(b"pong").await?;
+            stream.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let (mut guest, relay) = setup(NO_RESOLVER);
+        let handle = guest.connect(destination, 40009);
+        let mut sent = false;
+        let mut received = Vec::new();
+        while guest.socket(handle).may_recv() || !sent {
+            guest.tick().await;
+            let socket = guest.socket(handle);
+            if !sent && socket.can_send() {
+                socket.send_slice(b"ping")?;
+                sent = true;
+            }
+            if socket.can_recv() {
+                socket.recv(|bytes| {
+                    received.extend_from_slice(bytes);
+                    (bytes.len(), ())
+                })?;
+            }
+        }
+        assert_eq!(received, b"pong");
+        server.await??;
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_refused_ipv6_connection_resets_the_guest_at_once() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let destination = mapped_loopback(listener.local_addr()?.port());
+        drop(listener);
+        let (mut guest, relay) = setup(NO_RESOLVER);
+        let handle = guest.connect(destination, 40010);
+        while guest.socket(handle).state() != tcp::State::Closed {
+            guest.tick().await;
+        }
         drop(guest);
         relay.await?;
         Ok::<_, anyhow::Error>(())
