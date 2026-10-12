@@ -1,4 +1,8 @@
+#[cfg(test)]
+mod tests;
+
 use anyhow::{Context, Result};
+use serde_json::json;
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -7,25 +11,67 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
-use super::super::{config::SshConfig, host::OP_TIMEOUT};
+use super::{
+    super::{
+        config::{CHANNEL_NIC, GUEST_USER},
+        host::OP_TIMEOUT,
+    },
+    Qmp,
+};
 use crate::vm::CommandOutput;
 
-/// OpenSSH access to the guest through its forwarded loopback port.
+/// A running VM's guest, for running commands in it: OpenSSH as [`GUEST_USER`], through the
+/// loopback port QEMU forwards to port 22 on the guest's restricted network, `eth0`. Callers
+/// borrow it from the VM, so no save can stop the guest while a command runs.
 ///
 /// Hides the connection options: batch mode, the VM's own known-hosts file, and its identity.
-pub(crate) struct Ssh {
-    config: SshConfig,
+pub struct Guest {
+    identity: Option<PathBuf>,
     port: u16,
     known_hosts: PathBuf,
 }
 
-impl Ssh {
-    pub(crate) fn new(config: SshConfig, port: u16, known_hosts: PathBuf) -> Self {
-        Self {
-            config,
+impl Guest {
+    /// QEMU's arguments for `eth0`, which carries only SSH from the host: `restrict=on` cuts
+    /// the guest off from the internet and the host's services, and IPv6 is off. QEMU binds
+    /// the forward itself (port 0), so no other process can take the port first.
+    pub(crate) fn qemu_arguments() -> [String; 4] {
+        [
+            "-netdev".into(),
+            "user,id=net0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:0-:22".into(),
+            "-device".into(),
+            CHANNEL_NIC.device("net0"),
+        ]
+    }
+
+    /// Reaches the guest of the QEMU process that `qmp` controls, logging in with `identity`
+    /// and recording host keys in `known_hosts`.
+    ///
+    /// # Errors
+    /// - QMP fails, or QEMU reports no SSH forward. QMP has no structured query for user-mode
+    ///   forwards, so the port is read from the `info usernet` table.
+    pub(crate) async fn connect(
+        qmp: &Qmp,
+        identity: Option<PathBuf>,
+        known_hosts: PathBuf,
+    ) -> Result<Self> {
+        let table = qmp
+            .execute(
+                "human-monitor-command",
+                json!({ "command-line": "info usernet" }),
+            )
+            .await?;
+        let port = forwarded_ssh_port(table.as_str().context("info usernet returned no text")?)?;
+
+        Ok(Self {
+            identity,
             port,
             known_hosts,
-        }
+        })
+    }
+
+    pub async fn exec(&self, command: &str) -> Result<CommandOutput> {
+        self.exec_with_input(command, &[], None).await
     }
 
     pub(crate) async fn ready(&self) -> bool {
@@ -40,14 +86,14 @@ impl Ssh {
     /// - SSH cannot start, stdin cannot be written to a command that succeeded, or the
     ///   command exceeds `duration` (default [`OP_TIMEOUT`]). A timeout stops SSH but may
     ///   leave the guest process running.
-    pub(crate) async fn exec_with_input(
+    pub async fn exec_with_input(
         &self,
         command: &str,
         input: &[u8],
         duration: Option<Duration>,
     ) -> Result<CommandOutput> {
         let mut cmd = self.command("ssh");
-        cmd.arg(format!("{}@127.0.0.1", self.config.user))
+        cmd.arg(format!("{GUEST_USER}@127.0.0.1"))
             .arg(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -89,7 +135,7 @@ impl Ssh {
     /// # Errors
     /// - A host file can't be opened or created, SSH cannot start, or the command exceeds
     ///   `duration`. A timeout stops SSH but may leave the guest process running.
-    pub(crate) async fn exec_files(
+    pub async fn exec_files(
         &self,
         command: &str,
         input: Option<&Path>,
@@ -109,7 +155,7 @@ impl Ssh {
             None => Stdio::piped(),
         };
         let mut cmd = self.command("ssh");
-        cmd.arg(format!("{}@127.0.0.1", self.config.user))
+        cmd.arg(format!("{GUEST_USER}@127.0.0.1"))
             .arg(command)
             .stdin(stdin)
             .stdout(stdout)
@@ -150,7 +196,7 @@ impl Ssh {
         .arg(format!("UserKnownHostsFile={}", self.known_hosts.display()))
         .arg("-o")
         .arg(format!("Port={}", self.port));
-        if let Some(key) = &self.config.identity_file {
+        if let Some(key) = &self.identity {
             cmd.arg("-i").arg(key);
         }
 
@@ -158,4 +204,16 @@ impl Ssh {
 
         cmd
     }
+}
+
+fn forwarded_ssh_port(table: &str) -> Result<u16> {
+    table
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find_map(|fields| match fields.as_slice() {
+            ["TCP[HOST_FORWARD]", _, _, port, _, "22", ..] => Some(port.parse()),
+            _ => None,
+        })
+        .context("QEMU reported no SSH forward")?
+        .context("Invalid SSH forward port")
 }

@@ -27,26 +27,56 @@ use super::{config::Config, layout::DiskChains};
 /// Longest byte length (including the NUL terminator) `sockaddr_un.sun_path` holds on Linux.
 const SUN_PATH_LIMIT: usize = 108;
 
+/// The temporary directory holding a QEMU process's QMP and guest agent sockets, kept short so
+/// their paths fit in a Unix socket address wherever the VM directory is. Removed when dropped.
+pub(super) struct Sockets {
+    directory: TempDir,
+}
+
+impl Sockets {
+    /// # Errors
+    /// - The directory cannot be created, or a socket path exceeds the Unix socket limit.
+    fn create() -> Result<Self> {
+        let sockets = Self {
+            directory: tempfile::Builder::new()
+                .prefix("haas-qmp-")
+                .tempdir()
+                .context("create QMP socket directory")?,
+        };
+        ensure_socket_path_fits(&sockets.qmp())?;
+        ensure_socket_path_fits(&sockets.guest_agent())?;
+
+        Ok(sockets)
+    }
+
+    pub(super) fn qmp(&self) -> PathBuf {
+        self.directory.path().join("qmp.sock")
+    }
+
+    pub(super) fn guest_agent(&self) -> PathBuf {
+        self.directory.path().join("qga.sock")
+    }
+}
+
 /// A running QEMU child, the disk chains whose tops it writes, and its data NIC's adapter.
 ///
-/// Owns the child (killed on drop), the cgroup it runs in, the temporary directory holding its
-/// QMP and guest agent sockets, and the relay network adapter.
+/// Owns the child (killed on drop), the cgroup it runs in, its control sockets, and the relay
+/// network adapter.
 ///
 /// # Assumptions
 /// - `disks` always names the chains QEMU is currently writing to.
-/// - `stopped` is true whenever CPUs may be stopped or filesystems frozen.
 pub(super) struct Process {
     pub(super) child: Child,
     pub(super) disks: DiskChains,
     /// `None` once closed.
     network: Option<SocketAdapter>,
-    pub(super) stopped: bool,
     cgroup: Cgroup,
-    qmp_dir: TempDir,
+    pub(super) sockets: Sockets,
 }
 
 impl Process {
-    /// Starts QEMU on the tops of `disks`; with `incoming`, it waits paused for migration.
+    /// Starts QEMU on the tops of `disks`, with the guest channel's network from `channel`;
+    /// with `incoming`, it waits paused for migration.
     ///
     /// # Errors
     /// - The socket directory cannot be created, or its paths exceed the Unix socket limit.
@@ -57,26 +87,13 @@ impl Process {
         config: &Config,
         directory: &Path,
         disks: DiskChains,
+        channel: &[String],
         incoming: bool,
         attachment: NetworkAttachment,
     ) -> Result<Self> {
-        let qmp_dir = tempfile::Builder::new()
-            .prefix("haas-qmp-")
-            .tempdir()
-            .context("create QMP socket directory")?;
-        let qmp_socket = qmp_dir.path().join("qmp.sock");
-        let guest_agent_socket = qmp_dir.path().join("qga.sock");
-        ensure_socket_path_fits(&qmp_socket)?;
-        ensure_socket_path_fits(&guest_agent_socket)?;
-
+        let sockets = Sockets::create()?;
         let (mut cmd, adapter) = command::build(
-            config,
-            directory,
-            &disks,
-            &qmp_socket,
-            &guest_agent_socket,
-            attachment,
-            incoming,
+            config, directory, &disks, &sockets, channel, attachment, incoming,
         )?;
 
         let child = cmd.spawn().context("launch qemu-system-x86_64")?;
@@ -90,18 +107,9 @@ impl Process {
             child,
             disks,
             network: Some(adapter),
-            stopped: false,
             cgroup,
-            qmp_dir,
+            sockets,
         })
-    }
-
-    pub(super) fn qmp_socket(&self) -> PathBuf {
-        self.qmp_dir.path().join("qmp.sock")
-    }
-
-    pub(super) fn guest_agent_socket(&self) -> PathBuf {
-        self.qmp_dir.path().join("qga.sock")
     }
 
     /// What QEMU has used so far: its cgroup's CPU and stall times, and its peak resident

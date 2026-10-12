@@ -15,7 +15,7 @@ use haas::{
         AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool, WriteStdinRequest,
     },
-    vm::qemu::{Accelerator, InodeKind, Manifest, OfflineDisk, Qemu, SshConfig},
+    vm::qemu::{Accelerator, InodeKind, Manifest, OfflineDisk, Qemu},
     workspace::{self, WorkspaceArgs},
 };
 use serde_json::{Value, json};
@@ -97,7 +97,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     async fn reach_gateway(vm: &Qemu) -> anyhow::Result<()> {
         let output = tokio::time::timeout(
             Duration::from_secs(15),
-            vm.exec("doas -n ip neigh flush dev eth1; ping -c 1 -W 2 192.0.2.1 >/dev/null 2>&1; ip neigh show 192.0.2.1 dev eth1"),
+            vm.guest().exec("doas -n ip neigh flush dev eth1; ping -c 1 -W 2 192.0.2.1 >/dev/null 2>&1; ip neigh show 192.0.2.1 dev eth1"),
         )
         .await??;
         assert!(output.success(), "{}", output.stderr);
@@ -115,19 +115,16 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let directory = vm_directory(root.path(), "vm")?;
     let network = NetworkManager::new()?;
-    let vm = Qemu::builder(image.join("base.qcow2"))
+    let mut vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
-        .ssh(SshConfig {
-            identity_file: Some(image.join("id_ed25519")),
-            ..Default::default()
-        })
+        .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
         .spawn(&archive, &directory, 1, network.attach())
         .await?;
     vm.wait_until_ready().await?;
-    let boot = tokio::time::timeout(Duration::from_secs(120), vm.exec(
+    let boot = tokio::time::timeout(Duration::from_secs(120), vm.guest().exec(
         "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do sleep 1; done; ip -4 addr show dev eth1 | grep -q '192.0.2.2/24'"
     )).await??;
     anyhow::ensure!(
@@ -139,9 +136,9 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     vm.persist("saves/persisted").await?;
     reach_gateway(&vm).await?;
 
-    let manifest = vm.hibernate("saves/hibernated").await?;
-    vm.kill().await?;
-    let restored = Qemu::restore(manifest, &directory, 2, network.attach()).await?;
+    let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
+    stopped.kill().await?;
+    let mut restored = Qemu::restore(manifest, &directory, 2, network.attach()).await?;
     restored.wait_until_ready().await?;
     reach_gateway(&restored).await?;
     restored.kill().await?;
@@ -196,12 +193,9 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let vm = Qemu::builder(image.join("base.qcow2"))
+    let mut vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
-        .ssh(SshConfig {
-            identity_file: Some(image.join("id_ed25519")),
-            ..Default::default()
-        })
+        .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
@@ -216,6 +210,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(240), async {
         loop {
             if let Ok(output) = vm
+                .guest()
                 .exec("test -f /var/lib/cloud/instance/boot-finished")
                 .await
                 && output.success()
@@ -228,6 +223,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     .await?;
     vm.wait_until_ready().await?;
     let routes = vm
+        .guest()
         .exec(
             "ip -4 route get 198.51.100.10; ip -4 route get 10.0.2.2; ip -6 route get 2001:db8::10",
         )
@@ -250,6 +246,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     let loopback = TcpListener::bind("127.0.0.1:0").await?;
     let loopback_port = loopback.local_addr()?.port();
     let escape = vm
+        .guest()
         .exec(&format!("timeout 5 nc 10.0.2.2 {loopback_port} </dev/null"))
         .await?;
     assert!(!escape.success(), "{} {}", escape.stdout, escape.stderr);
@@ -259,10 +256,14 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
             .is_err(),
         "The guest reached the host's loopback through QEMU's network"
     );
-    let qemu_dns = vm.exec("timeout 10 nslookup example.com 10.0.2.3").await?;
+    let qemu_dns = vm
+        .guest()
+        .exec("timeout 10 nslookup example.com 10.0.2.3")
+        .await?;
     assert!(!qemu_dns.success(), "{}", qemu_dns.stdout);
 
     let dns = vm
+        .guest()
         .exec("grep -qx 'nameserver 192.0.2.1' /etc/resolv.conf && nslookup example.com")
         .await?;
     anyhow::ensure!(
@@ -274,7 +275,8 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     for address in [address, address_v6] {
         let result = tokio::time::timeout(
             Duration::from_secs(45),
-            vm.exec(&format!("wget -q -O - http://{address}/payload")),
+            vm.guest()
+                .exec(&format!("wget -q -O - http://{address}/payload")),
         )
         .await??;
         anyhow::ensure!(result.success(), "{address}: {}", result.stderr);
@@ -299,19 +301,16 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
     let directory = vm_directory(root.path(), &long_name)?;
     assert!(directory.join("runtime/qmp.sock").as_os_str().len() > 108);
 
-    let vm = Qemu::builder(image.join("base.qcow2"))
+    let mut vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
-        .ssh(SshConfig {
-            identity_file: Some(image.join("id_ed25519")),
-            ..Default::default()
-        })
+        .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
         .spawn(&archive, &directory, 1, NetworkManager::new()?.attach())
         .await?;
     vm.wait_until_ready().await?;
-    assert!(vm.exec("true").await?.success());
+    assert!(vm.guest().exec("true").await?.success());
     vm.persist("saves/persisted").await?;
     vm.kill().await?;
 
@@ -324,12 +323,9 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let vm = Qemu::builder(image.join("base.qcow2"))
+    let mut vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
-        .ssh(SshConfig {
-            identity_file: Some(image.join("id_ed25519")),
-            ..Default::default()
-        })
+        .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
@@ -361,12 +357,9 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let directory = vm_directory(root.path(), "vm")?;
-    let vm = Qemu::builder(image.join("base.qcow2"))
+    let mut vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
-        .ssh(SshConfig {
-            identity_file: Some(image.join("id_ed25519")),
-            ..Default::default()
-        })
+        .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
@@ -375,7 +368,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     vm.wait_until_ready().await?;
 
     // The VM's cgroup has measured the boot.
-    let booted = vm.usage().await?;
+    let booted = vm.usage()?;
     anyhow::ensure!(
         booted.cpu_ms > 0 && booted.memory_peak_bytes > 0,
         "a booted VM used nothing: {booted:?}"
@@ -391,8 +384,8 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
 
     // A restore resumes the guest long after the save captured its clock.
     let before = guest_monotonic(&vm).await?;
-    let manifest = vm.hibernate("saves/hibernated").await?;
-    vm.kill().await?;
+    let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
+    stopped.kill().await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
     let restored = Qemu::restore(manifest, &directory, 2, NetworkManager::new()?.attach()).await?;
     let skew = clock_skew(&restored).await?;
@@ -402,7 +395,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     );
 
     // A restored VM is a new QEMU process, measured from zero.
-    let restored_usage = restored.usage().await?;
+    let restored_usage = restored.usage()?;
     anyhow::ensure!(
         restored_usage.cpu_ms < booted.cpu_ms,
         "the restored VM's usage {restored_usage:?} carried over from {booted:?}"
@@ -432,6 +425,7 @@ async fn clock_skew(vm: &Qemu) -> anyhow::Result<Duration> {
 /// The guest's `CLOCK_MONOTONIC`.
 async fn guest_monotonic(vm: &Qemu) -> anyhow::Result<Duration> {
     let output = vm
+        .guest()
         .exec("python3 -c 'import time; print(time.monotonic())'")
         .await?;
     anyhow::ensure!(
@@ -532,12 +526,9 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     let root = tempfile::tempdir()?;
     let archive = empty_archive(root.path())?;
     let directory = vm_directory(root.path(), "vm")?;
-    let vm = Qemu::builder(image.join("base.qcow2"))
+    let mut vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
-        .ssh(SshConfig {
-            identity_file: Some(image.join("id_ed25519")),
-            ..Default::default()
-        })
+        .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
         .spawn(&archive, &directory, 1, NetworkManager::new()?.attach())
         .await?;
@@ -546,9 +537,13 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     // Multifd needs a multi-channel transport, so the exec: migration fails after the freeze.
     let multifd = |state| json!({ "capabilities": [{ "capability": "multifd", "state": state }] });
     qmp(&vm, "migrate-set-capabilities", multifd(true)).await?;
-    assert!(vm.hibernate("saves/failed").await.is_err());
+    let Err(failed) = vm.hibernate("saves/failed").await else {
+        anyhow::bail!("A hibernation without a working migration fails");
+    };
+    let vm = *failed.vm;
     qmp(&vm, "migrate-set-capabilities", multifd(false)).await?;
     let thawed = vm
+        .guest()
         .exec_with_input(
             "echo thawed > /home/haas/thawed && sync",
             &[],
@@ -559,11 +554,12 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
 
     // Deliberately unsynced: the checkpoint itself must flush it.
     let written = vm
+        .guest()
         .exec("echo offline-value > /home/haas/offline-value && echo workspace-value > /workspace/value")
         .await?;
     assert!(written.success(), "{}", written.stderr);
-    let manifest = vm.hibernate("saves/hibernated").await?;
-    vm.kill().await?;
+    let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
+    stopped.kill().await?;
     let (os, workspace) = chains(&directory, &manifest)?;
     assert_eq!((os.len(), workspace.len()), (1, 1));
     assert_eq!(

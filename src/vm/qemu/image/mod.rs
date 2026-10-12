@@ -5,7 +5,7 @@ use tokio::process::Command;
 
 use super::{
     super::fs::{publish, sync_file},
-    config::GUEST_UID,
+    config::{GUEST_UID, GUEST_USER},
     disk,
     host::checked,
     layout::{IMAGE_DISK, IMAGE_IDENTITY, IMAGE_SEED, WORKSPACE_LABEL},
@@ -100,6 +100,7 @@ pub async fn alpine(directory: impl AsRef<Path>) -> Result<Image> {
     let data = format!(
         include_str!("user-data.yaml"),
         public_key = public.trim(),
+        user = GUEST_USER,
         uid = GUEST_UID,
         label = WORKSPACE_LABEL,
         mount = GUEST_WORKSPACE,

@@ -10,7 +10,6 @@ fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
         "config": {
             "memory_mib": 512,
             "cpus": 1,
-            "ssh": { "user": "haas", "identity_file": null },
             "accelerator": "tcg",
             "machine": "q35",
             "cpu": "qemu64",

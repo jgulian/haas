@@ -10,15 +10,17 @@ use crate::network::{NetworkAttachment, socket::SocketAdapter};
 
 use super::{
     super::{
-        config::Config,
+        config::{Config, SERIAL_SLOT},
         layout::{
             DiskChains, DiskFiles, ImageFiles, OS_DISK, Runtime, WORKSPACE_DISK, disk_format,
         },
     },
-    network,
+    Sockets, network,
 };
 
-/// Builds the command that starts QEMU on the tops of `disks`, starting the data NIC's adapter.
+/// Builds the command that starts QEMU on the tops of `disks`, with its QMP and guest agent
+/// sockets in `sockets`, the guest channel's network from `channel`, and starting the data
+/// NIC's adapter.
 ///
 /// # Errors
 /// - Paths are not UTF-8, the QEMU log cannot be created, or the adapter fails to start.
@@ -26,8 +28,8 @@ pub(super) fn build(
     config: &Config,
     directory: &Path,
     disks: &DiskChains,
-    qmp_socket: &Path,
-    guest_agent_socket: &Path,
+    sockets: &Sockets,
+    channel: &[String],
     attachment: NetworkAttachment,
     incoming: bool,
 ) -> Result<(Command, SocketAdapter)> {
@@ -71,20 +73,20 @@ pub(super) fn build(
             "-serial",
             &format!("file:{}", logs.serial_log().display()),
             "-qmp",
-            &qmp_option(qmp_socket)?,
+            &qmp_option(&sockets.qmp())?,
         ])
         .args([
             "-device",
-            "virtio-serial-pci,id=serial0",
+            &format!("virtio-serial-pci,id=serial0,addr={SERIAL_SLOT:#x}"),
             "-chardev",
             &format!(
                 "socket,id=qga0,path={}",
-                chardev_option(guest_agent_socket)?
+                chardev_option(&sockets.guest_agent())?
             ),
             "-device",
             "virtserialport,bus=serial0.0,chardev=qga0,name=org.qemu.guest_agent.0",
         ]);
-    network::configure(&mut cmd);
+    cmd.args(channel);
     let (socket, adapter) = SocketAdapter::start(attachment)?;
     network::socket(&mut cmd, socket);
 

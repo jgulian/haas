@@ -45,19 +45,6 @@ impl Qmp {
         .await
         .context("QMP timeout")?
     }
-
-    /// The host port QEMU bound for guest SSH. QMP has no structured query for user-mode
-    /// forwards, so this reads the `info usernet` table.
-    pub(crate) async fn ssh_port(&self) -> Result<u16> {
-        let table = self
-            .execute(
-                "human-monitor-command",
-                json!({ "command-line": "info usernet" }),
-            )
-            .await?;
-
-        forwarded_ssh_port(table.as_str().context("info usernet returned no text")?)
-    }
 }
 
 // Connecting per command keeps QMP stateless: QEMU serves one QMP client at a
@@ -98,16 +85,4 @@ async fn qmp_execute(
             return reply.get("return").cloned().context("QMP return missing");
         }
     }
-}
-
-fn forwarded_ssh_port(table: &str) -> Result<u16> {
-    table
-        .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>())
-        .find_map(|fields| match fields.as_slice() {
-            ["TCP[HOST_FORWARD]", _, _, port, _, "22", ..] => Some(port.parse()),
-            _ => None,
-        })
-        .context("QEMU reported no SSH forward")?
-        .context("Invalid SSH forward port")
 }

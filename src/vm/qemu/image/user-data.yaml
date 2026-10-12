@@ -1,6 +1,6 @@
 #cloud-config
 users:
-  - name: haas
+  - name: {user}
     uid: {uid}
     shell: /bin/sh
     lock_passwd: false
@@ -31,4 +31,4 @@ write_files:
   - path: /etc/doas.d/haas.conf
     permissions: '0600'
     content: |
-      permit nopass haas as root
+      permit nopass {user} as root

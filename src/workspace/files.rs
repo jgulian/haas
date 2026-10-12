@@ -18,7 +18,7 @@ use crate::{
     file_store::{FileStore, ObjectKey},
     timing::FILE_TRANSFER_LIMIT,
     tools::{FileError, WorkspaceResult},
-    vm::{CommandOutput, qemu::Qemu},
+    vm::{CommandOutput, qemu::Guest},
 };
 
 const FILES: &str = include_str!("files.py");
@@ -33,7 +33,7 @@ const REFUSED: i32 = 3;
 /// - SSH keeps failing or `files.py` fails some other way, or the file store or a host
 ///   temporary file fails.
 pub(super) async fn read_file(
-    vm: &Qemu,
+    guest: &Guest,
     store: &dyn FileStore,
     directory: &str,
     path: &str,
@@ -42,7 +42,8 @@ pub(super) async fn read_file(
     let command = command("read", directory, path);
     let output = retried(|| async {
         refusal(
-            vm.exec_files(&command, None, Some(file.path()), FILE_TRANSFER_LIMIT)
+            guest
+                .exec_files(&command, None, Some(file.path()), FILE_TRANSFER_LIMIT)
                 .await?,
         )
     })
@@ -65,7 +66,7 @@ pub(super) async fn read_file(
 /// - SSH keeps failing or `files.py` fails some other way, or the file store or a host
 ///   temporary file fails.
 pub(super) async fn write_file(
-    vm: &Qemu,
+    guest: &Guest,
     store: &dyn FileStore,
     directory: &str,
     path: &str,
@@ -77,7 +78,8 @@ pub(super) async fn write_file(
     let command = command("write", directory, path);
     let output = retried(|| async {
         refusal(
-            vm.exec_files(&command, Some(&blob), None, FILE_TRANSFER_LIMIT)
+            guest
+                .exec_files(&command, Some(&blob), None, FILE_TRANSFER_LIMIT)
                 .await?,
         )
     })
@@ -96,7 +98,7 @@ pub(super) async fn write_file(
 /// # Errors
 /// - SSH keeps failing, or the file store or a host temporary file fails.
 pub(super) async fn snapshot(
-    vm: &Qemu,
+    guest: &Guest,
     store: &dyn FileStore,
     directory: &str,
     include: &[String],
@@ -106,7 +108,8 @@ pub(super) async fn snapshot(
     let options = json!({ "include": include, "exclude": exclude }).to_string();
     let command = command("snapshot", directory, &options);
     let output =
-        retried(|| vm.exec_files(&command, None, Some(file.path()), FILE_TRANSFER_LIMIT)).await?;
+        retried(|| guest.exec_files(&command, None, Some(file.path()), FILE_TRANSFER_LIMIT))
+            .await?;
     if !output.success() {
         return Ok(WorkspaceResult::Error(output.stderr.trim().to_owned()));
     }

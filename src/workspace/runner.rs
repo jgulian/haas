@@ -22,7 +22,7 @@ use crate::{
     database::SequenceIndex,
     timing::{RUNNER_ATTEMPTS, RUNNER_CALL_LIMIT, RUNNER_RETRY_DELAY, RUNNER_WAIT_SLICE},
     tools::{CommandResult, CommandTime, ShellRequest, WorkspaceResult, WriteStdinRequest},
-    vm::qemu::Qemu,
+    vm::qemu::Guest,
 };
 
 const RUNNER: &str = include_str!("runner.py");
@@ -97,7 +97,7 @@ impl Runner {
     /// - The runner keeps failing over SSH; the command may be running.
     pub(super) async fn shell(
         &mut self,
-        vm: &Qemu,
+        guest: &Guest,
         session: u64,
         thread: i64,
         request: &ShellRequest,
@@ -108,7 +108,7 @@ impl Runner {
 
         let started = Instant::now();
         let guest_started: f64 = call(
-            vm,
+            guest,
             json!({ "op": "start", "session": session, "request": request }),
         )
         .await?;
@@ -122,7 +122,7 @@ impl Runner {
             },
         );
 
-        self.collect(vm, session, request.yield_time_ms, started)
+        self.collect(guest, session, request.yield_time_ms, started)
             .await
     }
 
@@ -133,7 +133,7 @@ impl Runner {
     /// - The runner keeps failing over SSH.
     pub(super) async fn write_stdin(
         &mut self,
-        vm: &Qemu,
+        guest: &Guest,
         sequence_index: SequenceIndex,
         request: &WriteStdinRequest,
     ) -> Result<WorkspaceResult> {
@@ -145,7 +145,7 @@ impl Runner {
         let started = Instant::now();
         if !request.chars.is_empty() {
             call::<Value>(
-                vm,
+                guest,
                 json!({
                     "op": "write",
                     "session": session,
@@ -156,7 +156,7 @@ impl Runner {
             .await?;
         }
 
-        self.collect(vm, session, Some(request.yield_time_ms), started)
+        self.collect(guest, session, Some(request.yield_time_ms), started)
             .await
     }
 
@@ -165,8 +165,8 @@ impl Runner {
     ///
     /// # Errors
     /// - The runner keeps failing over SSH.
-    pub(super) async fn command_time(&mut self, vm: &Qemu, thread: i64) -> Result<CommandTime> {
-        let now = self.refresh(vm).await?;
+    pub(super) async fn command_time(&mut self, guest: &Guest, thread: i64) -> Result<CommandTime> {
+        let now = self.refresh(guest).await?;
         let open: Vec<Duration> = self
             .sessions
             .values()
@@ -200,8 +200,8 @@ impl Runner {
     ///
     /// # Errors
     /// - The runner keeps failing over SSH.
-    pub(super) async fn running(&mut self, vm: &Qemu) -> Result<bool> {
-        self.refresh(vm).await?;
+    pub(super) async fn running(&mut self, guest: &Guest) -> Result<bool> {
+        self.refresh(guest).await?;
 
         Ok(self
             .sessions
@@ -214,14 +214,14 @@ impl Runner {
     ///
     /// # Errors
     /// - The runner keeps failing over SSH.
-    async fn refresh(&mut self, vm: &Qemu) -> Result<Duration> {
+    async fn refresh(&mut self, guest: &Guest) -> Result<Duration> {
         let running: Vec<u64> = self
             .sessions
             .iter()
             .filter(|(_, session)| session.ended.is_none())
             .map(|(name, _)| *name)
             .collect();
-        let status: Status = call(vm, json!({ "op": "status", "sessions": running })).await?;
+        let status: Status = call(guest, json!({ "op": "status", "sessions": running })).await?;
         for (name, ended) in status.ended {
             self.end(name, Duration::from_secs_f64(ended));
         }
@@ -246,15 +246,15 @@ impl Runner {
     ///
     /// # Errors
     /// - The runner keeps failing over SSH.
-    pub(super) async fn git_root(vm: &Qemu, directory: &str) -> Result<Option<String>> {
-        call(vm, json!({ "op": "git_root", "directory": directory })).await
+    pub(super) async fn git_root(guest: &Guest, directory: &str) -> Result<Option<String>> {
+        call(guest, json!({ "op": "git_root", "directory": directory })).await
     }
 
     /// Waits until the command exits or `yield_ms` after `started` passes, then returns the
     /// output it produced since the last call. An exited command's session is removed.
     async fn collect(
         &mut self,
-        vm: &Qemu,
+        guest: &Guest,
         session: u64,
         yield_ms: Option<u64>,
         started: Instant,
@@ -267,7 +267,7 @@ impl Runner {
                     .min(RUNNER_WAIT_SLICE)
             });
             let exited: bool = call(
-                vm,
+                guest,
                 json!({ "op": "wait", "session": session, "ms": slice.as_millis() as u64 }),
             )
             .await?;
@@ -277,7 +277,7 @@ impl Runner {
         }
 
         let read: Output = call(
-            vm,
+            guest,
             json!({ "op": "read", "session": session, "offset": self.sessions[&session].offset }),
         )
         .await?;
@@ -286,7 +286,7 @@ impl Runner {
                 let ended = read.ended.expect("An exited command has an end");
                 self.end(session, Duration::from_secs_f64(ended));
             }
-            call::<Value>(vm, json!({ "op": "remove", "session": session })).await?;
+            call::<Value>(guest, json!({ "op": "remove", "session": session })).await?;
             self.sessions.remove(&session);
         } else {
             self.sessions
@@ -311,11 +311,11 @@ impl Runner {
 /// - Every attempt fails: SSH fails or times out, the runner exits unsuccessfully, or it
 ///   prints something that isn't the expected reply.
 #[instrument(skip_all)]
-async fn call<T: DeserializeOwned>(vm: &Qemu, operation: Value) -> Result<T> {
+async fn call<T: DeserializeOwned>(guest: &Guest, operation: Value) -> Result<T> {
     let command = format!("python3 -c {} {SESSIONS}", quote(RUNNER));
     let input = operation.to_string();
     retried(|| async {
-        let output = vm
+        let output = guest
             .exec_with_input(&command, input.as_bytes(), Some(RUNNER_CALL_LIMIT))
             .await?;
         ensure!(

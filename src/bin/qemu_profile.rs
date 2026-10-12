@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use haas::{
     network::NetworkManager,
-    vm::qemu::{Accelerator, Image, Manifest, Qemu, SshConfig},
+    vm::qemu::{Accelerator, Image, Manifest, Qemu},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -146,7 +146,7 @@ async fn manifest(options: &Options) -> Result<Value> {
 }
 
 async fn probe(vm: &Qemu) -> Result<Value> {
-    let output = vm.exec(PROBE).await?;
+    let output = vm.guest().exec(PROBE).await?;
     ensure!(output.success(), "service probe: {}", output.stderr);
 
     Ok(serde_json::from_str(&output.stdout)?)
@@ -267,14 +267,11 @@ impl TrialRecord {
 
         let image = Image::in_directory(&options.image);
         let timer = Instant::now();
-        let vm = Qemu::builder(image.disk)
+        let mut vm = Qemu::builder(image.disk)
             .memory_mib(2048)
             .cpus(2)
             .seed(image.seed)
-            .ssh(SshConfig {
-                identity_file: Some(image.identity_file),
-                ..Default::default()
-            })
+            .identity(image.identity_file)
             .accelerator(options.accelerator)
             .spawn(&archive, directory, 1, network.attach())
             .await?;
@@ -285,11 +282,13 @@ impl TrialRecord {
         self.migration_parameters = Some(configure(&vm, options).await?);
 
         let output = vm
+            .guest()
             .exec_with_input("cat > /tmp/haas-profile.py", WORKLOAD.as_bytes(), None)
             .await?;
         ensure!(output.success(), "upload workload: {}", output.stderr);
 
         let output = vm
+            .guest()
             .exec("nohup python3 /tmp/haas-profile.py >/tmp/haas-profile.log 2>&1 </dev/null &")
             .await?;
         ensure!(output.success(), "start workload: {}", output.stderr);
@@ -309,14 +308,14 @@ impl TrialRecord {
         let mut generation = 0;
         let mut last = None;
         for _ in 0..options.persists {
-            let output = vm.exec(CHURN).await?;
+            let output = vm.guest().exec(CHURN).await?;
             ensure!(
                 output.success(),
                 "write between persists: {}",
                 output.stderr
             );
             generation += 1;
-            let (record, manifest) = persist(&vm, directory, generation, spans).await?;
+            let (record, manifest) = persist(&mut vm, directory, generation, spans).await?;
             self.persists.push(record);
             last = Some(manifest);
         }
@@ -327,7 +326,7 @@ impl TrialRecord {
         self.disks_after_persists = Some(directory_size(&directory.join("disks")).await?);
 
         let timer = Instant::now();
-        let flushed = vm.exec("sync").await?;
+        let flushed = vm.guest().exec("sync").await?;
         ensure!(flushed.success(), "guest sync failed");
         self.guest_flush_seconds = Some(timer.elapsed().as_secs_f64());
 
@@ -341,8 +340,8 @@ impl TrialRecord {
         self.migrate_seconds = spans.seconds("migrate");
         self.flatten_seconds = spans.seconds("flatten");
         self.publish_seconds = spans.seconds("publish");
-        let hibernated = hibernated?;
-        vm.kill().await?;
+        let (hibernated, stopped) = hibernated?;
+        stopped.kill().await?;
         self.hibernate_seconds = Some(timer.elapsed().as_secs_f64());
         self.hibernated_slot = Some(save_size(directory, &hibernated).await?);
         self.memory = Some(file_size(&directory.join(hibernated.memory())).await?);
@@ -356,7 +355,7 @@ impl TrialRecord {
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
-        let restored = restored?;
+        let mut restored = restored?;
         self.restore_seconds = Some(timer.elapsed().as_secs_f64());
 
         restored.wait_until_ready().await?;
@@ -372,12 +371,12 @@ impl TrialRecord {
 
         configure(&restored, options).await?;
         generation += 1;
-        let (_, persisted) = persist(&restored, directory, generation, spans).await?;
+        let (_, persisted) = persist(&mut restored, directory, generation, spans).await?;
         restored.kill().await?;
         tokio::fs::rename(&runtime, directory.join("restored-runtime")).await?;
 
         let timer = Instant::now();
-        let recovered = Qemu::restore(persisted, directory, 3, network.attach()).await?;
+        let mut recovered = Qemu::restore(persisted, directory, 3, network.attach()).await?;
         self.recover_seconds = Some(timer.elapsed().as_secs_f64());
         recovered.wait_until_ready().await?;
         self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());
@@ -398,7 +397,7 @@ fn save_name(generation: u64) -> String {
 }
 
 async fn persist(
-    vm: &Qemu,
+    vm: &mut Qemu,
     directory: &Path,
     generation: u64,
     spans: &SpanTimings,

@@ -14,11 +14,11 @@ use crate::{
 };
 
 use super::{
-    Accelerator, Qemu, SshConfig,
+    Accelerator, Qemu,
     config::Config,
     disk,
     layout::{DiskChains, DiskFiles, ImageFiles, Runtime},
-    lifecycle::Machine,
+    machine::Machine,
 };
 
 /// Configuration for a first spawn from a base image.
@@ -27,6 +27,7 @@ pub struct QemuBuilder {
     config: Config,
     disk: PathBuf,
     seed: Option<PathBuf>,
+    identity: Option<PathBuf>,
 }
 
 impl QemuBuilder {
@@ -36,13 +37,13 @@ impl QemuBuilder {
             config: Config {
                 memory_mib: 2048,
                 cpus: 2,
-                ssh: SshConfig::default(),
                 accelerator: Accelerator::Kvm,
                 machine: "q35".into(),
                 cpu: "qemu64".into(),
             },
             disk: disk.as_ref().into(),
             seed: None,
+            identity: None,
         }
     }
 
@@ -64,8 +65,9 @@ impl QemuBuilder {
         self
     }
 
-    pub fn ssh(mut self, value: SshConfig) -> Self {
-        self.config.ssh = value;
+    /// The SSH private key the guest image accepts for its user.
+    pub fn identity(mut self, value: impl AsRef<Path>) -> Self {
+        self.identity = Some(value.as_ref().into());
 
         self
     }
@@ -76,24 +78,17 @@ impl QemuBuilder {
         self
     }
 
-    /// Creates the VM's disks, named with `token`, its image files and runtime, then launches
-    /// it.
+    /// Prepares `directory` for a new VM, then launches it there, as a restore unpacks a save
+    /// before launching.
     ///
     /// # Assumptions
     /// - `directory` contains no runtime, disks or image files yet.
     ///
     /// # Errors
-    /// - `directory` does not exist; the disk, its metadata, archive, seed or identity cannot
-    ///   be read.
-    /// - `qemu-img`, `tar`, `mkfs.ext4` or `debugfs` fail, or file system errors.
+    /// - As for [`Self::prepare`].
     /// - Launch errors, as for `restore`.
-    ///
-    /// # Steps
-    /// 1. Copy the base image into a private qcow2 and build the workspace disk from `archive`.
-    /// 2. Copy the seed and SSH identity into the VM directory.
-    /// 3. Launch QEMU on the new disks.
     pub async fn spawn(
-        mut self,
+        self,
         archive: impl AsRef<Path>,
         directory: &Path,
         token: i64,
@@ -102,9 +97,42 @@ impl QemuBuilder {
         let directory = tokio::fs::canonicalize(directory)
             .await
             .context("VM directory must exist")?;
+        let (chains, platform) = self.prepare(archive.as_ref(), &directory, token).await?;
+
+        Qemu::new(
+            Machine::launch(
+                self.config,
+                directory,
+                chains,
+                None,
+                token,
+                platform,
+                attachment,
+            )
+            .await?,
+        )
+        .await
+    }
+
+    /// Creates a new VM's disks, named with `token`, its image files and runtime in
+    /// `directory`, and returns the disk chains and the image's platform.
+    ///
+    /// # Errors
+    /// - The disk, its metadata, archive, seed or identity cannot be read.
+    /// - `qemu-img`, `tar`, `mkfs.ext4` or `debugfs` fail, or file system errors.
+    ///
+    /// # Steps
+    /// 1. Copy the base image into a private qcow2 and build the workspace disk from `archive`.
+    /// 2. Copy the seed and SSH identity into the VM directory.
+    async fn prepare(
+        &self,
+        archive: &Path,
+        directory: &Path,
+        token: i64,
+    ) -> Result<(DiskChains, String)> {
         let metadata = ImageMetadata::read(&self.disk).await?;
-        tokio::fs::create_dir(Runtime::of(&directory).path()).await?;
-        let disks = DiskFiles::of(&directory);
+        tokio::fs::create_dir(Runtime::of(directory).path()).await?;
+        let disks = DiskFiles::of(directory);
         tokio::fs::create_dir(disks.path()).await?;
         let chains = DiskChains {
             os: vec![DiskFiles::os(token, 1)],
@@ -119,32 +147,20 @@ impl QemuBuilder {
         )
         .await?;
 
-        disk::create_workspace(archive.as_ref(), &disks.file(&chains.workspace[0])).await?;
+        disk::create_workspace(archive, &disks.file(&chains.workspace[0])).await?;
 
-        let image = ImageFiles::of(&directory);
+        let image = ImageFiles::of(directory);
         tokio::fs::create_dir(image.path()).await?;
-        if let Some(seed) = self.seed {
+        if let Some(seed) = &self.seed {
             copy_sync(seed, image.seed()).await?;
         }
-        if let Some(key) = self.config.ssh.identity_file.take() {
+        if let Some(key) = &self.identity {
             copy_sync(key, image.identity()).await?;
             tokio::fs::set_permissions(image.identity(), Permissions::from_mode(0o600)).await?;
-            self.config.ssh.identity_file = Some(image.identity());
         }
         sync_file(image.path()).await?;
-        sync_file(&directory).await?;
+        sync_file(directory).await?;
 
-        Ok(Qemu::new(
-            Machine::launch(
-                self.config,
-                directory,
-                chains,
-                None,
-                token,
-                metadata.platform,
-                attachment,
-            )
-            .await?,
-        ))
+        Ok((chains, metadata.platform))
     }
 }

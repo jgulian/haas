@@ -1,23 +1,25 @@
 //! The QEMU backend: one `qemu-system-x86_64` child per VM, saved as a memory image plus
 //! immutable disk files.
 //!
-//! A VM is spawned by [`QemuBuilder::spawn`], saved with [`Qemu::persist`] (keeps running on
-//! new overlays) or [`Qemu::hibernate`] (leaves it stopped for `kill`), and started again
-//! from a save's [`Manifest`] with [`Qemu::restore`]. Callers name the directory a save's own
-//! files go in, and the manifest lists every file; the workspace service uploads them to the
-//! file store.
+//! A VM is spawned by [`QemuBuilder::spawn`], runs commands through [`Qemu::guest`], is saved
+//! with [`Qemu::persist`] (keeps running on new overlays) or [`Qemu::hibernate`] (stops it,
+//! leaving a [`Hibernated`] VM to kill), and is started again from a save's [`Manifest`] with
+//! [`Qemu::restore`]. Callers name the directory a save's own files go in, and the manifest
+//! lists every file; the workspace service uploads them to the file store.
 //!
-//! Start with [`lifecycle::Machine`], which orchestrates everything else:
-//! - [`checkpoint`]: save manifests, syncing a save's files, and QMP disk and memory capture.
+//! Start with [`Qemu`], which ties a running [`machine::Machine`] to its guest channel:
+//! - [`machine`]: the running QEMU process, its control clients, and the primitives saves use.
+//! - [`checkpoint`]: persisting, hibernating and restoring a machine, and save manifests.
 //! - [`process`]: the child process and its command line.
-//! - [`control`]: QMP, guest agent and SSH clients for a running VM.
+//! - [`control`]: QMP and guest agent clients for a running VM, and the SSH guest channel.
 //! - [`disk`]: host disk files, from `qemu-img` chains to the ext4 workspace disk.
 //! - [`layout`]: where QEMU's files live inside a VM directory.
 //! - [`image`]: preparing the Alpine guest image.
 //! - [`host`] and [`config`]: shared helpers, timeouts and configuration.
 //!
-//! `process`, `control` and `disk` never import each other; `checkpoint` uses only
-//! `control`, `disk` and `layout`. A helper needed by two of them belongs in `host`.
+//! `process`, `control` and `disk` never import each other. `machine` uses `process` and
+//! `control`; `checkpoint` drives a `machine` with `control`, `disk` and `layout`. A helper
+//! needed by two of them belongs in `host`.
 //!
 //! # Assumptions
 //! - Only this process reads or writes a VM directory, and its files are never corrupted.
@@ -36,38 +38,47 @@ mod disk;
 mod host;
 mod image;
 mod layout;
-mod lifecycle;
+mod machine;
 mod process;
 
 use anyhow::Result;
-use std::{
-    path::Path,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{fmt, path::Path, time::SystemTime};
 use tracing::instrument;
 
-use crate::{
-    network::NetworkAttachment,
-    vm::{CommandOutput, Usage},
-};
+use crate::{network::NetworkAttachment, vm::Usage};
 
 pub use builder::QemuBuilder;
 pub use checkpoint::{CheckpointKind, Manifest};
-pub use config::{Accelerator, SshConfig};
+pub use config::Accelerator;
+pub use control::Guest;
 pub use disk::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
 pub use image::{Image, alpine};
-use lifecycle::Machine;
 
-/// A cloneable handle to one running VM.
+use self::{
+    layout::{ImageFiles, Runtime},
+    machine::Machine,
+};
+
+/// One running VM.
 ///
-/// Owns the VM independently of the caller's stack: save operations run on a spawned task,
-/// so cancelling the caller detaches rather than interrupting a capture. Dropping the last
-/// handle kills a still-running child as a fallback; call `kill` to await and reap
-/// termination.
-#[derive(Clone)]
+/// A save takes it exclusively while running commands borrows it, so no command ever runs
+/// while a save has the guest's CPUs stopped. Dropping it kills a still-running child as a
+/// fallback; call `kill` to await and reap termination.
 pub struct Qemu {
-    machine: Arc<Machine>,
+    machine: Machine,
+    guest: Guest,
+}
+
+/// A VM a hibernation stopped, with its guest frozen: all that is left is to kill it.
+pub struct Hibernated {
+    machine: Machine,
+}
+
+/// A hibernation that failed, and the VM it was taken from, resumed and thawed unless `error`
+/// says resuming failed too.
+pub struct Unhibernated {
+    pub vm: Box<Qemu>,
+    pub error: anyhow::Error,
 }
 
 impl Qemu {
@@ -76,41 +87,53 @@ impl Qemu {
     }
 
     pub fn qmp_socket_path(&self) -> &Path {
-        self.machine.qmp_socket_path()
+        self.machine.qmp.socket()
     }
 
-    fn new(machine: Machine) -> Self {
-        Self {
-            machine: Arc::new(machine),
-        }
+    /// Wraps a launched machine, reaching its guest with the SSH key in its image files.
+    ///
+    /// # Errors
+    /// - The image files can't be read, or QMP reports no SSH forward.
+    async fn new(machine: Machine) -> Result<Self> {
+        let identity = ImageFiles::of(&machine.directory).identity();
+        let identity = tokio::fs::try_exists(&identity).await?.then_some(identity);
+        let known_hosts = Runtime::of(&machine.directory).known_hosts();
+        let guest = Guest::connect(&machine.qmp, identity, known_hosts).await?;
+
+        Ok(Self { machine, guest })
     }
 
     /// Takes a crash-consistent save and keeps running. Writes the save's own files, such as
     /// its memory image, into `save`, a new `/`-separated path relative to the VM directory,
     /// and returns the manifest naming every file of the save. The guest resumes even if the
-    /// save fails, and cancellation detaches.
+    /// save fails.
     ///
     /// # Errors
     /// - QMP, migration, `qemu-img` or file system failures; `save` may hold a partial memory
-    ///   image.
-    pub async fn persist(&self, save: &str) -> Result<Manifest> {
-        let machine = self.machine.clone();
-        let save = save.to_owned();
-
-        tokio::spawn(async move { machine.persist(&save).await }).await?
+    ///   image. A guest that fails to resume stays stopped, and its error is attached.
+    pub async fn persist(&mut self, save: &str) -> Result<Manifest> {
+        checkpoint::persist(&mut self.machine, save).await
     }
 
-    /// Takes a flat-disk save as `persist` does, then leaves the guest stopped and frozen for
-    /// `kill`. Failure resumes and thaws it, and cancellation detaches.
+    /// Takes a flat-disk save as `persist` does, leaving the guest stopped and frozen, so the
+    /// VM can only be killed.
     ///
     /// # Errors
-    /// - Guest, QMP, migration, `qemu-img` or file system failures; `save` may hold a partial
-    ///   memory image.
-    pub async fn hibernate(&self, save: &str) -> Result<Manifest> {
-        let machine = self.machine.clone();
-        let save = save.to_owned();
-
-        tokio::spawn(async move { machine.hibernate(&save).await }).await?
+    /// - Guest, QMP, migration, `qemu-img` or file system failures, with the VM handed back,
+    ///   resumed and thawed; `save` may hold a partial memory image.
+    pub async fn hibernate(mut self, save: &str) -> Result<(Manifest, Hibernated), Unhibernated> {
+        match checkpoint::hibernate(&mut self.machine, &self.guest, save).await {
+            Ok(manifest) => Ok((
+                manifest,
+                Hibernated {
+                    machine: self.machine,
+                },
+            )),
+            Err(error) => Err(Unhibernated {
+                vm: Box::new(self),
+                error,
+            }),
+        }
     }
 
     /// Starts a new runtime from a save, writing to new overlays on its disks. Disk files it
@@ -129,58 +152,26 @@ impl Qemu {
         token: i64,
         attachment: NetworkAttachment,
     ) -> Result<Self> {
-        Ok(Self::new(
-            Machine::restore(manifest, directory, token, attachment).await?,
-        ))
+        Self::new(checkpoint::restore(manifest, directory, token, attachment).await?).await
+    }
+
+    /// The guest, for running commands in it.
+    pub fn guest(&self) -> &Guest {
+        &self.guest
     }
 
     /// Waits for guest SSH without changing guest configuration.
     ///
     /// # Errors
-    /// - QEMU exits, or resuming a stopped guest fails.
-    pub async fn wait_until_ready(&self) -> Result<()> {
-        self.machine.wait_until_ready().await
-    }
-
-    /// Runs `command` in the guest over SSH with `input` on its stdin.
-    ///
-    /// # Errors
-    /// - SSH fails or the command exceeds `duration`; a non-zero exit is not an error.
-    pub async fn exec_with_input(
-        &self,
-        command: &str,
-        input: &[u8],
-        duration: Option<Duration>,
-    ) -> Result<CommandOutput> {
-        self.machine.exec_with_input(command, input, duration).await
-    }
-
-    /// Runs `command` in the guest over SSH with stdin from the host file `input` and stdout
-    /// into the host file `output`, byte for byte.
-    ///
-    /// # Errors
-    /// - A host file can't be opened or created, SSH fails, or the command exceeds
-    ///   `duration`; a non-zero exit is not an error.
-    pub async fn exec_files(
-        &self,
-        command: &str,
-        input: Option<&Path>,
-        output: Option<&Path>,
-        duration: Duration,
-    ) -> Result<CommandOutput> {
-        self.machine
-            .exec_files(command, input, output, duration)
-            .await
-    }
-
-    pub async fn exec(&self, command: &str) -> Result<CommandOutput> {
-        self.exec_with_input(command, &[], None).await
+    /// - QEMU exits.
+    pub async fn wait_until_ready(&mut self) -> Result<()> {
+        self.machine.wait_until_ready(&self.guest).await
     }
 
     /// The guest's clock, read through the guest agent.
     ///
     /// # Errors
-    /// - Resuming a stopped guest fails, or the guest agent fails.
+    /// - The guest agent fails.
     pub async fn time(&self) -> Result<SystemTime> {
         self.machine.time().await
     }
@@ -190,11 +181,35 @@ impl Qemu {
     ///
     /// # Errors
     /// - The process's cgroup or `/proc` files can't be read.
-    pub async fn usage(&self) -> Result<Usage> {
-        self.machine.usage().await
+    pub fn usage(&self) -> Result<Usage> {
+        self.machine.usage()
     }
 
-    pub async fn kill(self) -> Result<()> {
+    pub async fn kill(mut self) -> Result<()> {
+        self.machine.kill().await
+    }
+}
+
+impl fmt::Debug for Unhibernated {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.error, formatter)
+    }
+}
+
+impl fmt::Display for Unhibernated {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, formatter)
+    }
+}
+
+impl std::error::Error for Unhibernated {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+impl Hibernated {
+    pub async fn kill(mut self) -> Result<()> {
         self.machine.kill().await
     }
 }
