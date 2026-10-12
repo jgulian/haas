@@ -1,11 +1,19 @@
 //! What every unit's binary shares: the flags naming the database and the file store, the
-//! handles they open, and the shutdown signal. The binaries under `src/bin` open both from
-//! [`SharedArgs`] and pass each to the units that use it.
+//! handles they open, its tracing, and the shutdown signal. The binaries under `src/bin` set up
+//! tracing and open both handles from [`SharedArgs`], and pass each handle to the units that use
+//! it.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    fs::OpenOptions,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::signal::unix::{SignalKind, signal};
+use tracing_subscriber::{
+    EnvFilter, Layer, fmt::format::FmtSpan, layer::SubscriberExt, util::SubscriberInitExt,
+};
 
 use crate::{
     database::Database,
@@ -21,9 +29,43 @@ pub struct SharedArgs {
     /// The root directory of the local file store.
     #[arg(long, env = "HAAS_FILE_STORE")]
     pub file_store: PathBuf,
+    /// Also append the start and end of every HaaS span at info level or above, as JSON lines
+    /// with timestamps, to this file. Tests and profiles read it to see what ran and when.
+    #[arg(long, env = "HAAS_TRACE_FILE")]
+    pub trace_file: Option<PathBuf>,
 }
 
 impl SharedArgs {
+    /// Installs the process's tracing: log lines on standard output, filtered by `RUST_LOG`,
+    /// and with `trace_file`, the span trace. Call it once, before anything traces.
+    ///
+    /// # Errors
+    /// - The trace file can't be opened.
+    pub fn init_tracing(&self) -> Result<()> {
+        let trace = match &self.trace_file {
+            Some(path) => {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .with_context(|| format!("Open the trace file {}", path.display()))?;
+                let layer = tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
+                    .with_writer(Mutex::new(file))
+                    .with_filter(EnvFilter::new("haas=info"));
+                Some(layer)
+            }
+            None => None,
+        };
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_filter(EnvFilter::from_default_env()))
+            .with(trace)
+            .init();
+
+        Ok(())
+    }
+
     /// Opens the database, applying the schema, and the file store, once per process.
     ///
     /// # Errors

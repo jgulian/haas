@@ -6,7 +6,6 @@ use haas::{
     api::{self, ApiArgs},
     service::{SharedArgs, shutdown_signal},
 };
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(name = "haas-api", version, about = "Serve the OpenHaaS API")]
@@ -19,10 +18,8 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
     let cli = Cli::parse();
+    cli.shared.init_tracing()?;
     let (database, file_store) = cli.shared.open().await?;
 
     api::run(cli.api.api_listen, database, file_store, shutdown_signal()).await

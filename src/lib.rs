@@ -32,6 +32,10 @@
 //! [`timing::POLL_INTERVAL`] for work and writes its answer back. `thread` requests, a subagent's
 //! spawn or wait, take the same path as model requests but are answered by the harness manager.
 //!
+//! Every arrow carries a hidden `%% span:` comment naming the span that marks it, or
+//! `%% client:` for what the SDK side records. `test_a_turn_with_a_client_tool_completes` in
+//! `tests/sim/test_turn.py` runs a turn and checks its trace against them.
+//!
 //! ```mermaid
 //! sequenceDiagram
 //!     participant SDK
@@ -41,29 +45,53 @@
 //!     participant H as Harness
 //!     participant WS as Workspace service
 //!     participant VM
+//!     %% client: send
 //!     SDK->>API: POST /threads/{id}/messages
+//!     %% span: threads::append
 //!     API->>DB: append the message as a response row
+//!     %% client: read
 //!     SDK->>API: GET /threads/{id}/log, polled until the turn finishes
+//!     %% span: manager::drive
 //!     HM->>DB: claim the thread and take its lease
+//!     %% span: manager::drive > codex::open | manager::drive > opencode::open
+//!     %% span: manager::drive > codex::advance | manager::drive > opencode::advance
 //!     HM->>H: open the session from the log, then advance it with new rows
 //!     loop until the harness has no request pending
+//!         %% span end: manager::drive > codex::advance | manager::drive > opencode::advance
 //!         H-->>HM: requests for the workspace, the model or a client tool
+//!         %% span: manager::drive > thread_lease::commit
 //!         HM->>DB: commit request rows, and a workspace_events row for each workspace request
 //!         alt workspace request
-//!             WS->>DB: claim the workspace and take the next event in sequence order
+//!             %% span: workspace::answer
+//!             WS->>DB: take the next event in sequence order
+//!             %% span end: workspace::answer
 //!             WS->>VM: run the request
+//!             opt the request or the workspace's consistency asks for a checkpoint
+//!                 %% span: workspace::save
+//!                 WS->>VM: save the VM and upload the save
+//!             end
+//!             %% span: workspace_lease::respond
 //!             WS->>DB: write the response row, with the checkpoint if one was taken
 //!         else model or client request
+//!             %% span: responder::offer
 //!             API->>DB: the responder finds the pending request
+//!             %% client: request
 //!             API->>SDK: send it over the /responder websocket
+//!             %% client: answer
 //!             SDK->>API: answer from the model or client tool
+//!             %% span: responder::answer > database::append_response
 //!             API->>DB: write the response row
 //!         end
+//!         %% span end: manager::drive > manager::wait
 //!         HM->>DB: see the response rows
+//!         %% span: manager::drive > codex::advance | manager::drive > opencode::advance
 //!         HM->>H: advance the session with them
 //!     end
+//!     %% span end: manager::drive > codex::advance | manager::drive > opencode::advance
 //!     H-->>HM: TurnFinished
+//!     %% span: manager::drive > thread_lease::commit
 //!     HM->>DB: commit it and release the thread lease
+//!     %% client: turn_finished
 //!     API-->>SDK: log rows through TurnFinished
 //! ```
 pub mod api;

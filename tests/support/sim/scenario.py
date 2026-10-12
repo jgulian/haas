@@ -1,6 +1,7 @@
 """Scenarios: everything a test does to HaaS's processes and one thread, as a list of steps run
 in order. The scenario passes when every step completes, the thread's last turn finishes,
-nothing panicked and every request has exactly one answer. Start at Scenario."""
+nothing panicked and every request has exactly one answer, and returns what it recorded for
+checking against a diagram. Start at Scenario."""
 
 import asyncio
 import json
@@ -9,10 +10,12 @@ from collections import Counter
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .api import Api, Request
+from .diagram import Mark, Recorded, read_trace
 from .process import Process
 
 # Escape sequences the log's colors are written with.
@@ -108,9 +111,11 @@ class Scenario:
     tools: Sequence[dict[str, Any]] = ()
     consistency: dict[str, bool] = field(default_factory=dict)
 
-    async def run(self, directory: Path, timeout: float = 600) -> None:
+    async def run(self, directory: Path, timeout: float = 600) -> list[Recorded]:
         """Runs the steps with processes that share the database and file store in
-        `directory`, and checks the result.
+        `directory`, checks the result, and returns what the run recorded: every process's span
+        trace and the client's marks, `send` and `read` for a message and the first read after
+        it, `request` and `answer` for each answered request, and `turn_finished`.
 
         Steps:
         1. Run each step in order. The first Start of a process that serves the API also
@@ -123,15 +128,27 @@ class Scenario:
         Assumptions: a process that serves the API starts before any Send or Answer.
         """
         processes: dict[str, Process] = {}
+        marks: list[Recorded] = []
         try:
-            await asyncio.wait_for(self._run(directory, processes), timeout)
+            await asyncio.wait_for(self._run(directory, processes, marks), timeout)
         finally:
             for process in processes.values():
                 process.stop()
         panics = [line for process in processes.values() for line in process.panicked()]
         assert not panics, "\n".join(panics)
 
-    async def _run(self, directory: Path, processes: dict[str, Process]) -> None:
+        return marks + [
+            entry
+            for process in processes.values()
+            for entry in read_trace(process.trace)
+        ]
+
+    async def _run(
+        self, directory: Path, processes: dict[str, Process], marks: list[Recorded]
+    ) -> None:
+        def mark(name: str) -> None:
+            marks.append(Recorded(datetime.now(UTC), Mark("client", name)))
+
         async with AsyncExitStack() as stack:
             api: Api | None = None
             responder = None
@@ -161,10 +178,16 @@ class Scenario:
                     case Send(text):
                         assert api is not None
                         sent = await api.send(thread, text)
+                        mark("send")
+                        # A client follows the log from its message, as the SDK does.
+                        await api.read(thread, sent)
+                        mark("read")
                     case Answer():
                         assert responder is not None
                         request = await responder.next()
+                        mark("request")
                         _check(index, step, request)
+                        mark("answer")
                         reply = await responder.answer(request, step.answer)
                         assert reply["type"] == "accepted", reply
                     case At(span, action):
@@ -175,6 +198,7 @@ class Scenario:
                         await _act(processes, step)
             assert api is not None
             await api.finish_turn(thread, sent)
+            mark("turn_finished")
             rows = await api.log(thread)
         answers = Counter(row.responds_to for row in rows if row.responds_to)
         unanswered = [

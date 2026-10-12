@@ -38,7 +38,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "now", 
 clap = { version = "4", features = ["derive", "env"] }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "json"] }
 uuid = { version = "1", features = ["v4", "v8"] }
 schemars = "1"
 utoipa = { version = "6", features = ["macros", "uuid"] }

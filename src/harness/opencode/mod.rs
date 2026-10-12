@@ -595,6 +595,7 @@ impl OpenCodeHarness {
 impl Harness for OpenCodeHarness {
     type Session = OpenCodeSession;
 
+    #[instrument(skip_all)]
     async fn open(
         &self,
         thread: &ThreadConfiguration,
@@ -680,6 +681,7 @@ impl Harness for OpenCodeHarness {
         })
     }
 
+    #[instrument(skip_all)]
     async fn advance(
         &self,
         session: &mut Self::Session,

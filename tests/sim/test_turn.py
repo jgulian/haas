@@ -3,7 +3,10 @@ from pathlib import Path
 
 import pytest
 from sim import answers
+from sim.diagram import Diagram
 from sim.scenario import Answer, At, Kill, Scenario, Send, Span, Start
+
+ROOT = Path(__file__).resolve().parents[2]
 
 ECHO = {
     "name": "echo",
@@ -47,7 +50,8 @@ def test_a_turn_with_a_client_tool_completes(tmp_path: Path, harness: str):
             ),
         ],
     )
-    asyncio.run(scenario.run(tmp_path))
+    recorded = asyncio.run(scenario.run(tmp_path))
+    Diagram.in_docs(ROOT / "src/lib.rs", "A turn, end to end").check(recorded)
 
 
 @pytest.mark.parametrize("harness", ["codex", "opencode"])

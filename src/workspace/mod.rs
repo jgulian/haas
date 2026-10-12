@@ -746,6 +746,7 @@ impl Holder<'_> {
     /// # Errors
     /// - The VM's usage can't be read, the VM fails to save or the file store fails; uploaded
     ///   objects are then garbage.
+    #[instrument(skip_all)]
     async fn save(
         &mut self,
         file_store: &dyn FileStore,
@@ -825,7 +826,7 @@ fn recorded(response: Value) -> WorkspaceResult {
 /// # Errors
 /// - The runner keeps failing over SSH; the VM is then treated as gone.
 /// - The file store fails to take or give a file.
-#[instrument(skip_all)]
+#[instrument(skip_all, fields(thread = thread))]
 async fn answer(
     vm: &Qemu,
     runner: &mut Runner,

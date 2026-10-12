@@ -34,6 +34,7 @@ use sqlx::{
     any::{AnyPoolOptions, install_default_drivers},
     raw_sql,
 };
+use tracing::instrument;
 
 pub use records::{
     Append, ClientRequest, Consistency, EntryType, EventId, Issuer, Keyed, LogRow, NewEntry,
@@ -269,6 +270,7 @@ impl Database {
 
     /// Appends a response addressed to the thread's harness: a user message or an interrupt
     /// (`responds_to` is `None`), or the result of one of its requests.
+    #[instrument(skip_all)]
     pub async fn append_response(
         &self,
         thread: ThreadId,

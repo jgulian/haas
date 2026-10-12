@@ -52,7 +52,8 @@ class Process:
     stop() and start() restart it on the same port. It runs in its own process group with the
     Codex, OpenCode and QEMU processes it starts, and kill() and stall() act on the whole group,
     as when the machine or container running it dies or freezes. Its output goes to `log`, which
-    panicked() reads, so a panic is seen even after the process is gone.
+    panicked() reads, so a panic is seen even after the process is gone, and its span trace to
+    `trace`, across restarts.
     """
 
     def __init__(
@@ -69,6 +70,7 @@ class Process:
         self.database = database
         self.store = store
         self.log = log
+        self.trace = log.with_suffix(".trace.jsonl")
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self._env = env or {}
@@ -116,6 +118,7 @@ class Process:
                     "HAAS_DATABASE_URL": f"sqlite:{self.database}?mode=rwc",
                     "HAAS_FILE_STORE": str(self.store),
                     "HAAS_API_LISTEN": f"127.0.0.1:{self.port}",
+                    "HAAS_TRACE_FILE": str(self.trace),
                     **self._env,
                 },
                 stdout=output,

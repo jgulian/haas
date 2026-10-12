@@ -328,6 +328,7 @@ async fn keep_alive(lease: &ThreadLease, interval: Duration, duration: Duration)
 
 /// Waits for log rows after `after`, as stored, or until `wake_at` (Unix milliseconds) passes
 /// with none.
+#[instrument(skip_all)]
 async fn wait(
     database: &Database,
     thread: ThreadId,

@@ -52,6 +52,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::oneshot;
+use tracing::instrument;
 
 use self::{
     code_mode::{Happened, NestedTool},
@@ -945,6 +946,7 @@ impl CodexSession {
 impl Harness for CodexHarness {
     type Session = CodexSession;
 
+    #[instrument(skip_all)]
     async fn open(
         &self,
         thread: &ThreadConfiguration,
@@ -976,6 +978,7 @@ impl Harness for CodexHarness {
         })
     }
 
+    #[instrument(skip_all)]
     async fn advance(
         &self,
         session: &mut Self::Session,

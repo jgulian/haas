@@ -247,18 +247,24 @@ impl Responder {
         }
         for request in open {
             if self.sent.insert((request.thread_id, request.request)) {
-                self.send(&ServerMessage::Request {
-                    workspace_id: request.workspace_id,
-                    thread_id: request.thread_id,
-                    request_id: request.request,
-                    target: request.target,
-                    data: request.data,
-                })
-                .await?;
+                self.offer(request).await?;
             }
         }
 
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Sends a newly open request to the client.
+    #[instrument(skip_all)]
+    async fn offer(&mut self, request: PendingRequest) -> Result<()> {
+        self.send(&ServerMessage::Request {
+            workspace_id: request.workspace_id,
+            thread_id: request.thread_id,
+            request_id: request.request,
+            target: request.target,
+            data: request.data,
+        })
+        .await
     }
 
     /// Unanswered requests of the subscription that no interrupt or turn end has closed.

@@ -6,7 +6,6 @@ use haas::{
     harness::manager::{self, HarnessManagerArgs},
     service::{SharedArgs, shutdown_signal},
 };
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
@@ -23,10 +22,8 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
     let cli = Cli::parse();
+    cli.shared.init_tracing()?;
     let (database, file_store) = cli.shared.open().await?;
     tokio::select! {
         managed = manager::run(database, file_store, cli.harness) => managed?,
