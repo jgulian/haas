@@ -143,7 +143,7 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
     let pointer = ObjectKey::new(record.artifact_pointer.unwrap())?;
     assert!(pointer.as_str().starts_with("archives/"), "{pointer}");
     assert_eq!(
-        &server.shared.file_store.get_bytes(&pointer).await?[..],
+        &server.file_store.get_bytes(&pointer).await?[..],
         b"archive bytes"
     );
 
@@ -151,7 +151,7 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
     assert_eq!((status, body["workspace_id"].as_i64()), (200, Some(id)));
     let archives = ObjectKey::new("archives")?;
     assert_eq!(
-        server.shared.file_store.list(&archives).await?,
+        server.file_store.list(&archives).await?,
         [pointer],
         "the repeated upload is deleted"
     );
@@ -160,7 +160,7 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
         .post_workspace(json!({ "unknown": 1 }), Some(b"bad"))
         .await?;
     assert_eq!(status, 400);
-    assert_eq!(server.shared.file_store.list(&archives).await?.len(), 1);
+    assert_eq!(server.file_store.list(&archives).await?.len(), 1);
 
     Ok(())
 }

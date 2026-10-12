@@ -1,8 +1,6 @@
 #!/bin/sh
 set -eu
 
-# Images also boot without a relay NIC.
-[ -d /sys/class/net/eth1 ] || exit 0
 # BusyBox's ip lacks the protocol-based routing rules used below.
 ip -V >/dev/null 2>&1 || {
     echo 'Relay networking requires iproute2 in the guest' >&2

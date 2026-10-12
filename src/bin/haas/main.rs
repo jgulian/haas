@@ -5,8 +5,9 @@ use anyhow::{Context, Result};
 use axum::Router;
 use clap::Parser;
 use haas::{
-    api::{ApiArgs, ApiConfig},
+    api::{self, ApiArgs},
     harness::manager::{self, HarnessManagerArgs},
+    network::NetworkManager,
     service::{SharedArgs, shutdown_signal},
     workspace::{self, WorkspaceArgs},
 };
@@ -36,17 +37,17 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
-    let shared = cli.shared.open().await?;
-    let api = ApiConfig::new(shared.clone(), cli.api);
-    let router = Router::new().merge(api.router());
+    let (database, file_store) = cli.shared.open().await?;
+    let router = Router::new().merge(api::router(database.clone(), file_store.clone()));
 
-    let listener = TcpListener::bind(api.listen)
+    let listen = cli.api.api_listen;
+    let listener = TcpListener::bind(listen)
         .await
-        .with_context(|| format!("Listen on {}", api.listen))?;
+        .with_context(|| format!("Listen on {listen}"))?;
     tokio::select! {
         served = axum::serve(listener, router) => served?,
-        managed = manager::run(shared.clone(), cli.harness) => managed?,
-        ran = workspace::run(shared, cli.workspace) => ran?,
+        managed = manager::run(database.clone(), file_store.clone(), cli.harness) => managed?,
+        ran = workspace::run(database, file_store, NetworkManager, cli.workspace) => ran?,
         stopped = shutdown_signal() => stopped?,
     }
 

@@ -6,10 +6,9 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use haas::{
-    api::ApiConfig,
+    api,
     database::{Commit, Database, EventId, NewEntry, Target, ThreadId},
-    file_store::LocalFileStore,
-    service::Shared,
+    file_store::{FileStore, LocalFileStore},
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -23,7 +22,7 @@ const PATIENCE: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub(super) struct Server {
     pub(super) database: Database,
-    pub(super) shared: Shared,
+    pub(super) file_store: Arc<dyn FileStore>,
     base: String,
     http: reqwest::Client,
     _directory: Arc<TempDir>,
@@ -36,32 +35,35 @@ impl Server {
             "sqlite:{}?mode=rwc",
             directory.path().join("haas.sqlite").display()
         );
-        let shared = Shared {
-            database: Database::open(&url).await?,
-            file_store: Arc::new(LocalFileStore::open(directory.path().join("store"))?),
-        };
+        let database = Database::open(&url).await?;
+        let file_store = Arc::new(LocalFileStore::open(directory.path().join("store"))?);
 
-        Self::serve(shared, Arc::new(directory)).await
+        Self::serve(database, file_store, Arc::new(directory)).await
     }
 
     /// Another router on the same database and store, standing in for a second API process.
     pub(super) async fn another(&self) -> Result<Self> {
-        Self::serve(self.shared.clone(), self._directory.clone()).await
+        Self::serve(
+            self.database.clone(),
+            self.file_store.clone(),
+            self._directory.clone(),
+        )
+        .await
     }
 
-    async fn serve(shared: Shared, directory: Arc<TempDir>) -> Result<Self> {
+    async fn serve(
+        database: Database,
+        file_store: Arc<dyn FileStore>,
+        directory: Arc<TempDir>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let listen = listener.local_addr()?;
-        let router = ApiConfig {
-            shared: shared.clone(),
-            listen,
-        }
-        .router();
+        let router = api::router(database.clone(), file_store.clone());
         tokio::spawn(async move { axum::serve(listener, router).await });
 
         Ok(Self {
-            database: shared.database.clone(),
-            shared,
+            database,
+            file_store,
             base: format!("http://{listen}"),
             http: reqwest::Client::new(),
             _directory: directory,

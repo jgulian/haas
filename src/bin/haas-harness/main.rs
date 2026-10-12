@@ -27,9 +27,9 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
-    let shared = cli.shared.open().await?;
+    let (database, file_store) = cli.shared.open().await?;
     tokio::select! {
-        managed = manager::run(shared, cli.harness) => managed?,
+        managed = manager::run(database, file_store, cli.harness) => managed?,
         stopped = shutdown_signal() => stopped?,
     }
 

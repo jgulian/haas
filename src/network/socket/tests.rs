@@ -1,30 +1,29 @@
 use super::*;
-use crate::network::{LocalNetworkManager, NetworkManager};
+use crate::network::CHANNEL_CAPACITY;
+use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 
 #[tokio::test]
-async fn frames_cross_socket_pair_and_attachment_can_be_replaced() -> Result<()> {
-    let (manager, mut sessions) = LocalNetworkManager::new();
-    let id = manager.create().await?;
-    let mut session = sessions.recv().await.unwrap();
-    let (peer, adapter) = SocketAdapter::start(manager.attach(id).await?)?;
+async fn frames_cross_socket_pair_until_closed() -> Result<()> {
+    let (outbound, mut from_guest) = mpsc::channel(CHANNEL_CAPACITY);
+    let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
+    let (peer, adapter) = SocketAdapter::start(NetworkAttachment { outbound, inbound })?;
     let mut peer = UnixStream::from_std(std::os::unix::net::UnixStream::from(peer))?;
 
     peer.write_all(&[0, 0]).await?;
     peer.write_all(&[0, 3, 1]).await?;
     peer.write_all(&[2, 3, 0, 0, 0, 2, 4, 5]).await?;
-    assert_eq!(session.outbound.recv().await.unwrap(), &[1, 2, 3][..]);
-    assert_eq!(session.outbound.recv().await.unwrap(), &[4, 5][..]);
+    assert_eq!(from_guest.recv().await.unwrap(), &[1, 2, 3][..]);
+    assert_eq!(from_guest.recv().await.unwrap(), &[4, 5][..]);
 
-    session.inbound.send(Bytes::from_static(&[6, 7, 8])).await?;
+    to_guest.send(Bytes::from_static(&[6, 7, 8])).await?;
     let mut frame = [0; 7];
     peer.read_exact(&mut frame).await?;
     assert_eq!(frame, [0, 0, 0, 3, 6, 7, 8]);
 
     adapter.close().await?;
     assert_eq!(peer.read(&mut frame).await?, 0);
-    let _replacement = manager.attach(id).await?;
-    manager.close(id).await?;
+    assert!(from_guest.recv().await.is_none());
 
     Ok(())
 }
@@ -32,10 +31,9 @@ async fn frames_cross_socket_pair_and_attachment_can_be_replaced() -> Result<()>
 #[tokio::test]
 async fn invalid_or_truncated_frames_disconnect() -> Result<()> {
     for data in [&[0, 1, 0, 1][..], &[0, 0, 0, 0], &[0, 0], &[0, 0, 0, 3, 1]] {
-        let (manager, mut sessions) = LocalNetworkManager::new();
-        let id = manager.create().await?;
-        let _session = sessions.recv().await.unwrap();
-        let (peer, mut adapter) = SocketAdapter::start(manager.attach(id).await?)?;
+        let (outbound, _from_guest) = mpsc::channel(CHANNEL_CAPACITY);
+        let (_to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
+        let (peer, mut adapter) = SocketAdapter::start(NetworkAttachment { outbound, inbound })?;
         let mut peer = UnixStream::from_std(std::os::unix::net::UnixStream::from(peer))?;
         peer.write_all(data).await?;
         peer.shutdown().await?;
@@ -44,21 +42,18 @@ async fn invalid_or_truncated_frames_disconnect() -> Result<()> {
                 .await??
                 .is_err()
         );
-        let _replacement = manager.attach(id).await?;
-        manager.close(id).await?;
     }
 
     Ok(())
 }
 
 #[tokio::test]
-async fn session_close_stops_a_blocked_socket_reader() -> Result<()> {
-    let (manager, mut sessions) = LocalNetworkManager::new();
-    let id = manager.create().await?;
-    let _session = sessions.recv().await.unwrap();
-    let (peer, mut adapter) = SocketAdapter::start(manager.attach(id).await?)?;
+async fn a_closed_relay_stops_a_blocked_socket_reader() -> Result<()> {
+    let (outbound, from_guest) = mpsc::channel(CHANNEL_CAPACITY);
+    let (_to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
+    let (peer, mut adapter) = SocketAdapter::start(NetworkAttachment { outbound, inbound })?;
     let _peer = peer;
-    manager.close(id).await?;
+    drop(from_guest);
     timeout(Duration::from_secs(2), &mut adapter.task).await???;
 
     Ok(())

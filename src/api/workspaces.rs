@@ -1,6 +1,8 @@
 //! Creating and deleting workspaces, and reading what their VMs used. The workspace manager
 //! builds and cleans them up.
 
+use std::sync::Arc;
+
 use axum::{
     Json,
     extract::{Multipart, Path, State, multipart::Field},
@@ -14,9 +16,8 @@ use uuid::Uuid;
 
 use super::error::ApiError;
 use crate::{
-    database::{Consistency, Keyed, WorkspaceId},
-    file_store::ObjectKey,
-    service::Shared,
+    database::{Consistency, Database, Keyed, WorkspaceId},
+    file_store::{FileStore, ObjectKey},
     vm::Usage,
 };
 
@@ -34,7 +35,8 @@ struct WorkspaceConfig {
 /// The archive is stored before the row is inserted, and deleted again when no new row points
 /// at it.
 pub(super) async fn create(
-    State(shared): State<Shared>,
+    State(database): State<Database>,
+    State(file_store): State<Arc<dyn FileStore>>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let config = match multipart.next_field().await? {
@@ -56,13 +58,12 @@ pub(super) async fn create(
     let key = match &archive {
         Some(file) => {
             let key = ObjectKey::new(format!("archives/{}.tar.gz", Uuid::new_v4()))?;
-            shared.file_store.put_file(&key, file.path()).await?;
+            file_store.put_file(&key, file.path()).await?;
             Some(key)
         }
         None => None,
     };
-    let created = shared
-        .database
+    let created = database
         .create_workspace(
             key.as_ref().map(ObjectKey::as_str),
             config.setup.as_deref(),
@@ -74,13 +75,13 @@ pub(super) async fn create(
         Ok(Keyed::Created(id)) => (StatusCode::CREATED, id),
         Ok(Keyed::Existing(id)) => {
             if let Some(key) = &key {
-                shared.file_store.delete(key).await?;
+                file_store.delete(key).await?;
             }
             (StatusCode::OK, id)
         }
         Err(error) => {
             if let Some(key) = &key {
-                shared.file_store.delete(key).await?;
+                file_store.delete(key).await?;
             }
             return Err(error.into());
         }
@@ -104,11 +105,10 @@ async fn receive(mut field: Field<'_>) -> Result<NamedTempFile, ApiError> {
 /// `GET /workspaces/{id}/usage`: what the workspace's VM has used on the host, as of its newest
 /// answer or save, across every thread on it.
 pub(super) async fn usage(
-    State(shared): State<Shared>,
+    State(database): State<Database>,
     Path(id): Path<WorkspaceId>,
 ) -> Result<Json<Usage>, ApiError> {
-    let usage = shared
-        .database
+    let usage = database
         .workspace_usage(id)
         .await?
         .ok_or_else(|| ApiError::not_found("No such workspace"))?;
@@ -118,13 +118,13 @@ pub(super) async fn usage(
 
 /// `DELETE /workspaces/{id}`: marks the workspace and its threads dead.
 pub(super) async fn delete(
-    State(shared): State<Shared>,
+    State(database): State<Database>,
     Path(id): Path<WorkspaceId>,
 ) -> Result<StatusCode, ApiError> {
-    if shared.database.workspace(id).await?.is_none() {
+    if database.workspace(id).await?.is_none() {
         return Err(ApiError::not_found("No such workspace"));
     }
-    shared.database.mark_workspace_dead(id).await?;
+    database.mark_workspace_dead(id).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

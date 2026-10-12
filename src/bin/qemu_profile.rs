@@ -16,7 +16,10 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use haas::vm::qemu::{Accelerator, Image, Manifest, Qemu, SshConfig};
+use haas::{
+    network::NetworkManager,
+    vm::qemu::{Accelerator, Image, Manifest, Qemu, SshConfig},
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use spans::SpanTimings;
@@ -272,7 +275,7 @@ impl TrialRecord {
                 ..Default::default()
             })
             .accelerator(options.accelerator)
-            .spawn(&archive, directory, 1, None)
+            .spawn(&archive, directory, 1, NetworkManager.attach())
             .await?;
         self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
 
@@ -348,7 +351,7 @@ impl TrialRecord {
 
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(hibernated, directory, 2, None).await;
+        let restored = Qemu::restore(hibernated, directory, 2, NetworkManager.attach()).await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
@@ -373,7 +376,7 @@ impl TrialRecord {
         tokio::fs::rename(&runtime, directory.join("restored-runtime")).await?;
 
         let timer = Instant::now();
-        let recovered = Qemu::restore(persisted, directory, 3, None).await?;
+        let recovered = Qemu::restore(persisted, directory, 3, NetworkManager.attach()).await?;
         self.recover_seconds = Some(timer.elapsed().as_secs_f64());
         recovered.wait_until_ready().await?;
         self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());

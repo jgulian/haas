@@ -23,7 +23,6 @@ use crate::{
         Append, Database, EntryType, EventId, PendingRequest, Target, ThreadId, WorkspaceId,
     },
     harness::{Event, contract::Response},
-    service::Shared,
     timing::POLL_INTERVAL,
 };
 
@@ -113,11 +112,11 @@ impl Responder {
     /// leaves, sends something invalid, or loses a workspace to a newer connection, and on a
     /// database error.
     pub(super) async fn connect(
-        State(shared): State<Shared>,
+        State(database): State<Database>,
         upgrade: WebSocketUpgrade,
     ) -> HttpResponse {
         upgrade.on_upgrade(|socket| async move {
-            if let Err(error) = Self::serve(shared.database, socket).await {
+            if let Err(error) = Self::serve(database, socket).await {
                 tracing::warn!("Responder connection ended: {error:#}");
             }
         })

@@ -118,7 +118,6 @@ impl Qemu {
     ///
     /// # Assumptions
     /// - `directory` holds every file `manifest` lists, and no VM still runs in `directory`.
-    /// - `attachment` is `Some` exactly when the saved VM was spawned with one.
     ///
     /// # Errors
     /// - File system, `qemu-img`, launch or migration failures, or a hibernated guest that
@@ -128,7 +127,7 @@ impl Qemu {
         manifest: Manifest,
         directory: &Path,
         token: i64,
-        attachment: Option<NetworkAttachment>,
+        attachment: NetworkAttachment,
     ) -> Result<Self> {
         Ok(Self::new(
             Machine::restore(manifest, directory, token, attachment).await?,

@@ -66,7 +66,7 @@ impl Machine {
         restore_version: Option<&Value>,
         token: i64,
         platform: String,
-        attachment: Option<NetworkAttachment>,
+        attachment: NetworkAttachment,
     ) -> Result<Self> {
         let config = config.resolve().await?;
         let mut process = Process::spawn(
@@ -111,7 +111,6 @@ impl Machine {
     /// # Assumptions
     /// - `directory` holds every file `manifest` lists, and no VM runs in `directory`.
     /// - No disk file in `directory` is named with `token` yet.
-    /// - `attachment` is `Some` exactly when the saved VM was spawned with one.
     ///
     /// # Errors
     /// - File system and `qemu-img` failures while preparing overlays.
@@ -128,7 +127,7 @@ impl Machine {
         mut manifest: Manifest,
         directory: &Path,
         token: i64,
-        attachment: Option<NetworkAttachment>,
+        attachment: NetworkAttachment,
     ) -> Result<Self> {
         let directory = tokio::fs::canonicalize(directory).await?;
         let memory = directory.join(&manifest.memory);

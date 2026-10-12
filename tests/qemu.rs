@@ -10,8 +10,7 @@ use haas::{
         HarnessType,
         contract::{Request, Response},
     },
-    network::{LocalNetworkManager, NetworkManager, NetworkSession},
-    service::Shared,
+    network::{NetworkAttachment, NetworkManager},
     tools::{
         AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool, WriteStdinRequest,
@@ -32,6 +31,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UdpSocket, UnixStream},
     runtime::Runtime,
+    sync::mpsc,
 };
 
 #[tokio::test]
@@ -43,7 +43,7 @@ async fn rejects_invalid_configuration_before_launch() {
                 "/unused-archive.tar.gz",
                 Path::new("/unused-invalid-vm"),
                 1,
-                None
+                NetworkManager.attach()
             )
             .await
             .is_err()
@@ -62,7 +62,12 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
     assert!(
         builder
             .clone()
-            .spawn("/unused-archive.tar.gz", root.path(), 1, None)
+            .spawn(
+                "/unused-archive.tar.gz",
+                root.path(),
+                1,
+                NetworkManager.attach()
+            )
             .await
             .is_err()
     );
@@ -73,7 +78,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
                 "/unused-archive.tar.gz",
                 &root.path().join("missing"),
                 1,
-                None
+                NetworkManager.attach()
             )
             .await
             .is_err()
@@ -86,12 +91,31 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
 #[tokio::test]
 #[ignore = "requires QEMU and HAAS_QEMU_IMAGE"]
 async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
-    async fn exchange_arp(vm: &Qemu, session: &mut NetworkSession) -> anyhow::Result<()> {
+    /// The relay's ends of an attachment, answered by hand instead of by a relay.
+    struct Relay {
+        from_guest: mpsc::Receiver<Bytes>,
+        to_guest: mpsc::Sender<Bytes>,
+    }
+
+    fn attach() -> (NetworkAttachment, Relay) {
+        let (outbound, from_guest) = mpsc::channel(64);
+        let (to_guest, inbound) = mpsc::channel(64);
+
+        (
+            NetworkAttachment { outbound, inbound },
+            Relay {
+                from_guest,
+                to_guest,
+            },
+        )
+    }
+
+    async fn exchange_arp(vm: &Qemu, session: &mut Relay) -> anyhow::Result<()> {
         let guest = vm.exec("doas -n ip neigh flush dev eth1; ping -c 1 -W 2 192.0.2.1 >/dev/null 2>&1; ip neigh show 192.0.2.1 dev eth1");
         let relay = async {
             loop {
                 let frame = session
-                    .outbound
+                    .from_guest
                     .recv()
                     .await
                     .ok_or_else(|| anyhow::anyhow!("Guest packet stream closed"))?;
@@ -111,7 +135,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
                 reply[28..32].copy_from_slice(&[192, 0, 2, 1]);
                 reply[32..38].copy_from_slice(&frame[22..28]);
                 reply[38..42].copy_from_slice(&frame[28..32]);
-                session.inbound.send(Bytes::from(reply)).await?;
+                session.to_guest.send(Bytes::from(reply)).await?;
                 return Ok::<_, anyhow::Error>(());
             }
         };
@@ -133,9 +157,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let directory = vm_directory(root.path(), "vm")?;
-    let (manager, mut sessions) = LocalNetworkManager::new();
-    let id = manager.create().await?;
-    let mut session = sessions.recv().await.unwrap();
+    let (attachment, mut session) = attach();
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
         .ssh(SshConfig {
@@ -145,7 +167,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, 1, Some(manager.attach(id).await?))
+        .spawn(&archive, &directory, 1, attachment)
         .await?;
     vm.wait_until_ready().await?;
     let boot = tokio::time::timeout(Duration::from_secs(120), vm.exec(
@@ -162,12 +184,11 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
 
     let manifest = vm.hibernate("saves/hibernated").await?;
     vm.kill().await?;
-    let restored = Qemu::restore(manifest, &directory, 2, Some(manager.attach(id).await?)).await?;
+    let (attachment, mut session) = attach();
+    let restored = Qemu::restore(manifest, &directory, 2, attachment).await?;
     restored.wait_until_ready().await?;
     exchange_arp(&restored, &mut session).await?;
     restored.kill().await?;
-    let _attachment = manager.attach(id).await?;
-    manager.close(id).await?;
 
     Ok(())
 }
@@ -204,9 +225,6 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let (manager, mut sessions) = LocalNetworkManager::new();
-    let id = manager.create().await?;
-    let relay = tokio::spawn(sessions.recv().await.unwrap().run());
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
         .ssh(SshConfig {
@@ -220,7 +238,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
             &archive,
             &vm_directory(root.path(), "vm")?,
             1,
-            Some(manager.attach(id).await?),
+            NetworkManager.attach(),
         )
         .await?;
     // Wait for cloud-init: SSH readiness alone does not imply boot setup is finished.
@@ -292,8 +310,6 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     assert_eq!(result.stdout, expected);
     server.await??;
     vm.kill().await?;
-    manager.close(id).await?;
-    relay.await??;
     Ok(())
 }
 
@@ -319,38 +335,11 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, 1, None)
+        .spawn(&archive, &directory, 1, NetworkManager.attach())
         .await?;
     vm.wait_until_ready().await?;
     assert!(vm.exec("true").await?.success());
     vm.persist("saves/persisted").await?;
-    vm.kill().await?;
-
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
-async fn image_boot_without_network_attachment() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let archive = empty_archive(root.path())?;
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let vm = Qemu::builder(image.join("base.qcow2"))
-        .seed(image.join("seed.img"))
-        .ssh(SshConfig {
-            identity_file: Some(image.join("id_ed25519")),
-            ..Default::default()
-        })
-        .accelerator(accelerator())
-        .memory_mib(512)
-        .cpus(1)
-        .spawn(&archive, &vm_directory(root.path(), "vm")?, 1, None)
-        .await?;
-    vm.wait_until_ready().await?;
-    let output = tokio::time::timeout(Duration::from_secs(120), vm.exec(
-        "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do sleep 1; done; test -x /etc/local.d/haas-network.start && test ! -d /sys/class/net/eth1 && doas -n /etc/local.d/haas-network.start && ! ip -4 rule show | grep -q '^110:'"
-    )).await??;
-    anyhow::ensure!(output.success(), "{} {}", output.stdout, output.stderr);
     vm.kill().await?;
 
     Ok(())
@@ -371,7 +360,12 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &vm_directory(root.path(), "vm")?, 1, None)
+        .spawn(
+            &archive,
+            &vm_directory(root.path(), "vm")?,
+            1,
+            NetworkManager.attach(),
+        )
         .await?;
     vm.wait_until_ready().await?;
 
@@ -403,7 +397,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, 1, None)
+        .spawn(&archive, &directory, 1, NetworkManager.attach())
         .await?;
     vm.wait_until_ready().await?;
 
@@ -427,7 +421,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     let manifest = vm.hibernate("saves/hibernated").await?;
     vm.kill().await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let restored = Qemu::restore(manifest, &directory, 2, None).await?;
+    let restored = Qemu::restore(manifest, &directory, 2, NetworkManager.attach()).await?;
     let skew = clock_skew(&restored).await?;
     anyhow::ensure!(
         skew < Duration::from_secs(2),
@@ -572,7 +566,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
             ..Default::default()
         })
         .accelerator(accelerator())
-        .spawn(&archive, &directory, 1, None)
+        .spawn(&archive, &directory, 1, NetworkManager.attach())
         .await?;
     vm.wait_until_ready().await?;
 
@@ -661,15 +655,13 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
         root.path().join("haas.sqlite").display()
     );
     let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
-    let shared = Shared {
-        database: control.block_on(Database::open(&url))?,
-        file_store: store.clone(),
-    };
-    let database = &shared.database;
+    let database = &control.block_on(Database::open(&url))?;
     let service = |host: &str| -> anyhow::Result<Runtime> {
         let runtime = Runtime::new()?;
         runtime.spawn(workspace::run(
-            shared.clone(),
+            database.clone(),
+            store.clone(),
+            NetworkManager,
             Flags::try_parse_from([
                 "workspace".into(),
                 "--workspace-image".into(),
@@ -821,14 +813,12 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
         root.path().join("haas.sqlite").display()
     );
     let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
-    let shared = Shared {
-        database: control.block_on(Database::open(&url))?,
-        file_store: store.clone(),
-    };
-    let database = &shared.database;
+    let database = &control.block_on(Database::open(&url))?;
     let service = Runtime::new()?;
     service.spawn(workspace::run(
-        shared.clone(),
+        database.clone(),
+        store.clone(),
+        NetworkManager,
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image".into(),
@@ -941,14 +931,12 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
         root.path().join("haas.sqlite").display()
     );
     let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
-    let shared = Shared {
-        database: control.block_on(Database::open(&url))?,
-        file_store: store.clone(),
-    };
-    let database = &shared.database;
+    let database = &control.block_on(Database::open(&url))?;
     let service = Runtime::new()?;
     service.spawn(workspace::run(
-        shared.clone(),
+        database.clone(),
+        store.clone(),
+        NetworkManager,
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image".into(),

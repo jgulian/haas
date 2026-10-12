@@ -1,6 +1,6 @@
 //! What every unit's binary shares: the flags naming the database and the file store, the
-//! handles they open, and the shutdown signal. Each unit's `run` takes [`Shared`]; the binaries
-//! under `src/bin` build it from [`SharedArgs`].
+//! handles they open, and the shutdown signal. The binaries under `src/bin` open both from
+//! [`SharedArgs`] and pass each to the units that use it.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -23,23 +23,16 @@ pub struct SharedArgs {
     pub file_store: PathBuf,
 }
 
-/// The database and file store, opened once per process and shared by its units.
-#[derive(Clone)]
-pub struct Shared {
-    pub database: Database,
-    pub file_store: Arc<dyn FileStore>,
-}
-
 impl SharedArgs {
-    /// Opens the database, applying the schema, and the file store.
+    /// Opens the database, applying the schema, and the file store, once per process.
     ///
     /// # Errors
     /// - The database can't be opened, or the file store's directory can't be created.
-    pub async fn open(self) -> Result<Shared> {
-        Ok(Shared {
-            database: Database::open(&self.database_url).await?,
-            file_store: Arc::new(LocalFileStore::open(self.file_store)?),
-        })
+    pub async fn open(self) -> Result<(Database, Arc<dyn FileStore>)> {
+        Ok((
+            Database::open(&self.database_url).await?,
+            Arc::new(LocalFileStore::open(self.file_store)?),
+        ))
     }
 }
 

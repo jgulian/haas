@@ -28,9 +28,9 @@ pub(super) fn build(
     disks: &DiskChains,
     qmp_socket: &Path,
     guest_agent_socket: &Path,
-    attachment: Option<NetworkAttachment>,
+    attachment: NetworkAttachment,
     incoming: bool,
-) -> Result<(Command, Option<SocketAdapter>)> {
+) -> Result<(Command, SocketAdapter)> {
     let logs = Runtime::of(directory);
     let seed = ImageFiles::of(directory).seed();
     let files = DiskFiles::of(directory);
@@ -85,13 +85,8 @@ pub(super) fn build(
             "virtserialport,bus=serial0.0,chardev=qga0,name=org.qemu.guest_agent.0",
         ]);
     network::configure(&mut cmd);
-    let adapter = if let Some(attachment) = attachment {
-        let (socket, adapter) = SocketAdapter::start(attachment)?;
-        network::socket(&mut cmd, socket);
-        Some(adapter)
-    } else {
-        None
-    };
+    let (socket, adapter) = SocketAdapter::start(attachment)?;
+    network::socket(&mut cmd, socket);
 
     cmd.args(["-drive", &drive_of(WORKSPACE_DISK, &disks.workspace)?]);
 

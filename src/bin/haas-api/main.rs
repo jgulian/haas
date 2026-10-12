@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 use haas::{
-    api::{self, ApiArgs, ApiConfig},
+    api::{self, ApiArgs},
     service::{SharedArgs, shutdown_signal},
 };
 use tracing_subscriber::EnvFilter;
@@ -23,7 +23,7 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
-    let shared = cli.shared.open().await?;
+    let (database, file_store) = cli.shared.open().await?;
 
-    api::run(ApiConfig::new(shared, cli.api), shutdown_signal()).await
+    api::run(cli.api.api_listen, database, file_store, shutdown_signal()).await
 }

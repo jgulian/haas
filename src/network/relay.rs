@@ -1,9 +1,14 @@
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, hash::BuildHasher, net::SocketAddrV4, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, hash_map::RandomState},
+    hash::{BuildHasher, Hasher},
+    net::SocketAddrV4,
+    sync::Arc,
+    time::Duration,
+};
 
-use anyhow::Result;
 use bytes::{Buf, Bytes};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
@@ -21,8 +26,6 @@ use tokio::{
     sync::{Notify, mpsc},
     task::JoinHandle,
 };
-
-use super::NetworkSession;
 
 const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 128;
@@ -250,26 +253,27 @@ impl Drop for Connection {
     }
 }
 
-pub(super) async fn run(mut session: NetworkSession) -> Result<()> {
+/// Relays the guest's IPv4 TCP connections through host sockets until either end of the VM's
+/// attachment is dropped.
+pub(super) async fn run(mut from_guest: mpsc::Receiver<Bytes>, to_guest: mpsc::Sender<Bytes>) {
     let mut device = FrameDevice {
         incoming: None,
-        outgoing: session.inbound.clone(),
+        outgoing: to_guest.clone(),
     };
 
     let mut config = Config::new(EthernetAddress([2, 0, 0, 0, 0, 1]).into());
-    config.random_seed = std::collections::hash_map::RandomState::new().hash_one(session.id);
+    config.random_seed = RandomState::new().build_hasher().finish();
 
     let mut interface = Interface::new(config, &mut device, Instant::ZERO);
-    let mut address_added = false;
     interface.update_ip_addrs(|addresses| {
-        address_added = addresses.push(IpCidr::new(GATEWAY.into(), 24)).is_ok();
+        addresses
+            .push(IpCidr::new(GATEWAY.into(), 24))
+            .expect("A new interface has room for the gateway's address");
     });
-    anyhow::ensure!(
-        address_added,
-        "Network interface address capacity exhausted"
-    );
-
-    interface.routes_mut().add_default_ipv4_route(GATEWAY)?;
+    interface
+        .routes_mut()
+        .add_default_ipv4_route(GATEWAY)
+        .expect("A new interface has room for the default route");
     interface.set_any_ip(true);
 
     let mut sockets = SocketSet::new(vec![]);
@@ -329,16 +333,16 @@ pub(super) async fn run(mut session: NetworkSession) -> Result<()> {
             .unwrap_or(Duration::from_secs(60));
 
         tokio::select! {
-            frame = session.outbound.recv(), if device.incoming.is_none() => {
-                let Some(frame) = frame else { return Ok(()); };
+            frame = from_guest.recv(), if device.incoming.is_none() => {
+                let Some(frame) = frame else { return };
                 device.incoming = Some(frame);
             }
-            _ = session.inbound.closed() => return Ok(()),
+            _ = to_guest.closed() => return,
             _ = wake.notified() => {},
-            permit = session.inbound.reserve(), if session.inbound.capacity() == 0 => {
-                if permit.is_err() { return Ok(()); }
+            permit = to_guest.reserve(), if to_guest.capacity() == 0 => {
+                if permit.is_err() { return }
             }
-            _ = tokio::time::sleep(delay), if session.inbound.capacity() > 0 => {},
+            _ = tokio::time::sleep(delay), if to_guest.capacity() > 0 => {},
         }
     }
 }

@@ -97,7 +97,7 @@ impl QemuBuilder {
         archive: impl AsRef<Path>,
         directory: &Path,
         token: i64,
-        attachment: Option<NetworkAttachment>,
+        attachment: NetworkAttachment,
     ) -> Result<Qemu> {
         let directory = tokio::fs::canonicalize(directory)
             .await

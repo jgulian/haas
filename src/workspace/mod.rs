@@ -27,10 +27,10 @@ use self::{
 };
 
 use crate::{
-    database::{WorkspaceEvent, WorkspaceLease, WorkspaceState},
+    database::{Database, WorkspaceEvent, WorkspaceLease, WorkspaceState},
     file_store::{FileStore, ObjectKey},
     harness::contract::{Request, Response},
-    service::Shared,
+    network::NetworkManager,
     timing::{
         GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL,
         WORKSPACE_SETUP_LIMIT,
@@ -80,26 +80,30 @@ enum End {
 ///
 /// # Errors
 /// - The work root can't be created, or the database fails while claiming.
-pub async fn run(shared: Shared, args: WorkspaceArgs) -> Result<()> {
+pub async fn run(
+    database: Database,
+    file_store: Arc<dyn FileStore>,
+    network: NetworkManager,
+    args: WorkspaceArgs,
+) -> Result<()> {
     tokio::fs::create_dir_all(&args.workspace_root)
         .await
         .context("Create the workspace root")?;
     let args = Arc::new(args);
     let owner = format!("workspace-service-{}", Uuid::new_v4());
     loop {
-        let Some(lease) = shared
-            .database
-            .claim_workspace(&owner, WORKSPACE_LEASE)
-            .await?
-        else {
+        let Some(lease) = database.claim_workspace(&owner, WORKSPACE_LEASE).await? else {
             sleep(POLL_INTERVAL).await;
             continue;
         };
-        let shared = shared.clone();
+        let database = database.clone();
+        let file_store = file_store.clone();
+        let network = network.clone();
         let args = args.clone();
         tokio::spawn(async move {
             let workspace = lease.workspace().id;
-            if let Err(error) = serve(&shared, &args, lease).await {
+            if let Err(error) = serve(&database, file_store.as_ref(), &network, &args, lease).await
+            {
                 tracing::error!("Workspace {}: {error:#}", workspace.0);
             }
         });
@@ -112,9 +116,14 @@ pub async fn run(shared: Shared, args: WorkspaceArgs) -> Result<()> {
 /// the removal fails, the lease expires and the next holder cleans up again; a hibernated one's keeps
 /// only its save's files and its lease is released; otherwise the directory keeps the latest
 /// save's files for a later restore on this host.
-async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> Result<()> {
+async fn serve(
+    database: &Database,
+    file_store: &dyn FileStore,
+    network: &NetworkManager,
+    args: &WorkspaceArgs,
+    lease: WorkspaceLease,
+) -> Result<()> {
     let mut holder = Holder {
-        shared,
         lease: &lease,
         saves: Saves::new(
             lease.workspace().id,
@@ -124,7 +133,7 @@ async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> 
     };
     let mut vm = None;
     let ended = tokio::select! {
-        ended = holder.lifecycle(args, &mut vm) => ended,
+        ended = holder.lifecycle(database, file_store, network, args, &mut vm) => ended,
         lost = keep_renewed(&lease) => lost,
     };
     if let Some(vm) = vm
@@ -152,7 +161,6 @@ async fn serve(shared: &Shared, args: &WorkspaceArgs, lease: WorkspaceLease) -> 
 /// One claimed workspace: the lease, where its saves live, and how many saves this claim has
 /// taken.
 struct Holder<'a> {
-    shared: &'a Shared,
     lease: &'a WorkspaceLease,
     saves: Saves,
     generation: u64,
@@ -172,32 +180,42 @@ impl Holder<'_> {
     /// # Errors
     /// - The archive or a save can't be downloaded, the VM fails to start or save, a request
     ///   fails to run, or the database or file store fails.
-    async fn lifecycle(&mut self, args: &WorkspaceArgs, vm: &mut Option<Qemu>) -> Result<End> {
+    async fn lifecycle(
+        &mut self,
+        database: &Database,
+        file_store: &dyn FileStore,
+        network: &NetworkManager,
+        args: &WorkspaceArgs,
+        vm: &mut Option<Qemu>,
+    ) -> Result<End> {
         let workspace = self.lease.workspace();
         // What the VM's earlier QEMU processes used, before the one now running.
         let (vm, mut runner, before, mut latest) = match workspace.state {
             WorkspaceState::Dead => {
                 let latest = match &workspace.checkpoint_pointer {
-                    Some(pointer) => Some(
-                        self.saves
-                            .fetch(self.shared.file_store.as_ref(), pointer)
-                            .await?,
-                    ),
+                    Some(pointer) => Some(self.saves.fetch(file_store, pointer).await?),
                     None => None,
                 };
                 self.saves
-                    .delete_unreferenced(self.shared.file_store.as_ref(), latest.as_ref())
+                    .delete_unreferenced(file_store, latest.as_ref())
                     .await?;
 
                 return Ok(End::Dead);
             }
             WorkspaceState::Deleted => unreachable!("A deleted workspace is never claimed"),
             WorkspaceState::Requested => {
-                let built = self.build(args, vm).await?;
+                let built = self.build(file_store, network, args, vm).await?;
                 let runner = Runner::default();
                 let before = Usage::default();
                 let save = self
-                    .save(&built, &runner, before, None, CheckpointKind::Persist)
+                    .save(
+                        file_store,
+                        &built,
+                        &runner,
+                        before,
+                        None,
+                        CheckpointKind::Persist,
+                    )
                     .await?;
                 if !self
                     .lease
@@ -214,14 +232,11 @@ impl Holder<'_> {
                     .checkpoint_pointer
                     .as_deref()
                     .expect("A ready workspace has a save");
-                let save = self
-                    .saves
-                    .fetch(self.shared.file_store.as_ref(), pointer)
-                    .await?;
+                let save = self.saves.fetch(file_store, pointer).await?;
                 if !self.lease.rollback(&save.usage).await? {
                     return Ok(End::LeaseLost);
                 }
-                let restored = self.restore(&save, vm).await?;
+                let restored = self.restore(file_store, network, &save, vm).await?;
 
                 (restored, save.sessions.clone(), save.usage, save)
             }
@@ -230,20 +245,18 @@ impl Holder<'_> {
         let idle_timeout = Duration::from_secs(args.workspace_idle_timeout_secs);
         let mut idle_since = Instant::now();
         loop {
-            let current = self
-                .shared
-                .database
+            let current = database
                 .workspace(workspace.id)
                 .await?
                 .expect("The workspace row is never deleted");
             if current.state == WorkspaceState::Dead {
-                return self.die(&vm, &runner, before, &latest).await;
+                return self.die(file_store, &vm, &runner, before, &latest).await;
             }
 
             let Some(event) = self.lease.next_event().await? else {
                 if idle_since.elapsed() >= idle_timeout {
                     if !runner.running(&vm).await? {
-                        return self.rest(&vm, &runner, before, &latest).await;
+                        return self.rest(file_store, &vm, &runner, before, &latest).await;
                     }
                     // A running command keeps the workspace awake for another timeout.
                     idle_since = Instant::now();
@@ -259,7 +272,7 @@ impl Holder<'_> {
             let result = answer(
                 &vm,
                 &mut runner,
-                self.shared.file_store.as_ref(),
+                file_store,
                 platform,
                 event.sequence_index,
                 event.thread_id.0,
@@ -270,8 +283,15 @@ impl Holder<'_> {
             let vm_usage = before.then(vm.usage().await?);
             let save = if checkpoint {
                 Some(
-                    self.save(&vm, &runner, before, Some(&latest), CheckpointKind::Persist)
-                        .await?,
+                    self.save(
+                        file_store,
+                        &vm,
+                        &runner,
+                        before,
+                        Some(&latest),
+                        CheckpointKind::Persist,
+                    )
+                    .await?,
                 )
             } else {
                 None
@@ -301,7 +321,7 @@ impl Holder<'_> {
             idle_since = Instant::now();
             if let Some(save) = save {
                 self.saves
-                    .delete_replaced(self.shared.file_store.as_ref(), &latest, &save)
+                    .delete_replaced(file_store, &latest, &save)
                     .await?;
                 latest = save;
             }
@@ -317,7 +337,13 @@ impl Holder<'_> {
     ///   answers SSH.
     /// - The setup script exits non-zero or outlives its limit. The workspace stays requested,
     ///   so the next holder builds it again.
-    async fn build(&self, args: &WorkspaceArgs, vm: &mut Option<Qemu>) -> Result<Qemu> {
+    async fn build(
+        &self,
+        file_store: &dyn FileStore,
+        network: &NetworkManager,
+        args: &WorkspaceArgs,
+        vm: &mut Option<Qemu>,
+    ) -> Result<Qemu> {
         // Whatever an earlier holder left here belongs to no save.
         let directory = self.saves.directory();
         remove_directory(directory).await?;
@@ -325,8 +351,7 @@ impl Holder<'_> {
         let archive = directory.join("archive.tar.gz");
         match &self.lease.workspace().artifact_pointer {
             Some(pointer) => {
-                self.shared
-                    .file_store
+                file_store
                     .get_file(&ObjectKey::new(pointer.as_str())?, &archive)
                     .await?
             }
@@ -341,7 +366,7 @@ impl Holder<'_> {
                 ..SshConfig::default()
             })
             .accelerator(args.workspace_accelerator)
-            .spawn(&archive, directory, self.lease.token(), None)
+            .spawn(&archive, directory, self.lease.token(), network.attach())
             .await?;
         let started = vm.insert(started).clone();
         tokio::fs::remove_file(&archive).await?;
@@ -377,15 +402,19 @@ impl Holder<'_> {
     ///
     /// # Errors
     /// - A download fails, or the VM fails to restore or answer SSH.
-    async fn restore(&self, save: &Save, vm: &mut Option<Qemu>) -> Result<Qemu> {
-        self.saves
-            .download(self.shared.file_store.as_ref(), save)
-            .await?;
+    async fn restore(
+        &self,
+        file_store: &dyn FileStore,
+        network: &NetworkManager,
+        save: &Save,
+        vm: &mut Option<Qemu>,
+    ) -> Result<Qemu> {
+        self.saves.download(file_store, save).await?;
         let restored = Qemu::restore(
             save.vm.clone(),
             self.saves.directory(),
             self.lease.token(),
-            None,
+            network.attach(),
         )
         .await?;
         let restored = vm.insert(restored).clone();
@@ -401,16 +430,20 @@ impl Holder<'_> {
     /// - The hibernation, an upload, the database or a deletion fails.
     async fn die(
         &mut self,
+        file_store: &dyn FileStore,
         vm: &Qemu,
         runner: &Runner,
         before: Usage,
         latest: &Save,
     ) -> Result<End> {
-        let Some(save) = self.hibernate(vm, runner, before, latest).await? else {
+        let Some(save) = self
+            .hibernate(file_store, vm, runner, before, latest)
+            .await?
+        else {
             return Ok(End::LeaseLost);
         };
         self.saves
-            .delete_unreferenced(self.shared.file_store.as_ref(), Some(&save))
+            .delete_unreferenced(file_store, Some(&save))
             .await?;
 
         Ok(End::Dead)
@@ -423,16 +456,20 @@ impl Holder<'_> {
     /// - The hibernation, an upload, the database or a deletion fails.
     async fn rest(
         &mut self,
+        file_store: &dyn FileStore,
         vm: &Qemu,
         runner: &Runner,
         before: Usage,
         latest: &Save,
     ) -> Result<End> {
-        let Some(save) = self.hibernate(vm, runner, before, latest).await? else {
+        let Some(save) = self
+            .hibernate(file_store, vm, runner, before, latest)
+            .await?
+        else {
             return Ok(End::LeaseLost);
         };
         self.saves
-            .delete_replaced(self.shared.file_store.as_ref(), latest, &save)
+            .delete_replaced(file_store, latest, &save)
             .await?;
 
         Ok(End::Hibernated(Box::new(save.vm)))
@@ -445,13 +482,21 @@ impl Holder<'_> {
     /// - The hibernation, an upload or the database fails.
     async fn hibernate(
         &mut self,
+        file_store: &dyn FileStore,
         vm: &Qemu,
         runner: &Runner,
         before: Usage,
         latest: &Save,
     ) -> Result<Option<Save>> {
         let save = self
-            .save(vm, runner, before, Some(latest), CheckpointKind::Hibernate)
+            .save(
+                file_store,
+                vm,
+                runner,
+                before,
+                Some(latest),
+                CheckpointKind::Hibernate,
+            )
             .await?;
         let committed = self
             .lease
@@ -471,6 +516,7 @@ impl Holder<'_> {
     ///   objects are then garbage.
     async fn save(
         &mut self,
+        file_store: &dyn FileStore,
         vm: &Qemu,
         runner: &Runner,
         before: Usage,
@@ -490,9 +536,7 @@ impl Holder<'_> {
             sessions: runner.clone(),
             usage,
         };
-        self.saves
-            .upload(self.shared.file_store.as_ref(), &save, previous)
-            .await?;
+        self.saves.upload(file_store, &save, previous).await?;
 
         Ok(save)
     }

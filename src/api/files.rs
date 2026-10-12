@@ -18,7 +18,9 @@ use tokio::{
 use uuid::Uuid;
 
 use super::error::ApiError;
-use crate::{file_store::ObjectKey, service::Shared};
+use std::sync::Arc;
+
+use crate::file_store::{FileStore, ObjectKey};
 
 /// How much of a download is read and sent at a time.
 const CHUNK: usize = 64 * 1024;
@@ -31,7 +33,7 @@ pub(super) fn key(id: &str) -> Result<ObjectKey, ApiError> {
 
 /// `POST /files`: stores the request body as a new file and answers with its key.
 pub(super) async fn upload(
-    State(shared): State<Shared>,
+    State(file_store): State<Arc<dyn FileStore>>,
     body: Body,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let temporary = NamedTempFile::new()?;
@@ -43,23 +45,23 @@ pub(super) async fn upload(
     }
     file.sync_all().await?;
     let key = ObjectKey::new(format!("files/{}", Uuid::new_v4()))?;
-    shared.file_store.put_file(&key, temporary.path()).await?;
+    file_store.put_file(&key, temporary.path()).await?;
 
     Ok((StatusCode::CREATED, Json(json!({ "key": key.as_str() }))))
 }
 
 /// `GET /files/{id}`: streams the file `files/{id}`.
 pub(super) async fn download(
-    State(shared): State<Shared>,
+    State(file_store): State<Arc<dyn FileStore>>,
     Path(id): Path<String>,
 ) -> Result<Body, ApiError> {
     let key = key(&id)?;
-    if !shared.file_store.exists(&key).await? {
+    if !file_store.exists(&key).await? {
         return Err(ApiError::not_found("No such file"));
     }
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("file");
-    shared.file_store.get_file(&key, &path).await?;
+    file_store.get_file(&key, &path).await?;
     let file = File::open(&path).await?;
     // The open file keeps its bytes readable after the directory is removed with the stream.
     let chunks = stream::try_unfold((file, directory), |(mut file, directory)| async move {

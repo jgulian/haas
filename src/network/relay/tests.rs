@@ -1,5 +1,6 @@
 use super::*;
-use crate::network::{LocalNetworkManager, NetworkAttachment, NetworkManager};
+use crate::network::{CHANNEL_CAPACITY, NetworkAttachment};
+use anyhow::Result;
 use tokio::net::TcpListener;
 
 struct Guest {
@@ -73,18 +74,11 @@ impl Guest {
     }
 }
 
-async fn setup() -> (
-    LocalNetworkManager,
-    crate::network::NetworkSessionId,
-    Guest,
-    JoinHandle<Result<()>>,
-) {
-    let (manager, mut sessions) = LocalNetworkManager::new();
-    let id = manager.create().await.unwrap();
-    let guest = Guest::new(manager.attach(id).await.unwrap());
-    let session = sessions.recv().await.unwrap();
-    let task = tokio::spawn(session.run());
-    (manager, id, guest, task)
+fn setup() -> (Guest, JoinHandle<()>) {
+    let (outbound, from_guest) = mpsc::channel(CHANNEL_CAPACITY);
+    let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
+    let relay = tokio::spawn(run(from_guest, to_guest));
+    (Guest::new(NetworkAttachment { outbound, inbound }), relay)
 }
 
 #[tokio::test]
@@ -111,7 +105,7 @@ async fn concurrent_streams_backpressure_and_guest_half_close() -> Result<()> {
             }
             Ok::<_, anyhow::Error>(())
         });
-        let (manager, id, mut guest, relay) = setup().await;
+        let (mut guest, relay) = setup();
         let handles = [
             guest.connect(destination, 40001),
             guest.connect(destination, 40002),
@@ -145,8 +139,8 @@ async fn concurrent_streams_backpressure_and_guest_half_close() -> Result<()> {
         }
         assert_eq!(received, payloads);
         server.await??;
-        manager.close(id).await?;
-        relay.await??;
+        drop(guest);
+        relay.await?;
         Ok::<_, anyhow::Error>(())
     })
     .await?
@@ -160,33 +154,33 @@ async fn upstream_refusal_resets_guest() -> Result<()> {
             unreachable!()
         };
         drop(listener);
-        let (manager, id, mut guest, relay) = setup().await;
+        let (mut guest, relay) = setup();
         let handle = guest.connect(destination, 40003);
         while guest.socket(handle).state() != tcp::State::Closed {
             guest.tick().await;
         }
-        manager.close(id).await?;
-        relay.await??;
+        drop(guest);
+        relay.await?;
         Ok::<_, anyhow::Error>(())
     })
     .await?
 }
 
 #[tokio::test]
-async fn close_session_closes_upstream() -> Result<()> {
+async fn dropping_the_attachment_closes_upstream() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let std::net::SocketAddr::V4(destination) = listener.local_addr()? else {
             unreachable!()
         };
-        let (manager, id, mut guest, relay) = setup().await;
+        let (mut guest, relay) = setup();
         let handle = guest.connect(destination, 40004);
         while guest.socket(handle).state() != tcp::State::Established {
             guest.tick().await;
         }
         let (mut stream, _) = listener.accept().await?;
-        manager.close(id).await?;
-        relay.await??;
+        drop(guest);
+        relay.await?;
         assert_eq!(stream.read(&mut [0; 1]).await?, 0);
         Ok::<_, anyhow::Error>(())
     })
@@ -214,7 +208,7 @@ async fn duplicate_syn_and_upstream_half_close() -> Result<()> {
             );
             Ok::<_, anyhow::Error>(())
         });
-        let (manager, id, mut guest, relay) = setup().await;
+        let (mut guest, relay) = setup();
         let (sender, mut receiver) = mpsc::channel::<Bytes>(64);
         let outgoing = std::mem::replace(&mut guest.device.outgoing, sender);
         let duplicate = tokio::spawn(async move {
@@ -247,8 +241,8 @@ async fn duplicate_syn_and_upstream_half_close() -> Result<()> {
             guest.tick().await;
         }
         server.await??;
-        manager.close(id).await?;
-        relay.await??;
+        drop(guest);
+        relay.await?;
         duplicate.abort();
         Ok::<_, anyhow::Error>(())
     })

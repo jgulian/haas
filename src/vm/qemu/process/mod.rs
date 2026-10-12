@@ -38,6 +38,7 @@ const SUN_PATH_LIMIT: usize = 108;
 pub(super) struct Process {
     pub(super) child: Child,
     pub(super) disks: DiskChains,
+    /// `None` once closed.
     network: Option<SocketAdapter>,
     pub(super) stopped: bool,
     cgroup: Cgroup,
@@ -57,7 +58,7 @@ impl Process {
         directory: &Path,
         disks: DiskChains,
         incoming: bool,
-        attachment: Option<NetworkAttachment>,
+        attachment: NetworkAttachment,
     ) -> Result<Self> {
         let qmp_dir = tempfile::Builder::new()
             .prefix("haas-qmp-")
@@ -88,7 +89,7 @@ impl Process {
         Ok(Self {
             child,
             disks,
-            network: adapter,
+            network: Some(adapter),
             stopped: false,
             cgroup,
             qmp_dir,

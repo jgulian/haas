@@ -32,7 +32,6 @@ use crate::{
         },
         opencode::{OpenCodeHarness, OpenCodeHarnessConfig},
     },
-    service::Shared,
     timing::{POLL_INTERVAL, THREAD_LEASE, THREAD_RENEW_INTERVAL, unix_millis},
     tools::{WorkspaceRequest, WorkspaceTool},
 };
@@ -78,20 +77,24 @@ struct Harnesses {
 ///
 /// # Errors
 /// - A harness fails to start, or the database fails while claiming.
-pub async fn run(shared: Shared, args: HarnessManagerArgs) -> Result<()> {
+pub async fn run(
+    database: Database,
+    file_store: Arc<dyn FileStore>,
+    args: HarnessManagerArgs,
+) -> Result<()> {
     let opencode = OpenCodeHarness::start(OpenCodeHarnessConfig {
         binary: args.harness_opencode_bin,
         plugin: args.harness_opencode_plugin,
         context_limit: args.harness_context_limit,
         output_limit: args.harness_output_limit,
-        file_store: shared.file_store.clone(),
+        file_store: file_store.clone(),
     })
     .await
     .map_err(|()| anyhow!("Start the OpenCode harness"))?;
     let codex = CodexHarness::start(CodexHarnessConfig {
         binary: args.harness_codex_bin,
         root: args.harness_codex_root,
-        file_store: shared.file_store.clone(),
+        file_store: file_store.clone(),
     })
     .await
     .map_err(|()| anyhow!("Start the Codex harness"))?;
@@ -101,20 +104,25 @@ pub async fn run(shared: Shared, args: HarnessManagerArgs) -> Result<()> {
     };
     let owner = format!("harness-manager-{}", uuid::Uuid::new_v4());
     tokio::select! {
-        claimed = claim(&shared, &harnesses, &owner) => claimed,
-        answered = agents::run(shared.database.clone()) => answered,
+        claimed = claim(&database, &file_store, &harnesses, &owner) => claimed,
+        answered = agents::run(database.clone()) => answered,
     }
 }
 
 /// Claims every thread with work as it appears and starts a task to drive it.
-async fn claim(shared: &Shared, harnesses: &Harnesses, owner: &str) -> Result<()> {
+async fn claim(
+    database: &Database,
+    file_store: &Arc<dyn FileStore>,
+    harnesses: &Harnesses,
+    owner: &str,
+) -> Result<()> {
     loop {
-        let Some(lease) = shared.database.claim_thread(owner, THREAD_LEASE).await? else {
+        let Some(lease) = database.claim_thread(owner, THREAD_LEASE).await? else {
             sleep(POLL_INTERVAL).await;
             continue;
         };
-        let database = shared.database.clone();
-        let store = shared.file_store.clone();
+        let database = database.clone();
+        let store = file_store.clone();
         let harnesses = harnesses.clone();
         tokio::spawn(async move {
             let thread = lease.thread().id;
