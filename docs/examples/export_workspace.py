@@ -1,10 +1,10 @@
-"""Run a task, then snapshot what it produced.
+"""Snapshotting the result
 
-Once the turn is over, `thread.workspace.snapshot` packs the working directory's files into a
-gzip tarball: those an `include` glob selects, or every one without any, and no `exclude` glob
-does. Globs follow `.gitignore`. With `save_to` the tarball streams to a local file, so a large
-workspace never sits in memory; without it the bytes come back. `thread.workspace.read` fetches
-a single file the same way.
+Run a task, then snapshot what it produced. Once the turn is over, `thread.workspace.snapshot` packs
+the working directory's files into a gzip tarball: those an `include` glob selects, or every one
+without any, and no `exclude` glob does. Globs follow `.gitignore`. With `save_to` the tarball
+streams to a local file, so a large workspace never sits in memory; without it the bytes come back.
+`thread.workspace.read` fetches a single file the same way.
 """
 
 import asyncio

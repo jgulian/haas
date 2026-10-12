@@ -1,17 +1,22 @@
-# The Python SDK reference, rendered from the docstrings in src/haas by mkdocstrings.
-site_name: OpenHaaS Python SDK
-site_dir: ../../target/doc/python
+# The docs site: the landing page, the examples generated from docs/examples, and the Python
+# SDK reference rendered from its docstrings. scripts/docs.py builds the Rust docs and the HTTP API
+# reference beside it.
+site_name: OpenHaaS
+site_dir: target/doc
 nav:
-  - haas: index.md
-  - haas.events: events.md
-  - haas.openai: openai.md
-  # The Rust docs, served beside this site by scripts/docs.py.
-  - Architecture: /haas/
+  - Home: index.md
+  - Examples: examples.md
+  - Python SDK:
+      - haas: python/index.md
+      - haas.events: python/events.md
+      - haas.openai: python/openai.md
   - HTTP API: /api/
+  - Architecture: /haas/
 theme:
   name: material
   features:
     - navigation.instant
+    - navigation.sections
     - search.highlight
     - content.code.copy
   palette:
@@ -28,12 +33,16 @@ theme:
 markdown_extensions:
   - pymdownx.highlight
   - pymdownx.superfences
+  - pymdownx.snippets
 plugins:
   - search
+  - gen-files:
+      scripts:
+        - scripts/docs_examples.py
   - mkdocstrings:
       handlers:
         python:
-          paths: [src]
+          paths: [sdk/python/src]
           options:
             show_source: true
             show_root_heading: true

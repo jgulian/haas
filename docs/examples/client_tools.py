@@ -1,10 +1,10 @@
-"""Give the agent a tool that runs in this program rather than in the workspace.
+"""Client tools
 
-`@haas.tool` takes the tool's name from the function, its description from the docstring, and
-its argument schema from the type hints. Every tool takes a `haas.ToolContext` first: the
-workspace its call came from, and ids that stay the same if the call is delivered again. The
-client's responder calls it whenever the model does; whatever it raises goes back to the model
-as a tool error.
+Give the agent a tool that runs in this program rather than in the workspace. `@haas.tool` takes the
+tool's name from the function, its description from the docstring, and its argument schema from the
+type hints. Every tool takes a `haas.ToolContext` first: the workspace its call came from, and ids
+that stay the same if the call is delivered again. The client's responder calls it whenever the
+model does; whatever it raises goes back to the model as a tool error.
 """
 
 import asyncio

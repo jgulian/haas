@@ -1,12 +1,12 @@
-"""Measure what a turn cost in its workspace, two ways.
+"""Measuring usage
 
-`thread.command_time()` is the thread's own: how long its commands ran, measured inside the
-guest from when each started until it exited, counting commands that overlap once. A command
-the agent leaves running in the background, polling it now and then, counts the whole time it
-runs. `workspace.vm_usage()` is the workspace's: what its whole VM used on the host, measured
-from outside the guest, so it covers every thread on the workspace and everything the guest
-did, idle time included. Both survive the workspace hibernating, neither counts time it spent
-saved, and a rollback rewinds both.
+Measure what a turn cost in its workspace, two ways. `thread.command_time()` is the thread's own:
+how long its commands ran, measured inside the guest from when each started until it exited,
+counting commands that overlap once. A command the agent leaves running in the background, polling
+it now and then, counts the whole time it runs. `workspace.vm_usage()` is the workspace's: what its
+whole VM used on the host, measured from outside the guest, so it covers every thread on the
+workspace and everything the guest did, idle time included. Both survive the workspace hibernating,
+neither counts time it spent saved, and a rollback rewinds both.
 """
 
 import asyncio

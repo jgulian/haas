@@ -1,8 +1,9 @@
-"""Survive a restart in the middle of a turn.
+"""Resuming after a restart
 
-With a state file, a rerun of this script reuses the workspace and thread its idempotency keys
-name, and its responder answers the thread's model calls again. The second `run` with the same
-key waits on the turn the first run started instead of sending the message twice.
+Survive a restart in the middle of a turn. With a state file, a rerun of this script reuses the
+workspace and thread its idempotency keys name, and its responder answers the thread's model calls
+again. The second `run` with the same key waits on the turn the first run started instead of sending
+the message twice.
 """
 
 import asyncio

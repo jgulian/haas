@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Build the Rust API docs, including private items, the HTTP API reference and the Python SDK
-reference, and optionally serve them locally."""
+"""Build the docs site, with its examples and the Python SDK reference, the Rust API docs,
+including private items, and the HTTP API reference, and optionally serve them locally."""
 
 import argparse
 import functools
@@ -17,9 +17,8 @@ from check import PYTHON
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "target/doc"
 HEADER = ROOT / "scripts/rustdoc-header.html"
-# Builds the Python SDK reference into `target/doc/python`, beside the Rust docs so one server
-# serves both.
-SDK_CONFIG = ROOT / "sdk/python/mkdocs.yml"
+# The docs site, which owns the root of the output; the other docs are built into it.
+SITE_CONFIG = ROOT / "mkdocs.yml"
 # The HTTP API reference: a page that renders the pinned OpenAPI description beside it.
 API_PAGE = ROOT / "scripts/api-docs.html"
 OPENAPI = ROOT / "tests/fixtures/openapi.json"
@@ -44,8 +43,14 @@ def check_test_references():
 def build():
     check_test_references()
     subprocess.run([sys.executable, ROOT / "scripts/diagrams.py"], check=True)
-    # Rustdoc never deletes pages for removed crates or modules.
+    # Rustdoc never deletes pages for removed crates or modules. MkDocs empties the output
+    # directory itself, so it runs before the others write into it.
     shutil.rmtree(DOCS, ignore_errors=True)
+    subprocess.run(
+        [*PYTHON, "mkdocs", "build", "--strict", "--config-file", SITE_CONFIG],
+        cwd=ROOT,
+        check=True,
+    )
     subprocess.run(
         ["cargo", "doc", "--locked", "--no-deps", "--lib", "--document-private-items"],
         cwd=ROOT,
@@ -57,18 +62,9 @@ def build():
             f"--html-in-header {HEADER}",
         },
     )
-    subprocess.run(
-        [*PYTHON, "mkdocs", "build", "--strict", "--config-file", SDK_CONFIG],
-        cwd=ROOT,
-        check=True,
-    )
     (DOCS / "api").mkdir()
     shutil.copy(API_PAGE, DOCS / "api/index.html")
     shutil.copy(OPENAPI, DOCS / "api/openapi.json")
-    # Rustdoc writes no page at the root, so send it to the crate docs.
-    (DOCS / "index.html").write_text(
-        '<meta http-equiv="refresh" content="0; url=haas/">'
-    )
 
 
 def main():

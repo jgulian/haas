@@ -1,9 +1,10 @@
-"""Install a project's toolchain once, when its workspace is built.
+"""One-time setup scripts
 
-`setup` runs as root in the workspace directory after the project's files are in place and
-before any thread starts, so every turn finds Java and uv already installed. It runs once: the
-workspace's first save holds what it installed, and a rerun with the same idempotency key
-reuses the workspace instead of installing again.
+Install a project's toolchain once, when its workspace is built. `setup` runs as root in the
+workspace directory after the project's files are in place and before any thread starts, so every
+turn finds Java and uv already installed. It runs once: the workspace's first save holds what it
+installed, and a rerun with the same idempotency key reuses the workspace instead of installing
+again.
 """
 
 import asyncio

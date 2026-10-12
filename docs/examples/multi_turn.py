@@ -1,8 +1,9 @@
-"""Hold a conversation with one thread on a workspace cloned from a Git repository.
+"""Multi-turn conversations
 
-The SDK clones the repository on this machine, with this machine's Git credentials, and uploads
-it with its history. Each `run` sends a message and waits for the turn to finish; the workspace
-keeps every file earlier turns wrote.
+Hold a conversation with one thread on a workspace cloned from a Git repository. The SDK clones the
+repository on this machine, with this machine's Git credentials, and uploads it with its history.
+Each `run` sends a message and waits for the turn to finish; the workspace keeps every file earlier
+turns wrote.
 """
 
 import asyncio

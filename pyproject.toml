@@ -13,6 +13,7 @@ members = ["sdk/python"]
 [dependency-groups]
 dev = [
     "datamodel-code-generator>=0.83,<1",
+    "mkdocs-gen-files>=0.6,<1",
     "mkdocs-material>=9.6,<10",
     "mkdocstrings[python]>=1,<2",
     "pyright>=1.1.400,<2",

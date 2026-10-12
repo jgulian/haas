@@ -1,8 +1,8 @@
-"""Answer the harness's model calls through OpenRouter instead of OpenAI.
+"""Other model providers
 
-`OpenAIModel` speaks the OpenAI Responses API, so any endpoint serving that API works with a
-`base_url`. OpenRouter stores no responses, which suits HaaS: the harness resends the history it
-needs on every call.
+Answer the harness's model calls through OpenRouter instead of OpenAI. `OpenAIModel` speaks the
+OpenAI Responses API, so any endpoint serving that API works with a `base_url`. OpenRouter stores no
+responses, which suits HaaS: the harness resends the history it needs on every call.
 """
 
 import asyncio

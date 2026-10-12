@@ -1,9 +1,10 @@
-"""Move files between this program and the workspace while the agent works.
+"""Moving files mid-turn
 
-A tool's `ctx.workspace` is the workspace its call came from, and the model only names a path.
-`workspace.read(path)` returns one file's bytes, and `workspace.read(path, save_to=dest)` streams
-it to a local file instead, so a large file never sits in memory. `workspace.write(path, data)`
-puts bytes at a path in the workspace. Either way the bytes skip the model's tokens.
+Move files between this program and the workspace while the agent works. A tool's `ctx.workspace` is
+the workspace its call came from, and the model only names a path. `workspace.read(path)` returns
+one file's bytes, and `workspace.read(path, save_to=dest)` streams it to a local file instead, so a
+large file never sits in memory. `workspace.write(path, data)` puts bytes at a path in the
+workspace. Either way the bytes skip the model's tokens.
 """
 
 import asyncio

@@ -1,9 +1,9 @@
-"""Read the time the agent sees.
+"""The workspace's clock
 
-The harness gives the model the workspace's clock, never this machine's, so dates the agent
-writes, such as "today" in a changelog, follow it. `workspace.clock()` reads that clock, as a
-UTC `datetime`, so a tool can stamp its records on the same timeline. It is queued in the
-thread's log like the file operations, from a tool's `ctx.workspace` or from
+Read the time the agent sees. The harness gives the model the workspace's clock, never this
+machine's, so dates the agent writes, such as "today" in a changelog, follow it. `workspace.clock()`
+reads that clock, as a UTC `datetime`, so a tool can stamp its records on the same timeline. It is
+queued in the thread's log like the file operations, from a tool's `ctx.workspace` or from
 `thread.workspace` once the turn is over.
 """
 

@@ -1,8 +1,9 @@
-"""Give each harness the settings only it reads, through `harness_options`.
+"""Harness-specific options
 
-OpenCode takes `agent`, the profile it answers as: `plan` only reads and proposes, while
-`build`, its default, also edits and runs commands. Codex takes `reasoning_effort` and `name`.
-Both threads share one workspace. Needs `HAAS_URL` and `OPENAI_API_KEY`.
+Give each harness the settings only it reads, through `harness_options`. OpenCode takes `agent`, the
+profile it answers as: `plan` only reads and proposes, while `build`, its default, also edits and
+runs commands. Codex takes `reasoning_effort` and `name`. Both threads share one workspace. Needs
+`HAAS_URL` and `OPENAI_API_KEY`.
 """
 
 import asyncio
