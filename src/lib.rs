@@ -4,6 +4,12 @@
 //! demand, move between machines, and share multi-tenant machines that scale with load. Logging
 //! every request makes workspaces persistent and makes sessions exportable as training data.
 //!
+//! A workspace always makes forward progress under failure: no failure may return it to a state
+//! it then fails from again. Where a failure would otherwise panic, or a restore can't get past
+//! it, the VM shuts down and the workspace comes back up by booting from its saved disks instead
+//! of replaying what failed. A fault may cost the work held in memory, but never traps the
+//! workspace in a loop of restoring and failing.
+//!
 //! - [`api`]: the HTTP API and websocket clients use, backed only by the database and file store.
 //! - [`service`]: what every unit's binary shares: flags, handles and the shutdown signal.
 //! - [`database`]: the shared tables the services coordinate through, on SQLite or Postgres.
