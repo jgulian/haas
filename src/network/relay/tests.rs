@@ -297,11 +297,22 @@ async fn udp_dns_reaches_the_resolver_and_answers_from_the_gateway() -> Result<(
 }
 
 #[tokio::test]
-async fn tcp_dns_to_the_gateway_reaches_the_resolver() -> Result<()> {
+async fn tcp_dns_to_any_address_reaches_the_resolver() -> Result<()> {
+    for (destination, port) in [
+        (SocketAddrV4::new(GATEWAY, DNS_PORT), 40007),
+        (SocketAddrV4::new([198, 51, 100, 1].into(), DNS_PORT), 40008),
+    ] {
+        tcp_dns_reaches_the_resolver(destination, port).await?;
+    }
+
+    Ok(())
+}
+
+async fn tcp_dns_reaches_the_resolver(destination: SocketAddrV4, port: u16) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let resolver = TcpListener::bind("127.0.0.1:0").await?;
         let (mut guest, relay) = setup(resolver.local_addr()?);
-        let handle = guest.connect(SocketAddrV4::new(GATEWAY, DNS_PORT), 40007);
+        let handle = guest.connect(destination, port);
         let accepted = resolver.accept();
         tokio::pin!(accepted);
         loop {

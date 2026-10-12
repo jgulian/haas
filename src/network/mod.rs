@@ -59,8 +59,8 @@ impl NetworkManager {
 
 /// A VM's end of its relay. Each message is one complete Ethernet frame.
 pub struct NetworkAttachment {
-    pub outbound: mpsc::Sender<Bytes>,
-    pub inbound: mpsc::Receiver<Bytes>,
+    pub(crate) outbound: mpsc::Sender<Bytes>,
+    pub(crate) inbound: mpsc::Receiver<Bytes>,
 }
 
 /// The first `nameserver` address in a resolv.conf.

@@ -347,8 +347,8 @@ async fn forward(query: Bytes, resolver: SocketAddr) -> anyhow::Result<Bytes> {
 }
 
 /// Relays the guest's IPv4 TCP connections through host sockets, and its DNS to `resolver`,
-/// until either end of the VM's attachment is dropped. TCP to the gateway's DNS port reaches
-/// `resolver` too.
+/// until either end of the VM's attachment is dropped. TCP to port 53 on any address reaches
+/// `resolver` too, so all of the guest's plain DNS uses the host's resolver.
 pub(super) async fn run(
     mut from_guest: mpsc::Receiver<Bytes>,
     to_guest: mpsc::Sender<Bytes>,
@@ -399,7 +399,7 @@ pub(super) async fn run(
                 .is_ok()
             {
                 let handle = sockets.add(socket);
-                let upstream = if flow.destination == SocketAddrV4::new(GATEWAY, DNS_PORT) {
+                let upstream = if flow.destination.port() == DNS_PORT {
                     resolver
                 } else {
                     flow.destination.into()

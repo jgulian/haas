@@ -2,11 +2,13 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 use tokio::process::Command;
 
-/// QEMU binds the SSH forward itself (port 0), so no other process can take the port first.
+/// QEMU's own network, which only carries SSH from the host: `restrict=on` cuts the guest off
+/// from the internet and the host's services, and IPv6 is off. QEMU binds the SSH forward
+/// itself (port 0), so no other process can take the port first.
 pub(super) fn configure(command: &mut Command) {
     command.args([
         "-netdev",
-        "user,id=net0,hostfwd=tcp:127.0.0.1:0-:22",
+        "user,id=net0,restrict=on,ipv6=off,hostfwd=tcp:127.0.0.1:0-:22",
         "-device",
         "virtio-net-pci,netdev=net0",
     ]);

@@ -13,7 +13,9 @@ mounts:
   - [LABEL={label}, {mount}, ext4, "defaults,nofail", "0", "2"]
 # bootcmd runs before cloud-init creates the SSH user, so SSH readiness implies a running agent.
 bootcmd:
-  - [apk, add, qemu-guest-agent]
+  # The relay is the guest's only network, so it comes up before any package install.
+  - |
+{network_setup}  - [apk, add, qemu-guest-agent]
   - [rc-update, add, qemu-guest-agent, default]
   - [rc-service, qemu-guest-agent, start]
   # The workspace runner keeps its sessions here; /run is tmpfs, emptied on every boot.
@@ -22,7 +24,6 @@ packages:
   # The OpenCode harness runs its shell, glob and grep tools through `bash -c`.
   - bash
   - git
-  - iproute2
   - python3
 ssh_genkeytypes: [ed25519]
 disable_root: true
@@ -31,10 +32,3 @@ write_files:
     permissions: '0600'
     content: |
       permit nopass haas as root
-  - path: /etc/local.d/haas-network.start
-    permissions: '0755'
-    content: |
-{network_setup}
-runcmd:
-  - [rc-update, add, local, default]
-  - [/etc/local.d/haas-network.start]

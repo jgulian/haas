@@ -1,4 +1,3 @@
-use bytes::Bytes;
 use clap::Parser;
 use haas::{
     database::{
@@ -10,7 +9,7 @@ use haas::{
         HarnessType,
         contract::{Request, Response},
     },
-    network::{NetworkAttachment, NetworkManager},
+    network::NetworkManager,
     tools::{
         AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool, WriteStdinRequest,
@@ -31,7 +30,6 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UdpSocket, UnixStream},
     runtime::Runtime,
-    sync::mpsc,
 };
 
 #[tokio::test]
@@ -93,57 +91,12 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
 #[tokio::test]
 #[ignore = "requires QEMU and HAAS_QEMU_IMAGE"]
 async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
-    /// The relay's ends of an attachment, answered by hand instead of by a relay.
-    struct Relay {
-        from_guest: mpsc::Receiver<Bytes>,
-        to_guest: mpsc::Sender<Bytes>,
-    }
-
-    fn attach() -> (NetworkAttachment, Relay) {
-        let (outbound, from_guest) = mpsc::channel(64);
-        let (to_guest, inbound) = mpsc::channel(64);
-
-        (
-            NetworkAttachment { outbound, inbound },
-            Relay {
-                from_guest,
-                to_guest,
-            },
+    /// Checks that the guest resolves the relay's gateway to the relay's MAC address.
+    async fn reach_gateway(vm: &Qemu) -> anyhow::Result<()> {
+        let output = tokio::time::timeout(
+            Duration::from_secs(15),
+            vm.exec("doas -n ip neigh flush dev eth1; ping -c 1 -W 2 192.0.2.1 >/dev/null 2>&1; ip neigh show 192.0.2.1 dev eth1"),
         )
-    }
-
-    async fn exchange_arp(vm: &Qemu, session: &mut Relay) -> anyhow::Result<()> {
-        let guest = vm.exec("doas -n ip neigh flush dev eth1; ping -c 1 -W 2 192.0.2.1 >/dev/null 2>&1; ip neigh show 192.0.2.1 dev eth1");
-        let relay = async {
-            loop {
-                let frame = session
-                    .from_guest
-                    .recv()
-                    .await
-                    .ok_or_else(|| anyhow::anyhow!("Guest packet stream closed"))?;
-                if frame.len() < 42
-                    || frame[12..14] != [8, 6]
-                    || frame[20..22] != [0, 1]
-                    || frame[38..42] != [192, 0, 2, 1]
-                {
-                    continue;
-                }
-                let mut reply = vec![0; 42];
-                reply[..6].copy_from_slice(&frame[6..12]);
-                reply[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
-                reply[12..20].copy_from_slice(&frame[12..20]);
-                reply[20..22].copy_from_slice(&[0, 2]);
-                reply[22..28].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
-                reply[28..32].copy_from_slice(&[192, 0, 2, 1]);
-                reply[32..38].copy_from_slice(&frame[22..28]);
-                reply[38..42].copy_from_slice(&frame[28..32]);
-                session.to_guest.send(Bytes::from(reply)).await?;
-                return Ok::<_, anyhow::Error>(());
-            }
-        };
-        let (output, ()) = tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::try_join!(guest, relay)
-        })
         .await??;
         assert!(output.success(), "{}", output.stderr);
         assert!(
@@ -159,7 +112,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     let archive = empty_archive(root.path())?;
     let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let directory = vm_directory(root.path(), "vm")?;
-    let (attachment, mut session) = attach();
+    let network = NetworkManager::new()?;
     let vm = Qemu::builder(image.join("base.qcow2"))
         .seed(image.join("seed.img"))
         .ssh(SshConfig {
@@ -169,7 +122,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, 1, attachment)
+        .spawn(&archive, &directory, 1, network.attach())
         .await?;
     vm.wait_until_ready().await?;
     let boot = tokio::time::timeout(Duration::from_secs(120), vm.exec(
@@ -180,16 +133,15 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         "Guest image must configure the relay NIC at boot: {}",
         boot.stderr
     );
-    exchange_arp(&vm, &mut session).await?;
+    reach_gateway(&vm).await?;
     vm.persist("saves/persisted").await?;
-    exchange_arp(&vm, &mut session).await?;
+    reach_gateway(&vm).await?;
 
     let manifest = vm.hibernate("saves/hibernated").await?;
     vm.kill().await?;
-    let (attachment, mut session) = attach();
-    let restored = Qemu::restore(manifest, &directory, 2, attachment).await?;
+    let restored = Qemu::restore(manifest, &directory, 2, network.attach()).await?;
     restored.wait_until_ready().await?;
-    exchange_arp(&restored, &mut session).await?;
+    reach_gateway(&restored).await?;
     restored.kill().await?;
 
     Ok(())
@@ -257,15 +209,10 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         }
     })
     .await?;
-    let startup = vm.exec("ip -4 route get 198.51.100.10 ipproto tcp; test -x /etc/local.d/haas-network.start; test -e /etc/runlevels/default/local").await?;
-    anyhow::ensure!(
-        startup.success() && startup.stdout.contains("dev eth1"),
-        "startup routing missing: {} {}",
-        startup.stdout,
-        startup.stderr
-    );
     vm.wait_until_ready().await?;
-    let routes = vm.exec("ip -4 route get 198.51.100.10 ipproto tcp; ip -4 route get 203.0.113.10 ipproto tcp; ip -4 route get 198.51.100.10 ipproto udp; ip -4 route get 10.0.2.2 from 10.0.2.15 ipproto tcp; ip -4 rule show").await?;
+    let routes = vm
+        .exec("ip -4 route get 198.51.100.10; ip -4 route get 10.0.2.2")
+        .await?;
     anyhow::ensure!(routes.success(), "{}", routes.stderr);
     let lines: Vec<_> = routes
         .stdout
@@ -277,25 +224,24 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         "{}",
         routes.stdout
     );
-    assert!(lines[1].contains("dev eth1"), "{}", routes.stdout);
-    assert!(lines[2].contains("dev eth0"), "{}", routes.stdout);
-    assert!(lines[3].contains("dev eth0"), "{}", routes.stdout);
-    assert_eq!(
-        routes
-            .stdout
-            .lines()
-            .filter(|line| line.starts_with("100:"))
-            .count(),
-        1
+    assert!(lines[1].contains("dev eth0"), "{}", routes.stdout);
+
+    // QEMU's network reaches neither the host's loopback services nor its DNS.
+    let loopback = TcpListener::bind("127.0.0.1:0").await?;
+    let loopback_port = loopback.local_addr()?.port();
+    let escape = vm
+        .exec(&format!("timeout 5 nc 10.0.2.2 {loopback_port} </dev/null"))
+        .await?;
+    assert!(!escape.success(), "{} {}", escape.stdout, escape.stderr);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), loopback.accept())
+            .await
+            .is_err(),
+        "The guest reached the host's loopback through QEMU's network"
     );
-    assert_eq!(
-        routes
-            .stdout
-            .lines()
-            .filter(|line| line.starts_with("110:"))
-            .count(),
-        1
-    );
+    let qemu_dns = vm.exec("timeout 10 nslookup example.com 10.0.2.3").await?;
+    assert!(!qemu_dns.success(), "{}", qemu_dns.stdout);
+
     let dns = vm
         .exec("grep -qx 'nameserver 192.0.2.1' /etc/resolv.conf && nslookup example.com")
         .await?;
