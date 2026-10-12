@@ -7,9 +7,10 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 /// A request for the workspace: what to do, and whether its answer must be durable.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct WorkspaceRequest {
     #[serde(flatten)]
     pub tool: WorkspaceTool,
@@ -22,29 +23,31 @@ pub struct WorkspaceRequest {
 }
 
 /// What a [`WorkspaceRequest`] asks the workspace to do.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkspaceTool {
     /// The workspace's [`WorkspaceMetadata`]. A harness asks once, before its first turn.
+    #[schema(title = "Metadata")]
     Metadata,
     /// The guest's clock: what time it is for the model. A harness asks before every turn, and
     /// whenever the model asks the time.
+    #[schema(title = "Clock")]
     Clock,
+    #[schema(title = "Shell")]
     Shell(ShellRequest),
+    #[schema(title = "WriteStdin")]
     WriteStdin(WriteStdinRequest),
     /// Copy one file, relative to the working directory, into the file store.
-    ReadFile {
-        path: String,
-    },
+    #[schema(title = "ReadFile")]
+    ReadFile { path: String },
     /// Copy the file-store object `key` to `path`, relative to the working directory, creating
     /// its directories and replacing any file there.
-    WriteFile {
-        path: String,
-        key: String,
-    },
+    #[schema(title = "WriteFile")]
+    WriteFile { path: String, key: String },
     /// Copy a gzip tarball of the working directory's files into the file store: those an
     /// `include` glob selects, or all of them without any, and no `exclude` glob does. Globs
     /// follow `.gitignore`, as `runner.py`'s `files` describes.
+    #[schema(title = "Snapshot")]
     Snapshot {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         include: Vec<String>,
@@ -54,13 +57,14 @@ pub enum WorkspaceTool {
     /// Nothing but a checkpoint, which this request always takes whatever its `checkpoint` says.
     /// The harness manager sends it ahead of a request that waits for durability; harnesses
     /// never see it.
+    #[schema(title = "Checkpoint")]
     Checkpoint,
 }
 
 /// Run a command in the workspace. Without `yield_time_ms` it runs to completion; with it, the
 /// call returns after that long with the output so far and, if the command still runs, a session
 /// ID for [`WriteStdinRequest`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShellRequest {
     /// The program and its arguments. No shell is added; a harness names its own.
@@ -85,7 +89,7 @@ pub struct ShellRequest {
 /// What happens to the rest of a command's process group, such as `cmd &`, once the command
 /// itself exits. Each harness picks the rule its upstream follows; processes that left the group
 /// are never touched.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AfterExit {
     /// SIGKILL the group, as Codex does when it drops a finished session.
@@ -97,7 +101,7 @@ pub enum AfterExit {
 
 /// Write to a running command's standard input, or poll it when `chars` is empty. It returns
 /// the output produced since the last call after `yield_time_ms`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteStdinRequest {
     pub session_id: u64,

@@ -32,7 +32,7 @@ async fn a_client_answers_a_model_call_and_follows_the_thread() -> Result<()> {
         .await?;
     assert_eq!(message.0, 201);
 
-    let log = server.log(thread, 0, 0).await?;
+    let log = server.log(thread, 0).await?;
     assert_eq!(log["rows"].as_array().unwrap().len(), 1);
     assert_eq!(
         log["rows"][0]["data"],
@@ -77,7 +77,7 @@ async fn a_client_answers_a_model_call_and_follows_the_thread() -> Result<()> {
         json!({ "type": "accepted", "thread_id": thread, "request_id": ids[0].0 })
     );
 
-    let log = server.log(thread, next, 5000).await?;
+    let log = server.log(thread, next).await?;
     let rows = log["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1]["type"], "response");
@@ -90,34 +90,6 @@ async fn a_client_answers_a_model_call_and_follows_the_thread() -> Result<()> {
     assert_eq!(stored[0].entry_type, EntryType::Response);
     assert_eq!(stored[0].responds_to, Some(ids[0]));
     socket.expect_silence().await?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_long_poll_returns_when_a_row_arrives_or_the_wait_ends() -> Result<()> {
-    let server = Server::start().await?;
-    let workspace = server.create_workspace(json!({})).await?;
-    let thread = server.create_thread(workspace, json!([])).await?;
-
-    let empty = server.log(thread, 0, 300).await?;
-    assert_eq!(empty, json!({ "rows": [], "next": 0 }));
-
-    let waiting = {
-        let server = server.clone();
-        tokio::spawn(async move { server.log(thread, 0, 10_000).await })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    server
-        .post(
-            &format!("/threads/{thread}/messages"),
-            json!({ "text": "late" }),
-        )
-        .await?;
-    let log: Value = waiting.await??;
-    assert_eq!(log["rows"][0]["data"]["text"], "late");
-    assert_eq!(log["next"], log["rows"][0]["event_id"]);
-    assert_eq!(EventId(log["next"].as_i64().unwrap()), EventId(1));
 
     Ok(())
 }
@@ -250,7 +222,7 @@ async fn messages_and_interrupts_are_responses_and_deleting_is_idempotent() -> R
         .await?;
     assert_eq!(status, 404);
 
-    let log = server.log(thread, 0, 0).await?;
+    let log = server.log(thread, 0).await?;
     let data = log["rows"]
         .as_array()
         .unwrap()
@@ -524,7 +496,7 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
         socket.next_json().await?,
         json!({ "type": "withdrawn", "thread_id": thread, "request_id": rolled_back.0 })
     );
-    let marker = server.log(thread, rolled_back.0, 0).await?;
+    let marker = server.log(thread, rolled_back.0).await?;
     assert_eq!(marker["rows"][0]["type"], "rollback");
     assert_eq!(marker["rows"][0]["data"], json!({ "from": speculative.0 }));
 

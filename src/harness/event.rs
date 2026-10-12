@@ -13,20 +13,24 @@ use serde_json::Value;
 #[serde(tag = "type", rename_all = "snake_case")]
 #[schemars(transform = title_variants)]
 pub enum Event {
+    /// The harness started a turn for a user message that arrived while it was idle. Messages
+    /// sent during a turn join it.
     TurnStarted,
-    TurnFinished {
-        outcome: TurnOutcome,
-    },
+    /// The turn ended, and the harness is idle until the next user message.
+    TurnFinished { outcome: TurnOutcome },
     /// Text or reasoning the model wrote: one part of its message, whole, once the part is
     /// complete. Each part has one.
     Content {
+        /// The model's message the part belongs to.
         message_id: String,
+        /// Unique to the part within its message.
         part_id: String,
         kind: ContentKind,
         text: String,
     },
     /// The model called a tool, named and with arguments as the harness shows them natively.
     ToolStarted {
+        /// The ID its [`Event::ToolFinished`] carries too.
         call_id: String,
         tool: String,
         arguments: Value,
@@ -40,6 +44,7 @@ pub enum Event {
     },
 }
 
+/// Whether [`Event::Content`] is the model's answer or its reasoning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentKind {
@@ -47,12 +52,16 @@ pub enum ContentKind {
     Reasoning,
 }
 
+/// How a turn ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[schemars(transform = title_variants)]
 pub enum TurnOutcome {
+    /// The model finished its answer.
     Completed,
+    /// An interrupt stopped the turn.
     Interrupted { reason: Option<String> },
+    /// The harness gave up on the turn; `message` is its explanation.
     Failed { message: String },
 }
 

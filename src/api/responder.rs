@@ -1,7 +1,7 @@
 //! The websocket through which a client answers the model and client requests of its
 //! workspaces' threads. A connection subscribes once, becomes its workspaces' only responder,
 //! and then polls the database: it sends each open request once, withdraws requests that are
-//! no longer open, and writes the client's answers as responses. Start at [`Responder`].
+//! no longer open, and writes the client's answers as responses. Start at [`connect`].
 
 use std::{collections::HashSet, ops::ControlFlow};
 
@@ -16,6 +16,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::{MissedTickBehavior, interval};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -46,14 +47,17 @@ pub(super) struct Responder {
     sent: HashSet<(ThreadId, EventId)>,
 }
 
-#[derive(Deserialize)]
+/// A message from the client. The first must subscribe, and only the first.
+#[derive(Deserialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum ClientMessage {
+pub(super) enum ClientMessage {
+    #[schema(title = "Subscribe")]
     Subscribe {
         workspaces: Vec<WorkspaceId>,
         #[serde(default = "ClientMessage::default_targets")]
         targets: Vec<Target>,
     },
+    #[schema(title = "Answer")]
     Answer {
         thread_id: ThreadId,
         request_id: EventId,
@@ -67,13 +71,15 @@ impl ClientMessage {
     }
 }
 
-#[derive(Serialize)]
+/// A message to the client.
+#[derive(Serialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum ServerMessage {
+pub(super) enum ServerMessage {
+    #[schema(title = "Subscribed")]
     Subscribed,
-    Error {
-        message: String,
-    },
+    #[schema(title = "Error")]
+    Error { message: String },
+    #[schema(title = "Request")]
     Request {
         workspace_id: WorkspaceId,
         thread_id: ThreadId,
@@ -81,14 +87,17 @@ enum ServerMessage {
         target: Target,
         data: Value,
     },
+    #[schema(title = "Withdrawn")]
     Withdrawn {
         thread_id: ThreadId,
         request_id: EventId,
     },
+    #[schema(title = "Accepted")]
     Accepted {
         thread_id: ThreadId,
         request_id: EventId,
     },
+    #[schema(title = "Rejected")]
     Rejected {
         thread_id: ThreadId,
         request_id: EventId,
@@ -97,9 +106,9 @@ enum ServerMessage {
 }
 
 /// Why an answer wasn't written.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
-enum Rejection {
+pub(super) enum Rejection {
     /// The request was answered, rolled back or closed, or never existed.
     NotPending,
     ThreadDead,
@@ -107,21 +116,30 @@ enum Rejection {
     Invalid,
 }
 
-impl Responder {
-    /// `GET /responder`: upgrades to the websocket. The connection ends when the client
-    /// leaves, sends something invalid, or loses a workspace to a newer connection, and on a
-    /// database error.
-    pub(super) async fn connect(
-        State(database): State<Database>,
-        upgrade: WebSocketUpgrade,
-    ) -> HttpResponse {
-        upgrade.on_upgrade(|socket| async move {
-            if let Err(error) = Self::serve(database, socket).await {
-                tracing::warn!("Responder connection ended: {error:#}");
-            }
-        })
-    }
+/// Open the responder websocket, which answers the model and client requests of the
+/// workspaces it subscribes to.
+///
+/// The client sends `ClientMessage`s and receives `ServerMessage`s, as JSON text. The
+/// connection ends when the client leaves, sends something invalid, or loses a workspace to
+/// a newer connection, which closes it with code 4000, and on a database error.
+#[utoipa::path(
+    get,
+    path = "/responder",
+    operation_id = "connect_responder",
+    responses((status = 101, description = "Switched to the websocket")),
+)]
+pub(super) async fn connect(
+    State(database): State<Database>,
+    upgrade: WebSocketUpgrade,
+) -> HttpResponse {
+    upgrade.on_upgrade(|socket| async move {
+        if let Err(error) = Responder::serve(database, socket).await {
+            tracing::warn!("Responder connection ended: {error:#}");
+        }
+    })
+}
 
+impl Responder {
     async fn serve(database: Database, socket: WebSocket) -> Result<()> {
         let Some(mut responder) = Self::subscribe(database, socket).await? else {
             return Ok(());

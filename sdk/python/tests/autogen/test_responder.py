@@ -50,7 +50,7 @@ def test_handlers_run_concurrently_and_failures_become_errors(server, harness):
             """Fails."""
             raise RuntimeError("no such ticket")
 
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace, thread = await thread_on_new_workspace(haas, [slow, fail])
             async with haas.responder(
                 [workspace], model=Completes(), tools=[slow, fail]
@@ -94,7 +94,7 @@ def test_an_interrupt_cancels_the_running_handler(server, harness):
                 raise
             return "never reached"
 
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace, thread = await thread_on_new_workspace(haas, [slow])
             async with haas.responder([workspace], tools=[slow]):
                 request = harness.request_tool(thread.id, "slow", {})
@@ -108,7 +108,7 @@ def test_an_interrupt_cancels_the_running_handler(server, harness):
 
 def test_a_newer_responder_takes_over_and_the_older_one_stops(server, harness):
     async def scenario():
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace, thread = await thread_on_new_workspace(haas)
             first = asyncio.create_task(
                 haas.responder([workspace], model=Completes()).run()
@@ -136,7 +136,7 @@ def test_a_responder_rides_out_an_api_restart(server, harness):
             await release.wait()
             return "done"
 
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace, thread = await thread_on_new_workspace(haas, [slow])
             async with haas.responder([workspace], tools=[slow]):
                 request = harness.request_tool(thread.id, "slow", {})
@@ -168,7 +168,7 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
             await asyncio.to_thread(server.stop)
             return "ticket 12"
 
-        async with Haas(server.url, state=state) as haas:
+        async with Haas(server.url, poll_interval=0.05, state=state) as haas:
             workspace, thread = await thread_on_new_workspace(haas, [slow])
             async with haas.responder([workspace], tools=[slow]):
                 request = harness.request_tool(thread.id, "slow", {})
@@ -192,7 +192,7 @@ def test_a_restarted_client_sends_a_saved_answer_without_running_the_handler(
             raise AssertionError("the saved answer should be sent instead")
 
         async with (
-            Haas(server.url, state=state) as haas,
+            Haas(server.url, poll_interval=0.05, state=state) as haas,
             haas.responder([workspace_id], tools=[slow]),
         ):
             assert await response(harness, thread_id, request) == {
@@ -212,7 +212,7 @@ def test_a_tool_gets_validated_arguments_and_its_calls_context(server, harness):
             """Read a ticket."""
             return f"{ctx.workspace.id}/{ctx.thread_id}/{ctx.request_id}: {ticket}"
 
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace, thread = await thread_on_new_workspace(haas, [lookup])
             async with haas.responder([workspace], tools=[lookup]):
                 good = harness.request_tool(thread.id, "lookup", {"ticket": "ENG-12"})
@@ -255,7 +255,7 @@ def test_the_model_gets_images_in_place_of_their_references(server, harness):
             ]
         }
         model = Records()
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace, thread = await thread_on_new_workspace(haas)
             async with haas.responder([workspace], model=model):
                 request = harness.request_model(thread.id, body)
@@ -286,7 +286,7 @@ def test_a_model_request_over_a_mebibyte_is_answered(server, harness):
                 }
             ]
         }
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace, thread = await thread_on_new_workspace(haas)
             async with haas.responder([workspace], model=Completes()):
                 request = harness.request_model(thread.id, body)

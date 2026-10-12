@@ -47,7 +47,7 @@ def test_query_runs_one_turn_on_a_workspace_of_the_directory_then_deletes_it(
     (source / "sub" / "b.txt").write_text("b")
 
     async def scenario():
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             query = asyncio.create_task(
                 haas.query(
                     "What is here?",

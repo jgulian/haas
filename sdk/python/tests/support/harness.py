@@ -1,10 +1,11 @@
 """Plays the harness manager by writing thread log rows straight into the SQLite file."""
 
-import dataclasses
 import json
 import sqlite3
 from pathlib import Path
 from typing import Any
+
+from haas import VmUsage
 
 
 class FakeHarness:
@@ -109,12 +110,12 @@ class FakeHarness:
                 (2**62, thread_id),
             )
 
-    def set_vm_usage(self, workspace_id: int, usage: Any) -> None:
+    def set_vm_usage(self, workspace_id: int, usage: VmUsage) -> None:
         """Records the workspace VM's usage, as the workspace service does with each answer."""
         with self._connect() as connection:
             connection.execute(
                 "UPDATE workspaces SET vm_usage = ? WHERE id = ?",
-                (json.dumps(dataclasses.asdict(usage)), workspace_id),
+                (usage.model_dump_json(), workspace_id),
             )
 
     def rollback(self, thread_id: int, first: int) -> int:

@@ -2,7 +2,8 @@
 //! messages and interrupts, follow thread logs, answer model and client requests, and move
 //! files into and out of a thread's workspace. It
 //! reads and writes only the database and the file store, so any number of API processes can
-//! serve one database. Start at [`router`]; `responder` holds the websocket.
+//! serve one database. Start at [`router`]; `responder` holds the websocket, and [`ApiDoc`]
+//! derives the OpenAPI description from the handlers and their types.
 
 mod error;
 mod files;
@@ -10,15 +11,19 @@ mod responder;
 mod threads;
 mod workspaces;
 
+#[cfg(test)]
+mod tests;
+
 use std::{future::Future, net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result};
 use axum::{
-    Router,
+    Json, Router,
     extract::{DefaultBodyLimit, FromRef},
     routing::{delete, get, post},
 };
 use tokio::net::TcpListener;
+use utoipa::{Modify, OpenApi, openapi};
 
 use crate::{database::Database, file_store::FileStore};
 
@@ -67,13 +72,49 @@ pub fn router(database: Database, file_store: Arc<dyn FileStore>) -> Router {
         .route("/threads/{id}/workspace", post(threads::workspace))
         .route("/files", post(files::upload))
         .route("/files/{id}", get(files::download))
-        .route("/responder", get(responder::Responder::connect))
+        .route("/responder", get(responder::connect))
+        .route("/openapi.json", get(|| async { Json(ApiDoc::openapi()) }))
         // Archives are as large as the client's workspace.
         .layer(DefaultBodyLimit::disable())
         .with_state(Services {
             database,
             file_store,
         })
+}
+
+/// The API's OpenAPI description, served at `/openapi.json`. `tests/fixtures/openapi.json` pins
+/// it, and the SDKs' wire types are generated from that file. The responder websocket's messages
+/// are its `ClientMessage` and `ServerMessage` schemas.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "OpenHaaS API",
+        description = "Persistent harness threads on workspace VMs."
+    ),
+    paths(
+        workspaces::create,
+        workspaces::usage,
+        workspaces::delete,
+        threads::create,
+        threads::delete,
+        threads::send,
+        threads::interrupt,
+        threads::log,
+        threads::workspace,
+        files::upload,
+        files::download,
+        responder::connect,
+    ),
+    components(schemas(responder::ClientMessage, responder::ServerMessage)),
+    modifiers(&ApiDoc)
+)]
+struct ApiDoc;
+
+/// Drops the license utoipa reads from `Cargo.toml`, which names none.
+impl Modify for ApiDoc {
+    fn modify(&self, description: &mut openapi::OpenApi) {
+        description.info.license = None;
+    }
 }
 
 /// Serves the API on `listen` until `shutdown` completes. Requests still running are

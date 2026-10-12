@@ -48,7 +48,7 @@ async def next_message(thread, seen=()):
 
 def scenario_with_thread(server, scenario):
     async def run():
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace = await haas.create_workspace()
             thread = await workspace.create_thread(model="gpt-5")
             await scenario(thread)

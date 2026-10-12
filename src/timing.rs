@@ -58,9 +58,6 @@ pub(crate) const RUNNER_ATTEMPTS: u32 = 3;
 /// How long a workspace waits before retrying a failed runner call.
 pub(crate) const RUNNER_RETRY_DELAY: Duration = Duration::from_secs(1);
 
-/// The longest a client may ask the log endpoint to wait for new rows, in milliseconds.
-pub(crate) const LOG_MAX_WAIT_MS: u64 = 60_000;
-
 /// How long OpenCode may take to start listening.
 pub(crate) const OPENCODE_START_TIMEOUT: Duration = Duration::from_secs(60);
 

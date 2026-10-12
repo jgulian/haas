@@ -20,6 +20,6 @@ fn the_event_schema_fixture_is_current() {
         fs::read_to_string(SCHEMA_FIXTURE).unwrap(),
         schema,
         "The Event schema changed: run `HAAS_BLESS=1 cargo test event_schema`, then \
-         `python3 scripts/sdk_events.py`"
+         `uv run python scripts/sdk_types.py`"
     );
 }

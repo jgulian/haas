@@ -6,7 +6,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde::Serialize;
+use utoipa::ToSchema;
 
 /// A failed request: its status and a message for the client.
 #[derive(Debug)]
@@ -34,8 +35,19 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let body = ErrorBody {
+            error: self.message,
+        };
+
+        (self.status, Json(body)).into_response()
     }
+}
+
+/// The body of every failed request.
+#[derive(Serialize, ToSchema)]
+pub(super) struct ErrorBody {
+    /// What went wrong, for a person to read.
+    error: String,
 }
 
 /// A database or file store failure.

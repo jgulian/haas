@@ -28,8 +28,9 @@ impl CommandOutput {
 }
 
 /// What a VM has used on the host, measured from outside the guest for the whole VM.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
+#[schema(as = VmUsage)]
 pub struct Usage {
     /// CPU time of the VM's process, its virtual CPUs included.
     pub cpu_ms: u64,

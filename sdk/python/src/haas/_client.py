@@ -5,23 +5,37 @@ names. Start at `Haas`.
 
 import asyncio
 import io
-import json
 import os
 import subprocess
 import tarfile
 import tempfile
 import uuid
 from collections.abc import AsyncGenerator, Iterable, Mapping
-from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, overload
 
 import httpx
+from pydantic import ValidationError
 
+from ._api import (
+    Clock,
+    Consistency,
+    CreateThread,
+    Interrupt,
+    ReadFile,
+    SendMessage,
+    Snapshot,
+    ThreadCreated,
+    Uploaded,
+    VmUsage,
+    WorkspaceConfig,
+    WorkspaceCreated,
+    WriteFile,
+    Written,
+)
 from ._models import (
     Conflict,
-    Consistency,
     Git,
     HaasError,
     InvalidRequest,
@@ -32,7 +46,6 @@ from ._models import (
     ThreadBusy,
     TurnFailed,
     TurnResult,
-    VmUsage,
 )
 from ._responder import Responder
 from ._retry import Retryable, retry
@@ -42,14 +55,12 @@ from .events import Content, Failed, TurnFinished, TurnStarted
 if TYPE_CHECKING:
     from ._tools import Tool
 
-# How long each long poll waits on the server for new rows.
-FOLLOW_WAIT_MS = 30_000
-
 
 class Haas:
     """An asyncio client for the HaaS API. Use it as an async context manager.
 
-    `base_url` defaults to the `HAAS_URL` environment variable.
+    `base_url` defaults to the `HAAS_URL` environment variable. Waiting on a thread, as `run`,
+    `follow` and a workspace's file calls do, re-reads its log every `poll_interval` seconds.
 
     With `state`, a local file records the IDs behind idempotency keys, log cursors and
     answers not yet accepted, so a restarted program picks up where it left off. While the API
@@ -63,16 +74,18 @@ class Haas:
         *,
         state: str | Path | None = None,
         give_up_after: float | None = None,
+        poll_interval: float = 1.0,
     ) -> None:
         base_url = base_url or os.environ.get("HAAS_URL")
         if not base_url:
             raise HaasError("Pass base_url or set HAAS_URL to the HaaS API's URL")
         self.base_url = base_url.rstrip("/")
         self._give_up_after = give_up_after
+        self._poll_interval = poll_interval
         self._state = State(state, self.base_url) if state is not None else None
         self._http = httpx.AsyncClient(
             base_url=self.base_url,
-            timeout=httpx.Timeout(60, read=FOLLOW_WAIT_MS / 1000 + 30),
+            timeout=httpx.Timeout(60),
         )
 
     async def __aenter__(self) -> Self:
@@ -108,20 +121,24 @@ class Haas:
         if saved is not None:
             return Workspace(self, saved)
 
-        config = {
-            "consistency": asdict(consistency or Consistency()),
-            "idempotency_key": idempotency_key or new_key(),
-            "setup": setup,
-        }
+        config = WorkspaceConfig(
+            consistency=consistency,
+            idempotency_key=idempotency_key or new_key(),
+            setup=setup,
+        )
         files: list[tuple[str, Any]] = [
-            ("config", (None, json.dumps(config), "application/json"))
+            (
+                "config",
+                (None, config.model_dump_json(exclude_none=True), "application/json"),
+            )
         ]
         if source is not None:
             archive = await _archive(source)
             files.append(("archive", ("source.tar.gz", archive, "application/gzip")))
         body = await self._request("POST", "/workspaces", files=files)
-        self._save("workspaces", idempotency_key, body["workspace_id"])
-        return Workspace(self, body["workspace_id"])
+        created = WorkspaceCreated.model_validate(body)
+        self._save("workspaces", idempotency_key, created.workspace_id)
+        return Workspace(self, created.workspace_id)
 
     async def query(
         self,
@@ -159,9 +176,13 @@ class Haas:
     def workspace(
         self, workspace_id: int, *, thread_id: int | None = None
     ) -> "Workspace":
+        """A handle to an existing workspace, bound to `thread_id` when given. It doesn't call
+        the API, so a missing workspace shows only when the handle is used."""
         return Workspace(self, workspace_id, thread_id=thread_id)
 
     def thread(self, thread_id: int) -> "Thread":
+        """A handle to an existing thread. It doesn't call the API, so a missing thread shows
+        only when the handle is used."""
         return Thread(self, thread_id)
 
     def responder(
@@ -322,7 +343,7 @@ class Workspace:
           rollback undid the request.
         - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
         """
-        answer = await self._ask({"tool": "read_file", "path": path})
+        answer = await self._ask(ReadFile(tool="read_file", path=path))
         return await self._client._download(answer["file"]["key"], _path(save_to))
 
     async def write(self, path: str, data: bytes) -> None:
@@ -334,8 +355,9 @@ class Workspace:
           rollback undid the request.
         - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
         """
-        uploaded = await self._client._request("POST", "/files", content=data)
-        await self._ask({"tool": "write_file", "path": path, "key": uploaded["key"]})
+        body = await self._client._request("POST", "/files", content=data)
+        uploaded = Uploaded.model_validate(body)
+        await self._ask(WriteFile(tool="write_file", path=path, key=uploaded.key))
 
     @overload
     async def snapshot(
@@ -373,7 +395,7 @@ class Workspace:
         - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
         """
         answer = await self._ask(
-            {"tool": "snapshot", "include": list(include), "exclude": list(exclude)}
+            Snapshot(tool="snapshot", include=list(include), exclude=list(exclude))
         )
         return await self._client._download(answer["file"]["key"], _path(save_to))
 
@@ -386,10 +408,10 @@ class Workspace:
           rollback undid the request.
         - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
         """
-        answer = await self._ask({"tool": "clock"})
+        answer = await self._ask(Clock(tool="clock"))
         return datetime.fromtimestamp(answer["clock"] / 1000, tz=UTC)
 
-    async def _ask(self, tool: dict[str, Any]) -> Any:
+    async def _ask(self, tool: ReadFile | WriteFile | Snapshot | Clock) -> Any:
         """Queues `tool` in the bound thread's log, waits for the workspace's answer, and
         returns it."""
         if self._thread_id is None:
@@ -399,12 +421,14 @@ class Workspace:
             )
         thread = Thread(self._client, self._thread_id, workspace_id=self.id)
         body = await self._client._request(
-            "POST", f"/threads/{thread.id}/workspace", json=tool
+            "POST",
+            f"/threads/{thread.id}/workspace",
+            json=tool.model_dump(exclude_none=True),
         )
-        request = body["event_id"]
+        request = Written.model_validate(body).event_id
         after = request
         while True:
-            page = await thread.read(after, limit=1000, wait_ms=FOLLOW_WAIT_MS)
+            page = await thread._next(after)
             for row in page.rows:
                 rolled_back = row.rolled_back
                 if rolled_back is not None and request in rolled_back:
@@ -412,11 +436,9 @@ class Workspace:
                 if row.responds_to == request:
                     answer = row.data["result"]
                     if isinstance(answer, dict) and "error" in answer:
-                        raise HaasError(f"{tool['tool']} failed: {answer['error']}")
+                        raise HaasError(f"{tool.tool} failed: {answer['error']}")
                     if isinstance(answer, dict) and "file_error" in answer:
-                        raise HaasError(
-                            f"{tool['tool']} failed: {answer['file_error']}"
-                        )
+                        raise HaasError(f"{tool.tool} failed: {answer['file_error']}")
                     return answer
             after = page.next
 
@@ -439,34 +461,39 @@ class Workspace:
         if saved is not None:
             return Thread(client, saved, workspace_id=self.id)
 
-        metadata = {**(harness_options or {}), "model": model}
+        # Validated rather than constructed, so the API's harness names are written only there.
+        try:
+            request = CreateThread.model_validate(
+                {
+                    "workspace_id": self.id,
+                    "harness": harness,
+                    "system_prompt": system_prompt,
+                    "tools": [
+                        {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.parameters,
+                        }
+                        for tool in tools
+                    ],
+                    "metadata": {**(harness_options or {}), "model": model},
+                    "idempotency_key": idempotency_key or new_key(),
+                }
+            )
+        except ValidationError as error:
+            raise InvalidRequest(f"POST /threads: {error}") from error
         body = await client._request(
-            "POST",
-            "/threads",
-            json={
-                "workspace_id": self.id,
-                "harness": harness,
-                "system_prompt": system_prompt,
-                "tools": [
-                    {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": tool.parameters,
-                    }
-                    for tool in tools
-                ],
-                "metadata": metadata,
-                "idempotency_key": idempotency_key or new_key(),
-            },
+            "POST", "/threads", json=request.model_dump(exclude_none=True)
         )
-        client._save("threads", saved_as, body["thread_id"])
-        return Thread(client, body["thread_id"], workspace_id=self.id)
+        created = ThreadCreated.model_validate(body)
+        client._save("threads", saved_as, created.thread_id)
+        return Thread(client, created.thread_id, workspace_id=self.id)
 
     async def vm_usage(self) -> VmUsage:
         """What the workspace's VM has used on the host, as of its newest answer or save; zero
         before the VM first runs."""
         body = await self._client._request("GET", f"/workspaces/{self.id}/usage")
-        return VmUsage(**body)
+        return VmUsage.model_validate(body)
 
     async def delete(self) -> None:
         """Mark the workspace and its threads dead. Deleting again succeeds."""
@@ -474,6 +501,9 @@ class Workspace:
 
 
 class Thread:
+    """A thread: one harness session on a workspace, whose log records everything it does.
+    `Workspace.create_thread` makes one, and `Haas.thread` reaches an existing one by ID."""
+
     def __init__(
         self, client: Haas, thread_id: int, *, workspace_id: int | None = None
     ) -> None:
@@ -497,13 +527,11 @@ class Thread:
 
     async def send(self, text: str, *, idempotency_key: str | None = None) -> int:
         """Send a user message once, however often it's retried; returns its event ID."""
-        return await self._append(
-            "messages", {"type": "user_message", "text": text}, idempotency_key
-        )
+        return await self._append(text, idempotency_key)
 
     async def interrupt(self, *, idempotency_key: str | None = None) -> int:
         """Interrupt the current turn; returns the interrupt's event ID."""
-        return await self._append("interrupt", {"type": "interrupt"}, idempotency_key)
+        return await self._append(None, idempotency_key)
 
     async def run(self, text: str, *, idempotency_key: str | None = None) -> TurnResult:
         """Send a user message to an idle thread and wait for the turn it starts to finish.
@@ -527,7 +555,7 @@ class Thread:
         texts: dict[int, str] = {}
         after = message
         while True:
-            page = await self.read(after, limit=1000, wait_ms=FOLLOW_WAIT_MS)
+            page = await self._next(after)
             for row in page.rows:
                 after = row.event_id
                 rolled_back = row.rolled_back
@@ -561,8 +589,7 @@ class Thread:
             if found is not None:
                 return found
             if not open_turn:
-                data = {"type": "user_message", "text": text}
-                return await self._post("messages", data, key, search=False)
+                return await self._post(text, key, search=False)
             if not wait:
                 raise ThreadBusy(f"Thread {self.id} is in the middle of a turn")
             await self._turn_end(end)
@@ -570,18 +597,17 @@ class Thread:
     async def _turn_end(self, after: int) -> None:
         """Waits for a `TurnFinished` or a rollback after `after`."""
         while True:
-            page = await self.read(after, limit=1000, wait_ms=FOLLOW_WAIT_MS)
+            page = await self._next(after)
             for row in page.rows:
                 if row.rolled_back is not None or isinstance(row.event, TurnFinished):
                     return
             after = page.next
 
-    async def _append(
-        self, path: str, data: dict[str, Any], idempotency_key: str | None
-    ) -> int:
-        """Posts a message or interrupt unless the state file saved its key's event ID."""
+    async def _append(self, text: str | None, idempotency_key: str | None) -> int:
+        """Posts a user message with `text`, or an interrupt without, unless the state file
+        saved its key's event ID."""
         client = self._client
-        kind = "messages" if path == "messages" else "interrupts"
+        kind = "interrupts" if text is None else "messages"
         name = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
         saved = client._saved(kind, name)
         if saved is not None:
@@ -589,38 +615,34 @@ class Thread:
 
         # A key the program chose may have been sent by an earlier run that died.
         event_id = await self._post(
-            path,
-            data,
-            idempotency_key or new_key(),
-            search=idempotency_key is not None,
+            text, idempotency_key or new_key(), search=idempotency_key is not None
         )
         client._save(kind, name, event_id)
         return event_id
 
-    async def _post(
-        self, path: str, data: dict[str, Any], key: str, *, search: bool
-    ) -> int:
-        """Posts a message or interrupt carrying `key`. The server doesn't deduplicate them, so
-        before repeating one whose first attempt may have landed, it looks for the key in the
-        log; `search` looks before the first attempt too."""
+    async def _post(self, text: str | None, key: str, *, search: bool) -> int:
+        """Posts a user message with `text`, or an interrupt without, carrying `key`. The
+        server doesn't deduplicate them, so before repeating one whose first attempt may have
+        landed, it looks for the key in the log; `search` looks before the first attempt too."""
         client = self._client
+        if text is None:
+            kind, path = "interrupt", "interrupt"
+            request: SendMessage | Interrupt = Interrupt(idempotency_key=key)
+        else:
+            kind, path = "user_message", "messages"
+            request = SendMessage(text=text, idempotency_key=key)
 
         async def attempt() -> int:
             nonlocal search
             if search:
-                _, found, _ = await self._scan(data["type"], key)
+                _, found, _ = await self._scan(kind, key)
                 if found is not None:
                     return found
             search = True
             body = await client._attempt(
-                "POST",
-                f"/threads/{self.id}/{path}",
-                json={
-                    **{k: v for k, v in data.items() if k != "type"},
-                    "idempotency_key": key,
-                },
+                "POST", f"/threads/{self.id}/{path}", json=request.model_dump()
             )
-            return body["event_id"]
+            return Written.model_validate(body).event_id
 
         return await retry(client._give_up_after, attempt)
 
@@ -635,10 +657,10 @@ class Thread:
             body = await self._client._attempt(
                 "GET", f"/threads/{self.id}/log", params={"after": after, "limit": 1000}
             )
-            if not body["rows"]:
+            page = LogPage.model_validate(body)
+            if not page.rows:
                 return open_turn, found, after
-            for fields in body["rows"]:
-                row = LogRow(**fields)
+            for row in page.rows:
                 data = row.data
                 if (
                     row.type == "response"
@@ -652,7 +674,7 @@ class Thread:
                     open_turn = True
                 elif isinstance(event, TurnFinished):
                     open_turn = False
-            after = body["next"]
+            after = page.next
 
     async def command_time(self) -> int:
         """How long the thread's commands have run in its workspace, in milliseconds: the
@@ -672,14 +694,20 @@ class Thread:
                     totals[row.event_id] = command_time.total_ms
             after = page.next
 
-    async def read(self, after: int = 0, limit: int = 100, wait_ms: int = 0) -> LogPage:
-        """Log rows after `after`, waiting up to wait_ms for the first one."""
+    async def read(self, after: int = 0, limit: int = 100) -> LogPage:
+        """Log rows after `after`, none when the log has nothing newer."""
         body = await self._client._request(
-            "GET",
-            f"/threads/{self.id}/log",
-            params={"after": after, "limit": limit, "wait_ms": wait_ms},
+            "GET", f"/threads/{self.id}/log", params={"after": after, "limit": limit}
         )
-        return LogPage(rows=[LogRow(**row) for row in body["rows"]], next=body["next"])
+        return LogPage.model_validate(body)
+
+    async def _next(self, after: int) -> LogPage:
+        """The log rows after `after`, re-reading every poll interval until there are some."""
+        while True:
+            page = await self.read(after, limit=1000)
+            if page.rows:
+                return page
+            await asyncio.sleep(self._client._poll_interval)
 
     async def follow(
         self, after: int | None = None, *, replay: bool = False
@@ -695,7 +723,7 @@ class Thread:
         if after is None:
             after = 0 if replay or state is None else state.cursor(self.id)
         while True:
-            page = await self.read(after, limit=1000, wait_ms=FOLLOW_WAIT_MS)
+            page = await self._next(after)
             for row in page.rows:
                 yield row
                 after = row.event_id

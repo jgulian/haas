@@ -8,7 +8,7 @@ from haas import Git, Haas, HaasError
 
 def create(server, source):
     async def scenario():
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             await haas.create_workspace(source)
 
     asyncio.run(scenario())

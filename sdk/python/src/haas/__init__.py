@@ -6,12 +6,12 @@ calls, through a `Model` such as `haas.openai.OpenAIModel`, and their client `To
 log is a list of `LogRow`s whose events are in `haas.events`. Start at `Haas`.
 """
 
+from ._api import Consistency, VmUsage
 from ._client import Haas, Thread, Workspace
 from ._models import (
     ApiUnavailable,
     CommandTime,
     Conflict,
-    Consistency,
     Git,
     HaasError,
     InvalidRequest,
@@ -24,7 +24,6 @@ from ._models import (
     ToolContext,
     TurnFailed,
     TurnResult,
-    VmUsage,
 )
 from ._responder import Responder
 from ._tools import Tool, tool

@@ -1,14 +1,15 @@
 """The values and errors the rest of the SDK shares: log rows and pages, turn results, workspace
-settings, the `Model` protocol a responder calls, and the `HaasError` hierarchy. Imports only
-`events` at runtime. Start at `LogRow`.
+sources, the `Model` protocol a responder calls, and the `HaasError` hierarchy. Imports only
+the generated `events` and `_api` at runtime. Start at `LogRow`.
 """
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import TypeAdapter
 
+from . import _api
 from .events import Completed, Event, Interrupted
 
 if TYPE_CHECKING:
@@ -23,7 +24,8 @@ class HaasError(Exception):
 
 
 class InvalidRequest(HaasError):
-    """The API rejected the request as malformed (HTTP 400)."""
+    """The request is malformed: it doesn't fit the API's schema, or the API rejected it
+    (HTTP 400)."""
 
 
 class NotFound(HaasError):
@@ -47,15 +49,6 @@ class TurnFailed(HaasError):
 
 
 @dataclass(frozen=True)
-class Consistency:
-    """Which delivered results are never rolled back; see the workspace's consistency flags."""
-
-    model: bool = False
-    external_tool: bool = False
-    workspace: bool = False
-
-
-@dataclass(frozen=True)
 class CommandTime:
     """How long a thread's commands have run in its workspace, counting time when several run
     at once only once: a command counts from when it started in the guest until it exited, and
@@ -66,30 +59,9 @@ class CommandTime:
     total_ms: int
 
 
-@dataclass(frozen=True)
-class VmUsage:
-    """What a workspace's whole VM has used on the host, measured from outside the guest across
-    every thread on the workspace; a rollback rewinds it with the workspace."""
-
-    cpu_ms: int
-    """CPU time of the VM's process, its virtual CPUs included."""
-    cpu_stall_ms: int
-    """How long some of the VM's work waited for a host CPU."""
-    memory_stall_ms: int
-    """How long some of the VM's work waited on host memory reclaim."""
-    io_stall_ms: int
-    """How long some of the VM's work waited on host IO."""
-    memory_peak_bytes: int
-    """The most resident memory the VM's process held at once."""
-
-
-@dataclass(frozen=True)
-class LogRow:
-    event_id: int
-    type: Literal["request", "response", "log", "rollback"]
-    target: str | None
-    responds_to: int | None
-    data: Any
+class LogRow(_api.LogRow):
+    """One row of a thread's log. `data` is the row's JSON: decode it with `event`,
+    `command_time` and `rolled_back`."""
 
     @property
     def event(self) -> Event | None:
@@ -120,10 +92,10 @@ class LogRow:
         return None
 
 
-@dataclass(frozen=True)
-class LogPage:
-    rows: list[LogRow]
-    next: int
+class LogPage(_api.LogPage):
+    """Rows of a thread's log, as `Thread.read` returns them."""
+
+    rows: list[LogRow]  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 @dataclass(frozen=True)

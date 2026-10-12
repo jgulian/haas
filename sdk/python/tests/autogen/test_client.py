@@ -30,7 +30,7 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
     archive.write_bytes(b"archive")
 
     async def scenario():
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace = await haas.create_workspace(
                 archive, setup="true", consistency=Consistency(model=True)
             )
@@ -92,7 +92,7 @@ def test_idempotency_keys_create_and_send_once_across_restarts(server, tmp_path)
     archive.write_bytes(b"archive")
 
     async def first_run():
-        async with Haas(server.url, state=state) as haas:
+        async with Haas(server.url, poll_interval=0.05, state=state) as haas:
             workspace = await haas.create_workspace(archive, idempotency_key="repo")
             thread = await workspace.create_thread(
                 model="gpt-5", idempotency_key="main"
@@ -108,7 +108,9 @@ def test_idempotency_keys_create_and_send_once_across_restarts(server, tmp_path)
 
     async def restarted_while_the_api_is_down():
         # Saved keys return without calling the API, so there's nothing to upload again.
-        async with Haas(server.url, state=state, give_up_after=0) as haas:
+        async with Haas(
+            server.url, poll_interval=0.05, state=state, give_up_after=0
+        ) as haas:
             workspace = await haas.create_workspace(archive, idempotency_key="repo")
             thread = await workspace.create_thread(
                 model="gpt-5", idempotency_key="main"
@@ -122,7 +124,7 @@ def test_idempotency_keys_create_and_send_once_across_restarts(server, tmp_path)
 
     async def forgotten_state():
         # Without the state file, the server's keys and the log still prevent repeats.
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             workspace = await haas.create_workspace(archive, idempotency_key="repo")
             thread = await workspace.create_thread(
                 model="gpt-5", idempotency_key="main"
@@ -153,11 +155,13 @@ def test_the_url_comes_from_the_argument_or_haas_url(monkeypatch):
 
 def test_a_state_file_is_used_by_one_client_at_a_time(server, tmp_path):
     async def scenario():
-        async with Haas(server.url, state=tmp_path / "agent.json") as haas:
+        async with Haas(
+            server.url, poll_interval=0.05, state=tmp_path / "agent.json"
+        ) as haas:
             await haas.create_workspace(idempotency_key="repo")
             with pytest.raises(HaasError, match="Another process"):
-                Haas(server.url, state=tmp_path / "agent.json")
-        async with Haas(server.url, state=tmp_path / "agent.json"):
+                Haas(server.url, poll_interval=0.05, state=tmp_path / "agent.json")
+        async with Haas(server.url, poll_interval=0.05, state=tmp_path / "agent.json"):
             pass
         with pytest.raises(HaasError, match="belongs to"):
             Haas("http://127.0.0.1:1", state=tmp_path / "agent.json")
@@ -169,7 +173,7 @@ def test_follow_resumes_after_the_last_consumed_row(server, harness, tmp_path):
     state = tmp_path / "agent.json"
 
     async def first_run():
-        async with Haas(server.url, state=state) as haas:
+        async with Haas(server.url, poll_interval=0.05, state=state) as haas:
             thread = await (await haas.create_workspace()).create_thread(model="gpt-5")
             for text in ["one", "two", "three"]:
                 await thread.send(text)
@@ -183,7 +187,7 @@ def test_follow_resumes_after_the_last_consumed_row(server, harness, tmp_path):
     thread_id = run(first_run)
 
     async def restarted():
-        async with Haas(server.url, state=state) as haas:
+        async with Haas(server.url, poll_interval=0.05, state=state) as haas:
             thread = haas.thread(thread_id)
             rows = thread.follow()
             assert (await anext(rows)).data["text"] == "two"
@@ -204,7 +208,7 @@ def test_follow_resumes_after_the_last_consumed_row(server, harness, tmp_path):
 
 def test_calls_wait_out_an_api_restart_and_give_up_when_told(server):
     async def scenario():
-        async with Haas(server.url) as haas:
+        async with Haas(server.url, poll_interval=0.05) as haas:
             thread = await (await haas.create_workspace()).create_thread(model="gpt-5")
             server.stop()
             restart = asyncio.create_task(asyncio.to_thread(restart_later, server))
@@ -213,7 +217,7 @@ def test_calls_wait_out_an_api_restart_and_give_up_when_told(server):
             assert [row.event_id for row in (await thread.read()).rows] == [message]
 
         server.stop()
-        async with Haas(server.url, give_up_after=0.5) as haas:
+        async with Haas(server.url, poll_interval=0.05, give_up_after=0.5) as haas:
             with pytest.raises(ApiUnavailable):
                 await haas.create_workspace()
 

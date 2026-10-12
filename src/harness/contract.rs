@@ -9,6 +9,7 @@ mod tests;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use utoipa::ToSchema;
 
 use super::Event;
 use crate::{
@@ -89,7 +90,7 @@ pub enum ToolResult {
 }
 
 /// A tool offered to a thread's model, stored in the thread's `available_tools`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ToolDefinition {
     pub name: String,

@@ -107,7 +107,7 @@ def main():
     run(["bun", "run", "format", "--check"])
     run(["bun", "run", "typecheck"])
     run(["cargo", "test", "--locked"])
-    run([*PYTHON, "python", "scripts/sdk_events.py", "--check"])
+    run([*PYTHON, "python", "scripts/sdk_types.py", "--check"])
     run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 

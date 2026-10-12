@@ -8,13 +8,13 @@ use axum::{
     extract::{Multipart, Path, State, multipart::Field},
     http::StatusCode,
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::{fs::File, io::AsyncWriteExt};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::error::ApiError;
+use super::error::{ApiError, ErrorBody};
 use crate::{
     database::{Consistency, Database, Keyed, WorkspaceId},
     file_store::{FileStore, ObjectKey},
@@ -22,23 +22,57 @@ use crate::{
 };
 
 /// The `config` part of a create request.
-#[derive(Deserialize)]
+#[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-struct WorkspaceConfig {
+pub(super) struct WorkspaceConfig {
     #[serde(default)]
     consistency: Consistency,
+    /// A retry with the same key gets the workspace the first attempt created.
     idempotency_key: Option<String>,
+    /// A shell script run once as root in the workspace directory, after the archive is in
+    /// place and before any thread runs. A failing script leaves the workspace being built again
+    /// until it succeeds.
     setup: Option<String>,
 }
 
-/// `POST /workspaces`: a multipart body with a `config` part, then an optional `archive` part.
+/// The multipart body of a create request, whose parts must come in this order.
+#[derive(ToSchema)]
+#[expect(
+    dead_code,
+    reason = "describes the body, which `create` reads one part at a time"
+)]
+pub(super) struct CreateWorkspace {
+    config: WorkspaceConfig,
+    /// A gzip tarball of the files the workspace starts with; without it, it starts empty.
+    #[schema(value_type = Option<String>, format = Binary)]
+    archive: Option<Vec<u8>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct WorkspaceCreated {
+    workspace_id: WorkspaceId,
+}
+
+/// Create a workspace.
+///
 /// The archive is stored before the row is inserted, and deleted again when no new row points
 /// at it.
+#[utoipa::path(
+    post,
+    path = "/workspaces",
+    operation_id = "create_workspace",
+    request_body(content = CreateWorkspace, content_type = "multipart/form-data"),
+    responses(
+        (status = 201, body = WorkspaceCreated, description = "Created"),
+        (status = 200, body = WorkspaceCreated, description = "Created earlier with the same idempotency key"),
+        (status = 400, body = ErrorBody, description = "The body is malformed"),
+    ),
+)]
 pub(super) async fn create(
     State(database): State<Database>,
     State(file_store): State<Arc<dyn FileStore>>,
     mut multipart: Multipart,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
+) -> Result<(StatusCode, Json<WorkspaceCreated>), ApiError> {
     let config = match multipart.next_field().await? {
         Some(field) if field.name() == Some("config") => {
             serde_json::from_slice::<WorkspaceConfig>(&field.bytes().await?)
@@ -87,7 +121,7 @@ pub(super) async fn create(
         }
     };
 
-    Ok((status, Json(json!({ "workspace_id": id }))))
+    Ok((status, Json(WorkspaceCreated { workspace_id: id })))
 }
 
 /// Streams an uploaded part to a temporary file, which is deleted when dropped.
@@ -102,8 +136,18 @@ async fn receive(mut field: Field<'_>) -> Result<NamedTempFile, ApiError> {
     Ok(temporary)
 }
 
-/// `GET /workspaces/{id}/usage`: what the workspace's VM has used on the host, as of its newest
-/// answer or save, across every thread on it.
+/// Read what the workspace's VM has used on the host, as of its newest answer or save, across
+/// every thread on it. A rollback rewinds it with the workspace.
+#[utoipa::path(
+    get,
+    path = "/workspaces/{id}/usage",
+    operation_id = "workspace_usage",
+    params(("id" = WorkspaceId, Path)),
+    responses(
+        (status = 200, body = Usage, description = "The usage"),
+        (status = 404, body = ErrorBody, description = "No such workspace"),
+    ),
+)]
 pub(super) async fn usage(
     State(database): State<Database>,
     Path(id): Path<WorkspaceId>,
@@ -116,7 +160,17 @@ pub(super) async fn usage(
     Ok(Json(usage))
 }
 
-/// `DELETE /workspaces/{id}`: marks the workspace and its threads dead.
+/// Delete a workspace: mark it and its threads dead. Deleting again succeeds.
+#[utoipa::path(
+    delete,
+    path = "/workspaces/{id}",
+    operation_id = "delete_workspace",
+    params(("id" = WorkspaceId, Path)),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = 404, body = ErrorBody, description = "No such workspace"),
+    ),
+)]
 pub(super) async fn delete(
     State(database): State<Database>,
     Path(id): Path<WorkspaceId>,

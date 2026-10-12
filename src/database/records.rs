@@ -4,19 +4,26 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Any, Executor, Row, any::AnyRow};
+use utoipa::ToSchema;
 
 use crate::harness::HarnessType;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema,
+)]
 #[serde(transparent)]
 pub struct WorkspaceId(pub i64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema,
+)]
 #[serde(transparent)]
 pub struct ThreadId(pub i64);
 
 /// An event's position in its thread's log. IDs only increase, even across rollbacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema,
+)]
 #[serde(transparent)]
 pub struct EventId(pub i64);
 
@@ -49,7 +56,7 @@ impl WorkspaceState {
 }
 
 /// The kind of a log row, from the harness's point of view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryType {
     /// Written by the harness: work it needs from someone else.
@@ -111,7 +118,7 @@ impl Issuer {
 }
 
 /// Who answers a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Target {
     Model,
@@ -151,7 +158,7 @@ impl Target {
 /// The workspace service enforces `workspace` by checkpointing every request. For `model`,
 /// `external_tool` and subagent requests, the harness manager puts a checkpoint request ahead of
 /// a request that would wait, and the request isn't pending until that checkpoint is answered.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Consistency {
     /// A model request waits until every earlier workspace result in its thread is durable.
@@ -204,7 +211,7 @@ pub struct NewThread {
 
 /// What a thread was created with, beyond its harness, prompt and tools. Only the model is
 /// required; a subagent's child takes its spawn's values.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadMetadata {
     /// The model that answers the thread's model requests.
@@ -288,7 +295,7 @@ impl ThreadRecord {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
 pub struct LogRow {
     pub event_id: EventId,
     #[serde(rename = "type")]

@@ -23,6 +23,8 @@ from openai import AsyncOpenAI, AsyncStream
 
 from ._models import ModelCall
 
+__all__ = ["OpenAIModel"]
+
 AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
 TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
 RESOURCE = "https://api.openai.com/v1"

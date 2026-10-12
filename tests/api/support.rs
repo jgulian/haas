@@ -144,11 +144,9 @@ impl Server {
         Ok(body["thread_id"].as_i64().unwrap())
     }
 
-    pub(super) async fn log(&self, thread: i64, after: i64, wait_ms: u64) -> Result<Value> {
+    pub(super) async fn log(&self, thread: i64, after: i64) -> Result<Value> {
         let (status, body) = self
-            .get(&format!(
-                "/threads/{thread}/log?after={after}&wait_ms={wait_ms}"
-            ))
+            .get(&format!("/threads/{thread}/log?after={after}"))
             .await?;
         ensure!(status == 200, "log: {status} {body}");
 

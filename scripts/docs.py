@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Build the Rust API docs, including private items, and the Python SDK reference, and optionally
-serve them locally."""
+"""Build the Rust API docs, including private items, the HTTP API reference and the Python SDK
+reference, and optionally serve them locally."""
 
 import argparse
 import functools
@@ -20,6 +20,9 @@ HEADER = ROOT / "scripts/rustdoc-header.html"
 # Builds the Python SDK reference into `target/doc/python`, beside the Rust docs so one server
 # serves both.
 SDK_CONFIG = ROOT / "sdk/python/mkdocs.yml"
+# The HTTP API reference: a page that renders the pinned OpenAPI description beside it.
+API_PAGE = ROOT / "scripts/api-docs.html"
+OPENAPI = ROOT / "tests/fixtures/openapi.json"
 # A `# Properties` entry names its test as `path/to/file.rs::test_name`.
 TEST_REFERENCE = re.compile(r"`((?:src|tests)/[\w/]+\.rs)::(\w+)`")
 
@@ -59,6 +62,13 @@ def build():
         cwd=ROOT,
         check=True,
     )
+    (DOCS / "api").mkdir()
+    shutil.copy(API_PAGE, DOCS / "api/index.html")
+    shutil.copy(OPENAPI, DOCS / "api/openapi.json")
+    # Rustdoc writes no page at the root, so send it to the crate docs.
+    (DOCS / "index.html").write_text(
+        '<meta http-equiv="refresh" content="0; url=haas/">'
+    )
 
 
 def main():
@@ -79,7 +89,7 @@ def main():
         )
         with http.server.ThreadingHTTPServer((args.host, args.port), handler) as server:
             url = f"http://{args.host}:{args.port}"
-            print(f"Serving {url}/haas/ and {url}/python/", flush=True)
+            print(f"Serving {url}/", flush=True)
             server.serve_forever()
 
 
