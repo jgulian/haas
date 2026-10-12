@@ -29,8 +29,9 @@ async fn main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     let (database, file_store) = cli.shared.open().await?;
+    let network = NetworkManager::new()?;
     tokio::select! {
-        ran = workspace::run(database, file_store, NetworkManager, cli.workspace) => ran?,
+        ran = workspace::run(database, file_store, network, cli.workspace) => ran?,
         stopped = shutdown_signal() => stopped?,
     }
 
