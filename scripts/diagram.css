@@ -1,0 +1,56 @@
+/* The look the diagram pages share, published as diagram.css: diagram.html, one diagram full
+   size, and diagrams.html, the index of every diagram in the Rust docs. */
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --text: #1f2328;
+  --muted: #59636e;
+  --bar: #f6f8fa;
+  --border: #d0d7de;
+  --link: #0969da;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0d1117;
+    --text: #e6edf3;
+    --muted: #9198a1;
+    --bar: #161b22;
+    --border: #30363d;
+    --link: #4493f8;
+  }
+}
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--text);
+  font: 15px system-ui, sans-serif;
+}
+header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--bar);
+  border-bottom: 1px solid var(--border);
+}
+button,
+.button {
+  font: inherit;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--background);
+  color: var(--text);
+  cursor: pointer;
+  text-decoration: none;
+}
+.back {
+  font-weight: 600;
+}
+a {
+  color: var(--link);
+}

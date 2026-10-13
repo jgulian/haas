@@ -16,9 +16,13 @@ diagrams."""
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+
+# Tracing's abbreviations for the units of the durations in a span's close event.
+UNITS = {"ns": 1e-9, "µs": 1e-6, "ms": 1e-3, "s": 1.0}
 
 # The lifeline each participant's arrows belong to.
 LIFELINES = {"SDK": "sdk", "API": "api", "HM": "harness", "H": "harness"}
@@ -39,7 +43,7 @@ class Mark:
         return f"{self.kind}: {self.path}"
 
 
-@dataclass
+@dataclass(eq=False)
 class Arrow:
     lifeline: str
     label: str
@@ -55,8 +59,21 @@ class Block:
 
 @dataclass(frozen=True)
 class Recorded:
+    """A mark at `time`. A span's end also carries how long the span spent running (`busy`)
+    and awaiting (`idle`), which add up to its length."""
+
     time: datetime
     mark: Mark
+    busy: timedelta = timedelta()
+    idle: timedelta = timedelta()
+
+
+@dataclass(frozen=True)
+class Matched:
+    """A recorded mark and the arrow it marks."""
+
+    entry: Recorded
+    arrow: Arrow
 
 
 @dataclass
@@ -106,20 +123,38 @@ class Diagram:
         assert len(stack) == 1, "Unclosed block"
         return cls(stack[0].branches[0])
 
-    def check(self, recorded: list[Recorded]) -> None:
-        """Asserts that every lifeline recorded its projection of the diagram, in order."""
-        marks = sorted(
-            {
-                mark
-                for arrow in _arrows(self.body)
-                for step in arrow.steps
-                for mark in step
-            },
-            key=str,
-        )
-        symbols = {mark: chr(0x100 + index) for index, mark in enumerate(marks)}
-        lifelines = sorted({arrow.lifeline for arrow in _arrows(self.body)})
-        for lifeline in lifelines:
+    def arrows(self) -> list[Arrow]:
+        """Every arrow, in the order the diagram draws them."""
+        return _arrows(self.body)
+
+    def match(self, recorded: list[Recorded]) -> list[Matched]:
+        """The marks of the diagram's arrows in `recorded`, each lifeline's cut to its window,
+        with the arrow each marks, in time order. Fails when a lifeline doesn't follow the
+        diagram."""
+        matched = []
+        for lifeline, seen in self._windows(recorded).items():
+            arrows = [arrow for arrow in self.arrows() if arrow.lifeline == lifeline]
+            found = next(
+                (
+                    taken
+                    for end, taken in _match(self.body, lifeline, seen, 0)
+                    if end == len(seen)
+                ),
+                None,
+            )
+            assert found is not None, (
+                f"The {lifeline} lifeline doesn't follow the diagram. It recorded:\n"
+                + "\n".join(f"  {entry.time.time()} {entry.mark}" for entry in seen)
+                + "\nwhere the diagram has, in order:\n"
+                + "\n".join(f"  {arrow.label}: {_steps(arrow)}" for arrow in arrows)
+            )
+            matched.extend(Matched(seen[index], arrow) for index, arrow in found)
+        return sorted(matched, key=lambda found: found.entry.time)
+
+    def _windows(self, recorded: list[Recorded]) -> dict[str, list[Recorded]]:
+        """Each lifeline's marks in time order, from its first arrow to its last."""
+        windows = {}
+        for lifeline in sorted({arrow.lifeline for arrow in _arrows(self.body)}):
             arrows = [
                 arrow for arrow in _arrows(self.body) if arrow.lifeline == lifeline
             ]
@@ -128,23 +163,19 @@ class Diagram:
                 (entry for entry in recorded if entry.mark in own),
                 key=lambda entry: entry.time,
             )
-            first = {mark for mark in arrows[0].steps[0]}
-            last = {mark for mark in arrows[-1].steps[-1]}
-            starts = [i for i, entry in enumerate(seen) if entry.mark in first]
-            ends = [i for i, entry in enumerate(seen) if entry.mark in last]
+            starts = [
+                i for i, entry in enumerate(seen) if entry.mark in arrows[0].steps[0]
+            ]
+            ends = [
+                i for i, entry in enumerate(seen) if entry.mark in arrows[-1].steps[-1]
+            ]
             assert starts and ends, f"{lifeline} recorded none of its arrows"
-            seen = seen[starts[0] : ends[-1] + 1]
-            pattern = _pattern(self.body, lifeline, symbols)
-            text = "".join(symbols[entry.mark] for entry in seen)
-            assert re.fullmatch(pattern, text), (
-                f"The {lifeline} lifeline doesn't follow the diagram. It recorded:\n"
-                + "\n".join(f"  {entry.time.time()} {entry.mark}" for entry in seen)
-                + "\nwhere the diagram has, in order:\n"
-                + "\n".join(
-                    f"  {arrow.label}: {' then '.join(' | '.join(map(str, sorted(step, key=str))) for step in arrow.steps)}"
-                    for arrow in arrows
-                )
-            )
+            windows[lifeline] = seen[starts[0] : ends[-1] + 1]
+        return windows
+
+    def check(self, recorded: list[Recorded]) -> None:
+        """Asserts that every lifeline recorded its projection of the diagram, in order."""
+        self.match(recorded)
 
 
 def _path(path: str) -> str:
@@ -167,23 +198,60 @@ def _arrows(body: list[Arrow | Block]) -> list[Arrow]:
     return found
 
 
-def _pattern(body: list[Arrow | Block], lifeline: str, symbols: dict[Mark, str]) -> str:
-    """A regular expression over mark symbols matching `body` as `lifeline` records it."""
-    parts = []
-    for node in body:
-        if isinstance(node, Arrow):
-            if node.lifeline == lifeline:
-                parts.extend(
-                    "[" + "".join(symbols[mark] for mark in step) + "]"
-                    for step in node.steps
-                )
-            continue
-        branches = "|".join(
-            _pattern(branch, lifeline, symbols) for branch in node.branches
-        )
-        suffix = {"loop": "*", "alt": "", "opt": "?"}[node.kind]
-        parts.append(f"(?:{branches}){suffix}")
-    return "".join(parts)
+def _steps(arrow: Arrow) -> str:
+    return " then ".join(
+        " | ".join(map(str, sorted(step, key=str))) for step in arrow.steps
+    )
+
+
+def _match(
+    body: list[Arrow | Block], lifeline: str, seen: list[Recorded], index: int
+) -> Iterator[tuple[int, list[tuple[int, Arrow]]]]:
+    """Every way `body`, as `lifeline` records it, matches `seen` from `index`: where each
+    match ends, and the arrow each mark it took belongs to."""
+    if not body:
+        yield index, []
+        return
+    first, rest = body[0], body[1:]
+    for middle, taken in _node(first, lifeline, seen, index):
+        for end, more in _match(rest, lifeline, seen, middle):
+            yield end, taken + more
+
+
+def _node(
+    node: Arrow | Block, lifeline: str, seen: list[Recorded], index: int
+) -> Iterator[tuple[int, list[tuple[int, Arrow]]]]:
+    if isinstance(node, Arrow):
+        if node.lifeline != lifeline:
+            yield index, []
+            return
+        taken = []
+        for step in node.steps:
+            if index == len(seen) or seen[index].mark not in step:
+                return
+            taken.append((index, node))
+            index += 1
+        yield index, taken
+    elif node.kind == "alt":
+        for branch in node.branches:
+            yield from _match(branch, lifeline, seen, index)
+    elif node.kind == "opt":
+        yield from _match(node.branches[0], lifeline, seen, index)
+        yield index, []
+    else:
+        yield from _loop(node.branches[0], lifeline, seen, index)
+
+
+def _loop(
+    body: list[Arrow | Block], lifeline: str, seen: list[Recorded], index: int
+) -> Iterator[tuple[int, list[tuple[int, Arrow]]]]:
+    """A loop's body repeated as many times as it matches, most first. A repetition that takes
+    nothing ends it."""
+    for middle, taken in _match(body, lifeline, seen, index):
+        if middle > index:
+            for end, more in _loop(body, lifeline, seen, middle):
+                yield end, taken + more
+    yield index, []
 
 
 def read_trace(path: Path) -> list[Recorded]:
@@ -198,8 +266,19 @@ def read_trace(path: Path) -> list[Recorded]:
         name = f"{module}::{event['span']['name']}"
         parents = event.get("spans", [])
         time = datetime.fromisoformat(event["timestamp"])
-        recorded.append(Recorded(time, Mark(kind, name)))
+        busy = _duration(event["fields"].get("time.busy"))
+        idle = _duration(event["fields"].get("time.idle"))
+        recorded.append(Recorded(time, Mark(kind, name), busy, idle))
         if parents:
             nested = f"{parents[-1]['name']} > {name}"
-            recorded.append(Recorded(time, Mark(kind, nested)))
+            recorded.append(Recorded(time, Mark(kind, nested), busy, idle))
     return recorded
+
+
+def _duration(text: str | None) -> timedelta:
+    """A duration as tracing writes it, such as `523µs` or `1.2ms`; none for a span's start."""
+    if text is None:
+        return timedelta()
+    number = re.match(r"[\d.]+", text)
+    assert number is not None, f"Not a duration: {text}"
+    return timedelta(seconds=float(number.group()) * UNITS[text[number.end() :]])

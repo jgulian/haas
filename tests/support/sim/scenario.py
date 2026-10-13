@@ -62,6 +62,12 @@ class Span:
 
 
 @dataclass(frozen=True)
+class Finish:
+    """Waits until the turn the last Send started has finished, so the next Send starts a new
+    turn instead of joining it."""
+
+
+@dataclass(frozen=True)
 class Kill:
     """Kills the named process and everything it started, at once."""
 
@@ -97,7 +103,7 @@ class At:
     action: Kill | Pause | None = None
 
 
-Step = Send | Answer | At | Kill | Pause | Start
+Step = Send | Answer | Finish | At | Kill | Pause | Start
 
 
 @dataclass(frozen=True)
@@ -114,8 +120,9 @@ class Scenario:
     async def run(self, directory: Path, timeout: float = 600) -> list[Recorded]:
         """Runs the steps with processes that share the database and file store in
         `directory`, checks the result, and returns what the run recorded: every process's span
-        trace and the client's marks, `send` and `read` for a message and the first read after
-        it, `request` and `answer` for each answered request, and `turn_finished`.
+        trace and the client's marks: `send` as it sends a message and `read` for its first read
+        of the log after, `request` and `answer` for each answered request, and
+        `turn_finished` for each turn.
 
         Steps:
         1. Run each step in order. The first Start of a process that serves the API also
@@ -177,8 +184,8 @@ class Scenario:
                             )
                     case Send(text):
                         assert api is not None
-                        sent = await api.send(thread, text)
                         mark("send")
+                        sent = await api.send(thread, text)
                         # A client follows the log from its message, as the SDK does.
                         await api.read(thread, sent)
                         mark("read")
@@ -190,6 +197,10 @@ class Scenario:
                         mark("answer")
                         reply = await responder.answer(request, step.answer)
                         assert reply["type"] == "accepted", reply
+                    case Finish():
+                        assert api is not None
+                        await api.finish_turn(thread, sent)
+                        mark("turn_finished")
                     case At(span, action):
                         await _wait_for_span(processes[span.process], span)
                         if action is not None:

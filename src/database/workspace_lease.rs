@@ -287,7 +287,7 @@ impl WorkspaceLease {
     ///     Old-xDB: lease expires after a crash, an error or a failed renewal
     ///     WS->>DB: claim the workspace, raising lease_token
     ///     WS->>DB: rollback, in one transaction
-    ///     Note over DB: per thread, delete from the first answer after checkpoint_through onward,<br/>revoke the thread lease and append a rollback row;<br/>reset the VM's usage to the checkpoint's
+    ///     Note over DB: per thread, delete from the first answer after checkpoint_through onward,<br/>revoke the thread lease and append a rollback row,<br/>and reset the VM's usage to the checkpoint's
     ///     Old-xDB: late writes fail the lease_token fence
     ///     HM-xDB: next commit returns LeaseLost, so the session is dropped
     ///     API->>SDK: withdraw model and client requests that were deleted

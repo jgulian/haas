@@ -4,6 +4,7 @@ including private items, and the HTTP API reference, and optionally serve them l
 
 import argparse
 import functools
+import html
 import http.server
 import os
 import re
@@ -22,6 +23,25 @@ SITE_CONFIG = ROOT / "mkdocs.yml"
 # The HTTP API reference: a page that renders the pinned OpenAPI description beside it.
 API_PAGE = ROOT / "scripts/api-docs.html"
 OPENAPI = ROOT / "tests/fixtures/openapi.json"
+# The page a diagram in the Rust docs opens on, the index of every diagram, and their styles.
+DIAGRAM_PAGE = ROOT / "scripts/diagram-page.html"
+DIAGRAM_INDEX = ROOT / "scripts/diagram-index.html"
+DIAGRAM_STYLE = ROOT / "scripts/diagram.css"
+# The profiles scripts/profile_turn.py last wrote, whose means fill the diagrams' timing
+# templates. They're measurements of one machine, so only a local build has them.
+PROFILES = ROOT / "target/profiles"
+# A diagram in a built page, with the paragraph that introduces it when there is one.
+DIAGRAM = re.compile(
+    r'(?:<p>((?:(?!<p>).)*?)</p>\s*)?<div class="example-wrap"><pre class="language-mermaid">'
+    r"<code>(.*?)</code></pre>",
+    re.DOTALL,
+)
+# What each kind of diagram shows, by its first word.
+DIAGRAM_KINDS = {
+    "sequenceDiagram": "Sequence",
+    "flowchart": "Module graph",
+    "erDiagram": "Schema",
+}
 # A `# Properties` entry names its test as `path/to/file.rs::test_name`.
 TEST_REFERENCE = re.compile(r"`((?:src|tests)/[\w/]+\.rs)::(\w+)`")
 
@@ -65,6 +85,48 @@ def build():
     (DOCS / "api").mkdir()
     shutil.copy(API_PAGE, DOCS / "api/index.html")
     shutil.copy(OPENAPI, DOCS / "api/openapi.json")
+    shutil.copy(DIAGRAM_PAGE, DOCS / "diagram.html")
+    shutil.copy(DIAGRAM_STYLE, DOCS / "diagram.css")
+    (DOCS / "diagrams.html").write_text(
+        DIAGRAM_INDEX.read_text().replace("<!-- diagrams -->", diagram_index())
+    )
+    (DOCS / "profiles").mkdir()
+    for profile in PROFILES.glob("*.json"):
+        shutil.copy(profile, DOCS / "profiles")
+
+
+def diagram_index() -> str:
+    """The index's list: every diagram in the built Rust docs, under the page it's on, linked to
+    its anchor there. A diagram on two pages, as an item's re-export repeats its docs, is listed
+    on the one with the shorter path."""
+    sections: dict[tuple[str, str], list[str]] = {}
+    seen = set()
+    pages = sorted(
+        DOCS.glob("haas/**/*.html"), key=lambda page: (len(page.parts), page)
+    )
+    for page in pages:
+        text = page.read_text()
+        title = re.search(r"<title>(.*?) - Rust</title>", text)
+        for number, (introduction, code) in enumerate(DIAGRAM.findall(text), 1):
+            source = html.unescape(code)
+            if source in seen:
+                continue
+            seen.add(source)
+            plain = html.unescape(re.sub(r"<[^>]+>", "", introduction)).strip()
+            summary = plain.split(". ")[0].rstrip(".:") if plain else "Diagram"
+            kind = DIAGRAM_KINDS.get(source.split(maxsplit=1)[0], "Diagram")
+            link = f"{page.relative_to(DOCS)}#diagram-{number}"
+            name = title.group(1) if title else page.stem
+            sections.setdefault((name, str(page.relative_to(DOCS))), []).append(
+                f'<li><a href="{link}">{html.escape(summary)}</a> '
+                f'<span class="kind">· {kind}</span></li>'
+            )
+    return "\n".join(
+        f'<h2><a href="{page}">{html.escape(name)}</a></h2>\n<ul>\n'
+        + "\n".join(items)
+        + "\n</ul>"
+        for (name, page), items in sections.items()
+    )
 
 
 def main():

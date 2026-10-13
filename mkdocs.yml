@@ -12,6 +12,7 @@ nav:
       - haas.openai: python/openai.md
   - HTTP API: /api/
   - Architecture: /haas/
+  - Diagrams: /diagrams.html
 theme:
   name: material
   features:
