@@ -66,13 +66,13 @@
 //!         %% span: manager::drive > thread_lease::commit
 //!         HM->>DB: commit request rows, and a workspace_events row for each workspace request [takes {{thread_lease::commit}}]
 //!         alt workspace request
-//!             %% span: workspace::answer
-//!             WS->>DB: take the next event in sequence order [polled after {{thread_lease::commit -> workspace::answer}}]
-//!             %% span end: workspace::answer
-//!             WS->>VM: run the request [HaaS latency {{workspace::answer}}]
+//!             %% span: holder::answer
+//!             WS->>DB: take the next event in sequence order [polled after {{thread_lease::commit -> holder::answer}}]
+//!             %% span end: holder::answer
+//!             WS->>VM: run the request [HaaS latency {{holder::answer}}]
 //!             opt the request or the workspace's consistency asks for a checkpoint
-//!                 %% span: workspace::save
-//!                 WS->>VM: save the VM and upload the save [takes {{workspace::save}}]
+//!                 %% span: holder::save
+//!                 WS->>VM: save the VM and upload the save [takes {{holder::save}}]
 //!             end
 //!             %% span: workspace_lease::respond
 //!             WS->>DB: write the response row, with the checkpoint if one was taken [takes {{workspace_lease::respond}}]

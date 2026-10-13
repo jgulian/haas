@@ -84,6 +84,7 @@ impl Manifest {
     ///
     /// # Errors
     /// - File system errors while listing or removing files.
+    #[instrument(skip_all)]
     pub async fn remove_unused_disks(&self, directory: &Path) -> Result<()> {
         layout::remove_unreferenced_disks(directory, &self.disks).await
     }
@@ -290,8 +291,15 @@ pub(super) async fn restore(
 /// creates `save` in the VM directory and returns the save's memory image, relative to the VM
 /// directory and as a full path.
 ///
+/// Removing them never touches a save the workspace still points at, so a crash during the
+/// save leaves the last committed one whole: a VM's chains start from the save it was built or
+/// restored from, and saves only add to them, so they still name every disk file of its last
+/// save. What it removes are files an earlier VM in the directory left, and chains a
+/// hibernation flattened.
+///
 /// # Errors
 /// - File system errors.
+#[instrument(skip_all)]
 async fn begin(machine: &Machine, save: &str) -> Result<(String, PathBuf)> {
     layout::remove_unreferenced_disks(&machine.directory, &machine.process.disks)
         .await

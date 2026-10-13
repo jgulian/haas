@@ -1,14 +1,18 @@
 <!-- Renders the ```mermaid blocks in doc comments, which rustdoc emits as plain code. In a
-     diagram that names a profile with `%% profile: <name>`, a bracketed part of a label holding
-     `{{span}}` or `{{a -> b}}` templates is filled with means from profiles/<name>.json, which
-     scripts/docs.py publishes from the last profile scripts/profile_turn.py wrote, and left out
-     when there is none or it lacks a span. Each diagram is anchored as #diagram-<n>, in page
+     diagram that names a profile with `%% profile: <name>`, a part in brackets or parentheses,
+     in a label or the `%% title:`, holding `{{span}}` or `{{a -> b}}` templates is filled with
+     means from profiles/<name>.json, which scripts/docs.py publishes from the last profiles
+     scripts/profile_turn.py and scripts/profile_vm.py wrote, and left out when there is none or
+     it lacks a span. Each diagram is anchored as #diagram-<n>, in page
      order, which diagrams.html links to. Clicking a diagram opens it on its own page,
      diagram.html, full size with a Back button. -->
 <style>
   .mermaid {
     width: 100%;
     cursor: zoom-in;
+  }
+  .mermaid .label-background {
+    fill: var(--main-background-color);
   }
 </style>
 <script type="module">
@@ -18,6 +22,7 @@
     document.querySelector('meta[name="rustdoc-vars"]').dataset.rootPath,
     location.href,
   );
+  const { backLabels } = await import(new URL("diagram.js", root).href);
   // Each profile's samples, by name, fetched once.
   const profiles = new Map();
   const samplesOf = (name) => {
@@ -53,20 +58,27 @@
     pre.replaceWith(node);
     return node;
   }));
-  await mermaid.run({ nodes });
+  // Each diagram is drawn with its own id: mermaid otherwise takes ids from the clock, and
+  // diagrams drawn within the same millisecond would draw into one another.
+  for (const node of nodes) {
+    node.innerHTML = (await mermaid.render(`${node.id}-svg`, node.textContent)).svg;
+    backLabels(node);
+  }
   document.getElementById(location.hash.slice(1))?.scrollIntoView();
 
-  // `source` with each bracketed part holding templates filled in from `samples`, or left out
-  // when a template has no measurements.
+  // `source` with each part in brackets or parentheses holding templates filled in from
+  // `samples`, or left out when a template has no measurements.
   function fill(source, samples) {
-    return source.replace(/ ?\[([^\]]*\{\{[^\]]*)\]/g, (_, inside) => {
+    const closing = { "[": "]", "(": ")" };
+    return source.replace(/ ?(?:\[([^\]]*\{\{[^\]]*)\]|\(([^)]*\{\{[^)]*)\))/g, (_, square, round) => {
+      const open = square === undefined ? "(" : "[";
       let missing = false;
-      const filled = inside.replace(/\{\{([^}]*)\}\}/g, (__, template) => {
+      const filled = (square ?? round).replace(/\{\{([^}]*)\}\}/g, (__, template) => {
         const seconds = measure(template, samples);
         missing ||= seconds === null;
         return seconds === null ? "" : format(seconds);
       });
-      return missing ? "" : ` [${filled}]`;
+      return missing ? "" : ` ${open}${filled}${closing[open]}`;
     });
   }
 

@@ -78,17 +78,24 @@ class Process:
         self._process: subprocess.Popen[bytes] | None = None
 
     @classmethod
-    def service(cls, service: str, name: str, directory: Path) -> "Process":
-        """`service`, one of BINARIES, as the process `name`. It shares the database and file
-        store in `directory` with every other process there; its log is `<name>.log` and its
-        workspaces are under `<name>-workspaces`.
+    def service(
+        cls,
+        service: str,
+        name: str,
+        directory: Path,
+        env: dict[str, str] | None = None,
+    ) -> "Process":
+        """`service`, one of BINARIES, as the process `name`, with `env` added to its
+        environment. It shares the database and file store in `directory` with every other
+        process there; its log is `<name>.log` and its workspaces are under
+        `<name>-workspaces`.
 
         Assumptions: `bun run setup` ran, QEMU is on PATH, and HAAS_QEMU_IMAGE names a
         prepared guest image directory.
         """
-        env = {"RUST_LOG": "info"}
+        defaults = {"RUST_LOG": "info"}
         if service in ("all", "harness"):
-            env |= {
+            defaults |= {
                 "HAAS_HARNESS_OPENCODE_BIN": str(ROOT / ".haas/bin/opencode"),
                 "HAAS_HARNESS_OPENCODE_PLUGIN": str(ROOT / ".haas/build/thread.js"),
                 "HAAS_HARNESS_CONTEXT_LIMIT": "200000",
@@ -96,7 +103,7 @@ class Process:
                 "HAAS_HARNESS_CODEX_ROOT": str(ROOT),
             }
         if service in ("all", "workspace"):
-            env |= {
+            defaults |= {
                 "HAAS_WORKSPACE_IMAGE": os.environ["HAAS_QEMU_IMAGE"],
                 "HAAS_WORKSPACE_ROOT": str(directory / f"{name}-workspaces"),
             }
@@ -105,7 +112,7 @@ class Process:
             database=directory / "haas.sqlite",
             store=directory / "store",
             log=directory / f"{name}.log",
-            env=env,
+            env=defaults | (env or {}),
             serves_api=service in ("all", "api"),
         )
 

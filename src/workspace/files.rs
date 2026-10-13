@@ -11,6 +11,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 use tempfile::NamedTempFile;
+use tracing::instrument;
 use uuid::Uuid;
 
 use super::runner::{quote, retried};
@@ -65,6 +66,7 @@ pub(super) async fn read_file(
 /// # Errors
 /// - SSH keeps failing or `files.py` fails some other way, or the file store or a host
 ///   temporary file fails.
+#[instrument(skip_all)]
 pub(super) async fn write_file(
     guest: &Guest,
     store: &dyn FileStore,

@@ -27,6 +27,8 @@ OPENAPI = ROOT / "tests/fixtures/openapi.json"
 DIAGRAM_PAGE = ROOT / "scripts/diagram-page.html"
 DIAGRAM_INDEX = ROOT / "scripts/diagram-index.html"
 DIAGRAM_STYLE = ROOT / "scripts/diagram.css"
+# What the Rust docs and diagram.html share when they draw a diagram.
+DIAGRAM_SCRIPT = ROOT / "scripts/diagram.js"
 # The profiles scripts/profile_turn.py last wrote, whose means fill the diagrams' timing
 # templates. They're measurements of one machine, so only a local build has them.
 PROFILES = ROOT / "target/profiles"
@@ -87,6 +89,7 @@ def build():
     shutil.copy(OPENAPI, DOCS / "api/openapi.json")
     shutil.copy(DIAGRAM_PAGE, DOCS / "diagram.html")
     shutil.copy(DIAGRAM_STYLE, DOCS / "diagram.css")
+    shutil.copy(DIAGRAM_SCRIPT, DOCS / "diagram.js")
     (DOCS / "diagrams.html").write_text(
         DIAGRAM_INDEX.read_text().replace("<!-- diagrams -->", diagram_index())
     )

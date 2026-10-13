@@ -139,18 +139,22 @@ impl Process {
         })
     }
 
+    /// Closes the relay adapter, then kills and reaps QEMU and removes its cgroup. The adapter
+    /// closes while QEMU still runs, since killing QEMU resets the adapter's socket, which its
+    /// task would report as a failure.
+    ///
+    /// # Errors
+    /// - The adapter's task failed, QEMU can't be killed, or its cgroup can't be removed. QEMU
+    ///   is killed even when the adapter failed.
     pub(super) async fn terminate(&mut self) -> Result<()> {
+        let closed = match self.network.take() {
+            Some(adapter) => adapter.close().await,
+            None => Ok(()),
+        };
         self.child.kill().await.context("kill QEMU")?;
         self.cgroup.remove()?;
-        self.close_network().await
-    }
 
-    pub(super) async fn close_network(&mut self) -> Result<()> {
-        if let Some(adapter) = self.network.take() {
-            adapter.close().await?;
-        }
-
-        Ok(())
+        closed
     }
 }
 

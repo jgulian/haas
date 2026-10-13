@@ -21,6 +21,16 @@
 //! `control`; `checkpoint` drives a `machine` with `control`, `disk` and `layout`. A helper
 //! needed by two of them belongs in `host`.
 //!
+//! Each of the VM's two disks, the OS disk and the workspace disk, is a stack of files: a base
+//! file and layers on top of it, each holding only what changed since the layer below. QEMU
+//! writes only to the top layer. A save keeps the current files unchanged by putting a new,
+//! empty layer on top for later writes. A save also includes the guest's memory, written to a
+//! `memory.bin` file. QEMU calls writing and reading that file "migration", but nothing moves
+//! between machines.
+//!
+//! The workspace service's `holder` module draws each kind of claim end to end, from the
+//! database and file store down to the guest.
+//!
 //! # Assumptions
 //! - Only this process reads or writes a VM directory, and its files are never corrupted.
 //!   A crash can leave partial files behind, but a manifest is only returned once every file
@@ -164,6 +174,7 @@ impl Qemu {
     ///
     /// # Errors
     /// - QEMU exits.
+    #[instrument(skip_all)]
     pub async fn wait_until_ready(&mut self) -> Result<()> {
         self.machine.wait_until_ready(&self.guest).await
     }
@@ -209,6 +220,7 @@ impl std::error::Error for Unhibernated {
 }
 
 impl Hibernated {
+    #[instrument(skip_all)]
     pub async fn kill(mut self) -> Result<()> {
         self.machine.kill().await
     }

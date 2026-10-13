@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests/support"))
 
 from sim.diagram import Mark, Recorded
+from sim.profile import spans
 from sim.turns import client_tool_turn
 
 OUTPUT = ROOT / "target/profiles/turn.json"
@@ -40,30 +41,6 @@ def turns(recorded: list[Recorded]) -> list[list[Recorded]]:
         ]
         for start, end in zip(sends, [*sends[1:], None], strict=True)
     ]
-
-
-def spans(turn: list[Recorded]) -> list[dict]:
-    """A turn's spans, from their ends, and the client's marks, as instants named
-    `client::<mark>`, in seconds from the turn's start."""
-    origin = min(entry.time for entry in turn)
-    found = []
-    for entry in turn:
-        if entry.mark.kind == "end" and " > " not in entry.mark.path:
-            start = entry.time - entry.busy - entry.idle
-            name = entry.mark.path
-        elif entry.mark.kind == "client":
-            start = entry.time
-            name = f"client::{entry.mark.path}"
-        else:
-            continue
-        found.append(
-            {
-                "span": name,
-                "start": (start - origin).total_seconds(),
-                "end": (entry.time - origin).total_seconds(),
-            }
-        )
-    return sorted(found, key=lambda span: span["start"])
 
 
 def main():

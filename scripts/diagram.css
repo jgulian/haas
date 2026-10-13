@@ -54,3 +54,7 @@ button,
 a {
   color: var(--link);
 }
+/* Behind each label of a drawn diagram, as diagram.js places them. */
+.label-background {
+  fill: var(--background);
+}

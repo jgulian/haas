@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{sleep, timeout};
-use tracing::{Instrument, info_span};
+use tracing::{Instrument, info_span, instrument};
 
 use crate::{network::NetworkAttachment, vm::Usage};
 
@@ -46,6 +46,7 @@ impl Machine {
     /// - Invalid `config`.
     /// - QEMU fails to start, exits, or does not answer QMP in time; the error includes its log.
     /// - The running QEMU's version differs from `restore_version`.
+    #[instrument(skip_all)]
     pub(super) async fn launch(
         config: Config,
         directory: PathBuf,

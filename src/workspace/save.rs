@@ -14,6 +14,7 @@ use std::{
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use tracing::instrument;
 
 use super::{remove_directory, runner::Runner};
 use crate::{
@@ -130,6 +131,7 @@ impl Saves {
     ///
     /// # Errors
     /// - The file store fails, or the manifest isn't a save.
+    #[instrument(skip_all)]
     pub(super) async fn fetch(&self, store: &dyn FileStore, pointer: &str) -> Result<Save> {
         let bytes = store.get_bytes(&ObjectKey::new(pointer)?).await?;
 
@@ -140,6 +142,7 @@ impl Saves {
     ///
     /// # Errors
     /// - The file store or the host file system fails.
+    #[instrument(skip_all)]
     pub(super) async fn download(&self, store: &dyn FileStore, save: &Save) -> Result<()> {
         for file in save.vm.files() {
             let local = self.local(&file);
@@ -184,6 +187,7 @@ impl Saves {
     /// Deletes the objects of `previous` that the newly committed `latest` doesn't use, and
     /// its memory image on this host. Disk files the VM no longer uses are removed by its
     /// next save.
+    #[instrument(skip_all)]
     pub(super) async fn delete_replaced(
         &self,
         store: &dyn FileStore,
@@ -199,6 +203,7 @@ impl Saves {
 
     /// Deletes every object of the workspace the `latest` save doesn't use, including any an
     /// earlier holder uploaded but never committed.
+    #[instrument(skip_all)]
     pub(super) async fn delete_unreferenced(
         &self,
         store: &dyn FileStore,

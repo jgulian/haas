@@ -139,6 +139,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use tokio::time::sleep;
+use tracing::instrument;
 use uuid::Uuid;
 
 use self::{
@@ -215,6 +216,7 @@ pub async fn run(
 /// the removal fails, the lease expires and the next holder cleans up again; a hibernated one's keeps
 /// only its save's files and its lease is released; otherwise the directory keeps the latest
 /// save's files for a later restore on this host.
+#[instrument(skip_all)]
 async fn serve(
     database: &Database,
     file_store: &dyn FileStore,

@@ -62,6 +62,7 @@ impl WorkspaceLease {
     ///
     /// # Assumptions
     /// - The workspace is dead.
+    #[instrument(skip_all)]
     pub async fn mark_deleted(self) -> Result<()> {
         sqlx::query(
             "UPDATE workspaces SET state = 'deleted', lease_owner = NULL, lease_expiration = NULL \
@@ -76,6 +77,7 @@ impl WorkspaceLease {
     }
 
     /// Ends the lease. Does nothing if it's no longer held.
+    #[instrument(skip_all)]
     pub async fn release(self) -> Result<()> {
         sqlx::query(
             "UPDATE workspaces SET lease_owner = NULL, lease_expiration = NULL \
@@ -112,6 +114,7 @@ impl WorkspaceLease {
     ///
     /// # Errors
     /// - The database fails, or a stored request or response isn't JSON.
+    #[instrument(skip_all)]
     pub async fn answered_after(
         &self,
         sequence_index: SequenceIndex,
@@ -225,6 +228,7 @@ impl WorkspaceLease {
     /// VM's `usage` at that save. A workspace deleted meanwhile stays dead but still points at
     /// the save. Returns `false` when the lease is no longer held, in which case nothing
     /// changes.
+    #[instrument(skip_all)]
     pub async fn mark_ready(&self, checkpoint: &str, usage: &Usage) -> Result<bool> {
         let updated = sqlx::query(
             "UPDATE workspaces SET checkpoint_pointer = $1, vm_usage = $4, \
@@ -244,6 +248,7 @@ impl WorkspaceLease {
     /// Points the workspace at a newly published checkpoint holding every answered request,
     /// with the VM's `usage` at that save; this is the checkpoint's commit. Returns `false`
     /// when the lease is no longer held.
+    #[instrument(skip_all)]
     pub async fn set_checkpoint(&self, pointer: &str, usage: &Usage) -> Result<bool> {
         let updated = sqlx::query(
             "UPDATE workspaces SET checkpoint_pointer = $1, vm_usage = $4, \
@@ -295,6 +300,7 @@ impl WorkspaceLease {
     ///     HM->>DB: reclaim the thread and reopen the session from the shortened log
     ///     SDK->>API: read the rollback row and drop the events it names
     /// ```
+    #[instrument(skip_all)]
     pub async fn rollback(&self, usage: &Usage) -> Result<bool> {
         let mut transaction = self.database.pool.begin().await?;
         if !self.fence(&mut transaction).await? {

@@ -103,19 +103,30 @@ class At:
     action: Kill | Pause | None = None
 
 
-Step = Send | Answer | Finish | At | Kill | Pause | Start
+@dataclass(frozen=True)
+class Ended:
+    """Waits until the span `name`, like `qemu::kill`, has ended `nth` times in the trace of the
+    process named `process`. Unlike At, it sees spans that log no lines of their own."""
+
+    name: str
+    process: str
+    nth: int = 1
+
+
+Step = Send | Answer | Finish | At | Ended | Kill | Pause | Start
 
 
 @dataclass(frozen=True)
 class Scenario:
-    """A thread's configuration, its workspace's consistency settings, and the steps run
-    against it."""
+    """A thread's configuration, its workspace's consistency settings, the environment every
+    process gets beyond its own, and the steps run against it."""
 
     steps: Sequence[Step]
     harness: str
     model: str
     tools: Sequence[dict[str, Any]] = ()
     consistency: dict[str, bool] = field(default_factory=dict)
+    env: dict[str, str] = field(default_factory=dict)
 
     async def run(self, directory: Path, timeout: float = 600) -> list[Recorded]:
         """Runs the steps with processes that share the database and file store in
@@ -164,7 +175,9 @@ class Scenario:
                 match step:
                     case Start(name, service):
                         if name not in processes:
-                            processes[name] = Process.service(service, name, directory)
+                            processes[name] = Process.service(
+                                service, name, directory, self.env
+                            )
                         process = processes[name]
                         process.start()
                         if service not in ("all", "api"):
@@ -201,6 +214,8 @@ class Scenario:
                         assert api is not None
                         await api.finish_turn(thread, sent)
                         mark("turn_finished")
+                    case Ended(name, process, nth):
+                        await _wait_for_end(processes[process], name, nth)
                     case At(span, action):
                         await _wait_for_span(processes[span.process], span)
                         if action is not None:
@@ -250,6 +265,17 @@ async def _wait_for_span(process: Process, span: Span) -> None:
         if logged >= span.nth:
             return
         await asyncio.sleep(0.05)
+
+
+async def _wait_for_end(process: Process, name: str, nth: int) -> None:
+    """Waits until the process's trace holds `nth` ends of the span `name`."""
+    end = Mark("end", name)
+    while True:
+        if process.trace.exists():
+            ended = sum(entry.mark == end for entry in read_trace(process.trace))
+            if ended >= nth:
+                return
+        await asyncio.sleep(0.2)
 
 
 async def _act(processes: dict[str, Process], action: Kill | Pause) -> None:

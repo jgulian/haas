@@ -255,9 +255,10 @@ def _loop(
 
 
 def read_trace(path: Path) -> list[Recorded]:
-    """The span starts and ends in a process's trace file, as `HAAS_TRACE_FILE` writes it."""
+    """The span starts and ends in a process's trace file, as `HAAS_TRACE_FILE` writes it. Only
+    complete lines count, since a running process may be partway through writing its last."""
     recorded = []
-    for line in path.read_text().splitlines():
+    for line in path.read_text().split("\n")[:-1]:
         event = json.loads(line)
         kind = {"new": "span", "close": "end"}.get(event["fields"].get("message"))
         if kind is None or "span" not in event:

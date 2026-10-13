@@ -4,6 +4,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+use tracing::instrument;
 
 use crate::{
     network::NetworkAttachment,
@@ -87,6 +88,7 @@ impl QemuBuilder {
     /// # Errors
     /// - As for [`Self::prepare`].
     /// - Launch errors, as for `restore`.
+    #[instrument(skip_all)]
     pub async fn spawn(
         self,
         archive: impl AsRef<Path>,
@@ -124,6 +126,7 @@ impl QemuBuilder {
     /// # Steps
     /// 1. Copy the base image into a private qcow2 and build the workspace disk from `archive`.
     /// 2. Copy the seed and SSH identity into the VM directory.
+    #[instrument(skip_all)]
     async fn prepare(
         &self,
         archive: &Path,
