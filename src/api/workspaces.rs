@@ -22,7 +22,7 @@ use crate::{
     database::{Consistency, Database, Keyed, WorkspaceId},
     file_store::{FileStore, ObjectKey},
     network::NetworkPolicy,
-    vm::{DeviceConfig, Gpu, Resources, Usage},
+    vm::{DeviceConfig, Gpu, Resources, Usage, qemu::Recipe},
 };
 
 /// The `config` part of a create request.
@@ -41,6 +41,8 @@ pub(super) struct WorkspaceConfig {
     network: NetworkConfig,
     #[serde(default)]
     resources: ResourcesConfig,
+    /// What the workspace's VM is built from; without it, the deployment's default image.
+    image: Option<Recipe>,
 }
 
 /// Which names the workspace's guest may open TCP connections to, read from the TLS server
@@ -160,6 +162,7 @@ pub(super) async fn create(
             key.as_ref().map(ObjectKey::as_str),
             config.setup.as_deref(),
             &device_config,
+            config.image.as_ref(),
             config.consistency,
             config.idempotency_key.as_deref(),
         )

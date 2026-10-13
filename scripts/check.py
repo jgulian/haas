@@ -31,6 +31,12 @@ def codex_binary() -> Path:
     return ROOT / release["directory"] / release["binary"]["path"]
 
 
+def images() -> list[str]:
+    """The built-in images, as the API's pinned description names them."""
+    openapi = json.loads((ROOT / "tests/fixtures/openapi.json").read_text())
+    return openapi["components"]["schemas"]["Base"]["enum"]
+
+
 def run(command):
     print(f"\n$ {shlex.join(command)}", flush=True)
     subprocess.run(command, cwd=ROOT, check=True)
@@ -59,7 +65,10 @@ def main():
     parser.add_argument(
         "--qemu",
         action="store_true",
-        help="Also run real QEMU integrations; requires HAAS_QEMU_IMAGE",
+        help=(
+            "Also run real QEMU integrations once per built-in image; requires "
+            "HAAS_QEMU_IMAGE_ROOT, where missing images are built"
+        ),
     )
     parser.add_argument(
         "--sim",
@@ -87,15 +96,21 @@ def main():
     if args.sim:
         args.opencode = args.codex = args.qemu = True
     if args.qemu:
-        image = os.environ.get("HAAS_QEMU_IMAGE")
-        if not image:
-            parser.error("Set HAAS_QEMU_IMAGE to a prepared guest image directory")
-        image = Path(image).resolve()
-        for name in ["base.qcow2", "seed.img", "id_ed25519", "metadata.json"]:
-            if not (image / name).is_file():
-                parser.error(f"Missing QEMU image file: {image / name}")
-        os.environ["HAAS_QEMU_IMAGE"] = str(image)
-        for executable in ["qemu-system-x86_64", "qemu-img", "ssh", "scp"]:
+        root = os.environ.get("HAAS_QEMU_IMAGE_ROOT")
+        if not root:
+            parser.error(
+                "Set HAAS_QEMU_IMAGE_ROOT to a directory to keep guest images in"
+            )
+        os.environ["HAAS_QEMU_IMAGE_ROOT"] = str(Path(root).resolve())
+        for executable in [
+            "qemu-system-x86_64",
+            "qemu-img",
+            "ssh",
+            "scp",
+            "curl",
+            "ssh-keygen",
+            "cloud-localds",
+        ]:
             if shutil.which(executable) is None:
                 parser.error(f"{executable} must be on PATH for --qemu")
 
@@ -140,7 +155,9 @@ def main():
     if args.codex:
         run(["cargo", "test", "--locked", "--lib", "harness::codex", "--", "--ignored"])
     if args.qemu:
-        run(["cargo", "test", "--locked", "--test", "qemu", "--", "--ignored"])
+        for image in images():
+            os.environ["HAAS_QEMU_IMAGE"] = image
+            run(["cargo", "test", "--locked", "--test", "qemu", "--", "--ignored"])
     if args.sim:
         run([*PYTEST, "tests/sim", "-ra"])
 

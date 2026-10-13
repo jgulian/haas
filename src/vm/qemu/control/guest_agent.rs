@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -26,6 +26,15 @@ pub(crate) struct GuestAgent {
 impl GuestAgent {
     pub(crate) fn new(socket: PathBuf) -> Self {
         Self { socket }
+    }
+
+    /// Whether the agent answers within `limit`. It starts on its own schedule, which can be
+    /// after the guest's SSH.
+    pub(crate) async fn answers(&self, limit: Duration) -> bool {
+        matches!(
+            timeout(limit, agent_request(&self.socket, "guest-ping", &json!({}))).await,
+            Ok(Ok(_))
+        )
     }
 
     pub(crate) async fn freeze(&self) -> Result<()> {

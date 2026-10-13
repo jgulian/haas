@@ -1,23 +1,68 @@
-//! Prepare a verified Alpine qcow2 base, cloud-init seed and SSH identity.
-use anyhow::{Context, Result, ensure};
-use std::path::{Path, PathBuf};
-use tokio::process::Command;
+//! Guest images: what a VM first boots from. Each is built on demand from a [`Recipe`] into an
+//! [`Images`] root, in a directory named by the recipe's ID, so a change to a recipe or to how
+//! it builds always builds a new image instead of reusing a stale one. `recipe` holds the
+//! values and what they render; this module runs the build. Start at [`Images::ensure`].
+//!
+//! ```text
+//! <root>/
+//!   <id>/                  one built image
+//!     base.qcow2           OS disk: baked, or an overlay on its parent's for a user-defined image
+//!     seed.img             cloud-init seed, holding the SSH key's public half
+//!     id_ed25519           SSH private key
+//!     metadata.json        ImageMetadata
+//!   .downloads/<sha256>    cloud images, by checksum
+//!   .build-XXXXXX/         an image being built, published as <id>/ when done
+//!   .lock                  held by whoever builds or prunes
+//! ```
+mod recipe;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    fs::File,
+    io::{ErrorKind, Read},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::{
+    process::Command,
+    time::{sleep, timeout},
+};
 
 use super::{
-    super::fs::{publish, sync_file},
-    config::{GUEST_UID, GUEST_USER},
-    disk,
+    Accelerator, Qemu, disk,
     host::checked,
-    layout::{IMAGE_DISK, IMAGE_IDENTITY, IMAGE_SEED, WORKSPACE_LABEL},
+    layout::{DiskFiles, IMAGE_DISK, IMAGE_IDENTITY, IMAGE_SEED},
 };
-use crate::vm::{GUEST_WORKSPACE, IMAGE_METADATA, ImageMetadata};
+use crate::{
+    network::{NetworkManager, NetworkPolicy},
+    vm::{
+        fs::{publish, sync_file},
+        quote,
+    },
+};
 
-const URL: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2";
-const SHA512: &str = "8d756f6fc7653daa4fb4e2e213d8a66007bcb1e5a846e28891af62c47b90685c694486c2746099ad99e9e8f5278db76b69d11dfe1e9361aa4c8406df16929a9c";
+pub use recipe::{Base, Recipe};
 
-const GUEST_SETUP: &str = include_str!("network-setup.sh");
+/// The name of an image's metadata file, beside its disk.
+const METADATA: &str = "metadata.json";
 
-/// The files of a prepared guest image directory.
+const DOWNLOADS: &str = ".downloads";
+
+const STAGING_PREFIX: &str = ".build-";
+
+const LOCK: &str = ".lock";
+
+/// Bounds a bake: booting the image, installing packages and running a recipe's script.
+const BAKE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// The files of a built image.
 #[derive(Debug)]
 pub struct Image {
     pub disk: PathBuf,
@@ -25,9 +70,31 @@ pub struct Image {
     pub identity_file: PathBuf,
 }
 
+/// What the host needs to know about the guest an image boots, stored beside its disk.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageMetadata {
+    /// The guest's OS, as harnesses are told it.
+    pub platform: String,
+    /// The command the guest user puts before another to run it as root, without a password.
+    pub root: String,
+    /// What the image was built from. The image is current while this recipe's ID is still its
+    /// directory's name.
+    pub recipe: Recipe,
+}
+
+/// A host's built images, one directory per ID under its root, each built the first time it is
+/// needed. Images are never changed once built: a VM copies its image's disk when it spawns,
+/// and never reads the image again.
+///
+/// # Assumptions
+/// - Only this type writes under the root.
+pub struct Images {
+    root: PathBuf,
+}
+
 impl Image {
-    /// The files of a prepared image directory.
-    pub fn in_directory(directory: &Path) -> Self {
+    fn in_directory(directory: &Path) -> Self {
         Self {
             disk: directory.join(IMAGE_DISK),
             seed: directory.join(IMAGE_SEED),
@@ -36,112 +103,376 @@ impl Image {
     }
 }
 
-/// Creates a new directory; never overwrites an existing image or identity.
-/// The QEMU backend requires the qemu-guest-agent this image starts on
-/// `org.qemu.guest_agent.0` to freeze filesystems for checkpoints, and mounts the ext4
-/// filesystem labelled `workspace` at /workspace. Workspace disks and file tools on
-/// hibernated workspaces need mkfs.ext4 and debugfs (e2fsprogs) on the host PATH.
-/// Requires curl, sha512sum, qemu-img, ssh-keygen and cloud-localds on PATH.
-pub async fn alpine(directory: impl AsRef<Path>) -> Result<Image> {
-    let destination = directory.as_ref();
-    ensure!(!destination.exists(), "image destination already exists");
-    let parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = tokio::fs::canonicalize(parent)
-        .await
-        .context("image parent must exist")?;
+impl ImageMetadata {
+    /// Reads the metadata beside `disk`.
+    ///
+    /// # Errors
+    /// - The file is missing, unreadable or not metadata.
+    pub async fn read(disk: &Path) -> Result<Self> {
+        let path = disk
+            .parent()
+            .context("Image disk needs a parent directory")?
+            .join(METADATA);
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("Read image metadata: {}", path.display()))?;
 
-    let destination = parent.join(
-        destination
-            .file_name()
-            .context("image destination needs a name")?,
-    );
-    let staging = tempfile::Builder::new()
-        .prefix(".qemu-image-")
-        .tempdir_in(&parent)?;
+        serde_json::from_slice(&bytes).context("Parse image metadata")
+    }
+}
 
-    let directory = staging.path().to_path_buf();
-
-    let download = directory.join("download.partial");
-    checked(
-        Command::new("curl")
-            .args(["--fail", "--location", "--retry", "2", "--output"])
-            .arg(&download)
-            .arg(URL),
-    )
-    .await?;
-
-    let hash = Command::new("sha512sum").arg(&download).output().await?;
-    ensure!(
-        hash.status.success()
-            && String::from_utf8_lossy(&hash.stdout)
-                .split_whitespace()
-                .next()
-                == Some(SHA512),
-        "Alpine image checksum mismatch"
-    );
-
-    let files = Image::in_directory(&directory);
-    let disk = files.disk;
-    tokio::fs::rename(download, &disk).await?;
-    disk::resize(&disk, "qcow2", "16G").await?;
-
-    let identity_file = files.identity_file;
-    checked(
-        Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-            .arg(&identity_file),
-    )
-    .await?;
-
-    let public = tokio::fs::read_to_string(identity_file.with_extension("pub")).await?;
-    let data = format!(
-        include_str!("user-data.yaml"),
-        public_key = public.trim(),
-        user = GUEST_USER,
-        uid = GUEST_UID,
-        label = WORKSPACE_LABEL,
-        mount = GUEST_WORKSPACE,
-        network_setup = GUEST_SETUP
-            .lines()
-            .map(|line| format!("      {line}\n"))
-            .collect::<String>(),
-    );
-
-    tokio::fs::write(directory.join("user-data"), data).await?;
-    tokio::fs::write(
-        directory.join(IMAGE_METADATA),
-        serde_json::to_vec_pretty(&ImageMetadata {
-            platform: "linux".into(),
-        })?,
-    )
-    .await?;
-    tokio::fs::write(
-        directory.join("meta-data"),
-        "instance-id: haas-qemu\nlocal-hostname: haas-vm\n",
-    )
-    .await?;
-
-    let seed = files.seed;
-    checked(
-        Command::new("cloud-localds")
-            .arg(&seed)
-            .arg(directory.join("user-data"))
-            .arg(directory.join("meta-data")),
-    )
-    .await?;
-    tokio::fs::set_permissions(&disk, std::os::unix::fs::PermissionsExt::from_mode(0o444)).await?;
-
-    for entry in std::fs::read_dir(&directory)? {
-        sync_file(entry?.path()).await?;
+impl Images {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
     }
 
-    sync_file(&directory).await?;
+    /// The image `recipe` describes, built first, along with its parent, when this root lacks
+    /// it. Building takes minutes and runs one at a time on a root; a VM that bakes it runs with
+    /// `accelerator` on a relay from `network` that admits every connection.
+    ///
+    /// # Errors
+    /// - The root can't be created or locked, or a file system operation fails.
+    /// - The download fails or doesn't match its checksum; `curl`, `qemu-img`, `ssh-keygen` or
+    ///   `cloud-localds` fail.
+    /// - The VM fails to start or answer, the bake script fails, the image doesn't meet the
+    ///   guest contract, or the bake outlives [`BAKE_TIMEOUT`].
+    ///
+    /// A failed build leaves no image; the next call starts it again.
+    pub async fn ensure(
+        &self,
+        recipe: &Recipe,
+        network: &NetworkManager,
+        accelerator: Accelerator,
+    ) -> Result<Image> {
+        let id = recipe.id();
+        let directory = self.root.join(&id);
+        if tokio::fs::try_exists(&directory).await? {
+            return Ok(Image::in_directory(&directory));
+        }
 
-    publish(&directory, &destination)?;
-    sync_file(&parent).await?;
+        let parent = match recipe.parent() {
+            Some(parent) => Some(Box::pin(self.ensure(&parent, network, accelerator)).await?),
+            None => None,
+        };
+        tokio::fs::create_dir_all(&self.root)
+            .await
+            .context("Create the image root")?;
+        let _lock = self.lock().await?;
+        if tokio::fs::try_exists(&directory).await? {
+            return Ok(Image::in_directory(&directory));
+        }
 
-    Ok(Image::in_directory(&destination))
+        self.remove_staging().await?;
+        let staging = tempfile::Builder::new()
+            .prefix(STAGING_PREFIX)
+            .tempdir_in(&self.root)?;
+        tracing::info!("Building image {id} from {recipe:?}");
+        self.build(
+            recipe,
+            &id,
+            parent.as_ref(),
+            staging.path(),
+            network,
+            accelerator,
+        )
+        .await?;
+        publish(&staging.keep(), &directory)?;
+        sync_file(&self.root).await?;
+
+        Ok(Image::in_directory(&directory))
+    }
+
+    /// Removes every image no longer current for its own recipe, every download no base uses,
+    /// and whatever interrupted builds left, and returns the removed paths. A VM never reads
+    /// its image after it spawns, so this is safe while VMs run.
+    ///
+    /// # Errors
+    /// - The root can't be locked or listed, an image's metadata can't be read, or a removal
+    ///   fails.
+    pub async fn prune(&self) -> Result<Vec<PathBuf>> {
+        let _lock = self.lock().await?;
+        let mut removed = self.remove_staging().await?;
+        let mut entries = tokio::fs::read_dir(&self.root).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            let name = name.to_str().context("Image root names are UTF-8")?;
+            if name.starts_with('.') {
+                continue;
+            }
+
+            let metadata = ImageMetadata::read(&Image::in_directory(&entry.path()).disk).await?;
+            if metadata.recipe.id() != name {
+                tokio::fs::remove_dir_all(entry.path()).await?;
+                removed.push(entry.path());
+            }
+        }
+
+        let downloads = self.root.join(DOWNLOADS);
+        let mut entries = match tokio::fs::read_dir(&downloads).await {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(removed),
+            entries => entries?,
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let used = Base::value_variants()
+                .iter()
+                .any(|base| entry.file_name() == base.sha256());
+            if !used {
+                tokio::fs::remove_file(entry.path()).await?;
+                removed.push(entry.path());
+            }
+        }
+
+        Ok(removed)
+    }
+
+    /// Waits for, then holds, the root's lock until the returned file is dropped.
+    async fn lock(&self) -> Result<File> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join(LOCK))
+            .context("Open the image root's lock")?;
+
+        tokio::task::spawn_blocking(move || file.lock().map(|()| file))
+            .await
+            .expect("locking a file does not panic")
+            .context("Lock the image root")
+    }
+
+    /// Removes what interrupted builds left.
+    ///
+    /// # Assumptions
+    /// - The caller holds the lock, so no build is running.
+    async fn remove_staging(&self) -> Result<Vec<PathBuf>> {
+        let mut removed = Vec::new();
+        let mut entries = tokio::fs::read_dir(&self.root).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(STAGING_PREFIX)
+            {
+                tokio::fs::remove_dir_all(entry.path()).await?;
+                removed.push(entry.path());
+            }
+        }
+
+        Ok(removed)
+    }
+
+    /// Builds the image `recipe` describes, whose ID is `id`, in the empty directory
+    /// `staging`, on `parent`'s image for a user-defined image.
+    ///
+    /// # Steps
+    /// 1. Make the SSH key, the seed and the metadata.
+    /// 2. Boot the source disk: the base's cloud image grown to the disk size, or the parent's
+    ///    disk. Run the bake script as root, check the guest contract, flush and stop it.
+    /// 3. Keep the VM's OS disk as the image's: a copy of the source for a base image, an
+    ///    overlay on the parent's disk for a user-defined image.
+    async fn build(
+        &self,
+        recipe: &Recipe,
+        id: &str,
+        parent: Option<&Image>,
+        staging: &Path,
+        network: &NetworkManager,
+        accelerator: Accelerator,
+    ) -> Result<()> {
+        let image = Image::in_directory(staging);
+        checked(
+            Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&image.identity_file),
+        )
+        .await?;
+        let public = tokio::fs::read_to_string(image.identity_file.with_extension("pub")).await?;
+        let seed = staging.join("seed");
+        tokio::fs::create_dir(&seed).await?;
+        tokio::fs::write(seed.join("user-data"), recipe.user_data(public.trim())).await?;
+        tokio::fs::write(seed.join("meta-data"), recipe::meta_data(id)).await?;
+        tokio::fs::write(seed.join("network-config"), recipe::network_config()).await?;
+        checked(
+            Command::new("cloud-localds")
+                .arg("--network-config")
+                .arg(seed.join("network-config"))
+                .arg(&image.seed)
+                .arg(seed.join("user-data"))
+                .arg(seed.join("meta-data")),
+        )
+        .await?;
+        tokio::fs::remove_dir_all(&seed).await?;
+        let metadata = ImageMetadata {
+            platform: "linux".into(),
+            root: recipe.root().into(),
+            recipe: recipe.clone(),
+        };
+        tokio::fs::write(
+            staging.join(METADATA),
+            serde_json::to_vec_pretty(&metadata)?,
+        )
+        .await?;
+
+        let source = match parent {
+            Some(parent) => parent.disk.clone(),
+            None => {
+                let source = staging.join("source.qcow2");
+                let download = self.download(recipe.base).await?;
+                disk::convert(&download, Some("qcow2"), "qcow2", &source).await?;
+                disk::resize(&source, "qcow2", recipe::DISK_SIZE).await?;
+                source
+            }
+        };
+        let vm_directory = staging.join("vm");
+        tokio::fs::create_dir(&vm_directory).await?;
+        let mut builder = Qemu::builder(&source);
+        if parent.is_some() {
+            builder = builder.overlay();
+        }
+        let vm = builder
+            .seed(&image.seed)
+            .identity(&image.identity_file)
+            .accelerator(accelerator)
+            .spawn(
+                None,
+                &vm_directory,
+                1,
+                network.attach(NetworkPolicy::default()),
+            )
+            .await?;
+        let baked = timeout(BAKE_TIMEOUT, bake(vm, recipe))
+            .await
+            .context("Baking the image timed out")?;
+        baked?;
+
+        let os = DiskFiles::of(&vm_directory).file(&DiskFiles::os(1, 1));
+        if let Some(parent) = recipe.parent() {
+            // The overlay names its parent by absolute path; published images name it beside
+            // their own directory, so the root can move.
+            disk::rebase(&os, &format!("../{}/{IMAGE_DISK}", parent.id())).await?;
+        }
+        tokio::fs::rename(&os, &image.disk).await?;
+        tokio::fs::set_permissions(&image.disk, PermissionsExt::from_mode(0o444)).await?;
+        tokio::fs::remove_dir_all(&vm_directory).await?;
+        if parent.is_none() {
+            tokio::fs::remove_file(&source).await?;
+        }
+
+        let mut entries = tokio::fs::read_dir(staging).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            sync_file(entry.path()).await?;
+        }
+        sync_file(staging).await
+    }
+
+    /// The cloud image `base` starts from, downloaded the first time and kept by checksum.
+    ///
+    /// # Assumptions
+    /// - The caller holds the lock.
+    ///
+    /// # Errors
+    /// - `curl` fails, the download doesn't match its checksum, or a file system operation
+    ///   fails. Nothing is kept.
+    async fn download(&self, base: Base) -> Result<PathBuf> {
+        let downloads = self.root.join(DOWNLOADS);
+        let path = downloads.join(base.sha256());
+        if tokio::fs::try_exists(&path).await? {
+            return Ok(path);
+        }
+
+        tokio::fs::create_dir_all(&downloads).await?;
+        let partial = downloads.join(format!("{}.partial", base.sha256()));
+        checked(
+            Command::new("curl")
+                .args(["--fail", "--silent", "--show-error", "--location"])
+                .args(["--retry", "2", "--output"])
+                .arg(&partial)
+                .arg(base.url()),
+        )
+        .await
+        .with_context(|| format!("Download {}", base.url()))?;
+        let file = partial.clone();
+        let digest = tokio::task::spawn_blocking(move || sha256(&file))
+            .await
+            .expect("hashing a file does not panic")?;
+        if digest != base.sha256() {
+            tokio::fs::remove_file(&partial).await?;
+            bail!("{} has SHA-256 {digest}, not {}", base.url(), base.sha256());
+        }
+
+        tokio::fs::rename(&partial, &path).await?;
+        sync_file(&downloads).await?;
+
+        Ok(path)
+    }
+}
+
+/// Bakes `recipe` into the freshly booted `vm`, then stops it, whether or not the bake
+/// succeeded.
+///
+/// # Errors
+/// - The bake script fails, the image doesn't meet the guest contract,
+///   or stopping the VM fails; a failure to stop is attached to an earlier failure.
+async fn bake(vm: Qemu, recipe: &Recipe) -> Result<()> {
+    let baked = async {
+        // A cloud image has no guest agent yet, so this waits for SSH alone, which the caller's
+        // timeout bounds.
+        while !vm.guest().ready().await {
+            sleep(Duration::from_secs(1)).await;
+        }
+        let command = format!(
+            "cloud-init status --wait >/dev/null; {} -n sh -c {}",
+            recipe.root(),
+            quote(&recipe.bake())
+        );
+        let output = vm
+            .guest()
+            .exec_with_input(&command, &[], Some(BAKE_TIMEOUT))
+            .await?;
+        ensure!(
+            output.success(),
+            "The bake script exited with {}:\n{}{}",
+            output.exit_code,
+            output.stdout,
+            output.stderr
+        );
+        let output = vm.guest().exec(&recipe.contract_check()).await?;
+        ensure!(
+            output.success(),
+            "The image doesn't meet the guest contract:\n{}",
+            output.stderr
+        );
+        vm.time()
+            .await
+            .context("The image's guest agent doesn't answer")?;
+        let output = vm.guest().exec("sync").await?;
+        ensure!(output.success(), "sync failed: {}", output.stderr);
+
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = vm.kill().await;
+
+    match (baked, killed) {
+        (Err(error), Err(kill)) => {
+            Err(error.context(format!("Then stopping the VM failed: {kill:#}")))
+        }
+        (baked, killed) => baked.and(killed),
+    }
+}
+
+/// The SHA-256 of the file at `path`, in hex.
+fn sha256(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+
+    Ok(format!("{:x}", hasher.finalize()))
 }

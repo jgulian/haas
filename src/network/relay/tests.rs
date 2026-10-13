@@ -1,5 +1,5 @@
 use super::*;
-use crate::network::{CHANNEL_CAPACITY, NetworkAttachment};
+use crate::network::{CHANNEL_CAPACITY, GUEST, GUEST_V6, NetworkAttachment};
 use anyhow::Result;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use tokio::net::{TcpListener, UdpSocket};
@@ -25,14 +25,9 @@ impl Guest {
         config.random_seed = 42;
         let mut interface = Interface::new(config, &mut device, Instant::ZERO);
         interface.update_ip_addrs(|addresses| {
+            addresses.push(IpCidr::new(GUEST.into(), PREFIX)).unwrap();
             addresses
-                .push(IpCidr::new(Ipv4Address::new(192, 0, 2, 2).into(), 24))
-                .unwrap();
-            addresses
-                .push(IpCidr::new(
-                    Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 2).into(),
-                    64,
-                ))
+                .push(IpCidr::new(GUEST_V6.into(), PREFIX_V6))
                 .unwrap();
         });
         interface

@@ -90,8 +90,9 @@ class Process:
         process there; its log is `<name>.log` and its workspaces are under
         `<name>-workspaces`.
 
-        Assumptions: `bun run setup` ran, QEMU is on PATH, and HAAS_QEMU_IMAGE names a
-        prepared guest image directory.
+        Assumptions: `bun run setup` ran, QEMU is on PATH, and HAAS_QEMU_IMAGE_ROOT names
+        the directory guest images are kept in. HAAS_QEMU_IMAGE, when set, names the built-in
+        image workspaces boot.
         """
         defaults = {"RUST_LOG": "info"}
         if service in ("all", "harness"):
@@ -104,11 +105,13 @@ class Process:
             }
         if service in ("all", "workspace"):
             defaults |= {
-                "HAAS_WORKSPACE_IMAGE": os.environ["HAAS_QEMU_IMAGE"],
+                "HAAS_WORKSPACE_IMAGE_ROOT": os.environ["HAAS_QEMU_IMAGE_ROOT"],
                 "HAAS_WORKSPACE_ROOT": str(directory / f"{name}-workspaces"),
                 "HAAS_WORKSPACE_CPUS": "4",
                 "HAAS_WORKSPACE_MEMORY_MIB": "16384",
             }
+            if "HAAS_QEMU_IMAGE" in os.environ:
+                defaults["HAAS_WORKSPACE_DEFAULT_IMAGE"] = os.environ["HAAS_QEMU_IMAGE"]
         return cls(
             BINARIES[service],
             database=directory / "haas.sqlite",

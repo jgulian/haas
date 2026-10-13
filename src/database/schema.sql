@@ -10,6 +10,9 @@ CREATE TABLE IF NOT EXISTS workspaces (
     setup TEXT,
     -- The VM's size and the names its guest may connect to, as JSON `vm::DeviceConfig`.
     device_config TEXT NOT NULL,
+    -- What the VM is built from, as JSON `vm::qemu::Recipe`; NULL for the workspace service's
+    -- default. The service builds the image this recipe names under the current code.
+    image TEXT,
     checkpoint_pointer TEXT,
     -- The last sequence index whose request the checkpoint holds the effects of, together
     -- with the file writes answered offline after its save, which its restore replays.

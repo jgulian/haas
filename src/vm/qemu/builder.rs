@@ -9,13 +9,13 @@ use tracing::instrument;
 use crate::{
     network::NetworkAttachment,
     vm::{
-        ImageMetadata, Resources,
+        Resources,
         fs::{copy_sync, sync_file},
     },
 };
 
 use super::{
-    Accelerator, Qemu,
+    Accelerator, ImageMetadata, Qemu,
     config::Config,
     disk,
     layout::{DiskChains, DiskFiles, ImageFiles, Runtime},
@@ -29,6 +29,7 @@ pub struct QemuBuilder {
     disk: PathBuf,
     seed: Option<PathBuf>,
     identity: Option<PathBuf>,
+    overlay: bool,
 }
 
 impl QemuBuilder {
@@ -44,6 +45,7 @@ impl QemuBuilder {
             disk: disk.as_ref().into(),
             seed: None,
             identity: None,
+            overlay: false,
         }
     }
 
@@ -66,14 +68,25 @@ impl QemuBuilder {
         self
     }
 
+    /// Boots the input qcow2 through an overlay instead of a private copy, so the VM's OS disk
+    /// holds only what the VM changes.
+    ///
+    /// # Assumptions
+    /// - The input outlives the VM, which is never saved.
+    pub(super) fn overlay(mut self) -> Self {
+        self.overlay = true;
+
+        self
+    }
+
     pub fn accelerator(mut self, value: Accelerator) -> Self {
         self.config.accelerator = value;
 
         self
     }
 
-    /// Prepares `directory` for a new VM, then launches it there, as a restore unpacks a save
-    /// before launching.
+    /// Prepares `directory` for a new VM whose workspace disk holds `archive`'s files, or none,
+    /// then launches it there, as a restore unpacks a save before launching.
     ///
     /// # Assumptions
     /// - `directory` contains no runtime, disks or image files yet.
@@ -84,7 +97,7 @@ impl QemuBuilder {
     #[instrument(skip_all)]
     pub async fn spawn(
         self,
-        archive: impl AsRef<Path>,
+        archive: Option<&Path>,
         directory: &Path,
         token: i64,
         attachment: NetworkAttachment,
@@ -92,7 +105,7 @@ impl QemuBuilder {
         let directory = tokio::fs::canonicalize(directory)
             .await
             .context("VM directory must exist")?;
-        let (chains, platform) = self.prepare(archive.as_ref(), &directory, token).await?;
+        let (chains, platform) = self.prepare(archive, &directory, token).await?;
 
         Qemu::new(
             Machine::launch(
@@ -117,12 +130,13 @@ impl QemuBuilder {
     /// - `qemu-img`, `tar`, `mkfs.ext4` or `debugfs` fail, or file system errors.
     ///
     /// # Steps
-    /// 1. Copy the base image into a private qcow2 and build the workspace disk from `archive`.
+    /// 1. Copy the base image into a private qcow2 and build the workspace disk from `archive`,
+    ///    or empty without one.
     /// 2. Copy the seed and SSH identity into the VM directory.
     #[instrument(skip_all)]
     async fn prepare(
         &self,
-        archive: &Path,
+        archive: Option<&Path>,
         directory: &Path,
         token: i64,
     ) -> Result<(DiskChains, String)> {
@@ -135,13 +149,14 @@ impl QemuBuilder {
             workspace: vec![DiskFiles::flat_workspace(token, 1)],
         };
 
-        disk::convert(
-            &self.disk,
-            Some("qcow2"),
-            "qcow2",
-            &disks.file(&chains.os[0]),
-        )
-        .await?;
+        let os = disks.file(&chains.os[0]);
+        if self.overlay {
+            let input = tokio::fs::canonicalize(&self.disk).await?;
+            let input = input.to_str().context("Disk paths are UTF-8")?;
+            disk::create_overlay(input, "qcow2", &os).await?;
+        } else {
+            disk::convert(&self.disk, Some("qcow2"), "qcow2", &os).await?;
+        }
 
         disk::create_workspace(archive, &disks.file(&chains.workspace[0])).await?;
 

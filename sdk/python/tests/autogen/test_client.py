@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from haas import (
     HaasError,
     InvalidRequest,
     NotFound,
+    Recipe,
     ResourcesConfig,
     ToolContext,
     tool,
@@ -235,3 +237,25 @@ def test_calls_wait_out_an_api_restart_and_give_up_when_told(server):
 def restart_later(server):
     time.sleep(1)
     server.start()
+
+
+def test_a_workspace_stores_the_image_it_asks_for(server):
+    async def scenario():
+        async with Haas(server.url, poll_interval=0.05) as haas:
+            await haas.create_workspace()
+            await haas.create_workspace(
+                image=Recipe(base="ubuntu-26.04", packages=["jq"], script="true")
+            )
+
+    run(scenario)
+    with sqlite3.connect(server.database) as database:
+        images = [
+            row[0]
+            for row in database.execute("SELECT image FROM workspaces ORDER BY id")
+        ]
+    assert images[0] is None
+    assert json.loads(images[1]) == {
+        "base": "ubuntu-26.04",
+        "packages": ["jq"],
+        "script": "true",
+    }

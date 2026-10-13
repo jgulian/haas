@@ -1,4 +1,4 @@
-//! Repeatable, untraced persist/hibernate/restore/recover measurements using a prepared image.
+//! Repeatable, untraced persist/hibernate/restore/recover measurements on a built-in image.
 #[path = "qemu_profile/qmp.rs"]
 mod qmp;
 #[path = "qemu_profile/spans.rs"]
@@ -21,7 +21,7 @@ use haas::{
     network::{NetworkManager, NetworkPolicy},
     vm::{
         Resources,
-        qemu::{Accelerator, Image, Manifest, Qemu},
+        qemu::{Accelerator, Base, Image, Images, Manifest, Qemu, Recipe},
     },
 };
 use serde::Serialize;
@@ -49,9 +49,14 @@ const RESOURCES: Resources = Resources {
     about = "Profile QEMU persist/hibernate/restore/recover with a fixed continuity workload"
 )]
 struct Options {
-    /// Prepared image directory containing disk, seed, metadata and SSH key.
-    #[arg(value_name = "IMAGE_DIR")]
-    image: PathBuf,
+    /// The image root, as the workspace service's `--workspace-image-root`; the image is built
+    /// there first if it lacks it.
+    #[arg(value_name = "IMAGE_ROOT")]
+    image_root: PathBuf,
+
+    /// The built-in image the VMs boot.
+    #[arg(long, value_enum, default_value_t = Base::Alpine324)]
+    image: Base,
 
     /// New run directory under an existing parent. All artifacts are retained.
     #[arg(value_name = "NEW_RUN_DIR")]
@@ -77,7 +82,7 @@ struct Options {
     max_bandwidth: u64,
 }
 
-async fn manifest(options: &Options) -> Result<Value> {
+async fn manifest(options: &Options, image: &Image) -> Result<Value> {
     let mut environment = BTreeMap::new();
     let output_path = options
         .output
@@ -112,12 +117,10 @@ async fn manifest(options: &Options) -> Result<Value> {
     tokio::fs::write(options.output.join("source.diff"), diff.stdout).await?;
     tokio::fs::write(options.output.join("workload.py"), WORKLOAD).await?;
 
-    let image = Image::in_directory(&options.image);
     let hashes = Command::new("sha256sum")
         .args([
-            image.disk,
-            image.seed,
-            options.image.join("metadata.json"),
+            image.disk.clone(),
+            image.seed.clone(),
             options.output.join("workload.py"),
             options.output.join("source.diff"),
             std::env::current_exe()?,
@@ -135,6 +138,7 @@ async fn manifest(options: &Options) -> Result<Value> {
         "profile": "fresh-boot-persist-hibernate-recover-v2",
         "environment": environment,
         "hashes": String::from_utf8_lossy(&hashes.stdout),
+        "image": Recipe::from(options.image).id(),
         "accelerator": options.accelerator,
         "migration_max_bandwidth_bytes_per_second": options.max_bandwidth,
         "persists": options.persists,
@@ -260,34 +264,20 @@ impl TrialRecord {
     async fn run(
         &mut self,
         options: &Options,
+        image: &Image,
         network: &NetworkManager,
         directory: &Path,
         spans: &SpanTimings,
     ) -> Result<()> {
         tokio::fs::create_dir(directory).await?;
 
-        let archive = directory.join("workspace.tar.gz");
-        let status = Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .args(["-T", "/dev/null"])
-            .status()
-            .await?;
-        ensure!(status.success(), "Create empty workspace archive");
-
-        let image = Image::in_directory(&options.image);
         let timer = Instant::now();
-        let mut vm = Qemu::builder(image.disk)
+        let mut vm = Qemu::builder(&image.disk)
             .resources(RESOURCES)
-            .seed(image.seed)
-            .identity(image.identity_file)
+            .seed(&image.seed)
+            .identity(&image.identity_file)
             .accelerator(options.accelerator)
-            .spawn(
-                &archive,
-                directory,
-                1,
-                network.attach(NetworkPolicy::default()),
-            )
+            .spawn(None, directory, 1, network.attach(NetworkPolicy::default()))
             .await?;
         self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
 
@@ -650,13 +640,16 @@ async fn main() -> Result<()> {
         .init();
 
     let mut options = Options::parse();
-    options.image = tokio::fs::canonicalize(&options.image).await?;
     tokio::fs::create_dir(&options.output)
         .await
         .context("run directory must be new under an existing parent")?;
     options.output = tokio::fs::canonicalize(&options.output).await?;
 
-    let metadata = manifest(&options).await?;
+    let network = NetworkManager::new()?;
+    let image = Images::new(&options.image_root)
+        .ensure(&Recipe::from(options.image), &network, options.accelerator)
+        .await?;
+    let metadata = manifest(&options, &image).await?;
     tokio::fs::write(
         options.output.join("manifest.json"),
         serde_json::to_vec_pretty(&metadata)?,
@@ -665,7 +658,6 @@ async fn main() -> Result<()> {
 
     let mut output = tokio::fs::File::create(options.output.join("trials.jsonl")).await?;
     let mut records = Vec::new();
-    let network = NetworkManager::new()?;
 
     for index in 0..options.warmups + options.trials {
         tracing::info!("Trial {index}: starting fresh VM ({})", options.accelerator);
@@ -681,6 +673,7 @@ async fn main() -> Result<()> {
         let result = record
             .run(
                 &options,
+                &image,
                 &network,
                 &options.output.join(format!("trial-{index}")),
                 &spans,

@@ -129,6 +129,7 @@ async fn parent() -> (TempDir, Database, WorkspaceId, ThreadLease) {
             None,
             None,
             &DeviceConfig::default(),
+            None,
             Consistency::default(),
             None,
         )

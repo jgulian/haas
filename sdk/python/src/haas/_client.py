@@ -25,6 +25,7 @@ from ._api import (
     Interrupt,
     NetworkConfig,
     ReadFile,
+    Recipe,
     ResourcesConfig,
     SendMessage,
     Snapshot,
@@ -110,6 +111,7 @@ class Haas:
         consistency: Consistency | None = None,
         network: NetworkConfig | None = None,
         resources: ResourcesConfig | None = None,
+        image: Recipe | None = None,
     ) -> "Workspace":
         """Asks for a workspace holding `source`, uploaded from this machine: a local directory,
         everything in it included; a gzip tarball of one; or a `Git` repository. Without one the
@@ -119,6 +121,9 @@ class Haas:
         the workspace's guest may connect to; without it, the guest may connect anywhere. Lists
         such as `haas.PYTHON_NETWORK_ALLOW` hold the domains a package ecosystem installs from.
         `resources` sizes the workspace's VM; without it, the VM gets the service's default size.
+        `image` is what the workspace's VM boots, such as `Recipe(base="ubuntu-26.04")`, with
+        any packages and script it adds built once into an image every workspace with the same
+        recipe shares; without it, the deployment's default image.
 
         Errors:
         - HaasError: the API refused, or cloning the repository failed.
@@ -134,6 +139,7 @@ class Haas:
             setup=setup,
             network=network,
             resources=resources,
+            image=image,
         )
         files: list[tuple[str, Any]] = [
             (

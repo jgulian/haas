@@ -112,6 +112,31 @@ class NetworkConfig(BaseModel):
     """
 
 
+class Recipe(BaseModel):
+    """
+    What an image is built from: a built-in base and, for a user-defined image, the packages and
+    script it adds to the base. A recipe that adds nothing is the base image itself.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+    )
+    base: Literal["alpine-3.24", "ubuntu-26.04"]
+    """
+    The built-in image this one starts from.
+    """
+    packages: list[str] | None = None
+    """
+    Packages the base's package manager installs.
+    """
+    script: str | None = None
+    """
+    A shell script run once as root while the image is built, after `packages` are
+    installed. Every workspace built from the image starts from what it leaves.
+    """
+
+
 class ResourcesConfig(BaseModel):
     """
     How large the workspace's VM is. Each size left out takes the service's default. A workspace
@@ -317,6 +342,7 @@ class WorkspaceConfig(BaseModel):
     """
     A retry with the same key gets the workspace the first attempt created.
     """
+    image: Recipe | None = None
     network: NetworkConfig | None = None
     resources: ResourcesConfig | None = None
     setup: str | None = None

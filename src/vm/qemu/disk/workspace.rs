@@ -15,8 +15,8 @@ use super::{
 /// Logical size of each sparse workspace disk.
 const SIZE_BYTES: u64 = 16 << 30;
 
-/// Extracts a tar.gz archive into a new sparse raw ext4 image whose files belong to the
-/// guest SSH user.
+/// Extracts a tar.gz archive, or nothing without one, into a new sparse raw ext4 image whose
+/// files belong to the guest SSH user.
 ///
 /// # Assumptions
 /// - `image` does not exist and its parent directory does.
@@ -28,21 +28,23 @@ const SIZE_BYTES: u64 = 16 << 30;
 /// 1. Extract the archive into a staging directory beside `image`.
 /// 2. Create a sparse file and build the ext4 filesystem from the staged tree.
 /// 3. Reassign every inode to the guest user with a `debugfs` script.
-pub(crate) async fn create(archive: &Path, image: &Path) -> Result<()> {
+pub(crate) async fn create(archive: Option<&Path>, image: &Path) -> Result<()> {
     let staging = tempfile::Builder::new()
         .prefix(".workspace-")
         .tempdir_in(image.parent().context("Workspace disk needs a parent")?)?;
     let tree = staging.path().join("tree");
     tokio::fs::create_dir(&tree).await?;
-    checked(
-        Command::new("tar")
-            .arg("-xpzf")
-            .arg(archive)
-            .arg("-C")
-            .arg(&tree),
-    )
-    .await
-    .context("Extract workspace archive")?;
+    if let Some(archive) = archive {
+        checked(
+            Command::new("tar")
+                .arg("-xpzf")
+                .arg(archive)
+                .arg("-C")
+                .arg(&tree),
+        )
+        .await
+        .context("Extract workspace archive")?;
+    }
 
     tokio::fs::File::create(image)
         .await?

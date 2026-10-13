@@ -37,9 +37,6 @@ pub(crate) const WORKSPACE_LEASE: Duration = Duration::from_secs(30);
 /// How often a workspace service renews its workspace lease.
 pub(crate) const WORKSPACE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 
-/// How often a workspace build checks whether cloud-init has installed the guest's `python3`.
-pub(crate) const GUEST_SETUP_POLL_INTERVAL: Duration = Duration::from_secs(1);
-
 /// The longest a workspace's setup script may run.
 pub(crate) const WORKSPACE_SETUP_LIMIT: Duration = Duration::from_secs(1800);
 

@@ -22,7 +22,7 @@ use smoltcp::{
     time::Instant,
     wire::{
         EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpProtocol,
-        Ipv4Address, Ipv4Packet, Ipv6Address, Ipv6Packet, TcpPacket,
+        Ipv4Packet, Ipv6Packet, TcpPacket,
     },
 };
 use tokio::{
@@ -33,14 +33,10 @@ use tokio::{
 };
 
 use self::sniff::Sniffed;
-use super::NetworkPolicy;
+use super::{GATEWAY, GATEWAY_V6, NetworkPolicy, PREFIX, PREFIX_V6};
 
 const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 128;
-const GATEWAY: Ipv4Address = Ipv4Address::new(192, 0, 2, 1);
-/// The gateway's IPv6 address, in a unique local prefix. Guests prefer IPv4 over a unique local
-/// source for destinations that have both, so they use IPv6 mainly where it's the only way.
-const GATEWAY_V6: Ipv6Address = Ipv6Address::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
 /// The DNS port, both where the relay answers the guest and where the host's resolver listens.
 pub(super) const DNS_PORT: u16 = 53;
 /// DNS queries forwarded at once; the guest's resolver retries any dropped beyond this.
@@ -465,10 +461,10 @@ pub(super) async fn run(
     let mut interface = Interface::new(config, &mut device, Instant::ZERO);
     interface.update_ip_addrs(|addresses| {
         addresses
-            .push(IpCidr::new(GATEWAY.into(), 24))
+            .push(IpCidr::new(GATEWAY.into(), PREFIX))
             .expect("A new interface has room for the gateway's address");
         addresses
-            .push(IpCidr::new(GATEWAY_V6.into(), 64))
+            .push(IpCidr::new(GATEWAY_V6.into(), PREFIX_V6))
             .expect("A new interface has room for the gateway's IPv6 address");
     });
     interface

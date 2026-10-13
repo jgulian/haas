@@ -14,7 +14,7 @@
 //! - [`control`]: QMP and guest agent clients for a running VM, and the SSH guest channel.
 //! - [`disk`]: host disk files, from `qemu-img` chains to the ext4 workspace disk.
 //! - [`layout`]: where QEMU's files live inside a VM directory.
-//! - [`image`]: preparing the Alpine guest image.
+//! - [`image`]: guest images, built on demand from recipes and named by their content.
 //! - [`host`] and [`config`]: shared helpers, timeouts and configuration.
 //!
 //! `process`, `control` and `disk` never import each other. `machine` uses `process` and
@@ -62,7 +62,7 @@ pub use checkpoint::{CheckpointKind, Manifest};
 pub use config::Accelerator;
 pub use control::Guest;
 pub use disk::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
-pub use image::{Image, alpine};
+pub use image::{Base, Image, ImageMetadata, Images, Recipe};
 
 use self::{
     layout::{ImageFiles, Runtime},
@@ -170,7 +170,7 @@ impl Qemu {
         &self.guest
     }
 
-    /// Waits for guest SSH without changing guest configuration.
+    /// Waits for guest SSH and the guest agent without changing guest configuration.
     ///
     /// # Errors
     /// - QEMU exits.

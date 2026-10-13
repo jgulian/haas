@@ -8,7 +8,7 @@ pub(crate) mod socket;
 mod tests;
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
 };
@@ -21,6 +21,22 @@ pub use self::policy::NetworkPolicy;
 
 /// Frames buffered in each direction between a VM and its relay.
 const CHANNEL_CAPACITY: usize = 64;
+
+/// The data network's addresses. The relay answers as the gateway, which is also the guest's
+/// DNS server, and the guest image configures its side with the guest's address.
+pub(crate) const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+pub(crate) const GUEST: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+
+pub(crate) const PREFIX: u8 = 24;
+
+/// The gateway's IPv6 address, in a unique local prefix. Guests prefer IPv4 over a unique local
+/// source for destinations that have both, so they use IPv6 mainly where it's the only way.
+pub(crate) const GATEWAY_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+
+pub(crate) const GUEST_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+
+pub(crate) const PREFIX_V6: u8 = 64;
 
 /// The host file naming its DNS resolvers.
 const RESOLV_CONF: &str = "/etc/resolv.conf";

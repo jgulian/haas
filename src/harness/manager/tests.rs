@@ -232,6 +232,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
             None,
             None,
             &DeviceConfig::default(),
+            None,
             Consistency::default(),
             None,
         )
@@ -498,7 +499,14 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
         workspace: false,
     };
     let Keyed::Created(workspace) = database
-        .create_workspace(None, None, &DeviceConfig::default(), consistency, None)
+        .create_workspace(
+            None,
+            None,
+            &DeviceConfig::default(),
+            None,
+            consistency,
+            None,
+        )
         .await
         .unwrap()
     else {
@@ -661,6 +669,7 @@ async fn codex_thread(directory: &Path) -> (Database, WorkspaceId, ThreadId) {
             None,
             None,
             &DeviceConfig::default(),
+            None,
             Consistency::default(),
             None,
         )

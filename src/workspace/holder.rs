@@ -254,21 +254,18 @@
 //!     WS->>WS: the VM runs again, holding every answered request, and answers the request that woke it
 //! ```
 
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::Value;
-use tokio::{process::Command, time::sleep};
+use tokio::time::sleep;
 use tracing::{Instrument, info_span, instrument};
 
 use super::{
     WorkspaceArgs, files,
     offline::{self, Pending},
     remove_directory,
-    runner::{Runner, quote},
+    runner::Runner,
     save::{Save, Saves},
 };
 use crate::{
@@ -276,11 +273,12 @@ use crate::{
     file_store::{FileStore, ObjectKey},
     harness::contract::{Request, Response},
     network::NetworkManager,
-    timing::{GUEST_SETUP_POLL_INTERVAL, POLL_INTERVAL, WORKSPACE_SETUP_LIMIT},
+    timing::{POLL_INTERVAL, WORKSPACE_SETUP_LIMIT},
     tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
     vm::{
         GUEST_WORKSPACE, Usage,
-        qemu::{CheckpointKind, Image, Manifest, Qemu},
+        qemu::{CheckpointKind, ImageMetadata, Images, Manifest, Qemu, Recipe},
+        quote,
     },
 };
 
@@ -489,13 +487,14 @@ impl<'a> Holder<'a> {
         }
     }
 
-    /// Downloads the workspace's archive into a fresh host directory and starts its VM,
-    /// waiting until the runner can use it, then runs the workspace's setup script as root in
-    /// the workspace directory, which by then holds the archive's files.
+    /// Builds the workspace's image if this host lacks it, downloads the workspace's archive
+    /// into a fresh host directory and starts its VM, waiting until the runner can use it,
+    /// then runs the workspace's setup script as root in the workspace directory, which by then
+    /// holds the archive's files.
     ///
     /// # Errors
-    /// - The archive can't be downloaded or created, QEMU fails to start, or the guest never
-    ///   answers SSH.
+    /// - The image can't be built, the archive can't be downloaded, QEMU fails to start, or
+    ///   the guest never answers SSH.
     /// - The setup script exits non-zero or outlives its limit. The workspace stays requested,
     ///   so the next holder builds it again.
     #[instrument(skip_all)]
@@ -505,52 +504,56 @@ impl<'a> Holder<'a> {
         network: &NetworkManager,
         args: &WorkspaceArgs,
     ) -> Result<()> {
+        let workspace = self.lease.workspace();
+        let recipe = workspace
+            .image
+            .clone()
+            .unwrap_or_else(|| Recipe::from(args.workspace_default_image));
+        let image = Images::new(&args.workspace_image_root)
+            .ensure(&recipe, network, args.workspace_accelerator)
+            .await?;
+        let root = ImageMetadata::read(&image.disk).await?.root;
+
         // Whatever an earlier holder left here belongs to no save.
         let directory = self.saves.directory();
         remove_directory(directory).await?;
         tokio::fs::create_dir_all(directory).await?;
-        let archive = directory.join("archive.tar.gz");
-        async {
-            match &self.lease.workspace().artifact_pointer {
+        let archive = async {
+            match &workspace.artifact_pointer {
                 Some(pointer) => {
+                    let archive = directory.join("archive.tar.gz");
                     file_store
                         .get_file(&ObjectKey::new(pointer.as_str())?, &archive)
-                        .await
+                        .await?;
+                    anyhow::Ok(Some(archive))
                 }
-                None => empty_archive(&archive).await,
+                None => Ok(None),
             }
         }
         .instrument(info_span!("archive"))
         .await?;
 
-        let image = Image::in_directory(&args.workspace_image);
-        let devices = &self.lease.workspace().device_config;
+        let devices = &workspace.device_config;
         let started = Qemu::builder(&image.disk)
             .resources(devices.resources)
             .seed(&image.seed)
             .identity(image.identity_file)
             .accelerator(args.workspace_accelerator)
             .spawn(
-                &archive,
+                archive.as_deref(),
                 directory,
                 self.lease.token(),
                 network.attach(devices.network.clone()),
             )
             .await?;
         let started = self.vm.insert(started);
-        tokio::fs::remove_file(&archive).await?;
-        started.wait_until_ready().await?;
-        // Cloud-init can still be installing packages when SSH first accepts connections.
-        while !started.guest().exec("command -v python3").await?.success() {
-            sleep(GUEST_SETUP_POLL_INTERVAL).await;
+        if let Some(archive) = archive {
+            tokio::fs::remove_file(archive).await?;
         }
+        started.wait_until_ready().await?;
 
-        if let Some(setup) = &self.lease.workspace().setup {
-            // Cloud-init can still hold the package database after `python3` appears.
-            let command = format!(
-                "cloud-init status --wait >/dev/null; cd {GUEST_WORKSPACE} && doas sh -c {}",
-                quote(setup)
-            );
+        if let Some(setup) = &workspace.setup {
+            let command = format!("cd {GUEST_WORKSPACE} && {root} -n sh -c {}", quote(setup));
             let output = started
                 .guest()
                 .exec_with_input(&command, &[], Some(WORKSPACE_SETUP_LIMIT))
@@ -891,21 +894,6 @@ impl<'a> Holder<'a> {
 
         Ok(save)
     }
-}
-
-async fn empty_archive(path: &Path) -> Result<()> {
-    let status = Command::new("tar")
-        .arg("-czf")
-        .arg(path)
-        .args(["-T", "/dev/null"])
-        .status()
-        .await
-        .context("Run tar")?;
-    if !status.success() {
-        bail!("tar failed to create an empty archive: {status}");
-    }
-
-    Ok(())
 }
 
 /// Reads a workspace request from its event.

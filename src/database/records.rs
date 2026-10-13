@@ -9,7 +9,10 @@ use serde_json::Value;
 use sqlx::{Any, Executor, Row, any::AnyRow};
 use utoipa::ToSchema;
 
-use crate::{harness::HarnessType, vm::DeviceConfig};
+use crate::{
+    harness::HarnessType,
+    vm::{DeviceConfig, qemu::Recipe},
+};
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema,
@@ -204,6 +207,8 @@ pub struct WorkspaceRecord {
     pub artifact_pointer: Option<String>,
     pub setup: Option<String>,
     pub device_config: DeviceConfig,
+    /// What the workspace's VM is built from, when not the workspace service's default.
+    pub image: Option<Recipe>,
     pub checkpoint_pointer: Option<String>,
     pub consistency: Consistency,
 }
@@ -217,6 +222,9 @@ impl WorkspaceRecord {
             setup: row.try_get("setup")?,
             device_config: serde_json::from_str(&row.try_get::<String, _>("device_config")?)
                 .expect("device_config holds the DeviceConfig haas wrote"),
+            image: row.try_get::<Option<String>, _>("image")?.map(|image| {
+                serde_json::from_str(&image).expect("image holds the Recipe haas wrote")
+            }),
             checkpoint_pointer: row.try_get("checkpoint_pointer")?,
             consistency: Consistency {
                 model: row.try_get::<i64, _>("model_consistency")? == 1,

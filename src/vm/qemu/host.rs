@@ -1,6 +1,8 @@
 //! Host command, polling and timeout helpers shared by every part of the QEMU backend.
 use anyhow::{Context, Result, ensure};
 use std::{future::Future, path::Path, time::Duration};
+
+use crate::vm::quote;
 use tokio::{
     process::Command,
     time::{sleep, timeout},
@@ -66,5 +68,5 @@ pub(super) fn shell_path(path: &Path) -> Result<String> {
         .to_str()
         .context("QEMU migration requires UTF-8 paths")?;
 
-    Ok(format!("'{}'", text.replace('\'', "'\\''")))
+    Ok(quote(text))
 }

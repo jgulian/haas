@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::os::fd::OwnedFd;
+use std::{io::ErrorKind, os::fd::OwnedFd};
 
 use anyhow::{Result, ensure};
 use bytes::Bytes;
@@ -81,9 +81,22 @@ async fn exchange(stream: UnixStream, mut attachment: NetworkAttachment) -> Resu
         Ok(())
     };
 
-    tokio::select! {
+    let result = tokio::select! {
         result = from_qemu => result,
         result = to_qemu => result,
         _ = attachment.outbound.closed() => Ok(()),
-    }
+    };
+    // QEMU's exit resets the socket when frames are still queued in either direction; that
+    // ends the exchange as the end of the stream does.
+    result.or_else(|error| match error.downcast_ref::<std::io::Error>() {
+        Some(io)
+            if matches!(
+                io.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(())
+        }
+        _ => Err(error),
+    })
 }

@@ -22,7 +22,7 @@ use crate::{
     database::SequenceIndex,
     timing::{RUNNER_ATTEMPTS, RUNNER_CALL_LIMIT, RUNNER_RETRY_DELAY, RUNNER_WAIT_SLICE},
     tools::{CommandResult, CommandTime, ShellRequest, WorkspaceResult, WriteStdinRequest},
-    vm::qemu::Guest,
+    vm::{qemu::Guest, quote},
 };
 
 const RUNNER: &str = include_str!("runner.py");
@@ -351,10 +351,6 @@ where
             done => return done,
         }
     }
-}
-
-pub(super) fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 impl ThreadTime {

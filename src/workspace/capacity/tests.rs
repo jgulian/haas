@@ -20,6 +20,7 @@ fn workspace(state: WorkspaceState, cpus: u16, memory_mib: u32) -> WorkspaceReco
             gpu: None,
             network: Default::default(),
         },
+        image: None,
         checkpoint_pointer: None,
         consistency: Consistency::default(),
     }

@@ -625,6 +625,14 @@
           "kill_group_on_failure"
         ]
       },
+      "Base": {
+        "type": "string",
+        "description": "A built-in base image: a distro's cloud image, pinned by URL and SHA-256.",
+        "enum": [
+          "alpine-3.24",
+          "ubuntu-26.04"
+        ]
+      },
       "ClientMessage": {
         "oneOf": [
           {
@@ -913,6 +921,34 @@
               "type": "string"
             },
             "description": "Names refused even when `allow` lists them."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Recipe": {
+        "type": "object",
+        "description": "What an image is built from: a built-in base and, for a user-defined image, the packages and\nscript it adds to the base. A recipe that adds nothing is the base image itself.",
+        "required": [
+          "base"
+        ],
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/Base",
+            "description": "The built-in image this one starts from."
+          },
+          "packages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Packages the base's package manager installs."
+          },
+          "script": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A shell script run once as root while the image is built, after `packages` are\ninstalled. Every workspace built from the image starts from what it leaves."
           }
         },
         "additionalProperties": false
@@ -1347,6 +1383,17 @@
               "null"
             ],
             "description": "A retry with the same key gets the workspace the first attempt created."
+          },
+          "image": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Recipe",
+                "description": "What the workspace's VM is built from; without it, the deployment's default image."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "network": {
             "$ref": "#/components/schemas/NetworkConfig"

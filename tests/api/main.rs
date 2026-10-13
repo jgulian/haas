@@ -16,7 +16,10 @@ use haas::{
     file_store::ObjectKey,
     harness::HarnessType,
     network::NetworkPolicy,
-    vm::{DeviceConfig, Gpu, Resources, Usage},
+    vm::{
+        DeviceConfig, Gpu, Resources, Usage,
+        qemu::{Base, Recipe},
+    },
 };
 use support::{Server, harness_writes, request};
 
@@ -104,6 +107,7 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
         "setup": "apk add python3",
         "network": { "allow": ["PyPI.org.", "files.pythonhosted.org"], "deny": ["files.pythonhosted.org"] },
         "resources": { "cpus": 64, "gpu": { "kind": "nvidia-l4", "count": 2 } },
+        "image": { "base": "ubuntu-26.04", "packages": ["jq"] },
     });
     let (status, body) = server
         .post_workspace(config.clone(), Some(b"archive bytes"))
@@ -131,6 +135,14 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
                 vec!["files.pythonhosted.org".into()],
             )?,
         }
+    );
+    assert_eq!(
+        record.image,
+        Some(Recipe {
+            base: Base::Ubuntu2604,
+            packages: vec!["jq".into()],
+            script: None,
+        })
     );
     let pointer = ObjectKey::new(record.artifact_pointer.unwrap())?;
     assert!(pointer.as_str().starts_with("archives/"), "{pointer}");
@@ -177,6 +189,10 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
             .await?;
         assert_eq!(status, 400, "{reason}: {body}");
     }
+    let (status, _) = server
+        .post_workspace(json!({ "image": { "base": "debian-13" } }), Some(b"bad"))
+        .await?;
+    assert_eq!(status, 400, "only built-in bases");
     assert_eq!(server.file_store.list(&archives).await?.len(), 1);
 
     Ok(())

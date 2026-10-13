@@ -88,7 +88,7 @@ impl Machine {
         })
     }
 
-    /// Polls `guest` once a second until it answers.
+    /// Polls `guest` and the guest agent once a second until both answer.
     ///
     /// # Errors
     /// - QEMU exits.
@@ -98,7 +98,7 @@ impl Machine {
                 bail!("QEMU exited: {status}");
             }
 
-            if guest.ready().await {
+            if guest.ready().await && self.guest_agent.answers(QMP_PROBE_TIMEOUT).await {
                 return Ok(());
             }
 

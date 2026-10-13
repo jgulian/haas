@@ -155,16 +155,24 @@ use crate::{
     file_store::FileStore,
     network::NetworkManager,
     timing::{POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
-    vm::qemu::Accelerator,
+    vm::qemu::{Accelerator, Base},
 };
 
 /// The workspace service's flags. They carry a `workspace-` prefix so every unit's flags fit in
 /// one command.
 #[derive(Debug, clap::Args)]
 pub struct WorkspaceArgs {
-    /// The prepared guest image directory that `qemu-image` writes.
-    #[arg(long, env = "HAAS_WORKSPACE_IMAGE")]
-    workspace_image: PathBuf,
+    /// Where this host keeps guest images, each built the first time a workspace needs it.
+    #[arg(long, env = "HAAS_WORKSPACE_IMAGE_ROOT")]
+    workspace_image_root: PathBuf,
+    /// The image a workspace that names none is built from.
+    #[arg(
+        long,
+        env = "HAAS_WORKSPACE_DEFAULT_IMAGE",
+        value_enum,
+        default_value_t = Base::Alpine324
+    )]
+    workspace_default_image: Base,
     /// Where workspaces keep their VMs' files on this host, one directory per workspace
     /// mirroring its objects in the file store.
     #[arg(long, env = "HAAS_WORKSPACE_ROOT")]

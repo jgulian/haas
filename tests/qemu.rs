@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use haas::{
     database::{
         Commit, Consistency, Database, EventId, Keyed, NewEntry, NewThread, Target, ThreadId,
@@ -17,7 +17,10 @@ use haas::{
     },
     vm::{
         DeviceConfig, Resources,
-        qemu::{Accelerator, InodeKind, Manifest, OfflineDisk, Qemu},
+        qemu::{
+            Accelerator, Base, Image, ImageMetadata, Images, InodeKind, Manifest, OfflineDisk,
+            Qemu, Recipe,
+        },
     },
     workspace::{self, WorkspaceArgs},
 };
@@ -51,7 +54,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
         builder
             .clone()
             .spawn(
-                "/unused-archive.tar.gz",
+                None,
                 root.path(),
                 1,
                 NetworkManager::new()?.attach(NetworkPolicy::default())
@@ -63,7 +66,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
     assert!(
         builder
             .spawn(
-                "/unused-archive.tar.gz",
+                None,
                 &root.path().join("missing"),
                 1,
                 NetworkManager::new()?.attach(NetworkPolicy::default())
@@ -77,13 +80,16 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
 }
 
 #[tokio::test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE"]
+#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
 async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     /// Checks that the guest resolves the relay's gateway to the relay's MAC address.
-    async fn reach_gateway(vm: &Qemu) -> anyhow::Result<()> {
+    async fn reach_gateway(vm: &Qemu, root: &str) -> anyhow::Result<()> {
         let output = tokio::time::timeout(
             Duration::from_secs(15),
-            vm.guest().exec("doas -n ip neigh flush dev eth1; ping -c 1 -W 2 192.0.2.1 >/dev/null 2>&1; ip neigh show 192.0.2.1 dev eth1"),
+            vm.guest().exec(&format!(
+                "{DATA_NIC}; {root} -n ip neigh flush dev $data; \
+                 ping -c 1 -W 2 192.0.2.1 >/dev/null 2>&1; ip neigh show 192.0.2.1 dev $data"
+            )),
         )
         .await??;
         assert!(output.success(), "{}", output.stderr);
@@ -97,34 +103,38 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     }
 
     let root = tempfile::tempdir()?;
-    let archive = empty_archive(root.path())?;
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let (image, metadata) = image().await?;
     let directory = vm_directory(root.path(), "vm")?;
     let network = NetworkManager::new()?;
-    let mut vm = Qemu::builder(image.join("base.qcow2"))
-        .seed(image.join("seed.img"))
-        .identity(image.join("id_ed25519"))
+    let mut vm = Qemu::builder(&image.disk)
+        .seed(&image.seed)
+        .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
         .spawn(
-            &archive,
+            None,
             &directory,
             1,
             network.attach(NetworkPolicy::default()),
         )
         .await?;
     vm.wait_until_ready().await?;
-    let boot = tokio::time::timeout(Duration::from_secs(120), vm.guest().exec(
-        "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do sleep 1; done; ip -4 addr show dev eth1 | grep -q '192.0.2.2/24'"
-    )).await??;
+    let boot = tokio::time::timeout(
+        Duration::from_secs(120),
+        vm.guest().exec(&format!(
+            "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do sleep 1; done; \
+             {DATA_NIC}; ip -4 addr show dev $data | grep -q '192.0.2.2/24'"
+        )),
+    )
+    .await??;
     anyhow::ensure!(
         boot.success(),
         "Guest image must configure the relay NIC at boot: {}",
         boot.stderr
     );
-    reach_gateway(&vm).await?;
+    reach_gateway(&vm, &metadata.root).await?;
     vm.persist("saves/persisted").await?;
-    reach_gateway(&vm).await?;
+    reach_gateway(&vm, &metadata.root).await?;
 
     let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
     stopped.kill().await?;
@@ -136,7 +146,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     )
     .await?;
     restored.wait_until_ready().await?;
-    reach_gateway(&restored).await?;
+    reach_gateway(&restored, &metadata.root).await?;
     restored.kill().await?;
 
     Ok(())
@@ -181,21 +191,20 @@ async fn serve_payload(
 }
 
 #[tokio::test]
-#[ignore = "requires QEMU, a freshly generated HAAS_QEMU_IMAGE and host IPv6"]
+#[ignore = "requires QEMU, HAAS_QEMU_IMAGE_ROOT and host IPv6"]
 async fn socket_network_tcp_download() -> anyhow::Result<()> {
     let body = "relay-data-0123456789\n".repeat(16384);
     let (address, server) = serve_payload("192.0.2.1:80", body.clone()).await?;
     let (address_v6, server_v6) = serve_payload("[2001:db8::1]:80", body.clone()).await?;
     let root = tempfile::tempdir()?;
-    let archive = empty_archive(root.path())?;
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let mut vm = Qemu::builder(image.join("base.qcow2"))
-        .seed(image.join("seed.img"))
-        .identity(image.join("id_ed25519"))
+    let (image, _) = image().await?;
+    let mut vm = Qemu::builder(&image.disk)
+        .seed(&image.seed)
+        .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
         .spawn(
-            &archive,
+            None,
             &vm_directory(root.path(), "vm")?,
             1,
             NetworkManager::new()?.attach(NetworkPolicy::default()),
@@ -229,20 +238,18 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         .lines()
         .filter(|line| !line.trim_start().starts_with("cache"))
         .collect();
-    assert!(
-        lines[0].contains("dev eth1") && lines[0].contains("src 192.0.2.2"),
-        "{}",
-        routes.stdout
-    );
-    assert!(lines[1].contains("dev eth0"), "{}", routes.stdout);
-    assert!(lines[2].contains("dev eth1"), "{}", routes.stdout);
+    assert!(lines[0].contains("src 192.0.2.2"), "{}", routes.stdout);
+    assert!(lines[1].contains("src 10.0.2.15"), "{}", routes.stdout);
+    assert!(lines[2].contains("src fd00::2"), "{}", routes.stdout);
 
     // QEMU's network reaches neither the host's loopback services nor its DNS.
     let loopback = TcpListener::bind("127.0.0.1:0").await?;
     let loopback_port = loopback.local_addr()?.port();
     let escape = vm
         .guest()
-        .exec(&format!("timeout 5 nc 10.0.2.2 {loopback_port} </dev/null"))
+        .exec(&format!(
+            "python3 -c 'import socket; socket.create_connection((\"10.0.2.2\", {loopback_port}), 5)'"
+        ))
         .await?;
     assert!(!escape.success(), "{} {}", escape.stdout, escape.stderr);
     assert!(
@@ -251,15 +258,16 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
             .is_err(),
         "The guest reached the host's loopback through QEMU's network"
     );
-    let qemu_dns = vm
-        .guest()
-        .exec("timeout 10 nslookup example.com 10.0.2.3")
-        .await?;
+    let qemu_dns = vm.guest().exec(&dns_query("10.0.2.3")).await?;
     assert!(!qemu_dns.success(), "{}", qemu_dns.stdout);
 
+    // The relay answers DNS, and the guest's resolver asks it.
     let dns = vm
         .guest()
-        .exec("grep -qx 'nameserver 192.0.2.1' /etc/resolv.conf && nslookup example.com")
+        .exec(&format!(
+            "{} && python3 -c 'import socket; socket.getaddrinfo(\"example.com\", 80)'",
+            dns_query("192.0.2.1")
+        ))
         .await?;
     anyhow::ensure!(
         dns.success(),
@@ -271,7 +279,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         let result = tokio::time::timeout(
             Duration::from_secs(45),
             vm.guest()
-                .exec(&format!("wget -q -O - http://{address}/payload")),
+                .exec(&format!("python3 -c {FETCH} http://{address}/payload")),
         )
         .await??;
         anyhow::ensure!(result.success(), "{address}: {}", result.stderr);
@@ -283,26 +291,71 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A user-defined image is an overlay on its base's image, and a VM booted from it has its
+/// packages and what its script left.
+#[tokio::test]
+#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
+async fn a_user_defined_image_adds_its_packages_and_script() -> anyhow::Result<()> {
+    let recipe = Recipe {
+        base: base()?,
+        packages: vec!["jq".into()],
+        script: Some("echo layered > /etc/haas-layer".into()),
+    };
+    let (image, metadata) = built(&recipe).await?;
+    assert_eq!(metadata.recipe, recipe);
+    let info: Value = serde_json::from_str(&host(
+        Command::new("qemu-img")
+            .args(["info", "--output=json"])
+            .arg(&image.disk),
+    )?)?;
+    assert_eq!(
+        info["backing-filename"],
+        format!("../{}/base.qcow2", Recipe::from(base()?).id())
+    );
+
+    let root = tempfile::tempdir()?;
+    let mut vm = Qemu::builder(&image.disk)
+        .seed(&image.seed)
+        .identity(&image.identity_file)
+        .accelerator(accelerator())
+        .spawn(
+            None,
+            &vm_directory(root.path(), "vm")?,
+            1,
+            NetworkManager::new()?.attach(NetworkPolicy::default()),
+        )
+        .await?;
+    vm.wait_until_ready().await?;
+    let output = vm
+        .guest()
+        .exec("echo '{\"a\": 1}' | jq .a && cat /etc/haas-layer")
+        .await?;
+    assert!(output.success(), "{}", output.stderr);
+    assert_eq!(output.stdout, "1\nlayered\n");
+    vm.kill().await?;
+
+    Ok(())
+}
+
 /// A VM directory long enough that `<runtime>/qmp.sock` alone exceeds the 108-byte
 /// `sockaddr_un.sun_path` limit, which used to make QMP startup time out misleadingly.
 #[tokio::test]
-#[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
+#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
 async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() -> anyhow::Result<()>
 {
     let root = tempfile::tempdir()?;
-    let archive = empty_archive(root.path())?;
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let (image, _) = image().await?;
     let long_name = "runtime-directory-padding-".to_string() + &"x".repeat(100);
     let directory = vm_directory(root.path(), &long_name)?;
     assert!(directory.join("runtime/qmp.sock").as_os_str().len() > 108);
 
-    let mut vm = Qemu::builder(image.join("base.qcow2"))
-        .seed(image.join("seed.img"))
-        .identity(image.join("id_ed25519"))
+    let mut vm = Qemu::builder(&image.disk)
+        .seed(&image.seed)
+        .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
         .spawn(
-            &archive,
+            None,
             &directory,
             1,
             NetworkManager::new()?.attach(NetworkPolicy::default()),
@@ -317,18 +370,17 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
 }
 
 #[tokio::test]
-#[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
+#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
 async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let archive = empty_archive(root.path())?;
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
-    let mut vm = Qemu::builder(image.join("base.qcow2"))
-        .seed(image.join("seed.img"))
-        .identity(image.join("id_ed25519"))
+    let (image, _) = image().await?;
+    let mut vm = Qemu::builder(&image.disk)
+        .seed(&image.seed)
+        .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
         .spawn(
-            &archive,
+            None,
             &vm_directory(root.path(), "vm")?,
             1,
             NetworkManager::new()?.attach(NetworkPolicy::default()),
@@ -349,19 +401,18 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires QEMU and a freshly generated HAAS_QEMU_IMAGE"]
+#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
 async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let archive = empty_archive(root.path())?;
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let (image, _) = image().await?;
     let directory = vm_directory(root.path(), "vm")?;
-    let mut vm = Qemu::builder(image.join("base.qcow2"))
-        .seed(image.join("seed.img"))
-        .identity(image.join("id_ed25519"))
+    let mut vm = Qemu::builder(&image.disk)
+        .seed(&image.seed)
+        .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
         .spawn(
-            &archive,
+            None,
             &directory,
             1,
             NetworkManager::new()?.attach(NetworkPolicy::default()),
@@ -485,6 +536,54 @@ fn accelerator() -> Accelerator {
     }
 }
 
+/// The built-in image the real-VM tests boot: `HAAS_QEMU_IMAGE`, or `alpine-3.24` without it.
+fn image_name() -> String {
+    std::env::var("HAAS_QEMU_IMAGE").unwrap_or_else(|_| "alpine-3.24".into())
+}
+
+/// Where the real-VM tests keep their images: `HAAS_QEMU_IMAGE_ROOT`.
+fn image_root() -> anyhow::Result<PathBuf> {
+    Ok(std::env::var("HAAS_QEMU_IMAGE_ROOT")?.into())
+}
+
+fn base() -> anyhow::Result<Base> {
+    Base::from_str(&image_name(), false).map_err(anyhow::Error::msg)
+}
+
+/// The image the real-VM tests boot and its metadata, built first if the root lacks it.
+async fn image() -> anyhow::Result<(Image, ImageMetadata)> {
+    built(&Recipe::from(base()?)).await
+}
+
+/// `recipe`'s image and its metadata, built first if the root lacks it.
+async fn built(recipe: &Recipe) -> anyhow::Result<(Image, ImageMetadata)> {
+    let image = Images::new(image_root()?)
+        .ensure(recipe, &NetworkManager::new()?, accelerator())
+        .await?;
+    let metadata = ImageMetadata::read(&image.disk).await?;
+
+    Ok((image, metadata))
+}
+
+/// Shell that sets `$data` to the name the guest gives the relay's NIC, which differs by
+/// distro.
+const DATA_NIC: &str = "data=$(ip -o link | awk -F': ' '/52:54:00:12:34:57/ { print $2 }')";
+
+/// A guest command that prints the body at the URL its first argument names.
+const FETCH: &str = "'import sys, urllib.request; \
+                     sys.stdout.write(urllib.request.urlopen(sys.argv[1], timeout=30).read().decode())'";
+
+/// A guest command that succeeds when the DNS server at `server` answers a query within five
+/// seconds.
+fn dns_query(server: &str) -> String {
+    format!(
+        "python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); \
+         s.settimeout(5); \
+         s.sendto(bytes.fromhex(\"123401000001000000000000076578616d706c6503636f6d0000010001\"), \
+         (\"{server}\", 53)); s.recv(512)'"
+    )
+}
+
 /// The OS and workspace disk chains a manifest names, base first.
 fn chains(directory: &Path, manifest: &Manifest) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let manifest = serde_json::to_value(manifest)?;
@@ -507,18 +606,6 @@ fn vm_directory(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
     Ok(directory)
 }
 
-fn empty_archive(directory: &Path) -> anyhow::Result<PathBuf> {
-    let archive = directory.join("workspace.tar.gz");
-    host(
-        Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .args(["-T", "/dev/null"]),
-    )?;
-
-    Ok(archive)
-}
-
 fn host(command: &mut Command) -> anyhow::Result<String> {
     let output = command.output()?;
     anyhow::ensure!(
@@ -531,20 +618,19 @@ fn host(command: &mut Command) -> anyhow::Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// Requires qemu-img, mkfs.ext4, e2fsck and debugfs on the host.
+/// Requires qemu-img, sfdisk, mkfs.ext4, e2fsck and debugfs on the host.
 #[tokio::test]
-#[ignore = "requires QEMU, HAAS_QEMU_IMAGE with qemu-guest-agent, and e2fsprogs"]
+#[ignore = "requires QEMU, HAAS_QEMU_IMAGE_ROOT, and e2fsprogs"]
 async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::Result<()> {
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
+    let (image, _) = image().await?;
     let root = tempfile::tempdir()?;
-    let archive = empty_archive(root.path())?;
     let directory = vm_directory(root.path(), "vm")?;
-    let mut vm = Qemu::builder(image.join("base.qcow2"))
-        .seed(image.join("seed.img"))
-        .identity(image.join("id_ed25519"))
+    let mut vm = Qemu::builder(&image.disk)
+        .seed(&image.seed)
+        .identity(&image.identity_file)
         .accelerator(accelerator())
         .spawn(
-            &archive,
+            None,
             &directory,
             1,
             NetworkManager::new()?.attach(NetworkPolicy::default()),
@@ -576,6 +662,11 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .exec("echo offline-value > /home/haas/offline-value && echo workspace-value > /workspace/value")
         .await?;
     assert!(written.success(), "{}", written.stderr);
+    let root_device = vm
+        .guest()
+        .exec("awk '$2 == \"/\" { print $1 }' /proc/mounts")
+        .await?;
+    assert!(root_device.success(), "{}", root_device.stderr);
     let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
     stopped.kill().await?;
     let (os, workspace) = chains(&directory, &manifest)?;
@@ -585,7 +676,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         b"workspace-value\n"
     );
 
-    // The Alpine cloud image puts its ext4 root on the whole disk, without a partition table.
+    // The root filesystem is the whole disk (Alpine) or one of its partitions (Ubuntu).
     let raw = root.path().join("disk.raw");
     host(
         Command::new("qemu-img")
@@ -593,11 +684,35 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
             .arg(&os[0])
             .arg(&raw),
     )?;
-    host(Command::new("e2fsck").arg("-fn").arg(&raw))?;
+    let partition = root_device
+        .stdout
+        .trim()
+        .trim_start_matches(|c: char| !c.is_ascii_digit());
+    let root_filesystem = if partition.is_empty() {
+        raw.display().to_string()
+    } else {
+        let table: Value =
+            serde_json::from_str(&host(Command::new("sfdisk").arg("--json").arg(&raw))?)?;
+        let start = table["partitiontable"]["partitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| {
+                entry["node"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!("raw{partition}"))
+            })
+            .unwrap()["start"]
+            .as_u64()
+            .unwrap();
+        format!("{}?offset={}", raw.display(), start * 512)
+    };
+    host(Command::new("e2fsck").arg("-fn").arg(&root_filesystem))?;
     let contents = host(
         Command::new("debugfs")
             .args(["-R", "cat /home/haas/offline-value"])
-            .arg(&raw),
+            .arg(&root_filesystem),
     )?;
     assert_eq!(contents, "offline-value\n");
 
@@ -629,11 +744,12 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
 /// and a restore on another host from the file store alone, with the command session the
 /// crashed holder started still running, then death's final hibernation.
 #[test]
-#[ignore = "requires QEMU, HAAS_QEMU_IMAGE, e2fsprogs and several minutes"]
+#[ignore = "requires QEMU, HAAS_QEMU_IMAGE_ROOT, e2fsprogs and several minutes"]
 fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyhow::Result<()> {
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
+    // Built before the service runs, so no request waits out a build.
+    control.block_on(image())?;
     let url = format!(
         "sqlite:{}?mode=rwc",
         root.path().join("haas.sqlite").display()
@@ -648,8 +764,10 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
             NetworkManager::new()?,
             Flags::try_parse_from([
                 "workspace".into(),
-                "--workspace-image".into(),
-                image.clone().into_os_string(),
+                "--workspace-image-root".into(),
+                image_root()?.into_os_string(),
+                "--workspace-default-image".into(),
+                image_name().into(),
                 "--workspace-root".into(),
                 root.path().join(host).into_os_string(),
                 "--workspace-accelerator".into(),
@@ -791,11 +909,12 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
 /// A real workspace copies a binary file in and out byte for byte, answers a missing file with
 /// an error, and snapshots only what the include and exclude globs select.
 #[test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE"]
+#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
 fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> {
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
+    // Built before the service runs, so no request waits out a build.
+    control.block_on(image())?;
     let url = format!(
         "sqlite:{}?mode=rwc",
         root.path().join("haas.sqlite").display()
@@ -809,8 +928,10 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
         NetworkManager::new()?,
         Flags::try_parse_from([
             "workspace".into(),
-            "--workspace-image".into(),
-            image.into_os_string(),
+            "--workspace-image-root".into(),
+            image_root()?.into_os_string(),
+            "--workspace-default-image".into(),
+            image_name().into(),
             "--workspace-root".into(),
             root.path().join("host").into_os_string(),
             "--workspace-accelerator".into(),
@@ -913,11 +1034,12 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
 }
 
 #[test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE"]
+#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
 fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow::Result<()> {
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
+    // Built before the service runs, so no request waits out a build.
+    control.block_on(image())?;
     let url = format!(
         "sqlite:{}?mode=rwc",
         root.path().join("haas.sqlite").display()
@@ -931,8 +1053,10 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
         NetworkManager::new()?,
         Flags::try_parse_from([
             "workspace".into(),
-            "--workspace-image".into(),
-            image.into_os_string(),
+            "--workspace-image-root".into(),
+            image_root()?.into_os_string(),
+            "--workspace-default-image".into(),
+            image_name().into(),
             "--workspace-root".into(),
             root.path().join("host").into_os_string(),
             "--workspace-accelerator".into(),
@@ -1085,11 +1209,12 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
 }
 
 #[test]
-#[ignore = "requires QEMU, HAAS_QEMU_IMAGE and e2fsprogs"]
+#[ignore = "requires QEMU, HAAS_QEMU_IMAGE_ROOT and e2fsprogs"]
 fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::Result<()> {
-    let image = PathBuf::from(std::env::var("HAAS_QEMU_IMAGE")?);
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
+    // Built before the service runs, so no request waits out a build.
+    control.block_on(image())?;
     let url = format!(
         "sqlite:{}?mode=rwc",
         root.path().join("haas.sqlite").display()
@@ -1103,8 +1228,10 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
         NetworkManager::new()?,
         Flags::try_parse_from([
             "workspace".into(),
-            "--workspace-image".into(),
-            image.into_os_string(),
+            "--workspace-image-root".into(),
+            image_root()?.into_os_string(),
+            "--workspace-default-image".into(),
+            image_name().into(),
             "--workspace-root".into(),
             root.path().join("host").into_os_string(),
             "--workspace-accelerator".into(),
@@ -1260,7 +1387,14 @@ async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, T
         workspace: false,
     };
     let Keyed::Created(workspace) = database
-        .create_workspace(None, None, &DeviceConfig::default(), consistency, None)
+        .create_workspace(
+            None,
+            None,
+            &DeviceConfig::default(),
+            None,
+            consistency,
+            None,
+        )
         .await?
     else {
         anyhow::bail!("A workspace without a key is always created");

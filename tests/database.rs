@@ -70,6 +70,7 @@ async fn thread(database: &Database) -> Result<(WorkspaceId, ThreadId)> {
             Some("workspaces/1/archive.tar.gz"),
             None,
             &DeviceConfig::default(),
+            None,
             Consistency {
                 model: true,
                 external_tool: false,
@@ -235,7 +236,7 @@ async fn a_claim_skips_workspaces_the_caller_does_not_admit() -> Result<()> {
         let mut created = Vec::new();
         for devices in [&large, &DeviceConfig::default()] {
             let Keyed::Created(id) = database
-                .create_workspace(None, None, devices, Consistency::default(), None)
+                .create_workspace(None, None, devices, None, Consistency::default(), None)
                 .await?
             else {
                 panic!("{name}: a workspace without a key is always created");
@@ -750,6 +751,7 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
                 None,
                 None,
                 &DeviceConfig::default(),
+                None,
                 consistency,
                 Some("repo"),
             )
@@ -763,6 +765,7 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
                     None,
                     None,
                     &DeviceConfig::default(),
+                    None,
                     consistency,
                     Some("repo")
                 )
@@ -784,7 +787,14 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
             Some(Keyed::Existing(thread))
         );
         let Keyed::Created(other) = database
-            .create_workspace(None, None, &DeviceConfig::default(), consistency, None)
+            .create_workspace(
+                None,
+                None,
+                &DeviceConfig::default(),
+                None,
+                consistency,
+                None,
+            )
             .await?
         else {
             panic!("{name}: a workspace without a key is created");
@@ -1368,6 +1378,7 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
                 None,
                 None,
                 &DeviceConfig::default(),
+                None,
                 Consistency::default(),
                 None,
             )

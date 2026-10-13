@@ -45,11 +45,11 @@ pub use thread_lease::{Commit, ThreadLease};
 use thread_lease::{insert_row, queue_workspace_request, reserve_sequence};
 pub use workspace_lease::WorkspaceLease;
 
-use crate::vm::{DeviceConfig, Usage};
+use crate::vm::{DeviceConfig, Usage, qemu::Recipe};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, device_config, \
+const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, device_config, image, \
                                  checkpoint_pointer, model_consistency, \
                                  external_tool_consistency, workspace_consistency";
 
@@ -151,19 +151,21 @@ impl Database {
         artifact_pointer: Option<&str>,
         setup: Option<&str>,
         device_config: &DeviceConfig,
+        image: Option<&Recipe>,
         consistency: Consistency,
         idempotency_key: Option<&str>,
     ) -> Result<Keyed<WorkspaceId>> {
         let created = sqlx::query(
-            "INSERT INTO workspaces (state, artifact_pointer, setup, device_config, \
+            "INSERT INTO workspaces (state, artifact_pointer, setup, device_config, image, \
              model_consistency, external_tool_consistency, workspace_consistency, \
              idempotency_key, vm_usage) \
-             VALUES ('requested', $1, $2, $3, $4, $5, $6, $7, $8) \
+             VALUES ('requested', $1, $2, $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",
         )
         .bind(artifact_pointer)
         .bind(setup)
         .bind(serde_json::to_string(device_config)?)
+        .bind(image.map(serde_json::to_string).transpose()?)
         .bind(i64::from(consistency.model))
         .bind(i64::from(consistency.external_tool))
         .bind(i64::from(consistency.workspace))

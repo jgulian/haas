@@ -58,3 +58,17 @@ async fn a_closed_relay_stops_a_blocked_socket_reader() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn an_exit_with_frames_unread_ends_the_exchange() -> Result<()> {
+    let (outbound, _from_guest) = mpsc::channel(CHANNEL_CAPACITY);
+    let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
+    let (peer, mut adapter) = SocketAdapter::start(NetworkAttachment { outbound, inbound })?;
+    to_guest.send(Bytes::from_static(&[1, 2, 3])).await?;
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(peer);
+    timeout(Duration::from_secs(2), &mut adapter.task).await???;
+
+    Ok(())
+}
