@@ -15,13 +15,17 @@ use haas::{
         AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool, WriteStdinRequest,
     },
-    vm::qemu::{Accelerator, InodeKind, Manifest, OfflineDisk, Qemu},
+    vm::{
+        DeviceConfig, Resources,
+        qemu::{Accelerator, InodeKind, Manifest, OfflineDisk, Qemu},
+    },
     workspace::{self, WorkspaceArgs},
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
+    num::{NonZeroU16, NonZeroU32},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
@@ -33,24 +37,6 @@ use tokio::{
     net::{TcpListener, UdpSocket, UnixStream},
     runtime::Runtime,
 };
-
-#[tokio::test]
-async fn rejects_invalid_configuration_before_launch() -> anyhow::Result<()> {
-    assert!(
-        Qemu::builder("/unused-disk.qcow2")
-            .memory_mib(0)
-            .spawn(
-                "/unused-archive.tar.gz",
-                Path::new("/unused-invalid-vm"),
-                1,
-                NetworkManager::new()?.attach(NetworkPolicy::default())
-            )
-            .await
-            .is_err()
-    );
-
-    Ok(())
-}
 
 #[tokio::test]
 async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::Result<()> {
@@ -119,8 +105,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .seed(image.join("seed.img"))
         .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
-        .memory_mib(512)
-        .cpus(1)
+        .resources(SMALL)
         .spawn(
             &archive,
             &directory,
@@ -208,8 +193,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         .seed(image.join("seed.img"))
         .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
-        .memory_mib(512)
-        .cpus(1)
+        .resources(SMALL)
         .spawn(
             &archive,
             &vm_directory(root.path(), "vm")?,
@@ -316,8 +300,7 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .seed(image.join("seed.img"))
         .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
-        .memory_mib(512)
-        .cpus(1)
+        .resources(SMALL)
         .spawn(
             &archive,
             &directory,
@@ -343,8 +326,7 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
         .seed(image.join("seed.img"))
         .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
-        .memory_mib(512)
-        .cpus(1)
+        .resources(SMALL)
         .spawn(
             &archive,
             &vm_directory(root.path(), "vm")?,
@@ -377,8 +359,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .seed(image.join("seed.img"))
         .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
-        .memory_mib(512)
-        .cpus(1)
+        .resources(SMALL)
         .spawn(
             &archive,
             &directory,
@@ -491,6 +472,11 @@ struct Flags {
     #[command(flatten)]
     workspace: WorkspaceArgs,
 }
+
+const SMALL: Resources = Resources {
+    cpus: NonZeroU16::new(1).unwrap(),
+    memory_mib: NonZeroU32::new(512).unwrap(),
+};
 
 fn accelerator() -> Accelerator {
     match std::env::var("HAAS_QEMU_ACCELERATOR").as_deref() {
@@ -668,6 +654,10 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
                 root.path().join(host).into_os_string(),
                 "--workspace-accelerator".into(),
                 accelerator().to_string().into(),
+                "--workspace-cpus".into(),
+                "4".into(),
+                "--workspace-memory-mib".into(),
+                "16384".into(),
             ])?
             .workspace,
         ));
@@ -825,6 +815,10 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
             root.path().join("host").into_os_string(),
             "--workspace-accelerator".into(),
             accelerator().to_string().into(),
+            "--workspace-cpus".into(),
+            "4".into(),
+            "--workspace-memory-mib".into(),
+            "16384".into(),
         ])?
         .workspace,
     ));
@@ -943,6 +937,10 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
             root.path().join("host").into_os_string(),
             "--workspace-accelerator".into(),
             accelerator().to_string().into(),
+            "--workspace-cpus".into(),
+            "4".into(),
+            "--workspace-memory-mib".into(),
+            "16384".into(),
             "--workspace-idle-timeout-secs".into(),
             "2".into(),
         ])?
@@ -1111,6 +1109,10 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
             root.path().join("host").into_os_string(),
             "--workspace-accelerator".into(),
             accelerator().to_string().into(),
+            "--workspace-cpus".into(),
+            "4".into(),
+            "--workspace-memory-mib".into(),
+            "16384".into(),
             "--workspace-idle-timeout-secs".into(),
             "2".into(),
         ])?
@@ -1258,7 +1260,7 @@ async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, T
         workspace: false,
     };
     let Keyed::Created(workspace) = database
-        .create_workspace(None, None, &NetworkPolicy::default(), consistency, None)
+        .create_workspace(None, None, &DeviceConfig::default(), consistency, None)
         .await?
     else {
         anyhow::bail!("A workspace without a key is always created");

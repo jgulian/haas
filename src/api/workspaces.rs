@@ -1,7 +1,10 @@
 //! Creating and deleting workspaces, and reading what their VMs used. The workspace manager
 //! builds and cleans them up.
 
-use std::sync::Arc;
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    sync::Arc,
+};
 
 use axum::{
     Json,
@@ -19,7 +22,7 @@ use crate::{
     database::{Consistency, Database, Keyed, WorkspaceId},
     file_store::{FileStore, ObjectKey},
     network::NetworkPolicy,
-    vm::Usage,
+    vm::{DeviceConfig, Gpu, Resources, Usage},
 };
 
 /// The `config` part of a create request.
@@ -36,6 +39,8 @@ pub(super) struct WorkspaceConfig {
     setup: Option<String>,
     #[serde(default)]
     network: NetworkConfig,
+    #[serde(default)]
+    resources: ResourcesConfig,
 }
 
 /// Which names the workspace's guest may open TCP connections to, read from the TLS server
@@ -51,6 +56,35 @@ pub(super) struct NetworkConfig {
     /// Names refused even when `allow` lists them.
     #[serde(default)]
     deny: Vec<String>,
+}
+
+/// How large the workspace's VM is. Each size left out takes the service's default. A workspace
+/// waits until a workspace service host has room for it, so one larger than every host never
+/// starts. Fixed when the workspace is created.
+#[derive(Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResourcesConfig {
+    /// Virtual CPUs.
+    #[schema(value_type = Option<u16>, minimum = 1)]
+    cpus: Option<NonZeroU16>,
+    /// Memory, in MiB.
+    #[schema(value_type = Option<u32>, minimum = 1)]
+    memory_mib: Option<NonZeroU32>,
+    /// GPUs passed through to the guest. No host passes GPUs through yet, so a workspace with
+    /// one is created but never starts.
+    gpu: Option<Gpu>,
+}
+
+impl ResourcesConfig {
+    /// The size asked for, with defaults for what was left out.
+    fn resources(&self) -> Resources {
+        let defaults = Resources::default();
+
+        Resources {
+            cpus: self.cpus.unwrap_or(defaults.cpus),
+            memory_mib: self.memory_mib.unwrap_or(defaults.memory_mib),
+        }
+    }
 }
 
 /// The multipart body of a create request, whose parts must come in this order.
@@ -98,8 +132,12 @@ pub(super) async fn create(
         }
         _ => return Err(ApiError::bad_request("The first part must be `config`")),
     };
-    let network_policy = NetworkPolicy::new(config.network.allow, config.network.deny)
-        .map_err(|error| ApiError::bad_request(format!("Invalid network: {error}")))?;
+    let device_config = DeviceConfig {
+        resources: config.resources.resources(),
+        gpu: config.resources.gpu,
+        network: NetworkPolicy::new(config.network.allow, config.network.deny)
+            .map_err(|error| ApiError::bad_request(format!("Invalid network: {error}")))?,
+    };
     let archive = match multipart.next_field().await? {
         None => None,
         Some(field) if field.name() == Some("archive") => Some(receive(field).await?),
@@ -121,7 +159,7 @@ pub(super) async fn create(
         .create_workspace(
             key.as_ref().map(ObjectKey::as_str),
             config.setup.as_deref(),
-            &network_policy,
+            &device_config,
             config.consistency,
             config.idempotency_key.as_deref(),
         )

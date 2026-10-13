@@ -25,8 +25,15 @@ NO_USAGE = json.dumps(
     )
 )
 
-# A new workspace's network policy that admits every connection, as `NetworkPolicy` stores it.
-OPEN_NETWORK_POLICY = json.dumps({"allow": None, "deny": []})
+# A new workspace's devices when its creator names none, as `DeviceConfig` stores them: the
+# default size, no GPU, and a network policy that admits every connection.
+DEFAULT_DEVICE_CONFIG = json.dumps(
+    {
+        "resources": {"cpus": 1, "memory_mib": 4096},
+        "gpu": None,
+        "network": {"allow": None, "deny": []},
+    }
+)
 
 
 class Database:
@@ -70,11 +77,11 @@ class Database:
         consistency = consistency or {}
         with self._transaction() as cursor:
             cursor.execute(
-                "INSERT INTO workspaces (state, network_policy, model_consistency, "
+                "INSERT INTO workspaces (state, device_config, model_consistency, "
                 "external_tool_consistency, workspace_consistency, vm_usage) "
                 "VALUES ('requested', ?, ?, ?, ?, ?) RETURNING id",
                 (
-                    OPEN_NETWORK_POLICY,
+                    DEFAULT_DEVICE_CONFIG,
                     *(
                         int(consistency.get(kind, False))
                         for kind in ("model", "external_tool", "workspace")

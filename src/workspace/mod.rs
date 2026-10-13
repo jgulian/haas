@@ -3,9 +3,10 @@
 //! for a checkpoint, hibernates and releases a workspace left idle, answers what file reads and
 //! writes it can while hibernated, and takes a final save once it's deleted. It meets the other
 //! units only through the database and the file store, and drives the QEMU backend directly.
-//! Start at [`run`]; [`holder`] serves one claim of a workspace, [`save`] names a save's
-//! objects and moves them, [`runner`] runs commands inside the guest, [`files`] copies files in
-//! and out of it, and [`offline`] answers file requests from a hibernation's disk.
+//! Start at [`run`]; [`capacity`] tracks what this host has left to give, [`holder`] serves
+//! one claim of a workspace, [`save`] names a save's objects and moves them, [`runner`] runs
+//! commands inside the guest, [`files`] copies files in and out of it, and [`offline`] answers
+//! file requests from a hibernation's disk.
 //!
 //! A workspace's life under one holder. A holder that loses its lease or fails kills the VM
 //! without saving and lets the lease expire, so the next holder restores from the checkpoint.
@@ -125,6 +126,7 @@
 //!     end
 //! ```
 
+mod capacity;
 mod files;
 mod holder;
 mod offline;
@@ -132,17 +134,19 @@ mod runner;
 mod save;
 
 use std::{
+    collections::HashMap,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::{Context, Result};
-use tokio::time::sleep;
+use tokio::{task::JoinSet, time::sleep};
 use tracing::instrument;
 use uuid::Uuid;
 
 use self::{
+    capacity::Capacity,
     holder::{End, Holder},
     save::Saves,
 };
@@ -172,11 +176,31 @@ pub struct WorkspaceArgs {
     /// hibernates and releases its lease, in seconds. Its next request restores it.
     #[arg(long, env = "HAAS_WORKSPACE_IDLE_TIMEOUT_SECS", default_value_t = 300)]
     workspace_idle_timeout_secs: u64,
+    /// How many virtual CPUs this host gives the VMs of the workspaces it holds, all together.
+    /// A workspace whose VM doesn't fit in what is left waits for another host, or for this one
+    /// to free enough.
+    #[arg(long, env = "HAAS_WORKSPACE_CPUS")]
+    workspace_cpus: u16,
+    /// How much memory, in MiB, this host gives the VMs of the workspaces it holds, all
+    /// together, as for `workspace_cpus`.
+    #[arg(long, env = "HAAS_WORKSPACE_MEMORY_MIB")]
+    workspace_memory_mib: u32,
+    /// The GPUs this host can pass through to workspaces, each by its kind, such as
+    /// `nvidia-l4`. Repeat it, or separate kinds with commas, once per GPU. Passing GPUs through
+    /// isn't supported yet, so none is given out and a workspace that asks for one is never
+    /// claimed.
+    #[arg(
+        long = "workspace-gpu",
+        env = "HAAS_WORKSPACE_GPUS",
+        value_delimiter = ','
+    )]
+    workspace_gpus: Vec<String>,
 }
 
-/// Claims workspaces with work as they appear and serves each one on its own task. A task that
-/// fails logs the failure, stops its VM and lets its lease expire, so the next holder
-/// restores the latest save.
+/// Claims workspaces with work as they appear and serves each one on its own task. It claims
+/// only workspaces whose VMs fit in the CPUs and memory its held workspaces leave free and ask
+/// for no GPU, and frees a workspace's share when its task ends. A task that fails logs the
+/// failure, stops its VM and lets its lease expire, so the next holder restores the latest save.
 ///
 /// # Errors
 /// - The work root can't be created, or the database fails while claiming.
@@ -191,22 +215,41 @@ pub async fn run(
         .context("Create the workspace root")?;
     let args = Arc::new(args);
     let owner = format!("workspace-service-{}", Uuid::new_v4());
+    let mut free = Capacity::new(args.workspace_cpus, args.workspace_memory_mib);
+    let mut holders = JoinSet::new();
+    let mut reserved = HashMap::new();
     loop {
-        let Some(lease) = database.claim_workspace(&owner, WORKSPACE_LEASE).await? else {
+        while let Some(ended) = holders.try_join_next_with_id() {
+            let id = match ended {
+                Ok((id, ())) => id,
+                Err(error) => error.id(),
+            };
+            if let Some(resources) = reserved.remove(&id) {
+                free.release(resources);
+            }
+        }
+        let claimed = database
+            .claim_workspace(&owner, WORKSPACE_LEASE, |workspace| free.admits(workspace))
+            .await?;
+        let Some(lease) = claimed else {
             sleep(POLL_INTERVAL).await;
             continue;
         };
+        let resources = free.reserve(lease.workspace());
         let database = database.clone();
         let file_store = file_store.clone();
         let network = network.clone();
         let args = args.clone();
-        tokio::spawn(async move {
+        let holder = holders.spawn(async move {
             let workspace = lease.workspace().id;
             if let Err(error) = serve(&database, file_store.as_ref(), &network, &args, lease).await
             {
                 tracing::error!("Workspace {}: {error:#}", workspace.0);
             }
         });
+        if let Some(resources) = resources {
+            reserved.insert(holder.id(), resources);
+        }
     }
 }
 

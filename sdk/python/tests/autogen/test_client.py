@@ -8,10 +8,12 @@ from haas import (
     ApiUnavailable,
     Conflict,
     Consistency,
+    Gpu,
     Haas,
     HaasError,
     InvalidRequest,
     NotFound,
+    ResourcesConfig,
     ToolContext,
     tool,
 )
@@ -32,7 +34,13 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
     async def scenario():
         async with Haas(server.url, poll_interval=0.05) as haas:
             workspace = await haas.create_workspace(
-                archive, setup="true", consistency=Consistency(model=True)
+                archive,
+                setup="true",
+                consistency=Consistency(model=True),
+                resources=ResourcesConfig(cpus=4, memory_mib=4096),
+            )
+            await haas.create_workspace(
+                resources=ResourcesConfig(gpu=Gpu(kind="nvidia-l4", count=1))
             )
 
             @tool

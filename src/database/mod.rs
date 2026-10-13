@@ -45,11 +45,11 @@ pub use thread_lease::{Commit, ThreadLease};
 use thread_lease::{insert_row, queue_workspace_request, reserve_sequence};
 pub use workspace_lease::WorkspaceLease;
 
-use crate::{network::NetworkPolicy, vm::Usage};
+use crate::vm::{DeviceConfig, Usage};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, network_policy, \
+const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, device_config, \
                                  checkpoint_pointer, model_consistency, \
                                  external_tool_consistency, workspace_consistency";
 
@@ -79,6 +79,21 @@ fn checkpoint_waits(workspace: &str, thread: &str, target: &str) -> String {
          AND (({target} = 'model' AND uw.model_consistency = 1) \
            OR ({target} = 'client' AND uw.external_tool_consistency = 1) \
            OR {target} = 'thread')"
+    )
+}
+
+/// Selects, as `w`, a workspace [`Database::claim_workspace`] may lease at `now`, a SQL
+/// expression: unleased or with an expired lease, and with work to do.
+fn claimable(now: &str) -> String {
+    format!(
+        "(w.lease_expiration IS NULL OR w.lease_expiration < {now}) \
+         AND (w.lease_owner IS NOT NULL OR w.state IN ('requested', 'dead') \
+             OR (w.state = 'ready' AND EXISTS ( \
+                 SELECT 1 FROM workspace_events e \
+                 WHERE e.workspace_id = w.id AND NOT EXISTS ( \
+                     SELECT 1 FROM thread_log r \
+                     WHERE r.thread_id = e.thread_id \
+                       AND r.responds_to = e.request_event_id))))"
     )
 }
 
@@ -135,12 +150,12 @@ impl Database {
         &self,
         artifact_pointer: Option<&str>,
         setup: Option<&str>,
-        network_policy: &NetworkPolicy,
+        device_config: &DeviceConfig,
         consistency: Consistency,
         idempotency_key: Option<&str>,
     ) -> Result<Keyed<WorkspaceId>> {
         let created = sqlx::query(
-            "INSERT INTO workspaces (state, artifact_pointer, setup, network_policy, \
+            "INSERT INTO workspaces (state, artifact_pointer, setup, device_config, \
              model_consistency, external_tool_consistency, workspace_consistency, \
              idempotency_key, vm_usage) \
              VALUES ('requested', $1, $2, $3, $4, $5, $6, $7, $8) \
@@ -148,7 +163,7 @@ impl Database {
         )
         .bind(artifact_pointer)
         .bind(setup)
-        .bind(serde_json::to_string(network_policy)?)
+        .bind(serde_json::to_string(device_config)?)
         .bind(i64::from(consistency.model))
         .bind(i64::from(consistency.external_tool))
         .bind(i64::from(consistency.workspace))
@@ -618,35 +633,49 @@ impl Database {
         )))
     }
 
-    /// Leases a workspace with work: one still to build, a ready one with requests without
-    /// responses, a dead one still to clean up, or any workspace whose previous holder's lease
-    /// expired without releasing it. A deleted workspace is never leased again.
+    /// Leases the first workspace with work that `admits` accepts: one still to build, a ready
+    /// one with requests without responses, a dead one still to clean up, or any workspace whose
+    /// previous holder's lease expired without releasing it. A deleted workspace is never leased
+    /// again. Another caller can lease the chosen workspace first, which returns `None` as when
+    /// none is admitted.
     pub async fn claim_workspace(
         &self,
         owner: &str,
         duration: Duration,
+        admits: impl Fn(&WorkspaceRecord) -> bool,
     ) -> Result<Option<WorkspaceLease>> {
         let now = Utc::now().timestamp_millis();
+        let candidates = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {WORKSPACE_COLUMNS} FROM workspaces w WHERE {} ORDER BY w.id",
+            claimable("$1")
+        )))
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut chosen = None;
+        for row in &candidates {
+            let workspace = WorkspaceRecord::from_row(row)?;
+            if admits(&workspace) {
+                chosen = Some(workspace.id);
+                break;
+            }
+        }
+        let Some(chosen) = chosen else {
+            return Ok(None);
+        };
+
         let row = sqlx::query(AssertSqlSafe(format!(
             "UPDATE workspaces SET lease_owner = $1, lease_expiration = $2, \
                  lease_token = lease_token + 1 \
-             WHERE id = ( \
-                 SELECT w.id FROM workspaces w \
-                 WHERE (w.lease_expiration IS NULL OR w.lease_expiration < $3) \
-                   AND (w.lease_owner IS NOT NULL OR w.state IN ('requested', 'dead') \
-                       OR (w.state = 'ready' AND EXISTS ( \
-                           SELECT 1 FROM workspace_events e \
-                           WHERE e.workspace_id = w.id AND NOT EXISTS ( \
-                               SELECT 1 FROM thread_log r \
-                               WHERE r.thread_id = e.thread_id \
-                                 AND r.responds_to = e.request_event_id)))) \
-                 ORDER BY w.id LIMIT 1) \
+             WHERE id = (SELECT w.id FROM workspaces w WHERE w.id = $4 AND {}) \
                AND (lease_expiration IS NULL OR lease_expiration < $3) \
-             RETURNING {WORKSPACE_COLUMNS}, lease_token"
+             RETURNING {WORKSPACE_COLUMNS}, lease_token",
+            claimable("$3")
         )))
         .bind(owner)
         .bind(now + millis(duration))
         .bind(now)
+        .bind(chosen.0)
         .fetch_optional(&self.pool)
         .await?;
 

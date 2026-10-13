@@ -8,8 +8,8 @@ CREATE TABLE IF NOT EXISTS workspaces (
     artifact_pointer TEXT,
     -- A shell script the workspace service runs once, after the archive is in place.
     setup TEXT,
-    -- Which names the guest may connect to, as JSON `network::NetworkPolicy`.
-    network_policy TEXT NOT NULL,
+    -- The VM's size and the names its guest may connect to, as JSON `vm::DeviceConfig`.
+    device_config TEXT NOT NULL,
     checkpoint_pointer TEXT,
     -- The last sequence index whose request the checkpoint holds the effects of, together
     -- with the file writes answered offline after its save, which its restore replays.

@@ -6,7 +6,7 @@ calls, through a `Model` such as `haas.openai.OpenAIModel`, and their client `To
 log is a list of `LogRow`s whose events are in `haas.events`. Start at `Haas`.
 """
 
-from ._api import Consistency, NetworkConfig, VmUsage
+from ._api import Consistency, Gpu, NetworkConfig, ResourcesConfig, VmUsage
 from ._client import Haas, Thread, Workspace
 from ._domains import (
     ALPINE_NETWORK_ALLOW,
@@ -46,6 +46,7 @@ __all__ = [
     "Conflict",
     "Consistency",
     "Git",
+    "Gpu",
     "Haas",
     "HaasError",
     "InvalidRequest",
@@ -55,6 +56,7 @@ __all__ = [
     "ModelCall",
     "NetworkConfig",
     "NotFound",
+    "ResourcesConfig",
     "Responder",
     "Thread",
     "ThreadBusy",

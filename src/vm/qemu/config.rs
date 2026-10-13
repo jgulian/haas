@@ -1,8 +1,9 @@
 //! User-facing VM settings and the guest user they imply.
-use anyhow::{Result, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+use crate::vm::Resources;
 
 /// The user the guest image creates, whom the host logs in as over SSH.
 pub(super) const GUEST_USER: &str = "haas";
@@ -73,22 +74,9 @@ impl fmt::Display for Accelerator {
 /// The settings a VM launches with, saved in every checkpoint manifest.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Config {
-    pub(super) memory_mib: u32,
-    pub(super) cpus: u16,
+    #[serde(flatten)]
+    pub(super) resources: Resources,
     pub(super) accelerator: Accelerator,
     pub(super) machine: String,
     pub(super) cpu: String,
-}
-
-impl Config {
-    /// # Errors
-    /// - Zero memory or CPUs.
-    pub(super) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.memory_mib > 0 && self.cpus > 0,
-            "memory and CPU count must be positive"
-        );
-
-        Ok(())
-    }
 }

@@ -794,6 +794,27 @@
         "format": "int64",
         "description": "An event's position in its thread's log. IDs only increase, even across rollbacks."
       },
+      "Gpu": {
+        "type": "object",
+        "description": "GPUs of one kind passed through to the workspace's guest.",
+        "required": [
+          "kind",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many.",
+            "minimum": 1
+          },
+          "kind": {
+            "type": "string",
+            "description": "The GPU model, such as `nvidia-l4`."
+          }
+        },
+        "additionalProperties": false
+      },
       "HarnessType": {
         "type": "string",
         "enum": [
@@ -904,6 +925,42 @@
           "thread_dead",
           "invalid"
         ]
+      },
+      "ResourcesConfig": {
+        "type": "object",
+        "description": "How large the workspace's VM is. Each size left out takes the service's default. A workspace\nwaits until a workspace service host has room for it, so one larger than every host never\nstarts. Fixed when the workspace is created.",
+        "properties": {
+          "cpus": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Virtual CPUs.",
+            "minimum": 1
+          },
+          "gpu": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Gpu",
+                "description": "GPUs passed through to the guest. No host passes GPUs through yet, so a workspace with\none is created but never starts."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_mib": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Memory, in MiB.",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
       },
       "SendMessage": {
         "type": "object",
@@ -1293,6 +1350,9 @@
           },
           "network": {
             "$ref": "#/components/schemas/NetworkConfig"
+          },
+          "resources": {
+            "$ref": "#/components/schemas/ResourcesConfig"
           },
           "setup": {
             "type": [

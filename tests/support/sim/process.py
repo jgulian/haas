@@ -106,6 +106,8 @@ class Process:
             defaults |= {
                 "HAAS_WORKSPACE_IMAGE": os.environ["HAAS_QEMU_IMAGE"],
                 "HAAS_WORKSPACE_ROOT": str(directory / f"{name}-workspaces"),
+                "HAAS_WORKSPACE_CPUS": "4",
+                "HAAS_WORKSPACE_MEMORY_MIB": "16384",
             }
         return cls(
             BINARIES[service],

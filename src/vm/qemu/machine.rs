@@ -56,7 +56,6 @@ impl Machine {
         platform: String,
         attachment: NetworkAttachment,
     ) -> Result<Self> {
-        config.validate()?;
         let mut process = Process::spawn(
             &config,
             &directory,

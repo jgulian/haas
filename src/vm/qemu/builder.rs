@@ -9,7 +9,7 @@ use tracing::instrument;
 use crate::{
     network::NetworkAttachment,
     vm::{
-        ImageMetadata,
+        ImageMetadata, Resources,
         fs::{copy_sync, sync_file},
     },
 };
@@ -36,8 +36,7 @@ impl QemuBuilder {
     pub fn new(disk: impl AsRef<Path>) -> Self {
         Self {
             config: Config {
-                memory_mib: 2048,
-                cpus: 2,
+                resources: Resources::default(),
                 accelerator: Accelerator::Kvm,
                 machine: "q35".into(),
                 cpu: "qemu64".into(),
@@ -48,14 +47,8 @@ impl QemuBuilder {
         }
     }
 
-    pub fn memory_mib(mut self, value: u32) -> Self {
-        self.config.memory_mib = value;
-
-        self
-    }
-
-    pub fn cpus(mut self, value: u16) -> Self {
-        self.config.cpus = value;
+    pub fn resources(mut self, value: Resources) -> Self {
+        self.config.resources = value;
 
         self
     }

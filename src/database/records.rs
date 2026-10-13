@@ -9,7 +9,7 @@ use serde_json::Value;
 use sqlx::{Any, Executor, Row, any::AnyRow};
 use utoipa::ToSchema;
 
-use crate::{harness::HarnessType, network::NetworkPolicy};
+use crate::{harness::HarnessType, vm::DeviceConfig};
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema,
@@ -203,7 +203,7 @@ pub struct WorkspaceRecord {
     pub state: WorkspaceState,
     pub artifact_pointer: Option<String>,
     pub setup: Option<String>,
-    pub network_policy: NetworkPolicy,
+    pub device_config: DeviceConfig,
     pub checkpoint_pointer: Option<String>,
     pub consistency: Consistency,
 }
@@ -215,8 +215,8 @@ impl WorkspaceRecord {
             state: WorkspaceState::from_sql(&row.try_get::<String, _>("state")?)?,
             artifact_pointer: row.try_get("artifact_pointer")?,
             setup: row.try_get("setup")?,
-            network_policy: serde_json::from_str(&row.try_get::<String, _>("network_policy")?)
-                .expect("network_policy holds the NetworkPolicy haas wrote"),
+            device_config: serde_json::from_str(&row.try_get::<String, _>("device_config")?)
+                .expect("device_config holds the DeviceConfig haas wrote"),
             checkpoint_pointer: row.try_get("checkpoint_pointer")?,
             consistency: Consistency {
                 model: row.try_get::<i64, _>("model_consistency")? == 1,

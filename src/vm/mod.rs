@@ -1,12 +1,16 @@
 //! Virtual machines behind workspaces. [`qemu`] is the only backend, and workspaces drive it
 //! directly; this module holds only what is independent of it: command output, host usage,
-//! image metadata and durable file helpers. Start at [`qemu::Qemu`].
+//! image metadata, the devices a workspace's VM is given, and durable file helpers. Start at
+//! [`qemu::Qemu`].
+mod devices;
 mod fs;
 pub mod qemu;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+pub use devices::{DeviceConfig, Gpu, Resources};
 
 /// Where the guest mounts the workspace disk.
 pub(crate) const GUEST_WORKSPACE: &str = "/workspace";

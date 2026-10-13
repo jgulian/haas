@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::{num::NonZeroU16, time::Duration};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use haas::{
     file_store::ObjectKey,
     harness::HarnessType,
     network::NetworkPolicy,
-    vm::Usage,
+    vm::{DeviceConfig, Gpu, Resources, Usage},
 };
 use support::{Server, harness_writes, request};
 
@@ -103,6 +103,7 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
         "idempotency_key": "repo",
         "setup": "apk add python3",
         "network": { "allow": ["PyPI.org.", "files.pythonhosted.org"], "deny": ["files.pythonhosted.org"] },
+        "resources": { "cpus": 64, "gpu": { "kind": "nvidia-l4", "count": 2 } },
     });
     let (status, body) = server
         .post_workspace(config.clone(), Some(b"archive bytes"))
@@ -115,11 +116,21 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
     assert!(!record.consistency.workspace);
     assert_eq!(record.setup.as_deref(), Some("apk add python3"));
     assert_eq!(
-        record.network_policy,
-        NetworkPolicy::new(
-            Some(vec!["pypi.org".into(), "files.pythonhosted.org".into()]),
-            vec!["files.pythonhosted.org".into()],
-        )?
+        record.device_config,
+        DeviceConfig {
+            resources: Resources {
+                cpus: NonZeroU16::new(64).unwrap(),
+                memory_mib: Resources::default().memory_mib,
+            },
+            gpu: Some(Gpu {
+                kind: "nvidia-l4".into(),
+                count: NonZeroU16::new(2).unwrap(),
+            }),
+            network: NetworkPolicy::new(
+                Some(vec!["pypi.org".into(), "files.pythonhosted.org".into()]),
+                vec!["files.pythonhosted.org".into()],
+            )?,
+        }
     );
     let pointer = ObjectKey::new(record.artifact_pointer.unwrap())?;
     assert!(pointer.as_str().starts_with("archives/"), "{pointer}");
@@ -148,6 +159,24 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
         )
         .await?;
     assert_eq!(status, 400, "an address is not a name");
+    let refused = [
+        (json!({ "cpus": 0 }), "a VM has a CPU"),
+        (json!({ "memory_mib": 0 }), "a VM has memory"),
+        (
+            json!({ "gpu": { "kind": "nvidia-l4", "count": 0 } }),
+            "a GPU request asks for one",
+        ),
+        (
+            json!({ "gpu": { "kind": "nvidia-l4" } }),
+            "a GPU request has a count",
+        ),
+    ];
+    for (resources, reason) in refused {
+        let (status, body) = server
+            .post_workspace(json!({ "resources": resources }), Some(b"bad"))
+            .await?;
+        assert_eq!(status, 400, "{reason}: {body}");
+    }
     assert_eq!(server.file_store.list(&archives).await?.len(), 1);
 
     Ok(())
@@ -491,7 +520,7 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
     .await?;
     let lease = server
         .database
-        .claim_workspace("workspace", Duration::from_secs(30))
+        .claim_workspace("workspace", Duration::from_secs(30), |_| true)
         .await?
         .unwrap();
     let event = lease.next_event().await?.unwrap();

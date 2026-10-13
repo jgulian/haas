@@ -1,4 +1,5 @@
 use std::{
+    num::NonZeroU16,
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
@@ -8,11 +9,10 @@ use haas::{
     database::{
         Append, ClientRequest, Commit, Consistency, Database, EntryType, EventId, Issuer, Keyed,
         LogRow, NewEntry, NewThread, SequenceIndex, Target, ThreadId, ThreadMetadata, WorkspaceId,
-        WorkspaceState,
+        WorkspaceRecord, WorkspaceState,
     },
     harness::HarnessType,
-    network::NetworkPolicy,
-    vm::Usage,
+    vm::{DeviceConfig, Resources, Usage},
 };
 use serde_json::{Value, json};
 use sqlx::{AnyConnection, AssertSqlSafe, Connection, any::install_default_drivers, raw_sql};
@@ -69,7 +69,7 @@ async fn thread(database: &Database) -> Result<(WorkspaceId, ThreadId)> {
         .create_workspace(
             Some("workspaces/1/archive.tar.gz"),
             None,
-            &NetworkPolicy::default(),
+            &DeviceConfig::default(),
             Consistency {
                 model: true,
                 external_tool: false,
@@ -205,10 +205,73 @@ async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
         );
         assert!(database.claim_thread("worker", LEASE).await?.is_none());
         // The dead workspace is claimed once more, to clean it up.
-        let lease = database.claim_workspace("worker", LEASE).await?.unwrap();
+        let lease = database
+            .claim_workspace("worker", LEASE, |_| true)
+            .await?
+            .unwrap();
         assert_eq!(lease.workspace().state, WorkspaceState::Dead, "{name}");
         lease.mark_deleted().await?;
-        assert!(database.claim_workspace("worker", LEASE).await?.is_none());
+        assert!(
+            database
+                .claim_workspace("worker", LEASE, |_| true)
+                .await?
+                .is_none()
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_claim_skips_workspaces_the_caller_does_not_admit() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let large = DeviceConfig {
+            resources: Resources {
+                cpus: NonZeroU16::new(8).unwrap(),
+                ..Resources::default()
+            },
+            ..DeviceConfig::default()
+        };
+        let mut created = Vec::new();
+        for devices in [&large, &DeviceConfig::default()] {
+            let Keyed::Created(id) = database
+                .create_workspace(None, None, devices, Consistency::default(), None)
+                .await?
+            else {
+                panic!("{name}: a workspace without a key is always created");
+            };
+            created.push(id);
+        }
+        let fits = |workspace: &WorkspaceRecord| workspace.device_config.resources.cpus.get() <= 4;
+
+        assert!(
+            database
+                .claim_workspace("worker", LEASE, |_| false)
+                .await?
+                .is_none(),
+            "{name}: nothing admitted, nothing claimed"
+        );
+        let lease = database
+            .claim_workspace("worker", LEASE, fits)
+            .await?
+            .unwrap();
+        assert_eq!(
+            lease.workspace().id,
+            created[1],
+            "{name}: the large one is skipped"
+        );
+        assert!(
+            database
+                .claim_workspace("other", LEASE, fits)
+                .await?
+                .is_none(),
+            "{name}: the large one still waits"
+        );
+        let lease = database
+            .claim_workspace("other", LEASE, |_| true)
+            .await?
+            .unwrap();
+        assert_eq!(lease.workspace().id, created[0], "{name}");
     }
 
     Ok(())
@@ -252,7 +315,10 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
         assert!(database.claim_thread("harness", LEASE).await?.is_none());
 
         // The workspace service takes the workspace request, and only that one.
-        let workspace_lease = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let workspace_lease = database
+            .claim_workspace("workspace", LEASE, |_| true)
+            .await?
+            .unwrap();
         assert_eq!(workspace_lease.workspace().id, workspace);
         let event = workspace_lease.next_event().await?.unwrap();
         assert_eq!(event.request, EventId(3), "{name}");
@@ -338,7 +404,10 @@ async fn a_clients_workspace_work_is_queued_in_order_but_never_work_for_the_harn
         else {
             panic!("{name}: a harness waiting on its client call takes a client's request");
         };
-        let workspace_lease = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let workspace_lease = database
+            .claim_workspace("workspace", LEASE, |_| true)
+            .await?
+            .unwrap();
         for expected in [harness_request, client_request] {
             let event = workspace_lease.next_event().await?.unwrap();
             assert_eq!(event.request, expected, "{name}");
@@ -465,7 +534,10 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
         );
 
         // The workspace answers speculatively and the harness moves on.
-        let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let workspace = database
+            .claim_workspace("workspace", LEASE, |_| true)
+            .await?
+            .unwrap();
         let event = workspace.next_event().await?.unwrap();
         let answered = Usage {
             cpu_ms: 900,
@@ -677,7 +749,7 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
             .create_workspace(
                 None,
                 None,
-                &NetworkPolicy::default(),
+                &DeviceConfig::default(),
                 consistency,
                 Some("repo"),
             )
@@ -690,7 +762,7 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
                 .create_workspace(
                     None,
                     None,
-                    &NetworkPolicy::default(),
+                    &DeviceConfig::default(),
                     consistency,
                     Some("repo")
                 )
@@ -712,7 +784,7 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
             Some(Keyed::Existing(thread))
         );
         let Keyed::Created(other) = database
-            .create_workspace(None, None, &NetworkPolicy::default(), consistency, None)
+            .create_workspace(None, None, &DeviceConfig::default(), consistency, None)
             .await?
         else {
             panic!("{name}: a workspace without a key is created");
@@ -773,7 +845,7 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
         );
 
         let first = database
-            .claim_workspace("first", Duration::from_millis(1))
+            .claim_workspace("first", Duration::from_millis(1), |_| true)
             .await?
             .unwrap();
         assert!(first.mark_ready("saves/1", &Usage::default()).await?);
@@ -821,7 +893,10 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
                 .await?,
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let second = database.claim_workspace("second", LEASE).await?.unwrap();
+        let second = database
+            .claim_workspace("second", LEASE, |_| true)
+            .await?
+            .unwrap();
         let event = second.next_event().await?.unwrap();
         assert_eq!(
             first
@@ -865,7 +940,7 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
     for TestDatabase { database, name, .. } in databases().await? {
         let (workspace, _) = thread(&database).await?;
         let lease = database
-            .claim_workspace("crashed", Duration::from_millis(1))
+            .claim_workspace("crashed", Duration::from_millis(1), |_| true)
             .await?
             .unwrap();
         assert!(
@@ -877,11 +952,17 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         // The holder died without cleaning it up, so another one cleans it up.
-        let lease = database.claim_workspace("other", LEASE).await?.unwrap();
+        let lease = database
+            .claim_workspace("other", LEASE, |_| true)
+            .await?
+            .unwrap();
         assert_eq!(lease.workspace().state, WorkspaceState::Dead, "{name}");
         lease.mark_deleted().await?;
         assert!(
-            database.claim_workspace("other", LEASE).await?.is_none(),
+            database
+                .claim_workspace("other", LEASE, |_| true)
+                .await?
+                .is_none(),
             "{name}: a deleted workspace has no more work"
         );
         // Deleting it again leaves it deleted.
@@ -892,7 +973,10 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
             "{name}"
         );
         assert!(
-            database.claim_workspace("other", LEASE).await?.is_none(),
+            database
+                .claim_workspace("other", LEASE, |_| true)
+                .await?
+                .is_none(),
             "{name}"
         );
         assert_eq!(
@@ -914,7 +998,10 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
 async fn a_released_workspace_deleted_later_is_claimed_once_to_clean_it_up() -> Result<()> {
     for TestDatabase { database, name, .. } in databases().await? {
         let (workspace, _) = thread(&database).await?;
-        let lease = database.claim_workspace("idle", LEASE).await?.unwrap();
+        let lease = database
+            .claim_workspace("idle", LEASE, |_| true)
+            .await?
+            .unwrap();
         assert!(
             lease
                 .mark_ready("workspaces/1/saves/1", &Usage::default())
@@ -923,16 +1010,25 @@ async fn a_released_workspace_deleted_later_is_claimed_once_to_clean_it_up() -> 
         // It went idle and released its lease, so nothing holds it.
         lease.release().await?;
         assert!(
-            database.claim_workspace("other", LEASE).await?.is_none(),
+            database
+                .claim_workspace("other", LEASE, |_| true)
+                .await?
+                .is_none(),
             "{name}: an idle workspace has no work"
         );
 
         database.mark_workspace_dead(workspace).await?;
-        let lease = database.claim_workspace("other", LEASE).await?.unwrap();
+        let lease = database
+            .claim_workspace("other", LEASE, |_| true)
+            .await?
+            .unwrap();
         assert_eq!(lease.workspace().state, WorkspaceState::Dead, "{name}");
         lease.mark_deleted().await?;
         assert!(
-            database.claim_workspace("other", LEASE).await?.is_none(),
+            database
+                .claim_workspace("other", LEASE, |_| true)
+                .await?
+                .is_none(),
             "{name}: a deleted workspace has no more work"
         );
         assert!(
@@ -1058,7 +1154,10 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
         // The model answers, then the workspace answers speculatively and is rolled back before the
         // harness sees either result.
         let model = append(&database, thread, Some(ids[0]), json!("model")).await?;
-        let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let workspace = database
+            .claim_workspace("workspace", LEASE, |_| true)
+            .await?
+            .unwrap();
         let event = workspace.next_event().await?.unwrap();
         let speculative = workspace
             .respond(&event, &json!("first"), None, None, &Usage::default())
@@ -1111,7 +1210,10 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
 
         // The first thread's answer is checkpointed; the second's isn't, nor is the first
         // thread's next one.
-        let lease = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let lease = database
+            .claim_workspace("workspace", LEASE, |_| true)
+            .await?
+            .unwrap();
         let event = lease.next_event().await?.unwrap();
         let durable = lease
             .respond(
@@ -1216,7 +1318,10 @@ async fn answers_given_offline_after_a_save_survive_a_rollback_to_be_replayed() 
         );
 
         // The save holds the first answer; the second moves the checkpoint without a new save.
-        let lease = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let lease = database
+            .claim_workspace("workspace", LEASE, |_| true)
+            .await?
+            .unwrap();
         for (tool, checkpoint) in tools.iter().zip([Some("saves/1"), Some("saves/1"), None]) {
             let event = lease.next_event().await?.unwrap();
             lease
@@ -1262,7 +1367,7 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
             .create_workspace(
                 None,
                 None,
-                &NetworkPolicy::default(),
+                &DeviceConfig::default(),
                 Consistency::default(),
                 None,
             )
@@ -1289,7 +1394,10 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
         );
 
         // With no consistency asked for, a speculative result holds back only subagent requests.
-        let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let workspace = database
+            .claim_workspace("workspace", LEASE, |_| true)
+            .await?
+            .unwrap();
         let event = workspace.next_event().await?.unwrap();
         let speculative = workspace
             .respond(&event, &json!("first"), None, None, &Usage::default())
@@ -1384,7 +1492,10 @@ async fn a_request_after_a_speculative_result_waits_until_a_checkpoint_holds_it(
                 .await?,
         );
 
-        let workspace = database.claim_workspace("workspace", LEASE).await?.unwrap();
+        let workspace = database
+            .claim_workspace("workspace", LEASE, |_| true)
+            .await?
+            .unwrap();
         let event = workspace.next_event().await?.unwrap();
         let speculative = workspace
             .respond(&event, &json!("bash"), None, None, &Usage::default())

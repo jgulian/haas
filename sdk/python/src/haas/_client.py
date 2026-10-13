@@ -25,6 +25,7 @@ from ._api import (
     Interrupt,
     NetworkConfig,
     ReadFile,
+    ResourcesConfig,
     SendMessage,
     Snapshot,
     ThreadCreated,
@@ -108,6 +109,7 @@ class Haas:
         idempotency_key: str | None = None,
         consistency: Consistency | None = None,
         network: NetworkConfig | None = None,
+        resources: ResourcesConfig | None = None,
     ) -> "Workspace":
         """Asks for a workspace holding `source`, uploaded from this machine: a local directory,
         everything in it included; a gzip tarball of one; or a `Git` repository. Without one the
@@ -116,6 +118,7 @@ class Haas:
         leaves the workspace being built again until it succeeds. `network` limits which names
         the workspace's guest may connect to; without it, the guest may connect anywhere. Lists
         such as `haas.PYTHON_NETWORK_ALLOW` hold the domains a package ecosystem installs from.
+        `resources` sizes the workspace's VM; without it, the VM gets the service's default size.
 
         Errors:
         - HaasError: the API refused, or cloning the repository failed.
@@ -130,6 +133,7 @@ class Haas:
             idempotency_key=idempotency_key or new_key(),
             setup=setup,
             network=network,
+            resources=resources,
         )
         files: list[tuple[str, Any]] = [
             (

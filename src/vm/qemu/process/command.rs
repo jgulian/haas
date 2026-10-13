@@ -60,9 +60,9 @@ pub(super) fn build(
         ])
         .args([
             "-m",
-            &config.memory_mib.to_string(),
+            &config.resources.memory_mib.to_string(),
             "-smp",
-            &config.cpus.to_string(),
+            &config.resources.cpus.to_string(),
         ])
         .args(["-drive", &drive_of(OS_DISK, &disks.os)?])
         .args([

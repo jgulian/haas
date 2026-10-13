@@ -524,7 +524,9 @@ impl<'a> Holder<'a> {
         .await?;
 
         let image = Image::in_directory(&args.workspace_image);
+        let devices = &self.lease.workspace().device_config;
         let started = Qemu::builder(&image.disk)
+            .resources(devices.resources)
             .seed(&image.seed)
             .identity(image.identity_file)
             .accelerator(args.workspace_accelerator)
@@ -532,7 +534,7 @@ impl<'a> Holder<'a> {
                 &archive,
                 directory,
                 self.lease.token(),
-                network.attach(self.lease.workspace().network_policy.clone()),
+                network.attach(devices.network.clone()),
             )
             .await?;
         let started = self.vm.insert(started);
@@ -611,7 +613,7 @@ impl<'a> Holder<'a> {
             save.vm.clone(),
             self.saves.directory(),
             self.lease.token(),
-            network.attach(self.lease.workspace().network_policy.clone()),
+            network.attach(self.lease.workspace().device_config.network.clone()),
         )
         .await?;
         let vm = self.vm.insert(restored);

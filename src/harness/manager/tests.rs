@@ -20,9 +20,8 @@ use crate::{
             workspace_answer,
         },
     },
-    network::NetworkPolicy,
     tools::{AfterExit, CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
-    vm::Usage,
+    vm::{DeviceConfig, Usage},
 };
 
 fn stored(
@@ -232,7 +231,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
         .create_workspace(
             None,
             None,
-            &NetworkPolicy::default(),
+            &DeviceConfig::default(),
             Consistency::default(),
             None,
         )
@@ -332,7 +331,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
 async fn answer_turn(database: &Database, workspace: WorkspaceId) {
     let lease = loop {
         if let Some(lease) = database
-            .claim_workspace("test", THREAD_LEASE)
+            .claim_workspace("test", THREAD_LEASE, |_| true)
             .await
             .unwrap()
         {
@@ -499,7 +498,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
         workspace: false,
     };
     let Keyed::Created(workspace) = database
-        .create_workspace(None, None, &NetworkPolicy::default(), consistency, None)
+        .create_workspace(None, None, &DeviceConfig::default(), consistency, None)
         .await
         .unwrap()
     else {
@@ -572,7 +571,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
     // The shell call is answered without a save, so the model request must wait for one.
     let workspace_lease = loop {
         if let Some(lease) = database
-            .claim_workspace("test", THREAD_LEASE)
+            .claim_workspace("test", THREAD_LEASE, |_| true)
             .await
             .unwrap()
         {
@@ -661,7 +660,7 @@ async fn codex_thread(directory: &Path) -> (Database, WorkspaceId, ThreadId) {
         .create_workspace(
             None,
             None,
-            &NetworkPolicy::default(),
+            &DeviceConfig::default(),
             Consistency::default(),
             None,
         )

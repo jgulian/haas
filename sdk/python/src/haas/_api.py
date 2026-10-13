@@ -58,6 +58,25 @@ class ErrorBody(BaseModel):
     """
 
 
+class Gpu(BaseModel):
+    """
+    GPUs of one kind passed through to the workspace's guest.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+    )
+    count: Annotated[int, Field(ge=1)]
+    """
+    How many.
+    """
+    kind: str
+    """
+    The GPU model, such as `nvidia-l4`.
+    """
+
+
 class Interrupt(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -90,6 +109,28 @@ class NetworkConfig(BaseModel):
     deny: list[str] | None = None
     """
     Names refused even when `allow` lists them.
+    """
+
+
+class ResourcesConfig(BaseModel):
+    """
+    How large the workspace's VM is. Each size left out takes the service's default. A workspace
+    waits until a workspace service host has room for it, so one larger than every host never
+    starts. Fixed when the workspace is created.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+    )
+    cpus: Annotated[int | None, Field(ge=1)] = None
+    """
+    Virtual CPUs.
+    """
+    gpu: Gpu | None = None
+    memory_mib: Annotated[int | None, Field(ge=1)] = None
+    """
+    Memory, in MiB.
     """
 
 
@@ -277,6 +318,7 @@ class WorkspaceConfig(BaseModel):
     A retry with the same key gets the workspace the first attempt created.
     """
     network: NetworkConfig | None = None
+    resources: ResourcesConfig | None = None
     setup: str | None = None
     """
     A shell script run once as root in the workspace directory, after the archive is in

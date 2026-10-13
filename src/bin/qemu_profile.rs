@@ -9,6 +9,7 @@ mod tests;
 
 use std::{
     collections::BTreeMap,
+    num::{NonZeroU16, NonZeroU32},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -18,7 +19,10 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use haas::{
     network::{NetworkManager, NetworkPolicy},
-    vm::qemu::{Accelerator, Image, Manifest, Qemu},
+    vm::{
+        Resources,
+        qemu::{Accelerator, Image, Manifest, Qemu},
+    },
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,6 +35,12 @@ const WORKLOAD: &str = include_str!("qemu_profile/guest.py");
 const PROBE: &str = "python3 -c 'import urllib.request; print(urllib.request.urlopen(\"http://127.0.0.1:18767\", timeout=5).read().decode())'";
 
 const READY: Duration = Duration::from_secs(240);
+
+/// The profiled VM's size, fixed so runs stay comparable when the workspace default changes.
+const RESOURCES: Resources = Resources {
+    cpus: NonZeroU16::new(2).unwrap(),
+    memory_mib: NonZeroU32::new(2048).unwrap(),
+};
 
 #[derive(Parser)]
 #[command(
@@ -128,8 +138,8 @@ async fn manifest(options: &Options) -> Result<Value> {
         "accelerator": options.accelerator,
         "migration_max_bandwidth_bytes_per_second": options.max_bandwidth,
         "persists": options.persists,
-        "memory_mib": 2048,
-        "cpus": 2,
+        "memory_mib": RESOURCES.memory_mib,
+        "cpus": RESOURCES.cpus,
         "machine": "q35",
         "cpu": "qemu64",
         "icount": false,
@@ -268,8 +278,7 @@ impl TrialRecord {
         let image = Image::in_directory(&options.image);
         let timer = Instant::now();
         let mut vm = Qemu::builder(image.disk)
-            .memory_mib(2048)
-            .cpus(2)
+            .resources(RESOURCES)
             .seed(image.seed)
             .identity(image.identity_file)
             .accelerator(options.accelerator)

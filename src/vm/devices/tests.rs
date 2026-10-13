@@ -1,0 +1,19 @@
+use super::*;
+
+#[test]
+fn device_config_is_stored_with_its_resources_beside_its_network() {
+    let stored = serde_json::to_value(DeviceConfig::default()).unwrap();
+
+    assert_eq!(
+        stored,
+        serde_json::json!({
+            "resources": { "cpus": 1, "memory_mib": 4096 },
+            "gpu": null,
+            "network": { "allow": null, "deny": [] },
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<DeviceConfig>(stored).unwrap(),
+        DeviceConfig::default()
+    );
+}
