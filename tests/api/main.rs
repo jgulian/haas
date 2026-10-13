@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use haas::{
     database::{
-        EntryType, EventId, Keyed, NewEntry, NewThread, Target, ThreadId, ThreadMetadata,
-        WorkspaceId,
+        EntryType, EventId, Keyed, ModelCaller, NewEntry, NewThread, Target, ThreadId,
+        ThreadMetadata, WorkspaceId,
     },
     file_store::ObjectKey,
     harness::HarnessType,
@@ -441,6 +441,64 @@ async fn only_model_and_client_requests_are_delivered_and_answers_are_checked() 
 }
 
 #[tokio::test]
+async fn a_thread_whose_harness_calls_the_model_gets_only_its_client_requests_offered() -> Result<()>
+{
+    let server = Server::start().await?;
+    let workspace = server.create_workspace(json!({})).await?;
+    let (status, body) = server
+        .post(
+            "/threads",
+            json!({
+                "workspace_id": workspace,
+                "harness": "codex",
+                "tools": [],
+                "metadata": { "model": "gpt-5", "model_calls": "harness" },
+            }),
+        )
+        .await?;
+    assert_eq!(status, 201, "{body}");
+    let thread = ThreadId(body["thread_id"].as_i64().unwrap());
+    assert_eq!(
+        server
+            .database
+            .thread(thread)
+            .await?
+            .unwrap()
+            .metadata
+            .model_calls,
+        ModelCaller::Harness
+    );
+    server
+        .post(
+            &format!("/threads/{}/messages", thread.0),
+            json!({ "text": "go" }),
+        )
+        .await?;
+    let ids = harness_writes(
+        &server.database,
+        thread,
+        vec![
+            request(Target::Model, json!({ "type": "model", "body": {} })),
+            request(
+                Target::Client,
+                json!({ "type": "client", "name": "open", "arguments": {} }),
+            ),
+        ],
+    )
+    .await?;
+
+    let mut socket = server.subscribe(&[workspace]).await?;
+    let delivered = socket.next_json().await?;
+    assert_eq!(
+        (delivered["request_id"].clone(), delivered["target"].clone()),
+        (json!(ids[1].0), json!("client"))
+    );
+    socket.expect_silence().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_subagent_thread_is_covered_by_its_workspace_subscription() -> Result<()> {
     let server = Server::start().await?;
     let workspace = server.create_workspace(json!({})).await?;
@@ -466,6 +524,7 @@ async fn a_subagent_thread_is_covered_by_its_workspace_subscription() -> Result<
             reasoning_effort: None,
             forked_through: None,
             depth: 0,
+            model_calls: ModelCaller::Client,
         },
     };
     let Some(Keyed::Created(child)) = server.database.create_thread(&child, None).await? else {

@@ -5,6 +5,7 @@
 //! uses `harness` for the sessions and `database` for the log. Start at [`run`].
 
 mod agents;
+mod calls;
 mod images;
 #[cfg(test)]
 mod tests;
@@ -12,16 +13,18 @@ mod tests;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
+use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Instant as TokioInstant, interval_at, sleep};
 use tracing::instrument;
 
-use self::images::LogImages;
+use self::{calls::HarnessCall, images::LogImages};
 
 use crate::{
     database::{
-        self, Commit, Database, EntryType, EventId, NewEntry, Target, ThreadId, ThreadLease,
+        self, Commit, Database, EntryType, EventId, ModelCaller, NewEntry, Target, ThreadId,
+        ThreadLease,
     },
     file_store::FileStore,
     harness::{
@@ -63,6 +66,29 @@ pub struct HarnessManagerArgs {
     /// Where `bun run setup` ran: Codex's fetched files are under its `.haas/codex`.
     #[arg(long, env = "HAAS_HARNESS_CODEX_ROOT")]
     harness_codex_root: PathBuf,
+    /// The `auth.json` a `codex login` wrote, whose login signs the model calls of Codex threads
+    /// that make their own. Codex refreshes its tokens in this file.
+    #[arg(long, env = "HAAS_HARNESS_CODEX_AUTH")]
+    harness_codex_auth: Option<PathBuf>,
+    /// Where Codex threads that make their own model calls send them: the base URL of a
+    /// Responses API endpoint the Codex login can call.
+    #[arg(
+        long,
+        env = "HAAS_HARNESS_CODEX_MODEL_URL",
+        default_value = "https://chatgpt.com/backend-api/codex"
+    )]
+    harness_codex_model_url: String,
+    /// The API key that signs the model calls of OpenCode threads that make their own.
+    #[arg(long, env = "HAAS_HARNESS_OPENCODE_API_KEY", hide_env_values = true)]
+    harness_opencode_api_key: Option<String>,
+    /// Where OpenCode threads that make their own model calls send them: the base URL of a
+    /// Responses API endpoint the API key can call.
+    #[arg(
+        long,
+        env = "HAAS_HARNESS_OPENCODE_MODEL_URL",
+        default_value = "https://api.openai.com/v1"
+    )]
+    harness_opencode_model_url: String,
 }
 
 /// One running instance of each harness, shared by every thread this manager drives.
@@ -89,6 +115,8 @@ pub async fn run(
         context_limit: args.harness_context_limit,
         output_limit: args.harness_output_limit,
         file_store: file_store.clone(),
+        api_key: args.harness_opencode_api_key,
+        model_url: args.harness_opencode_model_url,
     })
     .await
     .map_err(|()| anyhow!("Start the OpenCode harness"))?;
@@ -96,6 +124,8 @@ pub async fn run(
         binary: args.harness_codex_bin,
         root: args.harness_codex_root,
         file_store: file_store.clone(),
+        auth: args.harness_codex_auth,
+        model_url: args.harness_codex_model_url,
     })
     .await
     .map_err(|()| anyhow!("Start the Codex harness"))?;
@@ -104,8 +134,11 @@ pub async fn run(
         codex: Arc::new(codex),
     };
     let owner = format!("harness-manager-{}", uuid::Uuid::new_v4());
+    let client = Client::builder()
+        .build()
+        .context("Build the model call client")?;
     tokio::select! {
-        claimed = claim(&database, &file_store, &harnesses, &owner) => claimed,
+        claimed = claim(&database, &file_store, &client, &harnesses, &owner) => claimed,
         answered = agents::run(database.clone()) => answered,
     }
 }
@@ -114,6 +147,7 @@ pub async fn run(
 async fn claim(
     database: &Database,
     file_store: &Arc<dyn FileStore>,
+    client: &Client,
     harnesses: &Harnesses,
     owner: &str,
 ) -> Result<()> {
@@ -125,13 +159,16 @@ async fn claim(
         let database = database.clone();
         let store = file_store.clone();
         let harnesses = harnesses.clone();
+        let client = client.clone();
         tokio::spawn(async move {
             let thread = lease.thread().id;
             let driven = match lease.thread().harness {
                 HarnessType::OpenCode => {
-                    drive(&*harnesses.opencode, lease, &database, &*store).await
+                    drive(&*harnesses.opencode, lease, &database, &*store, &client).await
                 }
-                HarnessType::Codex => drive(&*harnesses.codex, lease, &database, &*store).await,
+                HarnessType::Codex => {
+                    drive(&*harnesses.codex, lease, &database, &*store, &client).await
+                }
             };
             if let Err(error) = driven {
                 tracing::error!("Thread {}: {error:#}", thread.0);
@@ -152,10 +189,11 @@ async fn drive<H: Harness>(
     lease: ThreadLease,
     database: &Database,
     store: &dyn FileStore,
+    client: &Client,
 ) -> Result<()> {
     tokio::select! {
         biased;
-        ran = run_session(harness, &lease, database, store) => ran,
+        ran = run_session(harness, &lease, database, store, client) => ran,
         lost = keep_alive(&lease, THREAD_RENEW_INTERVAL, THREAD_LEASE) => lost,
     }
 }
@@ -174,6 +212,10 @@ async fn drive<H: Harness>(
 ///    would wait for one.
 /// 3. Wait for new rows or the session's wake time, and go back to 2. Checkpoint requests and
 ///    their answers are never shown to the harness, so a checkpoint's answer alone isn't new.
+///    When the harness makes the thread's model calls, it sends the session's live call for
+///    its newest model request meanwhile, once the request may be answered (see
+///    [`HarnessCall`]). An older model request, or one whose call the session let go of, as
+///    after an interrupt, is abandoned and never sent, as a client never answers it.
 ///
 /// A stale commit, a lost lease or a harness error drops the session; the next claim reopens
 /// it from the log. Image `data:` URLs in the harness's entries are stored in `store` and
@@ -187,6 +229,7 @@ async fn run_session<H: Harness>(
     lease: &ThreadLease,
     database: &Database,
     store: &dyn FileStore,
+    client: &Client,
 ) -> Result<()> {
     let thread = lease.thread().clone();
     let configuration = ThreadConfiguration {
@@ -198,6 +241,7 @@ async fn run_session<H: Harness>(
         agent: thread.metadata.agent.clone(),
         reasoning_effort: thread.metadata.reasoning_effort.clone(),
         depth: thread.metadata.depth,
+        model_calls: thread.metadata.model_calls,
     };
     let stored = read_stored(database, thread.id, EventId(0)).await?;
     let mut read_through = stored.last().map_or(EventId(0), |row| row.event_id);
@@ -206,6 +250,7 @@ async fn run_session<H: Harness>(
         .partition(|row| row.id <= lease.consumed_through());
     let mut unanswered = HashMap::new();
     let mut images = LogImages::default();
+    let mut calling = None;
     track(&mut unanswered, &history);
     let Ok(mut session) = harness.open(&configuration, &history).await else {
         lease.release().await?;
@@ -270,9 +315,21 @@ async fn run_session<H: Harness>(
             Commit::LeaseLost => return Ok(()),
         };
         track(&mut unanswered, &committed);
+        if thread.metadata.model_calls == ModelCaller::Harness {
+            calling = harness_call(harness, &session, &unanswered, calling);
+        }
 
         let new = loop {
-            let stored = wait(database, thread.id, read_through, wake_at).await?;
+            let stored = wait(
+                database,
+                lease,
+                read_through,
+                wake_at,
+                calling.as_mut(),
+                store,
+                client,
+            )
+            .await?;
             let Some(last) = stored.last() else {
                 // Nothing new: the session's wake time passed.
                 break Vec::new();
@@ -303,7 +360,7 @@ async fn checkpoint_position(lease: &ThreadLease, batch: &[NewEntry]) -> Result<
             target: target @ (Target::Model | Target::Client | Target::Thread),
             ..
         } = entry
-            && lease.waits_for_checkpoint(*target).await?
+            && lease.waits_for_checkpoint(*target, None).await?
         {
             return Ok(Some(index));
         }
@@ -326,21 +383,56 @@ async fn keep_alive(lease: &ThreadLease, interval: Duration, duration: Duration)
     }
 }
 
-/// Waits for log rows after `after`, as stored, or until `wake_at` (Unix milliseconds) passes
-/// with none.
+/// The call the harness makes for the session's newest unanswered model request: `current`
+/// while it is that request's, or a new one when the session holds the runtime's live call for
+/// it, and `None` when it holds none.
+///
+/// # Assumptions
+/// - A session's live model call is always for its newest model request.
+fn harness_call<'a, H: Harness>(
+    harness: &H,
+    session: &H::Session,
+    unanswered: &HashMap<EventId, Request>,
+    current: Option<HarnessCall<'a>>,
+) -> Option<HarnessCall<'a>> {
+    let (request, body) = unanswered
+        .iter()
+        .filter_map(|(id, request)| match request {
+            Request::Model { body } => Some((*id, body)),
+            _ => None,
+        })
+        .max_by_key(|(id, _)| *id)?;
+    let call = harness.native_call(session)?;
+    match current {
+        Some(current) if current.request() == request => Some(current),
+        _ => Some(HarnessCall::new(request, call, body.clone())),
+    }
+}
+
+/// Waits for log rows after `after` in `lease`'s thread, as stored, or until `wake_at` (Unix
+/// milliseconds) passes with none, moving `calling` along meanwhile.
 #[instrument(skip_all)]
-async fn wait(
-    database: &Database,
-    thread: ThreadId,
+async fn wait<'a>(
+    database: &'a Database,
+    lease: &ThreadLease,
     after: EventId,
     wake_at: Option<u64>,
+    mut calling: Option<&mut HarnessCall<'a>>,
+    store: &'a dyn FileStore,
+    client: &'a Client,
 ) -> Result<Vec<database::LogRow>> {
     loop {
-        let rows = read_stored(database, thread, after).await?;
+        let rows = read_stored(database, lease.thread().id, after).await?;
         if !rows.is_empty() || wake_at.is_some_and(|wake_at| wake_at <= unix_millis()) {
             return Ok(rows);
         }
-        sleep(POLL_INTERVAL).await;
+        match calling.as_deref_mut() {
+            Some(call) => {
+                call.progress(lease, database, store, client, POLL_INTERVAL)
+                    .await?
+            }
+            None => sleep(POLL_INTERVAL).await,
+        }
     }
 }
 

@@ -4,17 +4,17 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::task::JoinHandle;
 
 use super::{native::View, tools::Place};
 use crate::harness::{
     Metadata, TurnOutcome,
     contract::{LogEntry, Request},
     event::Event,
-    gateway::ModelCalls,
+    gateway::{HeldCall, ModelCalls},
 };
 use crate::{
-    database::{EventId, ThreadId},
+    database::{EventId, ModelCaller, ThreadId},
     tools::ToolCall,
 };
 
@@ -29,6 +29,7 @@ pub(crate) struct OpenCodeSession {
     pub(super) thread_tools: HashSet<String>,
     pub(super) tools: Value,
     pub(super) system_prompt: Option<String>,
+    pub(super) model_calls: ModelCaller,
     pub(super) metadata: Metadata,
     /// The last durable sequence number in the log.
     pub(super) flushed: Option<u64>,
@@ -48,7 +49,10 @@ pub(crate) struct OpenCodeSession {
     /// Messages sent while the driver ran, which its loop may have missed.
     pub(super) steered: bool,
     /// The live model call waiting for its result.
-    pub(super) parked: Option<oneshot::Sender<Vec<Value>>>,
+    pub(super) parked: Option<HeldCall>,
+    /// The loop asks again for the logged model request a reopened session waits on, whose
+    /// harness sends it itself: its call is held, not logged again.
+    pub(super) reasking: bool,
     /// The result for a model call that was frozen, which the next step asks for again.
     pub(super) redrive: Option<Vec<Value>>,
 }

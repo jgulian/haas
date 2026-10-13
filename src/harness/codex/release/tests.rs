@@ -30,6 +30,8 @@ async fn only_the_pinned_codex_release_starts() {
         binary: Some(fake("older", "0.158.0")),
         root: root().to_owned(),
         file_store: TestStore::new().store,
+        auth: None,
+        model_url: String::new(),
     })
     .await;
     assert!(result.is_err());
@@ -41,6 +43,7 @@ fn the_app_server_lists_exec_tools_through_the_code_mode_host() {
         "http://127.0.0.1:1/v1",
         Path::new("/catalog.json"),
         "http://127.0.0.1:2",
+        false,
     );
     let position = args
         .iter()
@@ -53,6 +56,24 @@ fn the_app_server_lists_exec_tools_through_the_code_mode_host() {
         .map(|pair| &pair[1])
         .collect();
     assert_eq!(disabled, ["goals"]);
+}
+
+#[test]
+fn a_signed_app_server_signs_its_model_calls_with_its_login() {
+    let provider = |signed| {
+        let args = app_server_args(
+            "http://127.0.0.1:1/v1",
+            Path::new("/catalog.json"),
+            "http://127.0.0.1:2",
+            signed,
+        );
+        args.into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .find(|arg| arg.starts_with("model_providers.haas="))
+            .expect("the provider is set")
+    };
+    assert!(provider(true).contains("requires_openai_auth=true"));
+    assert!(provider(false).contains("requires_openai_auth=false"));
 }
 
 /// `upstream` with `gpt-5.5`'s catalog entry changed by `change`.

@@ -6,7 +6,9 @@ use tempfile::TempDir;
 use super::*;
 use crate::harness::manager::new_entry;
 use crate::{
-    database::{Append, Commit, Consistency, Keyed, NewEntry, ThreadLease, WorkspaceId},
+    database::{
+        Append, Commit, Consistency, Keyed, ModelCaller, NewEntry, ThreadLease, WorkspaceId,
+    },
     harness::HarnessType,
     vm::DeviceConfig,
 };
@@ -151,6 +153,7 @@ async fn parent() -> (TempDir, Database, WorkspaceId, ThreadLease) {
             reasoning_effort: Some("high".into()),
             forked_through: None,
             depth: 0,
+            model_calls: ModelCaller::Harness,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
@@ -265,6 +268,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
             reasoning_effort: Some("high".into()),
             forked_through: None,
             depth: 1,
+            model_calls: ModelCaller::Harness,
         }
     );
     let child_log = read_stored(&database, child, EventId(0))

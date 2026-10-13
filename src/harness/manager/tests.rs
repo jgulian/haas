@@ -6,17 +6,18 @@ use std::{
 };
 
 use async_trait::async_trait;
+use axum::http::{HeaderMap, StatusCode};
 use serde_json::json;
 use tempfile::TempDir;
 
 use super::*;
 use crate::{
-    database::{Consistency, Keyed, NewThread, ThreadMetadata, WorkspaceId},
+    database::{Consistency, Keyed, ModelCaller, NewThread, ThreadMetadata, WorkspaceId},
     file_store::ObjectKey,
     harness::{
-        contract::ToolResult,
+        contract::{NativeCall, ToolResult},
         test_support::{
-            TestStore, clock, items_result, metadata, repository_path, root, text_result,
+            TestStore, clock, endpoint, items_result, metadata, repository_path, root, text_result,
             workspace_answer,
         },
     },
@@ -254,6 +255,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
             reasoning_effort: None,
             forked_through: None,
             depth: 0,
+            model_calls: ModelCaller::Client,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
@@ -274,6 +276,8 @@ async fn real_opencode_runs_a_turn_through_the_database() {
         context_limit: 100_000,
         output_limit: 4_000,
         file_store: TestStore::new().store,
+        api_key: None,
+        model_url: String::new(),
     })
     .await
     .expect("OpenCode starts");
@@ -284,9 +288,16 @@ async fn real_opencode_runs_a_turn_through_the_database() {
         .expect("the message makes the thread claimable");
     let driven = {
         let database = database.clone();
-        tokio::spawn(
-            async move { drive(&harness, lease, &database, &*TestStore::new().store).await },
-        )
+        tokio::spawn(async move {
+            drive(
+                &harness,
+                lease,
+                &database,
+                &*TestStore::new().store,
+                &Client::new(),
+            )
+            .await
+        })
     };
 
     // The test answers as the workspace service and as the client would.
@@ -369,10 +380,12 @@ async fn answer_turn(database: &Database, workspace: WorkspaceId) {
 }
 
 /// A harness that returns one scripted batch per advance and records every row it is shown.
+/// Its session holds `native` as its live model call.
 #[derive(Default)]
 struct Scripted {
     batches: Mutex<VecDeque<Vec<LogEntry>>>,
     shown: Mutex<Vec<LogRow>>,
+    native: Option<NativeCall>,
 }
 
 #[async_trait]
@@ -390,6 +403,10 @@ impl Harness for Scripted {
             entries: self.batches.lock().unwrap().pop_front().unwrap_or_default(),
             wake_at: None,
         })
+    }
+
+    fn native_call(&self, _: &()) -> Option<NativeCall> {
+        self.native.clone()
     }
 
     async fn freeze(&self, _: ()) -> Result<(), ()> {
@@ -422,6 +439,10 @@ impl Harness for ClaimsWhileFreezing {
             entries: Vec::new(),
             wake_at: None,
         })
+    }
+
+    fn native_call(&self, _: &()) -> Option<NativeCall> {
+        None
     }
 
     async fn freeze(&self, _: ()) -> Result<(), ()> {
@@ -461,9 +482,15 @@ async fn a_thread_is_released_only_after_its_session_is_frozen() {
         thread,
         claimed: Mutex::new(None),
     };
-    run_session(&harness, &lease, &database, &*TestStore::new().store)
-        .await
-        .unwrap();
+    run_session(
+        &harness,
+        &lease,
+        &database,
+        &*TestStore::new().store,
+        &Client::new(),
+    )
+    .await
+    .unwrap();
     assert_eq!(*harness.claimed.lock().unwrap(), Some(false));
     // The message sent while freezing made the final commit stale, which releases the thread.
     assert!(
@@ -525,6 +552,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
             reasoning_effort: None,
             forked_through: None,
             depth: 0,
+            model_calls: ModelCaller::Client,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
@@ -571,9 +599,16 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
     let driven = {
         let database = database.clone();
         let harness = harness.clone();
-        tokio::spawn(
-            async move { drive(&*harness, lease, &database, &*TestStore::new().store).await },
-        )
+        tokio::spawn(async move {
+            drive(
+                &*harness,
+                lease,
+                &database,
+                &*TestStore::new().store,
+                &Client::new(),
+            )
+            .await
+        })
     };
 
     // The shell call is answered without a save, so the model request must wait for one.
@@ -660,6 +695,152 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
     )));
 }
 
+/// A database in `directory` with one thread whose harness makes its own model calls, and a
+/// first user message.
+async fn harness_calling_thread(directory: &Path) -> (Database, ThreadId) {
+    let database = Database::open(&sqlite_url(directory)).await.unwrap();
+    let Keyed::Created(workspace) = database
+        .create_workspace(
+            None,
+            None,
+            &DeviceConfig::default(),
+            None,
+            Consistency::default(),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        unreachable!("a new key creates a workspace");
+    };
+    let thread = NewThread {
+        parent_thread_id: None,
+        workspace_id: workspace,
+        harness: HarnessType::Codex,
+        system_prompt: None,
+        available_tools: json!([]),
+        metadata: ThreadMetadata {
+            model: "gpt-5".into(),
+            name: None,
+            agent: None,
+            reasoning_effort: None,
+            forked_through: None,
+            depth: 0,
+            model_calls: ModelCaller::Harness,
+        },
+    };
+    let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
+        unreachable!("the workspace is alive");
+    };
+    database
+        .append_response(
+            thread,
+            None,
+            &json!({ "type": "user_message", "text": "Hi" }),
+        )
+        .await
+        .unwrap();
+    (database, thread)
+}
+
+#[tokio::test]
+async fn the_manager_sends_the_live_call_of_a_harness_that_makes_its_own_model_calls() {
+    let directory = TempDir::new().unwrap();
+    let (database, _) = harness_calling_thread(directory.path()).await;
+    let reply = "data: {\"type\":\"response.completed\"}\n\n";
+    let (url, received) = endpoint(StatusCode::OK, reply).await;
+    let harness = Scripted {
+        native: Some(NativeCall {
+            url,
+            headers: HeaderMap::new(),
+        }),
+        ..Scripted::default()
+    };
+    harness
+        .batches
+        .lock()
+        .unwrap()
+        .extend([vec![LogEntry::Request {
+            request: Request::Model {
+                body: json!({ "input": "Hi" }),
+            },
+            native: Value::Null,
+        }]]);
+    let lease = database
+        .claim_thread("test", THREAD_LEASE)
+        .await
+        .unwrap()
+        .expect("the message makes the thread claimable");
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        drive(
+            &harness,
+            lease,
+            &database,
+            &*TestStore::new().store,
+            &Client::new(),
+        ),
+    )
+    .await
+    .expect("the manager answers the call and finishes the turn")
+    .unwrap();
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].1, json!({ "input": "Hi" }));
+    let shown = harness.shown.lock().unwrap();
+    assert!(shown.iter().any(|row| matches!(
+        &row.entry,
+        LogEntry::Response {
+            response: Response::Model { events },
+            responds_to: Some(_),
+        } if events == &[json!({ "type": "response.completed" })]
+    )));
+}
+
+#[tokio::test]
+async fn a_model_request_whose_call_the_session_let_go_of_is_never_sent() {
+    let directory = TempDir::new().unwrap();
+    let (database, thread) = harness_calling_thread(directory.path()).await;
+    let harness = Arc::new(Scripted::default());
+    harness
+        .batches
+        .lock()
+        .unwrap()
+        .extend([vec![LogEntry::Request {
+            request: Request::Model { body: json!({}) },
+            native: Value::Null,
+        }]]);
+    let lease = database
+        .claim_thread("test", THREAD_LEASE)
+        .await
+        .unwrap()
+        .expect("the message makes the thread claimable");
+    let driven = {
+        let database = database.clone();
+        let harness = harness.clone();
+        tokio::spawn(async move {
+            drive(
+                &*harness,
+                lease,
+                &database,
+                &*TestStore::new().store,
+                &Client::new(),
+            )
+            .await
+        })
+    };
+
+    let model = requested(&database, thread, Target::Model).await;
+    sleep(POLL_INTERVAL * 5).await;
+    let rows = database
+        .read_log(thread, model.event_id, 100)
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    driven.abort();
+}
+
 /// A database file in `directory` with one Codex thread, which may call the thread tool `echo`,
 /// and a first user message.
 async fn codex_thread(directory: &Path) -> (Database, WorkspaceId, ThreadId) {
@@ -700,6 +881,7 @@ async fn codex_thread(directory: &Path) -> (Database, WorkspaceId, ThreadId) {
             reasoning_effort: None,
             forked_through: None,
             depth: 0,
+            model_calls: ModelCaller::Client,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
@@ -728,6 +910,8 @@ async fn codex_harness() -> CodexHarness {
         binary: std::env::var_os("HAAS_CODEX_BIN").map(PathBuf::from),
         root: root().to_owned(),
         file_store: TestStore::new().store,
+        auth: None,
+        model_url: String::new(),
     })
     .await
     .expect("Codex starts")
@@ -740,9 +924,15 @@ fn manage(harness: CodexHarness, database: &Database) -> tokio::task::JoinHandle
     tokio::spawn(async move {
         loop {
             match database.claim_thread("test", THREAD_LEASE).await.unwrap() {
-                Some(lease) => drive(&harness, lease, &database, &*TestStore::new().store)
-                    .await
-                    .unwrap(),
+                Some(lease) => drive(
+                    &harness,
+                    lease,
+                    &database,
+                    &*TestStore::new().store,
+                    &Client::new(),
+                )
+                .await
+                .unwrap(),
                 None => sleep(POLL_INTERVAL).await,
             }
         }
@@ -982,9 +1172,15 @@ fn manage_all(harness: Arc<CodexHarness>, database: &Database) -> tokio::task::J
                     let harness = Arc::clone(&harness);
                     let database = database.clone();
                     tokio::spawn(async move {
-                        drive(&*harness, lease, &database, &*TestStore::new().store)
-                            .await
-                            .unwrap()
+                        drive(
+                            &*harness,
+                            lease,
+                            &database,
+                            &*TestStore::new().store,
+                            &Client::new(),
+                        )
+                        .await
+                        .unwrap()
                     });
                 }
                 None => sleep(POLL_INTERVAL).await,
@@ -1131,7 +1327,9 @@ async fn images_are_committed_and_reopen_as_references() {
     let driven = {
         let database = database.clone();
         let store = test.store.clone();
-        tokio::spawn(async move { drive(&first, lease.unwrap(), &database, &*store).await })
+        tokio::spawn(async move {
+            drive(&first, lease.unwrap(), &database, &*store, &Client::new()).await
+        })
     };
 
     let model = requested(&database, thread, Target::Model).await;
@@ -1155,9 +1353,15 @@ async fn images_are_committed_and_reopen_as_references() {
         .unwrap();
     let second = Scripted::default();
     let lease = database.claim_thread("test", THREAD_LEASE).await.unwrap();
-    drive(&second, lease.unwrap(), &database, &*test.store)
-        .await
-        .unwrap();
+    drive(
+        &second,
+        lease.unwrap(),
+        &database,
+        &*test.store,
+        &Client::new(),
+    )
+    .await
+    .unwrap();
     let detached = json!({ "input": [{ "type": "input_image", "image_url": reference }] });
     let shown = second.shown.lock().unwrap();
     assert!(shown.iter().any(|row| matches!(

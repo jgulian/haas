@@ -22,6 +22,7 @@ async fn a_call_waits_for_its_result_and_streams_it() {
             reqwest::Client::new()
                 .post(url)
                 .header("x-route", "a")
+                .header("authorization", "Bearer secret")
                 .json(&json!({ "model": "m", "input": [] }))
                 .send()
                 .await
@@ -31,11 +32,15 @@ async fn a_call_waits_for_its_result_and_streams_it() {
 
     let call = calls.next().await.unwrap();
     assert_eq!(call.body, json!({ "model": "m", "input": [] }));
+    // The runtime's own headers are held for sending the call on; the hop's are not.
+    assert_eq!(call.held.headers["authorization"], "Bearer secret");
+    assert!(!call.held.headers.contains_key("host"));
+    assert!(!call.held.headers.contains_key("content-length"));
     let events = vec![
         json!({ "type": "response.created", "response": { "id": "r" } }),
         json!({ "type": "response.completed", "response": { "id": "r" } }),
     ];
-    call.reply.send(events).unwrap();
+    call.held.answer(events);
 
     let response = response.await.unwrap();
     assert_eq!(response.headers()["content-type"], "text/event-stream");

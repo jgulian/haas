@@ -56,6 +56,12 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
                 await workspace.create_thread(
                     model="gpt-5", harness_options={"temperature": "0"}
                 )
+            with pytest.raises(InvalidRequest):
+                await workspace.create_thread(
+                    model="gpt-5",
+                    model_calls="nobody",  # pyright: ignore[reportArgumentType]
+                )
+            await workspace.create_thread(model="gpt-5", model_calls="harness")
             thread = await workspace.create_thread(
                 model="gpt-5",
                 harness="codex",

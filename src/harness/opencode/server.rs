@@ -55,7 +55,10 @@ impl Server {
                 // `anyModel` (from the patch) serves each thread's model name with these settings.
                 // A held model call can outlast any fixed header timeout.
                 "options": {
-                    "baseURL": gateway, "apiKey": "haas", "headerTimeout": false, "anyModel": true,
+                    "baseURL": gateway,
+                    "apiKey": config.api_key.as_deref().unwrap_or("haas"),
+                    "headerTimeout": false,
+                    "anyModel": true,
                 },
                 "models": { TEMPLATE_MODEL: {
                     "limit": { "context": config.context_limit, "output": config.output_limit },

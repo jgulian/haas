@@ -4,7 +4,7 @@ use bytes::Bytes;
 use serde_json::json;
 
 use super::*;
-use crate::database::ThreadId;
+use crate::database::{ModelCaller, ThreadId};
 use crate::harness::contract::LogEntry;
 use crate::harness::test_support::{
     TestLog, TestStore, answer, call_result, events, interrupt, repository_path, requests,
@@ -26,6 +26,8 @@ async fn start_with(store: &TestStore) -> OpenCodeHarness {
         context_limit: 100_000,
         output_limit: 4_000,
         file_store: store.store.clone(),
+        api_key: None,
+        model_url: String::new(),
     })
     .await
     .expect("OpenCode starts")
@@ -90,6 +92,84 @@ async fn real_opencode_requests_encrypted_reasoning_only_for_reasoning_models() 
         assert_eq!(body["model"], model);
         assert_eq!(body.get("include").cloned(), include, "{body}");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+async fn real_opencode_signs_and_holds_again_the_model_calls_its_thread_makes_itself() {
+    let harness = OpenCodeHarness::start(OpenCodeHarnessConfig {
+        binary: repository_path(".haas/bin/opencode"),
+        plugin: repository_path(".haas/build/thread.js"),
+        context_limit: 100_000,
+        output_limit: 4_000,
+        file_store: TestStore::new().store,
+        api_key: Some("sk-haas-test".into()),
+        model_url: "https://models.example/v1".into(),
+    })
+    .await
+    .expect("OpenCode starts");
+    let thread = ThreadConfiguration {
+        model_calls: ModelCaller::Harness,
+        ..thread()
+    };
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Say hi")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(kinds(&out), ["model"]);
+    let ids = log.commit(out);
+
+    // OpenCode's provider signs the call with its key; the plugin's routing header stays behind.
+    let call = harness
+        .native_call(&session)
+        .expect("the session holds the call");
+    assert_eq!(call.url, "https://models.example/v1/responses");
+    assert_eq!(call.headers["authorization"], "Bearer sk-haas-test");
+    assert!(!call.headers.contains_key(SESSION_HEADER));
+
+    // Reopened from the log, the session has OpenCode ask again, and holds that call without
+    // logging another request.
+    harness.freeze(session).await.unwrap();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    assert!(harness.native_call(&session).is_none());
+    let out = harness
+        .advance(&mut session, Vec::new())
+        .await
+        .unwrap()
+        .entries;
+    assert!(requests(&out).is_empty(), "{out:?}");
+    let call = harness.native_call(&session).expect("OpenCode asked again");
+    assert_eq!(call.headers["authorization"], "Bearer sk-haas-test");
+    log.commit(out);
+
+    let responses = log.deliver(|| vec![answer(ids[0], text_result("r1", "Hi."))]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert!(matches!(
+        out.last(),
+        Some(LogEntry::Log {
+            event: Some(Event::TurnFinished {
+                outcome: TurnOutcome::Completed
+            }),
+            ..
+        })
+    ));
+    assert!(harness.native_call(&session).is_none());
+    harness.freeze(session).await.unwrap();
 }
 
 #[tokio::test]

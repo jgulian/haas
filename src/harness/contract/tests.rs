@@ -1,7 +1,17 @@
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use reqwest::Client;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
 
-use super::{Event, Request, Response};
+use super::{Event, NativeCall, Request, Response};
+use crate::harness::test_support::endpoint;
+
+fn call(url: String) -> NativeCall {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
+    NativeCall { url, headers }
+}
 
 /// Every fixture decodes as `T` and encodes back unchanged.
 fn round_trips<T: Serialize + DeserializeOwned>(fixtures: &Value) {
@@ -69,4 +79,51 @@ fn harness_only_variants_encode_like_the_shared_ones() {
 
     round_trips::<Request>(&requests);
     round_trips::<Response>(&responses);
+}
+
+#[tokio::test]
+async fn a_native_call_sends_the_body_with_the_runtimes_headers_and_returns_each_event() {
+    let reply = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
+                 event: response.completed\r\ndata: {\"type\":\r\ndata: \"response.completed\"}\r\n\r\n\
+                 data: [DONE]\n\n";
+    let (url, received) = endpoint(StatusCode::OK, reply).await;
+    let body = json!({ "model": "gpt-5", "input": [], "stream": true });
+
+    let events = call(url).send(&Client::new(), &body).await;
+    assert_eq!(
+        events,
+        [
+            json!({ "type": "response.created" }),
+            json!({ "type": "response.completed" }),
+        ]
+    );
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].0["authorization"], "Bearer secret");
+    assert_eq!(received[0].1, body);
+}
+
+#[tokio::test]
+async fn a_refused_or_unreachable_native_call_is_answered_with_one_error_event() {
+    let (url, _) = endpoint(StatusCode::UNAUTHORIZED, "token expired").await;
+    let events = call(url).send(&Client::new(), &json!({})).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "error");
+    let message = events[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("401") && message.contains("token expired"),
+        "{message}"
+    );
+
+    let (url, _) = endpoint(StatusCode::OK, "data: not json\n\n").await;
+    let events = call(url).send(&Client::new(), &json!({})).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "error");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = format!("http://{}/responses", listener.local_addr().unwrap());
+    drop(listener);
+    let events = call(closed).send(&Client::new(), &json!({})).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["type"], "error");
 }

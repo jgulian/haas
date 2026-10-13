@@ -267,12 +267,14 @@ impl Responder {
         .await
     }
 
-    /// Unanswered requests of the subscription that no interrupt or turn end has closed.
+    /// Unanswered requests of the subscription that no interrupt or turn end has closed, leaving
+    /// out the model requests a harness sends itself.
     async fn open_requests(&mut self) -> Result<Vec<PendingRequest>> {
-        let pending = self
+        let mut pending = self
             .database
             .pending_requests(Some(&self.id), &self.targets)
             .await?;
+        pending.retain(|request| !request.harness_calls_model());
         let mut open = Vec::with_capacity(pending.len());
         // Pending requests come ordered by thread, then event.
         for thread in pending.chunk_by(|first, second| first.thread_id == second.thread_id) {

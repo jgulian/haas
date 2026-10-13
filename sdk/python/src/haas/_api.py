@@ -260,6 +260,10 @@ class ThreadMetadata(BaseModel):
     """
     The model that answers the thread's model requests.
     """
+    model_calls: Literal["client", "harness"] | None = None
+    """
+    Who makes the thread's model calls. A subagent's child takes its parent's.
+    """
     name: str | None = None
     """
     The name the thread's parent shows for it.

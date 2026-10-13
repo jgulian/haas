@@ -135,15 +135,19 @@ pub(super) async fn check_version(binary: &Path) -> Result<(), ()> {
 
 /// The app-server's command-line settings: model calls go to the gateway at `gateway`, with the
 /// catalog at `catalog`, code mode reaches the code-mode host at `code_mode_host`, and every
-/// Codex behavior the harness does not support is off.
+/// Codex behavior the harness does not support is off. With `signed`, Codex signs each call
+/// with the login in its `auth.json`, as it would for its own provider, so a harness can send
+/// it on.
 pub(super) fn app_server_args(
     gateway: &str,
     catalog: &Path,
     code_mode_host: &str,
+    signed: bool,
 ) -> Vec<OsString> {
     let provider = format!(
         "model_providers.haas={{name=\"haas\", base_url=\"{}\", wire_api=\"responses\", \
-         request_max_retries=0, stream_max_retries=0, stream_idle_timeout_ms=86400000}}",
+         requires_openai_auth={signed}, request_max_retries=0, stream_max_retries=0, \
+         stream_idle_timeout_ms=86400000}}",
         gateway
     );
     let mut args: Vec<OsString> = Vec::new();
@@ -172,6 +176,8 @@ pub(super) fn app_server_args(
         "analytics.enabled=false".into(),
         // Unload a thread as soon as the harness lets go of it.
         "thread_unload_delay_secs=0".into(),
+        // The login is a file, never the host's keyring.
+        "cli_auth_credentials_store=\"file\"".into(),
     ] {
         args.extend(["-c".into(), setting.into()]);
     }

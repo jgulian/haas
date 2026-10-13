@@ -37,9 +37,9 @@ use sqlx::{
 use tracing::instrument;
 
 pub use records::{
-    Append, ClientRequest, Consistency, EntryType, EventId, Issuer, Keyed, LogRow, NewEntry,
-    NewThread, PendingRequest, SequenceIndex, Target, ThreadId, ThreadMetadata, ThreadRecord,
-    WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
+    Append, ClientRequest, Consistency, EntryType, EventId, Issuer, Keyed, LogRow, ModelCaller,
+    NewEntry, NewThread, PendingRequest, SequenceIndex, Target, ThreadId, ThreadMetadata,
+    ThreadRecord, WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
 };
 pub use thread_lease::{Commit, ThreadLease};
 use thread_lease::{insert_row, queue_workspace_request, reserve_sequence};
@@ -523,7 +523,7 @@ impl Database {
             .collect::<Vec<_>>()
             .join(", ");
         let mut query = sqlx::query(AssertSqlSafe(format!(
-            "SELECT t.workspace_id, l.thread_id, l.event_id, l.target, l.event_data \
+            "SELECT t.workspace_id, t.metadata, l.thread_id, l.event_id, l.target, l.event_data \
              FROM thread_log l \
              JOIN threads t ON t.id = l.thread_id \
              {responder} \

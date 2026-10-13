@@ -15,7 +15,10 @@ use bytes::Bytes;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{file_store::FileStore, harness::image::Image};
+use crate::{
+    file_store::{FileStore, ObjectKey},
+    harness::image::{Image, SCHEME},
+};
 
 /// One session's stored images: the reference for each `data:` URL already stored, by the
 /// SHA-256 digest of the URL, so a log that repeats an image, as each model request repeats its
@@ -52,6 +55,41 @@ impl LogImages {
                 }
             };
             *text = reference;
+        }
+
+        Ok(())
+    }
+
+    /// Replace every image reference in `data` with the base64 `data:` URL it stands for, as the
+    /// client that calls a model does.
+    ///
+    /// # Assumptions
+    /// - Every reference in `data` names an object HaaS stored.
+    ///
+    /// # Errors
+    /// - The file store fails. `data` may hold some references replaced and some not.
+    pub(super) async fn attach(store: &dyn FileStore, data: &mut Value) -> Result<()> {
+        let mut texts = Vec::new();
+        strings(data, &mut texts);
+        let mut urls: HashMap<String, String> = HashMap::new();
+        for text in texts {
+            let Some((mime, key)) = text
+                .strip_prefix(SCHEME)
+                .and_then(|reference| reference.split_once(';'))
+            else {
+                continue;
+            };
+            let url = match urls.get(text.as_str()) {
+                Some(url) => url.clone(),
+                None => {
+                    let key = ObjectKey::new(key).expect("an image reference names a valid key");
+                    let bytes = store.get_bytes(&key).await?;
+                    let url = format!("data:{mime};base64,{}", STANDARD.encode(bytes));
+                    urls.insert(text.clone(), url.clone());
+                    url
+                }
+            };
+            *text = url;
         }
 
         Ok(())

@@ -22,6 +22,57 @@
 //! the code-mode host that lists `exec`'s tools, `release` the pinned Codex release and its
 //! app-server settings, and `rpc` the app-server connection. Start at [`CodexHarness`].
 //!
+//! A model request, end to end. Codex sends its call to the gateway, signed with its login when
+//! the harness manager has one, and the session holds it while the log carries the request. Who
+//! answers it is the thread's [`crate::database::ModelCaller`].
+//!
+//! ```mermaid
+//! sequenceDiagram
+//!     participant CX as Codex app-server
+//!     participant GW as Gateway
+//!     participant H as Codex harness
+//!     participant HM as Harness manager
+//!     participant DB as Database
+//!     participant WS as Workspace service
+//!     participant API
+//!     participant SDK
+//!     participant UP as Upstream endpoint
+//!     H->>CX: thread/start, thread/inject_items with the history, turn/start
+//!     CX->>GW: POST /v1/responses, signed from auth.json, with thread-id
+//!     GW->>H: hold the call, keeping its headers
+//!     H-->>HM: a model request with the body, dated by the workspace's clock
+//!     HM->>DB: commit the request, behind a checkpoint request when one is needed
+//!     opt model consistency is on and an earlier workspace result is speculative
+//!         WS->>DB: take the checkpoint request
+//!         WS->>WS: save the VM and upload the save
+//!         WS->>DB: answer it, moving checkpoint_through past the result
+//!     end
+//!     alt model_calls is client
+//!         API->>DB: the responder finds the request pending
+//!         API->>SDK: send it over the /responder websocket
+//!         SDK->>API: the model's events
+//!         API->>DB: write the response row
+//!     else model_calls is harness
+//!         opt the session was reopened from the log
+//!             H->>CX: start a thread with the request's input
+//!             CX->>GW: ask again, held without logging a second request
+//!         end
+//!         HM->>DB: poll until the request is pending
+//!         HM->>H: native_call, the held call's URL and headers
+//!         HM->>UP: POST the logged body with those headers
+//!         UP-->>HM: the server-sent events
+//!         HM->>DB: append the events as the response row
+//!     end
+//!     HM->>DB: read the response row
+//!     HM->>H: advance with it
+//!     alt the result has no tool calls
+//!         H->>GW: answer the held call
+//!         GW-->>CX: stream the events
+//!     else the result has tool calls
+//!         H->>CX: stop the thread, which never sees the result
+//!     end
+//! ```
+//!
 //! # Properties
 //! - After a rollback deletes a tool result and everything after it, a session reopened from
 //!   the shortened log continues from the replacement result and keeps nothing that was deleted.
@@ -51,7 +102,6 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::oneshot;
 use tracing::instrument;
 
 use self::{
@@ -65,11 +115,14 @@ use self::{
 };
 use super::{
     TurnOutcome,
-    contract::{Advanced, Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration},
+    contract::{
+        Advanced, Harness, LogEntry, LogRow, NativeCall, Request, Response, ThreadConfiguration,
+    },
     event::Event,
-    gateway::{Gateway, ModelCalls},
+    gateway::{Gateway, HeldCall, ModelCalls},
     image::Image,
 };
+use crate::database::ModelCaller;
 use crate::file_store::FileStore;
 use crate::harness::contract::ToolResult;
 use crate::timing::{CODEX_PROBE_TIMEOUT, unix_millis};
@@ -87,11 +140,19 @@ pub(crate) struct CodexHarnessConfig {
     pub(crate) root: PathBuf,
     /// Where the workspace copies the files `view_image` reads, and their prepared images go.
     pub(crate) file_store: Arc<dyn FileStore>,
+    /// The `auth.json` of a `codex login`, which Codex signs the model calls threads make
+    /// themselves with, and refreshes in place.
+    pub(crate) auth: Option<PathBuf>,
+    /// The base URL Codex's provider would send those calls to, such as the ChatGPT Codex
+    /// Responses API's.
+    pub(crate) model_url: String,
 }
 
 pub(crate) struct CodexHarness {
     server: Arc<AppServer>,
     gateway: Gateway,
+    /// The Responses API endpoint of the model calls threads make themselves.
+    responses_url: String,
     probe: Probe,
     upstream: Upstream,
     file_store: Arc<dyn FileStore>,
@@ -103,6 +164,7 @@ pub(crate) struct CodexSession {
     /// The names of the thread's own tools, which the client answers.
     thread_tools: HashSet<String>,
     system_prompt: Option<String>,
+    model_calls: ModelCaller,
     state: State,
     live: Option<Live>,
     /// The result for a model request that was frozen, which the next thread asks for again.
@@ -130,7 +192,10 @@ struct Live {
     /// Once the thread compacted its history, the length of Codex's initial context, which its
     /// next model request puts after the compacted history.
     compacted: Option<usize>,
-    parked: Option<oneshot::Sender<Vec<Value>>>,
+    parked: Option<HeldCall>,
+    /// The thread asks again for the logged model request a reopened session waits on, whose
+    /// harness sends it itself: its call is held, not logged again.
+    reasking: bool,
 }
 
 /// What a new Codex thread does once it holds the history.
@@ -162,12 +227,25 @@ impl CodexHarness {
         let catalog = home.path().join("models.json");
         std::fs::write(&catalog, upstream.catalog.to_string())
             .map_err(|error| tracing::error!("Write the Codex model catalog: {error}"))?;
-        let args = app_server_args(gateway.base_url(), &catalog, probe.url());
+        if let Some(auth) = &config.auth {
+            // A link, so Codex's token refreshes, written in place, reach the login's own file.
+            let auth = std::path::absolute(auth)
+                .map_err(|error| tracing::error!("Find {}: {error}", auth.display()))?;
+            std::os::unix::fs::symlink(&auth, home.path().join("auth.json"))
+                .map_err(|error| tracing::error!("Link {}: {error}", auth.display()))?;
+        }
+        let args = app_server_args(
+            gateway.base_url(),
+            &catalog,
+            probe.url(),
+            config.auth.is_some(),
+        );
         let server = Arc::new(AppServer::start(&binary, args, home.path()).await?);
 
         Ok(Self {
             server,
             gateway,
+            responses_url: format!("{}/responses", config.model_url),
             probe,
             upstream,
             file_store: config.file_store,
@@ -221,6 +299,7 @@ impl CodexHarness {
             compacting: false,
             compacted: None,
             parked: None,
+            reasking: false,
         });
         match start {
             Start::Turn(input) => self.start_turn(live, &session.state, input).await,
@@ -315,11 +394,14 @@ impl CodexHarness {
                         live.compacted = Some(context);
                         if let Some(Compaction::Answered(result)) = &session.state.compaction {
                             // The logged compaction, asked again by a rebuilt thread.
-                            let _ = call.reply.send(result.clone());
+                            call.held.answer(result.clone());
                             continue;
                         }
+                        live.parked = Some(call.held);
+                        if std::mem::take(&mut live.reasking) {
+                            return Ok(Watched::Waiting);
+                        }
                         session.state.compaction = Some(Compaction::Requested);
-                        live.parked = Some(call.reply);
                         let body = session.state.dated(call.body, 0..context);
                         let marker = Native::Compact {
                             initial_context: context,
@@ -347,15 +429,18 @@ impl CodexHarness {
                         // The frozen request, asked again by a rebuilt thread.
                         session.state.deliver(&result);
                         if session.state.calls.is_empty() {
-                            let _ = call.reply.send(result);
+                            call.held.answer(result);
                             continue;
                         }
                         self.withhold(session, &result, out).await?;
                         return Ok(Watched::Stopped);
                     }
+                    live.parked = Some(call.held);
+                    if std::mem::take(&mut live.reasking) {
+                        return Ok(Watched::Waiting);
+                    }
                     session.state.pending = without(&input, range.clone());
                     session.state.compaction = None;
-                    live.parked = Some(call.reply);
                     let body = session.state.dated(call.body, range);
                     let marker = Native::Model {
                         initial_context,
@@ -490,7 +575,7 @@ impl CodexHarness {
                         // Later calls are dropped, which fails them.
                         Some(call) if !answered => {
                             answered = true;
-                            let _ = call.reply.send(exec_call_events(&call_id));
+                            call.held.answer(exec_call_events(&call_id));
                         }
                         Some(_) => {}
                         None => return Err(()),
@@ -972,6 +1057,7 @@ impl Harness for CodexHarness {
             tools,
             thread_tools: thread.tools.iter().map(|tool| tool.name.clone()).collect(),
             system_prompt: thread.system_prompt.clone(),
+            model_calls: thread.model_calls,
             state,
             live: None,
             redrive: None,
@@ -1028,19 +1114,16 @@ impl Harness for CodexHarness {
                 (Response::Model { events }, Some(_)) if session.state.compaction.is_some() => {
                     match session.live.as_mut().and_then(|live| live.parked.take()) {
                         // Codex compacts the history with the result.
-                        Some(reply) => {
-                            let _ = reply.send(events);
-                        }
+                        Some(held) => held.answer(events),
                         None => session.state.compaction = Some(Compaction::Answered(events)),
                     }
                 }
                 (Response::Model { events }, Some(_)) => {
                     match session.live.as_mut().and_then(|live| live.parked.take()) {
-                        Some(reply) => {
+                        Some(held) => {
                             session.state.deliver(&events);
                             if session.state.calls.is_empty() {
-                                // A dropped receiver means the call failed; the thread reports it.
-                                let _ = reply.send(events);
+                                held.answer(events);
                             } else {
                                 self.withhold(session, &events, &mut out).await?;
                             }
@@ -1099,8 +1182,8 @@ impl Harness for CodexHarness {
         session.tick(&self.upstream, &mut out);
 
         loop {
-            if session.live.is_some() {
-                if session.state.waiting_on_model() {
+            if let Some(live) = &session.live {
+                if session.state.waiting_on_model() && !live.reasking {
                     break;
                 }
                 match self.watch(session, &mut out).await? {
@@ -1108,8 +1191,16 @@ impl Harness for CodexHarness {
                     Watched::Stopped => continue,
                 }
             }
+            let reask =
+                session.model_calls == ModelCaller::Harness && session.state.waiting_on_model();
             let state = &mut session.state;
             match &state.compaction {
+                Some(Compaction::Requested) if reask => {
+                    let items = state.history.clone();
+                    self.start_thread(session, items, Start::Compact).await?;
+                    session.live.as_mut().ok_or(())?.reasking = true;
+                    continue;
+                }
                 Some(Compaction::Requested) => break,
                 // A compaction whose thread is gone: a new thread compacts again with its result.
                 Some(Compaction::Answered(_)) => {
@@ -1120,6 +1211,13 @@ impl Harness for CodexHarness {
                 None => {}
             }
             if let Some(pending) = &state.pending {
+                if session.redrive.is_none() && reask {
+                    let items = pending.clone();
+                    self.start_thread(session, items, Start::Turn(Vec::new()))
+                        .await?;
+                    session.live.as_mut().ok_or(())?.reasking = true;
+                    continue;
+                }
                 if session.redrive.is_none() {
                     break;
                 }
@@ -1188,6 +1286,14 @@ impl Harness for CodexHarness {
         Ok(Advanced {
             entries: out,
             wake_at,
+        })
+    }
+
+    fn native_call(&self, session: &Self::Session) -> Option<NativeCall> {
+        let held = session.live.as_ref()?.parked.as_ref()?;
+        Some(NativeCall {
+            url: self.responses_url.clone(),
+            headers: held.headers.clone(),
         })
     }
 

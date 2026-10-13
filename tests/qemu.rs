@@ -2,8 +2,8 @@ use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use haas::{
     database::{
-        Commit, Consistency, Database, EventId, Keyed, NewEntry, NewThread, Target, ThreadId,
-        ThreadMetadata, WorkspaceId, WorkspaceState,
+        Commit, Consistency, Database, EventId, Keyed, ModelCaller, NewEntry, NewThread, Target,
+        ThreadId, ThreadMetadata, WorkspaceId, WorkspaceState,
     },
     file_store::{FileStore, LocalFileStore, ObjectKey},
     harness::{
@@ -1412,6 +1412,7 @@ async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, T
             reasoning_effort: None,
             forked_through: None,
             depth: 0,
+            model_calls: ModelCaller::Client,
         },
     };
     let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await? else {

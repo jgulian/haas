@@ -32,12 +32,19 @@ pub(crate) struct Gateway {
     server: JoinHandle<()>,
 }
 
-/// A model call waiting for its answer. Dropping `reply` fails the call in the runtime.
+/// A model call waiting for its answer.
 pub(crate) struct ModelCall {
     /// The Responses API request body, as a `Request::Model` carries it.
     pub(crate) body: Value,
-    /// Takes the events of the `Response::ModelResult` that answers the call.
-    pub(crate) reply: oneshot::Sender<Vec<Value>>,
+    pub(crate) held: HeldCall,
+}
+
+/// The runtime's side of a model call it waits on. Dropping it fails the call in the runtime.
+pub(crate) struct HeldCall {
+    /// The headers the runtime sent the call with, such as its credentials, without those that
+    /// describe only the hop to the gateway.
+    pub(crate) headers: HeaderMap,
+    reply: oneshot::Sender<Vec<Value>>,
 }
 
 /// The model calls routed to one key, until this is dropped.
@@ -113,6 +120,14 @@ impl Drop for Gateway {
     }
 }
 
+impl HeldCall {
+    /// Answer the call with a model result's events. A runtime that stopped waiting ignores
+    /// them.
+    pub(crate) fn answer(self, events: Vec<Value>) {
+        let _ = self.reply.send(events);
+    }
+}
+
 impl ModelCalls {
     pub(crate) async fn next(&mut self) -> Option<ModelCall> {
         self.receiver.recv().await
@@ -133,10 +148,15 @@ impl Drop for ModelCalls {
 
 /// Answers a call nobody serves with `410 Gone`, which no provider client retries: a session that
 /// was dropped or frozen leaves the runtime's loop waiting on its call, and the loop must end.
-async fn respond(State(state): State<GatewayState>, headers: HeaderMap, body: String) -> Response {
+async fn respond(
+    State(state): State<GatewayState>,
+    mut headers: HeaderMap,
+    body: String,
+) -> Response {
     let Some(key) = headers
         .get(state.header)
         .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
     else {
         return (
             StatusCode::BAD_REQUEST,
@@ -152,13 +172,25 @@ async fn respond(State(state): State<GatewayState>, headers: HeaderMap, body: St
         .routes
         .lock()
         .expect("gateway routes lock")
-        .get(key)
+        .get(&key)
         .cloned()
     else {
         return (StatusCode::GONE, format!("No session serves {key}")).into_response();
     };
     let (reply, answer) = oneshot::channel();
-    let call = ModelCall { body, reply };
+    for hop in [
+        header::HOST,
+        header::CONTENT_LENGTH,
+        header::CONNECTION,
+        header::TRANSFER_ENCODING,
+        header::ACCEPT_ENCODING,
+    ] {
+        headers.remove(hop);
+    }
+    let call = ModelCall {
+        body,
+        held: HeldCall { headers, reply },
+    };
     if sender.send(call).is_err() {
         return (StatusCode::GONE, format!("Session {key} stopped")).into_response();
     }

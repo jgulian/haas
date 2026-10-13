@@ -901,6 +901,14 @@
           }
         }
       },
+      "ModelCaller": {
+        "type": "string",
+        "description": "Who makes a thread's model calls. Either way each call is a `model` request in the log, sent\nonly once the workspace's consistency lets it be.",
+        "enum": [
+          "client",
+          "harness"
+        ]
+      },
       "NetworkConfig": {
         "type": "object",
         "description": "Which names the workspace's guest may open TCP connections to, read from the TLS server\nname or HTTP `Host` each connection carries. Each entry is a domain name, matched exactly.\nA refused connection is reset. DNS is always answered. Fixed when the workspace is created.",
@@ -1275,6 +1283,10 @@
           "model": {
             "type": "string",
             "description": "The model that answers the thread's model requests."
+          },
+          "model_calls": {
+            "$ref": "#/components/schemas/ModelCaller",
+            "description": "Who makes the thread's model calls. A subagent's child takes its parent's."
           },
           "name": {
             "type": [

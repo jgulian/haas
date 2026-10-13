@@ -77,16 +77,22 @@ impl ThreadLease {
         Ok(renewed.is_some())
     }
 
-    /// Whether a request with `target` committed now would wait for a checkpoint: an earlier
-    /// result in the thread is one the workspace's consistency, or for a subagent request
-    /// always, makes it wait for.
-    pub async fn waits_for_checkpoint(&self, target: Target) -> Result<bool> {
+    /// Whether a request with `target` waits for a checkpoint: a result in the thread before
+    /// `before`, or any result when `before` is `None` (a request committed now), is one the
+    /// workspace's consistency, or for a subagent request always, makes it wait for. A committed
+    /// request with no answer that doesn't wait is pending.
+    pub async fn waits_for_checkpoint(
+        &self,
+        target: Target,
+        before: Option<EventId>,
+    ) -> Result<bool> {
         let waits = sqlx::query(AssertSqlSafe(format!(
-            "{} LIMIT 1",
+            "{} AND ur.event_id < $3 LIMIT 1",
             checkpoint_waits("$1", "$2", &format!("'{}'", target.as_sql()))
         )))
         .bind(self.thread.workspace_id.0)
         .bind(self.thread.id.0)
+        .bind(before.map_or(i64::MAX, |before| before.0))
         .fetch_optional(&self.database.pool)
         .await?;
 

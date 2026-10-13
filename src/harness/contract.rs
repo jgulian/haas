@@ -7,13 +7,16 @@
 mod tests;
 
 use async_trait::async_trait;
+use axum::http::HeaderMap;
+use futures_util::StreamExt;
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use utoipa::ToSchema;
 
 use super::Event;
 use crate::{
-    database::EventId,
+    database::{EventId, ModelCaller},
     tools::{
         AgentRequest, AgentResponse, CommandTime, Fork, ToolCall, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool,
@@ -172,6 +175,81 @@ pub struct ThreadConfiguration {
     pub reasoning_effort: Option<String>,
     /// The thread's [`crate::database::ThreadMetadata::depth`].
     pub depth: u32,
+    /// Who makes the thread's model calls. When the harness does, a session never lets go of
+    /// its runtime's live call for an unanswered model request: one reopened from the log has
+    /// its runtime ask again, and holds that call without logging another request.
+    pub model_calls: ModelCaller,
+}
+
+/// A model call as the harness's runtime would send it upstream itself, made with the logged
+/// request's body.
+#[derive(Clone, Debug)]
+pub struct NativeCall {
+    /// The Responses API endpoint the runtime's provider names.
+    pub url: String,
+    /// The headers the runtime sent the call with, its credentials among them.
+    pub headers: HeaderMap,
+}
+
+impl NativeCall {
+    /// Send `body` and return the `data` of each server-sent event of the reply, in order. A call
+    /// that fails, refused or cut off, is answered with a single `error` event, as a client's
+    /// would be.
+    pub(crate) async fn send(&self, client: &Client, body: &Value) -> Vec<Value> {
+        match self.stream(client, body).await {
+            Ok(events) => events,
+            Err(message) => vec![json!({ "type": "error", "message": message })],
+        }
+    }
+
+    /// # Errors
+    /// The endpoint refuses the call or can't be reached, or the stream breaks off or holds an
+    /// event that isn't JSON.
+    async fn stream(&self, client: &Client, body: &Value) -> Result<Vec<Value>, String> {
+        let response = client
+            .post(&self.url)
+            .headers(self.headers.clone())
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| format!("Send the model call to {}: {error}", self.url))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(format!("{} answered {status}: {text}", self.url));
+        }
+        let mut events = Vec::new();
+        let mut pending = String::new();
+        let mut chunks = response.bytes_stream();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|error| format!("Read the model stream: {error}"))?;
+            pending.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+            while let Some(end) = pending.find("\n\n") {
+                let block: String = pending.drain(..end + 2).collect();
+                events.extend(sse_data(&block)?);
+            }
+        }
+        events.extend(sse_data(&pending)?);
+        Ok(events)
+    }
+}
+
+/// The JSON `data` of one server-sent event block, if it has any other than `[DONE]`.
+///
+/// # Errors
+/// The data isn't JSON.
+fn sse_data(block: &str) -> Result<Option<Value>, String> {
+    let data: Vec<&str> = block
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(|data| data.strip_prefix(' ').unwrap_or(data))
+        .collect();
+    if data.is_empty() || data == ["[DONE]"] {
+        return Ok(None);
+    }
+    serde_json::from_str(&data.join("\n"))
+        .map(Some)
+        .map_err(|error| format!("The model stream sent an event that is not JSON: {error}"))
 }
 
 /// What one [`Harness::advance`] produced.
@@ -210,6 +288,11 @@ pub trait Harness {
     /// rollback or any error, so `rows` never hold a rollback.
     async fn advance(&self, session: &mut Self::Session, rows: Vec<LogRow>)
     -> Result<Advanced, ()>;
+
+    /// How the runtime would send the session's newest model request, while the session holds
+    /// the runtime's live call for it; `None` once it holds none, as after an interrupt abandoned
+    /// the request.
+    fn native_call(&self, session: &Self::Session) -> Option<NativeCall>;
 
     /// Release the running session. The log is enough to open it again on any harness manager.
     async fn freeze(&self, session: Self::Session) -> Result<(), ()>;

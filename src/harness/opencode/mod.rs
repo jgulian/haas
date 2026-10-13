@@ -8,6 +8,52 @@
 //! view of OpenCode's events, `tools` maps OpenCode's built-in tools, and `task` maps `task` onto
 //! subagent requests. Start at [`OpenCodeHarness`].
 //!
+//! A model request, end to end. The plugin's provider sends OpenCode's call to the gateway, signed
+//! with its API key, and the session holds it while the log carries the request. Who answers it
+//! is the thread's [`crate::database::ModelCaller`].
+//!
+//! ```mermaid
+//! sequenceDiagram
+//!     participant OC as OpenCode
+//!     participant GW as Gateway
+//!     participant H as OpenCode harness
+//!     participant HM as Harness manager
+//!     participant DB as Database
+//!     participant WS as Workspace service
+//!     participant API
+//!     participant SDK
+//!     participant UP as Upstream endpoint
+//!     OC->>GW: POST /v1/responses, signed with the provider's API key, with X-HaaS-Session
+//!     GW->>H: hold the call, keeping its headers
+//!     H-->>HM: the step's events, then a model request with the call's body
+//!     HM->>DB: commit the request, behind a checkpoint request when one is needed
+//!     opt model consistency is on and an earlier workspace result is speculative
+//!         WS->>DB: take the checkpoint request
+//!         WS->>WS: save the VM and upload the save
+//!         WS->>DB: answer it, moving checkpoint_through past the result
+//!     end
+//!     alt model_calls is client
+//!         API->>DB: the responder finds the request pending
+//!         API->>SDK: send it over the /responder websocket
+//!         SDK->>API: the model's events
+//!         API->>DB: write the response row
+//!     else model_calls is harness
+//!         opt the session was reopened from the log
+//!             H->>OC: continue the replayed session
+//!             OC->>GW: ask again, held without logging a second request
+//!         end
+//!         HM->>DB: poll until the request is pending
+//!         HM->>H: native_call, the held call's URL and headers
+//!         HM->>UP: POST the logged body with those headers, less X-HaaS-Session
+//!         UP-->>HM: the server-sent events
+//!         HM->>DB: append the events as the response row
+//!     end
+//!     HM->>DB: read the response row
+//!     HM->>H: advance with it
+//!     H->>GW: answer the held call
+//!     GW-->>OC: stream the events
+//! ```
+//!
 //! # Properties
 //! - After a rollback deletes a tool result and everything after it, a session reopened from
 //!   the shortened log, even on the same server, continues from the replacement result and keeps
@@ -42,13 +88,15 @@ use self::{
 use super::{
     Metadata, TurnOutcome,
     contract::{
-        Advanced, Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration, ToolResult,
+        Advanced, Harness, LogEntry, LogRow, NativeCall, Request, Response, ThreadConfiguration,
+        ToolResult,
     },
     event::Event,
     gateway::{Gateway, ModelCall},
     image::Image,
 };
 use crate::{
+    database::ModelCaller,
     file_store::FileStore,
     timing::{OPENCODE_CONNECT_TIMEOUT, unix_millis},
     tools::{
@@ -74,12 +122,18 @@ pub(crate) struct OpenCodeHarnessConfig {
     pub(crate) output_limit: u64,
     /// Where the workspace copies the images `read` attaches, and their prepared copies go.
     pub(crate) file_store: Arc<dyn FileStore>,
+    /// The API key OpenCode's provider signs the model calls threads make themselves with.
+    pub(crate) api_key: Option<String>,
+    /// The base URL OpenCode's provider would send those calls to.
+    pub(crate) model_url: String,
 }
 
 pub(crate) struct OpenCodeHarness {
     // Dropped first, so OpenCode stops before the gateway it calls.
     server: Server,
     gateway: Gateway,
+    /// The Responses API endpoint of the model calls threads make themselves.
+    responses_url: String,
     client: Client,
     file_store: Arc<dyn FileStore>,
     /// OpenCode's agents, read from the server the first time a `task` call or a child's
@@ -105,6 +159,7 @@ impl OpenCodeHarness {
         Ok(Self {
             server,
             gateway,
+            responses_url: format!("{}/responses", config.model_url),
             client,
             file_store: config.file_store,
             agents: OnceCell::new(),
@@ -212,7 +267,7 @@ impl OpenCodeHarness {
         session: &mut OpenCodeSession,
         out: &mut Vec<LogEntry>,
     ) -> Result<(), ()> {
-        if !session.metadata.ready() || session.redrive.is_some() {
+        if !session.metadata.ready() || session.redrive.is_some() || session.reasking {
             return Ok(());
         }
         for text in std::mem::take(&mut session.queued) {
@@ -474,7 +529,7 @@ impl OpenCodeHarness {
         out: &mut Vec<LogEntry>,
     ) -> Result<(), ()> {
         while session.driver.is_some() {
-            if session.waiting_on_model() {
+            if session.waiting_on_model() && !session.reasking {
                 // The loop is blocked on a held model call; its step is not logged yet.
                 return Ok(());
             }
@@ -494,12 +549,19 @@ impl OpenCodeHarness {
                     if let Some(result) = session.redrive.take() {
                         // The frozen step's model call, asked again after a replay. Messages
                         // held back so that it matches the logged request go out now.
-                        let _ = call.reply.send(result);
+                        call.held.answer(result);
                         self.send_queued(session, out).await?;
                         continue;
                     }
+                    if std::mem::take(&mut session.reasking) {
+                        // The logged request's call, asked again after a replay, which the
+                        // harness sends itself once it may.
+                        session.parked = Some(call.held);
+                        self.send_queued(session, out).await?;
+                        return Ok(());
+                    }
                     self.flush(session, out, true).await?;
-                    session.parked = Some(call.reply);
+                    session.parked = Some(call.held);
                     let request = Request::Model { body: call.body };
                     out.push(LogEntry::Request {
                         request,
@@ -657,6 +719,7 @@ impl Harness for OpenCodeHarness {
             thread_tools,
             tools: Value::Array(tools),
             system_prompt: thread.system_prompt.clone(),
+            model_calls: thread.model_calls,
             metadata: Metadata {
                 model: thread.model.clone(),
                 agent: thread.agent.clone(),
@@ -677,6 +740,7 @@ impl Harness for OpenCodeHarness {
             driver: None,
             steered: false,
             parked: None,
+            reasking: false,
             redrive: restored.redrive,
         })
     }
@@ -721,18 +785,13 @@ impl Harness for OpenCodeHarness {
                     continue_loop = false;
                 }
                 Response::UserMessage { text, .. } => session.queued.push(text),
-                Response::Model { events } if target.is_some() => {
-                    match session.parked.take() {
-                        Some(reply) => {
-                            // A dropped receiver means the call failed; the driver reports it.
-                            let _ = reply.send(events);
-                        }
-                        None => {
-                            session.redrive = Some(events);
-                            continue_loop = true;
-                        }
+                Response::Model { events } if target.is_some() => match session.parked.take() {
+                    Some(held) => held.answer(events),
+                    None => {
+                        session.redrive = Some(events);
+                        continue_loop = true;
                     }
-                }
+                },
                 Response::Client(result) => {
                     if let Some(call_id) = &call_id {
                         let outcome = match result {
@@ -877,6 +936,18 @@ impl Harness for OpenCodeHarness {
             continue_loop |= !session.waiting_on_calls() && !session.waiting_on_model();
         }
 
+        let lost_call = session.model_calls == ModelCaller::Harness
+            && session.parked.is_none()
+            && session.redrive.is_none()
+            && session
+                .requests
+                .values()
+                .any(|(request, _)| matches!(request, Request::Model { .. }));
+        if lost_call && session.driver.is_none() {
+            // The loop asks for the logged request again, so the harness can send it.
+            session.reasking = true;
+            continue_loop = true;
+        }
         if continue_loop && session.driver.is_none() {
             self.start_driver(session);
         }
@@ -896,6 +967,16 @@ impl Harness for OpenCodeHarness {
         Ok(Advanced {
             entries: out,
             wake_at: None,
+        })
+    }
+
+    fn native_call(&self, session: &Self::Session) -> Option<NativeCall> {
+        let mut headers = session.parked.as_ref()?.headers.clone();
+        // The thread plugin's routing header, which OpenCode itself never sends.
+        headers.remove(SESSION_HEADER);
+        Some(NativeCall {
+            url: self.responses_url.clone(),
+            headers,
         })
     }
 

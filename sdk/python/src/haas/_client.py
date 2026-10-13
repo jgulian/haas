@@ -13,7 +13,7 @@ import uuid
 from collections.abc import AsyncGenerator, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 import httpx
 from pydantic import ValidationError
@@ -465,11 +465,13 @@ class Workspace:
         system_prompt: str | None = None,
         tools: Iterable["Tool"] = (),
         harness_options: Mapping[str, str] | None = None,
+        model_calls: Literal["client", "harness"] = "client",
         idempotency_key: str | None = None,
     ) -> "Thread":
         """A new thread on this workspace. `harness_options` holds the settings only one harness
         reads: OpenCode's agent profile as `agent`, and Codex's `reasoning_effort` and `name`.
-        The other harness ignores them."""
+        The other harness ignores them. With `model_calls="harness"`, the harness makes the
+        thread's model calls itself, so its turns go on without a connected responder."""
         client = self._client
         saved_as = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
         saved = client._saved("threads", saved_as)
@@ -491,7 +493,11 @@ class Workspace:
                         }
                         for tool in tools
                     ],
-                    "metadata": {**(harness_options or {}), "model": model},
+                    "metadata": {
+                        **(harness_options or {}),
+                        "model": model,
+                        "model_calls": model_calls,
+                    },
                     "idempotency_key": idempotency_key or new_key(),
                 }
             )

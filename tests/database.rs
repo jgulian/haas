@@ -8,8 +8,8 @@ use anyhow::Result;
 use haas::{
     database::{
         Append, ClientRequest, Commit, Consistency, Database, EntryType, EventId, Issuer, Keyed,
-        LogRow, NewEntry, NewThread, SequenceIndex, Target, ThreadId, ThreadMetadata, WorkspaceId,
-        WorkspaceRecord, WorkspaceState,
+        LogRow, ModelCaller, NewEntry, NewThread, SequenceIndex, Target, ThreadId, ThreadMetadata,
+        WorkspaceId, WorkspaceRecord, WorkspaceState,
     },
     harness::HarnessType,
     vm::{DeviceConfig, Resources, Usage},
@@ -106,6 +106,7 @@ fn new_thread(workspace: WorkspaceId, parent: Option<ThreadId>) -> NewThread {
             reasoning_effort: None,
             forked_through: None,
             depth: 0,
+            model_calls: ModelCaller::Client,
         },
     }
 }
@@ -1051,6 +1052,45 @@ async fn a_released_workspace_deleted_later_is_claimed_once_to_clean_it_up() -> 
 }
 
 #[tokio::test]
+async fn pending_requests_name_who_makes_their_threads_model_calls() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, _) = thread(&database).await?;
+        let mut harness = new_thread(workspace, None);
+        harness.metadata.model_calls = ModelCaller::Harness;
+        let Some(Keyed::Created(thread)) = database.create_thread(&harness, None).await? else {
+            panic!("a thread on a live workspace is created");
+        };
+        let message = append(&database, thread, None, json!("hi")).await?;
+        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        assert_eq!(lease.thread().id, thread, "{name}");
+        lease
+            .commit(
+                message,
+                vec![
+                    request(Target::Model, json!({ "call": 1 })),
+                    request(Target::Client, json!({ "tool": "open" })),
+                ],
+                true,
+            )
+            .await?;
+
+        let pending = database
+            .pending_requests(None, &[Target::Model, Target::Client])
+            .await?;
+        assert_eq!(
+            pending
+                .iter()
+                .map(|request| (request.model_calls, request.harness_calls_model()))
+                .collect::<Vec<_>>(),
+            [(ModelCaller::Harness, true), (ModelCaller::Harness, false)],
+            "{name}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests() -> Result<()> {
     for TestDatabase { database, name, .. } in databases().await? {
         let (workspace, thread) = thread(&database).await?;
@@ -1415,8 +1455,14 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
             .await?
             .unwrap();
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-        assert!(lease.waits_for_checkpoint(Target::Thread).await?, "{name}");
-        assert!(!lease.waits_for_checkpoint(Target::Model).await?, "{name}");
+        assert!(
+            lease.waits_for_checkpoint(Target::Thread, None).await?,
+            "{name}"
+        );
+        assert!(
+            !lease.waits_for_checkpoint(Target::Model, None).await?,
+            "{name}"
+        );
         let asked = committed(
             lease
                 .commit(
@@ -1445,6 +1491,19 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
         };
         assert!(pending(Target::Thread).await?.is_empty(), "{name}");
         assert_eq!(pending(Target::Model).await?, [asked[2]], "{name}");
+        // A request waits only for results before it.
+        assert!(
+            lease
+                .waits_for_checkpoint(Target::Thread, Some(asked[1]))
+                .await?,
+            "{name}"
+        );
+        assert!(
+            !lease
+                .waits_for_checkpoint(Target::Thread, Some(speculative))
+                .await?,
+            "{name}"
+        );
 
         // The checkpoint releases it.
         let event = workspace.next_event().await?.unwrap();
@@ -1460,7 +1519,10 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
             .await?
             .unwrap();
         assert_eq!(pending(Target::Thread).await?, [asked[1]], "{name}");
-        assert!(!lease.waits_for_checkpoint(Target::Thread).await?, "{name}");
+        assert!(
+            !lease.waits_for_checkpoint(Target::Thread, None).await?,
+            "{name}"
+        );
     }
 
     Ok(())

@@ -1,29 +1,63 @@
 //! Test-only helpers shared by the harness implementations' tests: a thread log that plays the
 //! harness manager's and database's part, Responses API streams standing in for the client
-//! that answers model requests, and local stand-ins for the workspace's `shell` and `read_file`
+//! that answers model requests, a fake Responses API endpoint for the calls a harness makes
+//! itself, and local stand-ins for the workspace's `shell` and `read_file`
 //! tools.
 
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
+use axum::{
+    Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::post,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::net::TcpListener;
 
 use super::contract::{
     Harness, LogEntry, LogRow, Request, Response, ThreadConfiguration, ToolDefinition,
 };
 use crate::{
-    database::EventId,
+    database::{EventId, ModelCaller},
     file_store::{FileStore, LocalFileStore, ObjectKey},
     tools::{
         CommandResult, CommandTime, FileError, WorkspaceMetadata, WorkspaceResult, WorkspaceTool,
     },
 };
+
+/// What a fake Responses API endpoint was sent: each call's headers and body.
+pub(super) type Received = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
+
+/// Serves `/responses` on a loopback port, answering every call with `status` and `reply`, and
+/// returns the endpoint's URL beside what it receives.
+pub(super) async fn endpoint(status: StatusCode, reply: &'static str) -> (String, Received) {
+    let received = Received::default();
+    let app = Router::new()
+        .route(
+            "/responses",
+            post(
+                move |State(received): State<Received>, headers: HeaderMap, body: String| async move {
+                    let body = serde_json::from_str(&body).unwrap();
+                    received.lock().unwrap().push((headers, body));
+                    (status, reply).into_response()
+                },
+            ),
+        )
+        .with_state(received.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}/responses"), received)
+}
 
 /// Run a `shell` request on this machine to completion, as the workspace would in its VM.
 pub(super) fn run_locally(request: &WorkspaceTool) -> CommandResult {
@@ -253,6 +287,7 @@ pub(super) fn thread() -> ThreadConfiguration {
         agent: None,
         reasoning_effort: None,
         depth: 0,
+        model_calls: ModelCaller::Client,
     }
 }
 

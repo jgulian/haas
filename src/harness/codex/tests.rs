@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use self::state::Call;
 use super::*;
-use crate::database::{EventId, ThreadId};
+use crate::database::{EventId, ModelCaller, ThreadId};
 use crate::harness::contract::ToolResult;
 use crate::harness::test_support::{
     TestLog, TestStore, answer, call_result, events, interrupt, items_result, request_row,
@@ -25,6 +25,8 @@ async fn start_with(store: &TestStore) -> CodexHarness {
         binary: std::env::var_os("HAAS_CODEX_BIN").map(PathBuf::from),
         root: root().to_owned(),
         file_store: store.store.clone(),
+        auth: None,
+        model_url: String::new(),
     })
     .await
     .expect("Codex starts")
@@ -247,6 +249,88 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
     );
     log.commit(out);
     other.freeze(session).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+async fn real_codex_signs_and_holds_again_the_model_calls_its_thread_makes_itself() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let auth = directory.path().join("auth.json");
+    std::fs::write(
+        &auth,
+        json!({ "OPENAI_API_KEY": "sk-haas-test" }).to_string(),
+    )
+    .unwrap();
+    let harness = CodexHarness::start(CodexHarnessConfig {
+        binary: std::env::var_os("HAAS_CODEX_BIN").map(PathBuf::from),
+        root: root().to_owned(),
+        file_store: TestStore::new().store,
+        auth: Some(auth),
+        model_url: "https://models.example/v1".into(),
+    })
+    .await
+    .expect("Codex starts");
+    let thread = ThreadConfiguration {
+        model_calls: ModelCaller::Harness,
+        ..thread()
+    };
+    let mut log = TestLog::default();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    let responses = log.deliver(|| vec![user("Say hi")]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    log.commit(out);
+    let responses = log.answer_turn();
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(kinds(&out), ["model"]);
+    let ids = log.commit(out);
+
+    // Codex signs the call with its login, as it would for its own provider.
+    let call = harness
+        .native_call(&session)
+        .expect("the session holds the call");
+    assert_eq!(call.url, "https://models.example/v1/responses");
+    assert_eq!(call.headers["authorization"], "Bearer sk-haas-test");
+
+    // Reopened from the log, the session has Codex ask again, and holds that call without
+    // logging another request.
+    harness.freeze(session).await.unwrap();
+    let mut session = log.open(&harness, &thread).await.unwrap();
+    assert!(harness.native_call(&session).is_none());
+    let out = harness
+        .advance(&mut session, Vec::new())
+        .await
+        .unwrap()
+        .entries;
+    assert!(requests(&out).is_empty(), "{out:?}");
+    let call = harness.native_call(&session).expect("Codex asked again");
+    assert_eq!(call.headers["authorization"], "Bearer sk-haas-test");
+    log.commit(out);
+
+    let responses = log.deliver(|| vec![answer(ids[0], text_result("r1", "Hi."))]);
+    let out = harness
+        .advance(&mut session, responses)
+        .await
+        .unwrap()
+        .entries;
+    assert!(matches!(
+        out.last(),
+        Some(LogEntry::Log {
+            event: Some(Event::TurnFinished {
+                outcome: TurnOutcome::Completed
+            }),
+            ..
+        })
+    ));
+    assert!(harness.native_call(&session).is_none());
+    harness.freeze(session).await.unwrap();
 }
 
 #[tokio::test]
@@ -957,6 +1041,7 @@ fn new_input_ends_a_v2_wait_and_its_late_answer_is_dropped() {
         tools: Vec::new(),
         thread_tools: HashSet::new(),
         system_prompt: None,
+        model_calls: ModelCaller::Client,
         state: State::default(),
         live: None,
         redrive: None,

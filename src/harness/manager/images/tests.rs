@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::{file_store::ObjectKey, harness::test_support::TestStore};
+use crate::harness::test_support::TestStore;
 
 fn url(mime: &str, bytes: &[u8]) -> String {
     format!("data:{mime};base64,{}", STANDARD.encode(bytes))
@@ -51,5 +51,26 @@ async fn strings_that_are_not_image_urls_stay() {
     let mut data = original.clone();
     let mut images = LogImages::default();
     images.detach(&*test.store, &mut data).await.unwrap();
+    assert_eq!(data, original);
+}
+
+#[tokio::test]
+async fn attaching_puts_back_the_urls_references_stand_for() {
+    let test = TestStore::new();
+    let png = url("image/png", b"png bytes");
+    let original = json!({
+        "input": [
+            { "type": "input_image", "image_url": png },
+            { "type": "function_call_output", "output": [{ "image_url": png }, "plain text"] },
+        ],
+    });
+    let mut data = original.clone();
+    LogImages::default()
+        .detach(&*test.store, &mut data)
+        .await
+        .unwrap();
+    assert_ne!(data, original);
+
+    LogImages::attach(&*test.store, &mut data).await.unwrap();
     assert_eq!(data, original);
 }

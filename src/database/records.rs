@@ -271,6 +271,28 @@ pub struct ThreadMetadata {
     /// Only a spawn sets it; the API rejects it.
     #[serde(default)]
     pub depth: u32,
+    /// Who makes the thread's model calls. A subagent's child takes its parent's.
+    #[serde(default, skip_serializing_if = "ModelCaller::is_client")]
+    pub model_calls: ModelCaller,
+}
+
+/// Who makes a thread's model calls. Either way each call is a `model` request in the log, sent
+/// only once the workspace's consistency lets it be.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelCaller {
+    /// The connected client's responder answers each call.
+    #[default]
+    Client,
+    /// The harness sends each call upstream itself, as its runtime would, with the harness
+    /// manager's own credentials; no client needs to be connected.
+    Harness,
+}
+
+impl ModelCaller {
+    fn is_client(&self) -> bool {
+        *self == Self::Client
+    }
 }
 
 impl NewThread {
@@ -429,10 +451,14 @@ pub struct PendingRequest {
     pub request: EventId,
     pub target: Target,
     pub data: Value,
+    /// Who makes the thread's model calls.
+    pub model_calls: ModelCaller,
 }
 
 impl PendingRequest {
     pub(super) fn from_row(row: &AnyRow) -> Result<Self> {
+        let metadata: ThreadMetadata = serde_json::from_str(&row.try_get::<String, _>("metadata")?)
+            .context("Parse thread metadata")?;
         Ok(Self {
             workspace_id: WorkspaceId(row.try_get("workspace_id")?),
             thread_id: ThreadId(row.try_get("thread_id")?),
@@ -440,6 +466,13 @@ impl PendingRequest {
             target: Target::from_sql(&row.try_get::<String, _>("target")?)?,
             data: serde_json::from_str(&row.try_get::<String, _>("event_data")?)
                 .context("Parse request data")?,
+            model_calls: metadata.model_calls,
         })
+    }
+
+    /// A model request of a thread whose harness makes its own model calls, which no client
+    /// answers.
+    pub fn harness_calls_model(&self) -> bool {
+        self.target == Target::Model && self.model_calls == ModelCaller::Harness
     }
 }
