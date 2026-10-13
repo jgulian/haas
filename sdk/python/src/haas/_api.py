@@ -70,6 +70,29 @@ class Interrupt(BaseModel):
     """
 
 
+class NetworkConfig(BaseModel):
+    """
+    Which names the workspace's guest may open TCP connections to, read from the TLS server
+    name or HTTP `Host` each connection carries. Each entry is a domain name, matched exactly.
+    A refused connection is reset. DNS is always answered. Fixed when the workspace is created.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+    )
+    allow: list[str] | None = None
+    """
+    When present, only these names are allowed, and connections without a name, such as
+    those to a bare IP address or that hide their name with Encrypted Client Hello, are
+    refused.
+    """
+    deny: list[str] | None = None
+    """
+    Names refused even when `allow` lists them.
+    """
+
+
 class SendMessage(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -253,6 +276,7 @@ class WorkspaceConfig(BaseModel):
     """
     A retry with the same key gets the workspace the first attempt created.
     """
+    network: NetworkConfig | None = None
     setup: str | None = None
     """
     A shell script run once as root in the workspace directory, after the archive is in

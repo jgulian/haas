@@ -1,3 +1,7 @@
+//! The relay: a userspace network stack that terminates the guest's TCP and DNS and carries
+//! them over host sockets, as the workspace's policy admits. Start at [`run`]; [`sniff`] reads
+//! a connection's name from its first bytes.
+mod sniff;
 #[cfg(test)]
 mod tests;
 
@@ -9,7 +13,8 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Buf, Bytes};
+use anyhow::ensure;
+use bytes::{Buf, Bytes, BytesMut};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -22,10 +27,13 @@ use smoltcp::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::{TcpStream, ToSocketAddrs, UdpSocket},
     sync::{Notify, mpsc},
     task::{JoinHandle, JoinSet},
 };
+
+use self::sniff::Sniffed;
+use super::NetworkPolicy;
 
 const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 128;
@@ -42,6 +50,14 @@ const MAX_DNS_QUERIES: usize = 64;
 const MAX_DATAGRAM: usize = 1500 - 40 - 8;
 /// How long a forwarded query waits for the host's resolver.
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long dialing out for a guest's connection may take, resolving its name included.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the relay waits for a connection's first bytes to name it. A guest that is still
+/// silent then, as a client of a protocol whose server speaks first is, connects without a name.
+const NAME_WAIT: Duration = Duration::from_secs(2);
+/// The most of a connection's first bytes the relay holds while reading its name: a TLS
+/// record's largest plaintext and header, rounded up.
+const MAX_FIRST_BYTES: usize = 32 * 1024;
 
 struct FrameDevice {
     incoming: Option<Bytes>,
@@ -168,15 +184,38 @@ struct Connection {
 }
 
 impl Connection {
-    fn new(handle: SocketHandle, destination: SocketAddr, wake: Arc<Notify>) -> Self {
+    /// Accepts the guest's connection and dials `destination` for it. Under a `policy`, the
+    /// relay first reads the connection's name, refuses it with a reset unless the policy
+    /// admits it, and dials the name as the host resolves it, so the address the guest chose
+    /// can't pair an admitted name with another server; a connection without a name still
+    /// goes to `destination`.
+    fn new(
+        handle: SocketHandle,
+        destination: SocketAddr,
+        policy: Option<Arc<NetworkPolicy>>,
+        wake: Arc<Notify>,
+    ) -> Self {
         let (upstream, mut outgoing) = mpsc::channel::<Bytes>(1);
         let (incoming, downstream) = mpsc::channel(1);
 
         let task = tokio::spawn(async move {
             let transfer = async {
-                let stream =
-                    tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(destination))
-                        .await??;
+                let mut first = BytesMut::new();
+                let stream = match policy {
+                    None => connect(destination).await?,
+                    Some(policy) => {
+                        let name = read_name(&mut outgoing, &mut first, &wake).await;
+                        ensure!(
+                            policy.admits(name.as_deref()),
+                            "The network policy refuses {}",
+                            name.as_deref().unwrap_or("a connection without a name")
+                        );
+                        match name {
+                            Some(name) => connect((name, destination.port())).await?,
+                            None => connect(destination).await?,
+                        }
+                    }
+                };
                 let (mut reader, mut writer) = stream.into_split();
 
                 let read = async {
@@ -200,6 +239,7 @@ impl Connection {
                 };
 
                 let write = async {
+                    writer.write_all(&first).await?;
                     while let Some(bytes) = outgoing.recv().await {
                         wake.notify_one();
                         writer.write_all(&bytes).await?;
@@ -274,6 +314,40 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Dials `address` from the host.
+///
+/// # Errors
+/// - Resolving or connecting fails, or outlives [`CONNECT_TIMEOUT`].
+async fn connect(address: impl ToSocketAddrs) -> anyhow::Result<TcpStream> {
+    Ok(tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await??)
+}
+
+/// Reads the guest's first bytes on a connection into `first` until they name it or show it
+/// has none, and returns its name. A connection still unnamed after [`MAX_FIRST_BYTES`] or
+/// [`NAME_WAIT`], or closed by the guest before naming itself, has none.
+async fn read_name(
+    from_guest: &mut mpsc::Receiver<Bytes>,
+    first: &mut BytesMut,
+    wake: &Notify,
+) -> Option<String> {
+    let read = async {
+        while let Some(bytes) = from_guest.recv().await {
+            // The relay waits for room in the channel to take more of the guest's bytes.
+            wake.notify_one();
+            first.extend_from_slice(&bytes);
+            match Sniffed::from_first_bytes(first) {
+                Sniffed::Incomplete if first.len() < MAX_FIRST_BYTES => {}
+                Sniffed::Named(name) => return Some(name),
+                Sniffed::Incomplete | Sniffed::Nameless => return None,
+            }
+        }
+
+        None
+    };
+
+    tokio::time::timeout(NAME_WAIT, read).await.ok().flatten()
 }
 
 /// The guest's DNS server on UDP: each query to port 53, on any address, is forwarded unchanged
@@ -370,14 +444,15 @@ async fn forward(query: Bytes, resolver: SocketAddr) -> anyhow::Result<Bytes> {
     Ok(answer.into())
 }
 
-/// Relays the guest's IPv4 and IPv6 TCP connections through host sockets, and its DNS to
-/// `resolver`, until either end of the VM's attachment is dropped. DNS to port 53 on any
-/// address, over UDP or TCP, reaches `resolver`, so all of the guest's plain DNS uses the host's
-/// resolver.
+/// Relays the guest's IPv4 and IPv6 TCP connections through host sockets, as `policy` admits
+/// them, and its DNS to `resolver`, until either end of the VM's attachment is dropped. DNS to
+/// port 53 on any address, over UDP or TCP, reaches `resolver` whatever the policy, so all of
+/// the guest's plain DNS uses the host's resolver.
 pub(super) async fn run(
     mut from_guest: mpsc::Receiver<Bytes>,
     to_guest: mpsc::Sender<Bytes>,
     resolver: SocketAddr,
+    policy: Arc<NetworkPolicy>,
 ) {
     let mut device = FrameDevice {
         incoming: None,
@@ -434,12 +509,13 @@ pub(super) async fn run(
                 .is_ok()
             {
                 let handle = sockets.add(socket);
-                let upstream = if flow.destination.port() == DNS_PORT {
-                    resolver
+                let connection = if flow.destination.port() == DNS_PORT {
+                    Connection::new(handle, resolver, None, wake.clone())
                 } else {
-                    flow.destination
+                    let policy = policy.inspects().then(|| policy.clone());
+                    Connection::new(handle, flow.destination, policy, wake.clone())
                 };
-                connections.insert(flow, Connection::new(handle, upstream, wake.clone()));
+                connections.insert(flow, connection);
             }
         }
 

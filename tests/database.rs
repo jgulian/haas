@@ -11,6 +11,7 @@ use haas::{
         WorkspaceState,
     },
     harness::HarnessType,
+    network::NetworkPolicy,
     vm::Usage,
 };
 use serde_json::{Value, json};
@@ -68,6 +69,7 @@ async fn thread(database: &Database) -> Result<(WorkspaceId, ThreadId)> {
         .create_workspace(
             Some("workspaces/1/archive.tar.gz"),
             None,
+            &NetworkPolicy::default(),
             Consistency {
                 model: true,
                 external_tool: false,
@@ -672,14 +674,26 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
     for TestDatabase { database, name, .. } in databases().await? {
         let consistency = Consistency::default();
         let Keyed::Created(workspace) = database
-            .create_workspace(None, None, consistency, Some("repo"))
+            .create_workspace(
+                None,
+                None,
+                &NetworkPolicy::default(),
+                consistency,
+                Some("repo"),
+            )
             .await?
         else {
             panic!("{name}: the first use of a key creates");
         };
         assert_eq!(
             database
-                .create_workspace(None, None, consistency, Some("repo"))
+                .create_workspace(
+                    None,
+                    None,
+                    &NetworkPolicy::default(),
+                    consistency,
+                    Some("repo")
+                )
                 .await?,
             Keyed::Existing(workspace),
             "{name}"
@@ -698,7 +712,7 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
             Some(Keyed::Existing(thread))
         );
         let Keyed::Created(other) = database
-            .create_workspace(None, None, consistency, None)
+            .create_workspace(None, None, &NetworkPolicy::default(), consistency, None)
             .await?
         else {
             panic!("{name}: a workspace without a key is created");
@@ -1245,7 +1259,13 @@ async fn answers_given_offline_after_a_save_survive_a_rollback_to_be_replayed() 
 async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
     for TestDatabase { database, name, .. } in databases().await? {
         let Keyed::Created(workspace) = database
-            .create_workspace(None, None, Consistency::default(), None)
+            .create_workspace(
+                None,
+                None,
+                &NetworkPolicy::default(),
+                Consistency::default(),
+                None,
+            )
             .await?
         else {
             panic!("a workspace without a key is always created");

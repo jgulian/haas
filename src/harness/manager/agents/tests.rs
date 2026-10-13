@@ -8,6 +8,7 @@ use crate::harness::manager::new_entry;
 use crate::{
     database::{Append, Commit, Consistency, Keyed, NewEntry, ThreadLease, WorkspaceId},
     harness::HarnessType,
+    network::NetworkPolicy,
 };
 
 fn row(id: i64, entry: LogEntry) -> LogRow {
@@ -124,7 +125,13 @@ async fn parent() -> (TempDir, Database, WorkspaceId, ThreadLease) {
     );
     let database = Database::open(&url).await.unwrap();
     let Keyed::Created(workspace) = database
-        .create_workspace(None, None, Consistency::default(), None)
+        .create_workspace(
+            None,
+            None,
+            &NetworkPolicy::default(),
+            Consistency::default(),
+            None,
+        )
         .await
         .unwrap()
     else {

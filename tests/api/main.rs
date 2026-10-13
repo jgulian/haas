@@ -15,6 +15,7 @@ use haas::{
     },
     file_store::ObjectKey,
     harness::HarnessType,
+    network::NetworkPolicy,
     vm::Usage,
 };
 use support::{Server, harness_writes, request};
@@ -101,6 +102,7 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
         "consistency": { "model": true },
         "idempotency_key": "repo",
         "setup": "apk add python3",
+        "network": { "allow": ["PyPI.org.", "files.pythonhosted.org"], "deny": ["files.pythonhosted.org"] },
     });
     let (status, body) = server
         .post_workspace(config.clone(), Some(b"archive bytes"))
@@ -112,6 +114,13 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
     assert!(record.consistency.model);
     assert!(!record.consistency.workspace);
     assert_eq!(record.setup.as_deref(), Some("apk add python3"));
+    assert_eq!(
+        record.network_policy,
+        NetworkPolicy::new(
+            Some(vec!["pypi.org".into(), "files.pythonhosted.org".into()]),
+            vec!["files.pythonhosted.org".into()],
+        )?
+    );
     let pointer = ObjectKey::new(record.artifact_pointer.unwrap())?;
     assert!(pointer.as_str().starts_with("archives/"), "{pointer}");
     assert_eq!(
@@ -132,6 +141,13 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
         .post_workspace(json!({ "unknown": 1 }), Some(b"bad"))
         .await?;
     assert_eq!(status, 400);
+    let (status, _) = server
+        .post_workspace(
+            json!({ "network": { "allow": ["10.0.0.5"] } }),
+            Some(b"bad"),
+        )
+        .await?;
+    assert_eq!(status, 400, "an address is not a name");
     assert_eq!(server.file_store.list(&archives).await?.len(), 1);
 
     Ok(())

@@ -20,6 +20,7 @@ use crate::{
             workspace_answer,
         },
     },
+    network::NetworkPolicy,
     tools::{AfterExit, CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
     vm::Usage,
 };
@@ -228,7 +229,13 @@ async fn real_opencode_runs_a_turn_through_the_database() {
     );
     let database = Database::open(&url).await.unwrap();
     let Keyed::Created(workspace) = database
-        .create_workspace(None, None, Consistency::default(), None)
+        .create_workspace(
+            None,
+            None,
+            &NetworkPolicy::default(),
+            Consistency::default(),
+            None,
+        )
         .await
         .unwrap()
     else {
@@ -492,7 +499,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
         workspace: false,
     };
     let Keyed::Created(workspace) = database
-        .create_workspace(None, None, consistency, None)
+        .create_workspace(None, None, &NetworkPolicy::default(), consistency, None)
         .await
         .unwrap()
     else {
@@ -651,7 +658,13 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
 async fn codex_thread(directory: &Path) -> (Database, WorkspaceId, ThreadId) {
     let database = Database::open(&sqlite_url(directory)).await.unwrap();
     let Keyed::Created(workspace) = database
-        .create_workspace(None, None, Consistency::default(), None)
+        .create_workspace(
+            None,
+            None,
+            &NetworkPolicy::default(),
+            Consistency::default(),
+            None,
+        )
         .await
         .unwrap()
     else {

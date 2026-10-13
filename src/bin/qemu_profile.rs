@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use haas::{
-    network::NetworkManager,
+    network::{NetworkManager, NetworkPolicy},
     vm::qemu::{Accelerator, Image, Manifest, Qemu},
 };
 use serde::Serialize;
@@ -273,7 +273,12 @@ impl TrialRecord {
             .seed(image.seed)
             .identity(image.identity_file)
             .accelerator(options.accelerator)
-            .spawn(&archive, directory, 1, network.attach())
+            .spawn(
+                &archive,
+                directory,
+                1,
+                network.attach(NetworkPolicy::default()),
+            )
             .await?;
         self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
 
@@ -351,7 +356,13 @@ impl TrialRecord {
 
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(hibernated, directory, 2, network.attach()).await;
+        let restored = Qemu::restore(
+            hibernated,
+            directory,
+            2,
+            network.attach(NetworkPolicy::default()),
+        )
+        .await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
@@ -376,7 +387,13 @@ impl TrialRecord {
         tokio::fs::rename(&runtime, directory.join("restored-runtime")).await?;
 
         let timer = Instant::now();
-        let mut recovered = Qemu::restore(persisted, directory, 3, network.attach()).await?;
+        let mut recovered = Qemu::restore(
+            persisted,
+            directory,
+            3,
+            network.attach(NetworkPolicy::default()),
+        )
+        .await?;
         self.recover_seconds = Some(timer.elapsed().as_secs_f64());
         recovered.wait_until_ready().await?;
         self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());

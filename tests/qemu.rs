@@ -10,7 +10,7 @@ use haas::{
         HarnessType,
         contract::{Request, Response},
     },
-    network::NetworkManager,
+    network::{NetworkManager, NetworkPolicy},
     tools::{
         AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool, WriteStdinRequest,
@@ -43,7 +43,7 @@ async fn rejects_invalid_configuration_before_launch() -> anyhow::Result<()> {
                 "/unused-archive.tar.gz",
                 Path::new("/unused-invalid-vm"),
                 1,
-                NetworkManager::new()?.attach()
+                NetworkManager::new()?.attach(NetworkPolicy::default())
             )
             .await
             .is_err()
@@ -68,7 +68,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
                 "/unused-archive.tar.gz",
                 root.path(),
                 1,
-                NetworkManager::new()?.attach()
+                NetworkManager::new()?.attach(NetworkPolicy::default())
             )
             .await
             .is_err()
@@ -80,7 +80,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
                 "/unused-archive.tar.gz",
                 &root.path().join("missing"),
                 1,
-                NetworkManager::new()?.attach()
+                NetworkManager::new()?.attach(NetworkPolicy::default())
             )
             .await
             .is_err()
@@ -121,7 +121,12 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, 1, network.attach())
+        .spawn(
+            &archive,
+            &directory,
+            1,
+            network.attach(NetworkPolicy::default()),
+        )
         .await?;
     vm.wait_until_ready().await?;
     let boot = tokio::time::timeout(Duration::from_secs(120), vm.guest().exec(
@@ -138,7 +143,13 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
 
     let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
     stopped.kill().await?;
-    let mut restored = Qemu::restore(manifest, &directory, 2, network.attach()).await?;
+    let mut restored = Qemu::restore(
+        manifest,
+        &directory,
+        2,
+        network.attach(NetworkPolicy::default()),
+    )
+    .await?;
     restored.wait_until_ready().await?;
     reach_gateway(&restored).await?;
     restored.kill().await?;
@@ -203,7 +214,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
             &archive,
             &vm_directory(root.path(), "vm")?,
             1,
-            NetworkManager::new()?.attach(),
+            NetworkManager::new()?.attach(NetworkPolicy::default()),
         )
         .await?;
     // Wait for cloud-init: SSH readiness alone does not imply boot setup is finished.
@@ -307,7 +318,12 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, 1, NetworkManager::new()?.attach())
+        .spawn(
+            &archive,
+            &directory,
+            1,
+            NetworkManager::new()?.attach(NetworkPolicy::default()),
+        )
         .await?;
     vm.wait_until_ready().await?;
     assert!(vm.guest().exec("true").await?.success());
@@ -333,7 +349,7 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
             &archive,
             &vm_directory(root.path(), "vm")?,
             1,
-            NetworkManager::new()?.attach(),
+            NetworkManager::new()?.attach(NetworkPolicy::default()),
         )
         .await?;
     vm.wait_until_ready().await?;
@@ -363,7 +379,12 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .accelerator(accelerator())
         .memory_mib(512)
         .cpus(1)
-        .spawn(&archive, &directory, 1, NetworkManager::new()?.attach())
+        .spawn(
+            &archive,
+            &directory,
+            1,
+            NetworkManager::new()?.attach(NetworkPolicy::default()),
+        )
         .await?;
     vm.wait_until_ready().await?;
 
@@ -387,7 +408,13 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
     stopped.kill().await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let restored = Qemu::restore(manifest, &directory, 2, NetworkManager::new()?.attach()).await?;
+    let restored = Qemu::restore(
+        manifest,
+        &directory,
+        2,
+        NetworkManager::new()?.attach(NetworkPolicy::default()),
+    )
+    .await?;
     let skew = clock_skew(&restored).await?;
     anyhow::ensure!(
         skew < Duration::from_secs(2),
@@ -530,7 +557,12 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .seed(image.join("seed.img"))
         .identity(image.join("id_ed25519"))
         .accelerator(accelerator())
-        .spawn(&archive, &directory, 1, NetworkManager::new()?.attach())
+        .spawn(
+            &archive,
+            &directory,
+            1,
+            NetworkManager::new()?.attach(NetworkPolicy::default()),
+        )
         .await?;
     vm.wait_until_ready().await?;
 
@@ -1226,7 +1258,7 @@ async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, T
         workspace: false,
     };
     let Keyed::Created(workspace) = database
-        .create_workspace(None, None, consistency, None)
+        .create_workspace(None, None, &NetworkPolicy::default(), consistency, None)
         .await?
     else {
         anyhow::bail!("A workspace without a key is always created");

@@ -1,6 +1,7 @@
 //! Guest networking: a workspace VM reaches the network only through a relay on its own host.
 //! Start at [`NetworkManager::attach`]. `relay` terminates the guest's TCP and dials out from
-//! the host; `socket` carries frames between QEMU and an attachment.
+//! the host, as `policy` admits; `socket` carries frames between QEMU and an attachment.
+mod policy;
 mod relay;
 pub(crate) mod socket;
 #[cfg(test)]
@@ -9,11 +10,14 @@ mod tests;
 use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use tokio::sync::mpsc;
+
+pub use self::policy::NetworkPolicy;
 
 /// Frames buffered in each direction between a VM and its relay.
 const CHANNEL_CAPACITY: usize = 64;
@@ -46,12 +50,18 @@ impl NetworkManager {
         })
     }
 
-    /// Starts a relay for one QEMU process and returns the VM's end. The relay runs until
-    /// the attachment is dropped, which happens when the VM's network adapter closes.
-    pub fn attach(&self) -> NetworkAttachment {
+    /// Starts a relay for one QEMU process, admitting the connections `policy` admits, and
+    /// returns the VM's end. The relay runs until the attachment is dropped, which happens when
+    /// the VM's network adapter closes.
+    pub fn attach(&self, policy: NetworkPolicy) -> NetworkAttachment {
         let (outbound, from_guest) = mpsc::channel(CHANNEL_CAPACITY);
         let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
-        tokio::spawn(relay::run(from_guest, to_guest, self.resolver));
+        tokio::spawn(relay::run(
+            from_guest,
+            to_guest,
+            self.resolver,
+            Arc::new(policy),
+        ));
 
         NetworkAttachment { outbound, inbound }
     }

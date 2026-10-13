@@ -25,6 +25,9 @@ NO_USAGE = json.dumps(
     )
 )
 
+# A new workspace's network policy that admits every connection, as `NetworkPolicy` stores it.
+OPEN_NETWORK_POLICY = json.dumps({"allow": None, "deny": []})
+
 
 class Database:
     """The SQLite file of a HaaS deployment.
@@ -67,10 +70,11 @@ class Database:
         consistency = consistency or {}
         with self._transaction() as cursor:
             cursor.execute(
-                "INSERT INTO workspaces (state, model_consistency, "
+                "INSERT INTO workspaces (state, network_policy, model_consistency, "
                 "external_tool_consistency, workspace_consistency, vm_usage) "
-                "VALUES ('requested', ?, ?, ?, ?) RETURNING id",
+                "VALUES ('requested', ?, ?, ?, ?, ?) RETURNING id",
                 (
+                    OPEN_NETWORK_POLICY,
                     *(
                         int(consistency.get(kind, False))
                         for kind in ("model", "external_tool", "workspace")

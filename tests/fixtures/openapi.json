@@ -872,6 +872,30 @@
           }
         }
       },
+      "NetworkConfig": {
+        "type": "object",
+        "description": "Which names the workspace's guest may open TCP connections to, read from the TLS server\nname or HTTP `Host` each connection carries. Each entry is a domain name, matched exactly.\nA refused connection is reset. DNS is always answered. Fixed when the workspace is created.",
+        "properties": {
+          "allow": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "When present, only these names are allowed, and connections without a name, such as\nthose to a bare IP address or that hide their name with Encrypted Client Hello, are\nrefused."
+          },
+          "deny": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names refused even when `allow` lists them."
+          }
+        },
+        "additionalProperties": false
+      },
       "Rejection": {
         "type": "string",
         "description": "Why an answer wasn't written.",
@@ -1266,6 +1290,9 @@
               "null"
             ],
             "description": "A retry with the same key gets the workspace the first attempt created."
+          },
+          "network": {
+            "$ref": "#/components/schemas/NetworkConfig"
           },
           "setup": {
             "type": [

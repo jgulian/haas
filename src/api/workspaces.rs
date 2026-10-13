@@ -18,6 +18,7 @@ use super::error::{ApiError, ErrorBody};
 use crate::{
     database::{Consistency, Database, Keyed, WorkspaceId},
     file_store::{FileStore, ObjectKey},
+    network::NetworkPolicy,
     vm::Usage,
 };
 
@@ -33,6 +34,23 @@ pub(super) struct WorkspaceConfig {
     /// place and before any thread runs. A failing script leaves the workspace being built again
     /// until it succeeds.
     setup: Option<String>,
+    #[serde(default)]
+    network: NetworkConfig,
+}
+
+/// Which names the workspace's guest may open TCP connections to, read from the TLS server
+/// name or HTTP `Host` each connection carries. Each entry is a domain name, matched exactly.
+/// A refused connection is reset. DNS is always answered. Fixed when the workspace is created.
+#[derive(Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NetworkConfig {
+    /// When present, only these names are allowed, and connections without a name, such as
+    /// those to a bare IP address or that hide their name with Encrypted Client Hello, are
+    /// refused.
+    allow: Option<Vec<String>>,
+    /// Names refused even when `allow` lists them.
+    #[serde(default)]
+    deny: Vec<String>,
 }
 
 /// The multipart body of a create request, whose parts must come in this order.
@@ -80,6 +98,8 @@ pub(super) async fn create(
         }
         _ => return Err(ApiError::bad_request("The first part must be `config`")),
     };
+    let network_policy = NetworkPolicy::new(config.network.allow, config.network.deny)
+        .map_err(|error| ApiError::bad_request(format!("Invalid network: {error}")))?;
     let archive = match multipart.next_field().await? {
         None => None,
         Some(field) if field.name() == Some("archive") => Some(receive(field).await?),
@@ -101,6 +121,7 @@ pub(super) async fn create(
         .create_workspace(
             key.as_ref().map(ObjectKey::as_str),
             config.setup.as_deref(),
+            &network_policy,
             config.consistency,
             config.idempotency_key.as_deref(),
         )

@@ -270,7 +270,12 @@ impl<'a> Holder<'a> {
             .seed(&image.seed)
             .identity(image.identity_file)
             .accelerator(args.workspace_accelerator)
-            .spawn(&archive, directory, self.lease.token(), network.attach())
+            .spawn(
+                &archive,
+                directory,
+                self.lease.token(),
+                network.attach(self.lease.workspace().network_policy.clone()),
+            )
             .await?;
         let started = self.vm.insert(started);
         tokio::fs::remove_file(&archive).await?;
@@ -345,7 +350,7 @@ impl<'a> Holder<'a> {
             save.vm.clone(),
             self.saves.directory(),
             self.lease.token(),
-            network.attach(),
+            network.attach(self.lease.workspace().network_policy.clone()),
         )
         .await?;
         let vm = self.vm.insert(restored);

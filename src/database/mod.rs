@@ -45,13 +45,13 @@ pub use thread_lease::{Commit, ThreadLease};
 use thread_lease::{insert_row, queue_workspace_request, reserve_sequence};
 pub use workspace_lease::WorkspaceLease;
 
-use crate::vm::Usage;
+use crate::{network::NetworkPolicy, vm::Usage};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, checkpoint_pointer, \
-                                 model_consistency, external_tool_consistency, \
-                                 workspace_consistency";
+const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, network_policy, \
+                                 checkpoint_pointer, model_consistency, \
+                                 external_tool_consistency, workspace_consistency";
 
 /// The workspace results the checkpoint doesn't hold, as `uw` (the workspace), `ue` (its
 /// workspace event) and `ur` (the result row). Callers append `AND` conditions, including one
@@ -135,17 +135,20 @@ impl Database {
         &self,
         artifact_pointer: Option<&str>,
         setup: Option<&str>,
+        network_policy: &NetworkPolicy,
         consistency: Consistency,
         idempotency_key: Option<&str>,
     ) -> Result<Keyed<WorkspaceId>> {
         let created = sqlx::query(
-            "INSERT INTO workspaces (state, artifact_pointer, setup, model_consistency, \
-             external_tool_consistency, workspace_consistency, idempotency_key, vm_usage) \
-             VALUES ('requested', $1, $2, $3, $4, $5, $6, $7) \
+            "INSERT INTO workspaces (state, artifact_pointer, setup, network_policy, \
+             model_consistency, external_tool_consistency, workspace_consistency, \
+             idempotency_key, vm_usage) \
+             VALUES ('requested', $1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",
         )
         .bind(artifact_pointer)
         .bind(setup)
+        .bind(serde_json::to_string(network_policy)?)
         .bind(i64::from(consistency.model))
         .bind(i64::from(consistency.external_tool))
         .bind(i64::from(consistency.workspace))

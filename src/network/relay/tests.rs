@@ -101,9 +101,13 @@ impl Guest {
 }
 
 fn setup(resolver: SocketAddr) -> (Guest, JoinHandle<()>) {
+    setup_with(resolver, NetworkPolicy::default())
+}
+
+fn setup_with(resolver: SocketAddr, policy: NetworkPolicy) -> (Guest, JoinHandle<()>) {
     let (outbound, from_guest) = mpsc::channel(CHANNEL_CAPACITY);
     let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
-    let relay = tokio::spawn(run(from_guest, to_guest, resolver));
+    let relay = tokio::spawn(run(from_guest, to_guest, resolver, Arc::new(policy)));
     (Guest::new(NetworkAttachment { outbound, inbound }), relay)
 }
 
@@ -415,6 +419,143 @@ async fn a_refused_ipv6_connection_resets_the_guest_at_once() -> Result<()> {
         while guest.socket(handle).state() != tcp::State::Closed {
             guest.tick().await;
         }
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+/// Sends `request` on a new guest connection to `destination` from `port`, and returns what
+/// comes back until the relay closes the connection, and whether it closed with a reset.
+async fn exchange(
+    guest: &mut Guest,
+    destination: SocketAddr,
+    port: u16,
+    request: &[u8],
+) -> Result<(Vec<u8>, bool)> {
+    let handle = guest.connect(destination, port);
+    let mut sent = false;
+    let mut received = Vec::new();
+    loop {
+        guest.tick().await;
+        let socket = guest.socket(handle);
+        if !sent && socket.can_send() {
+            socket.send_slice(request)?;
+            sent = true;
+        }
+        if socket.can_recv() {
+            socket.recv(|bytes| {
+                received.extend_from_slice(bytes);
+                (bytes.len(), ())
+            })?;
+        }
+        if socket.state() == tcp::State::Closed {
+            return Ok((received, true));
+        }
+        if sent && !socket.may_recv() {
+            return Ok((received, false));
+        }
+    }
+}
+
+/// Accepts one connection on `listener`, reads `expected` from it, and answers `answer`.
+async fn answer_once(
+    listener: TcpListener,
+    expected: Vec<u8>,
+    answer: &'static [u8],
+) -> Result<()> {
+    let (mut stream, _) = listener.accept().await?;
+    let mut request = vec![0; expected.len()];
+    stream.read_exact(&mut request).await?;
+    assert_eq!(request, expected);
+    stream.write_all(answer).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+fn allow(names: &[&str]) -> NetworkPolicy {
+    NetworkPolicy::new(
+        Some(names.iter().map(|name| name.to_string()).collect()),
+        vec![],
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_allowed_name_is_dialed_in_place_of_the_address_the_guest_chose() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let server = tokio::spawn(answer_once(listener, request.to_vec(), b"ok"));
+        let (mut guest, relay) = setup_with(NO_RESOLVER, allow(&["localhost"]));
+        // A documentation address, which reaches nothing.
+        let chosen = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), port);
+        let (received, reset) = exchange(&mut guest, chosen.into(), 40011, request).await?;
+        assert_eq!((received.as_slice(), reset), (&b"ok"[..], false));
+        server.await??;
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_name_the_allowlist_lacks_is_reset_without_dialing() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let destination = listener.local_addr()?;
+        let (mut guest, relay) = setup_with(NO_RESOLVER, allow(&["example.com"]));
+        let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let (received, reset) = exchange(&mut guest, destination, 40012, request).await?;
+        assert_eq!((received.as_slice(), reset), (&b""[..], true));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn an_allowlist_resets_connections_without_a_name() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let destination = listener.local_addr()?;
+        let (mut guest, relay) = setup_with(NO_RESOLVER, allow(&["localhost"]));
+        let (received, reset) =
+            exchange(&mut guest, destination, 40013, b"SSH-2.0-test\r\n").await?;
+        assert_eq!((received.as_slice(), reset), (&b""[..], true));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_blocklist_lets_connections_without_a_name_through_to_their_address() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let destination = listener.local_addr()?;
+        let request = b"SSH-2.0-test\r\n";
+        let server = tokio::spawn(answer_once(listener, request.to_vec(), b"ok"));
+        let policy = NetworkPolicy::new(None, vec!["localhost".into()]).unwrap();
+        let (mut guest, relay) = setup_with(NO_RESOLVER, policy);
+        let (received, reset) = exchange(&mut guest, destination, 40014, request).await?;
+        assert_eq!((received.as_slice(), reset), (&b"ok"[..], false));
+        server.await??;
         drop(guest);
         relay.await?;
         Ok::<_, anyhow::Error>(())
