@@ -37,9 +37,13 @@ def images() -> list[str]:
     return openapi["components"]["schemas"]["Base"]["enum"]
 
 
-def run(command):
-    print(f"\n$ {shlex.join(command)}", flush=True)
-    subprocess.run(command, cwd=ROOT, check=True)
+def run(command, image=None):
+    """Runs `command`, with HAAS_QEMU_IMAGE naming `image` when one is given; without one,
+    the tests boot their own default image."""
+    env = None if image is None else {**os.environ, "HAAS_QEMU_IMAGE": image}
+    prefix = "" if image is None else f"HAAS_QEMU_IMAGE={image} "
+    print(f"\n$ {prefix}{shlex.join(command)}", flush=True)
+    subprocess.run(command, cwd=ROOT, check=True, env=env)
 
 
 def main():
@@ -66,7 +70,7 @@ def main():
         "--qemu",
         action="store_true",
         help=(
-            "Also run real QEMU integrations once per built-in image; requires "
+            "Also run real QEMU integrations once per selected image; requires "
             "HAAS_QEMU_IMAGE_ROOT, where missing images are built"
         ),
     )
@@ -76,6 +80,16 @@ def main():
         help=(
             "Also run the simulation tests, which run HaaS as real processes with real "
             "harnesses and VMs; requires what --opencode, --codex and --qemu require"
+        ),
+    )
+    parser.add_argument(
+        "--image",
+        action="append",
+        dest="images",
+        choices=images(),
+        help=(
+            "Boot this built-in image in the QEMU and simulation tests, which run once per "
+            "image; repeat it to select several. Without it, they boot their default image"
         ),
     )
     args = parser.parse_args()
@@ -93,6 +107,8 @@ def main():
         os.environ.get("HAAS_CODEX_BIN") or codex_binary().is_file()
     ):
         parser.error(f"Codex is missing; run bun run setup to fetch {codex_binary()}")
+    if args.images and not (args.qemu or args.sim):
+        parser.error("--image selects images for --qemu or --sim")
     if args.sim:
         args.opencode = args.codex = args.qemu = True
     if args.qemu:
@@ -154,12 +170,16 @@ def main():
         )
     if args.codex:
         run(["cargo", "test", "--locked", "--lib", "harness::codex", "--", "--ignored"])
+    selected = args.images or [None]
     if args.qemu:
-        for image in images():
-            os.environ["HAAS_QEMU_IMAGE"] = image
-            run(["cargo", "test", "--locked", "--test", "qemu", "--", "--ignored"])
+        for image in selected:
+            run(
+                ["cargo", "test", "--locked", "--test", "qemu", "--", "--ignored"],
+                image,
+            )
     if args.sim:
-        run([*PYTEST, "tests/sim", "-ra"])
+        for image in selected:
+            run([*PYTEST, "tests/sim", "-ra"], image)
 
     print("\nAll selected checks passed.")
 
