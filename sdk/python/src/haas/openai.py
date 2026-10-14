@@ -12,7 +12,7 @@ import sys
 import time
 import uuid
 import webbrowser
-from asyncio import Lock
+from asyncio import Lock, sleep
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -39,6 +39,11 @@ class OpenAIModel:
     defaults to `OPENAI_API_KEY`, or with `sign_in_with_chatgpt` the user's ChatGPT plan pays for
     them; `base_url` is then OpenAI's, `https://api.openai.com/v1`.
 
+    With `requests_per_minute`, calls start at least `60 / requests_per_minute` seconds apart,
+    counted across every call through this instance but not across instances, so models sharing
+    an endpoint's limit each need their share of it. The client's own retries of a refused
+    request, such as a rate-limited one, are not paced.
+
     Errors:
     - ValueError: both `api_key` and `sign_in_with_chatgpt` were given.
     - openai.OpenAIError: neither was given and `OPENAI_API_KEY` is unset.
@@ -52,6 +57,7 @@ class OpenAIModel:
         base_url: str,
         api_key: str | None = None,
         sign_in_with_chatgpt: bool = False,
+        requests_per_minute: float | None = None,
     ) -> None:
         if api_key is not None and sign_in_with_chatgpt:
             raise ValueError("pass api_key or sign_in_with_chatgpt, not both")
@@ -61,11 +67,17 @@ class OpenAIModel:
             _ChatGPTSignIn.load().access_token if sign_in_with_chatgpt else api_key
         )
         self._client = AsyncOpenAI(base_url=base_url, api_key=credential)
+        self._interval = (
+            None if requests_per_minute is None else 60 / requests_per_minute
+        )
+        # When the next call may start, as `time.monotonic()`.
+        self._next_start = 0.0
 
     async def respond(self, call: ModelCall) -> list[dict[str, Any]]:
         """Stream the harness's request under this model's name and return its events as the
         endpoint sent them. The body goes as is, so fields this client doesn't know still reach
-        the endpoint; ChatGPT plan usage also requires `store` off.
+        the endpoint; ChatGPT plan usage also requires `store` off. With `requests_per_minute`, the
+        call first waits for its turn.
 
         Errors:
         - openai.APIError: the endpoint refused the request or couldn't be reached, after the
@@ -74,6 +86,12 @@ class OpenAIModel:
         body = {**call.body, "model": self.name, "stream": True}
         if self._plan:
             body["store"] = False
+        if self._interval is not None:
+            # Reserve the slot before sleeping, so concurrent calls take the ones after it.
+            now = time.monotonic()
+            start = max(now, self._next_start)
+            self._next_start = start + self._interval
+            await sleep(start - now)
         stream = await self._client.post(
             "/responses",
             cast_to=dict[str, Any],

@@ -4,6 +4,7 @@ import stat
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import pairwise
 from urllib.parse import parse_qs
 
 import openai
@@ -46,6 +47,7 @@ def endpoint():
     """A local Responses API endpoint that records each request. It streams EVENTS, or refuses
     a request for the model named `refused`. `/token` answers an OAuth refresh with TOKENS."""
     requests = []
+    arrivals = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -60,6 +62,7 @@ def endpoint():
                 self.wfile.write(reply)
                 return
             body = json.loads(raw)
+            arrivals.append(time.monotonic())
             requests.append((self.path, self.headers["Authorization"], body))
             if body["model"] == "refused":
                 error = json.dumps({"error": {"message": "unknown model"}}).encode()
@@ -82,7 +85,7 @@ def endpoint():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_port}/v1", requests
+    yield f"http://127.0.0.1:{server.server_port}/v1", requests, arrivals
     server.shutdown()
 
 
@@ -93,7 +96,7 @@ def call(body):
 def test_the_harness_request_streams_as_is_and_the_events_come_back_unchanged(
     endpoint,
 ):
-    url, requests = endpoint
+    url, requests, _ = endpoint
     model = OpenAIModel("gpt-test", base_url=url, api_key="sk-test")
     body = {"model": "harness", "input": [], "stream": False, "harness_only": [1]}
 
@@ -110,17 +113,50 @@ def test_the_harness_request_streams_as_is_and_the_events_come_back_unchanged(
 
 
 def test_a_refused_request_raises(endpoint):
-    url, _ = endpoint
+    url, _, _ = endpoint
     model = OpenAIModel("refused", base_url=url, api_key="sk-test")
 
     with pytest.raises(openai.BadRequestError, match="unknown model"):
         asyncio.run(model.respond(call({"input": []})))
 
 
+def respond_at_once(model, count):
+    async def all_calls():
+        return await asyncio.gather(
+            *(model.respond(call({"input": []})) for _ in range(count))
+        )
+
+    return asyncio.run(all_calls())
+
+
+def test_calls_start_spaced_by_the_rate_limit(endpoint):
+    url, _, arrivals = endpoint
+    model = OpenAIModel(
+        "gpt-test", base_url=url, api_key="sk-test", requests_per_minute=600
+    )
+
+    results = respond_at_once(model, 3)
+
+    assert results == [EVENTS] * 3
+    gaps = [later - earlier for earlier, later in pairwise(arrivals)]
+    assert len(gaps) == 2
+    assert all(gap >= 0.08 for gap in gaps), gaps
+
+
+def test_calls_without_a_rate_limit_start_at_once(endpoint):
+    url, _, arrivals = endpoint
+    model = OpenAIModel("gpt-test", base_url=url, api_key="sk-test")
+
+    respond_at_once(model, 3)
+
+    assert len(arrivals) == 3
+    assert arrivals[-1] - arrivals[0] < 0.1
+
+
 def test_a_chatgpt_plan_session_refreshes_its_expired_token_and_turns_store_off(
     endpoint, tmp_path, monkeypatch
 ):
-    url, requests = endpoint
+    url, requests, _ = endpoint
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("haas.openai.TOKEN_URL", url.removesuffix("/v1") + "/token")
     session = tmp_path / ".config/openhaas/chatgpt.json"
@@ -166,7 +202,7 @@ def test_a_chatgpt_plan_session_refreshes_its_expired_token_and_turns_store_off(
 def test_models_signed_in_with_chatgpt_share_one_session(
     endpoint, tmp_path, monkeypatch
 ):
-    url, requests = endpoint
+    url, requests, _ = endpoint
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr("haas.openai.TOKEN_URL", url.removesuffix("/v1") + "/token")
     session = tmp_path / ".config/openhaas/chatgpt.json"
