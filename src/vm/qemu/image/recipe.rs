@@ -12,11 +12,11 @@ use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 
 use super::super::{
-    config::{CHANNEL_NIC, DATA_NIC, GUEST_UID, GUEST_USER},
+    config::{CHANNEL_NIC, GUEST_UID, GUEST_USER},
     layout::WORKSPACE_LABEL,
 };
 use crate::{
-    network::{GATEWAY, GATEWAY_V6, GUEST, GUEST_V6, PREFIX, PREFIX_V6},
+    capabilities::network::{DATA_NIC, GATEWAY, GATEWAY_V6, GUEST, GUEST_V6, PREFIX, PREFIX_V6},
     vm::{GUEST_WORKSPACE, quote},
 };
 
@@ -211,9 +211,10 @@ impl Recipe {
     }
 }
 
-/// cloud-init's network config, version 2: the data NIC carries the relay's addresses, routes
-/// and DNS; the channel NIC takes only its DHCP address, which carries SSH from the host.
-/// Interfaces are matched by their pinned MACs, whatever the distro names them.
+/// cloud-init's network config, version 2: the network capability's data NIC carries the
+/// relay's addresses, routes and DNS; the channel NIC takes only its DHCP address, which carries
+/// SSH from the host. Interfaces are matched by their pinned MACs, whatever the distro names
+/// them.
 pub(super) fn network_config() -> String {
     let data = json!({
         "version": 2,

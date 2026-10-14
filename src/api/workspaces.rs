@@ -19,9 +19,9 @@ use uuid::Uuid;
 
 use super::error::{ApiError, ErrorBody};
 use crate::{
+    capabilities::{Capabilities, Network, NetworkPolicy},
     database::{Consistency, Database, Keyed, WorkspaceId},
     file_store::{FileStore, ObjectKey},
-    network::NetworkPolicy,
     vm::{DeviceConfig, Gpu, Resources, Usage, qemu::Recipe},
 };
 
@@ -137,8 +137,12 @@ pub(super) async fn create(
     let device_config = DeviceConfig {
         resources: config.resources.resources(),
         gpu: config.resources.gpu,
-        network: NetworkPolicy::new(config.network.allow, config.network.deny)
-            .map_err(|error| ApiError::bad_request(format!("Invalid network: {error}")))?,
+        capabilities: Capabilities {
+            network: Some(Network {
+                policy: NetworkPolicy::new(config.network.allow, config.network.deny)
+                    .map_err(|error| ApiError::bad_request(format!("Invalid network: {error}")))?,
+            }),
+        },
     };
     let archive = match multipart.next_field().await? {
         None => None,

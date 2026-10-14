@@ -1,0 +1,48 @@
+use tokio::process::Command;
+
+use super::{network::DATA_NIC, *};
+
+fn capability_provider() -> CapabilityProvider {
+    CapabilityProvider {
+        network: NetworkManager::new().unwrap(),
+    }
+}
+
+fn arguments(command: &Command) -> Vec<String> {
+    command
+        .as_std()
+        .get_args()
+        .map(|argument| argument.to_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_vm_without_capabilities_gets_no_devices_beyond_the_core() {
+    let mut command = Command::new("qemu-system-x86_64");
+    let lives = Capabilities { network: None }
+        .launch(&capability_provider(), &mut command)
+        .unwrap();
+
+    assert!(arguments(&command).is_empty());
+    assert!(lives.network.is_none());
+    lives.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_network_capability_attaches_the_data_card_to_its_relay() {
+    let mut command = Command::new("qemu-system-x86_64");
+    let lives = Capabilities::default()
+        .launch(&capability_provider(), &mut command)
+        .unwrap();
+
+    let arguments = arguments(&command);
+    assert_eq!(arguments[0], "-netdev");
+    assert!(
+        arguments[1].starts_with("socket,id=data,fd="),
+        "{}",
+        arguments[1]
+    );
+    assert_eq!(arguments[2..], ["-device".into(), DATA_NIC.device("data")]);
+    assert!(lives.network.is_some());
+    lives.close().await.unwrap();
+}

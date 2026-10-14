@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::capabilities::NetworkManager;
 
 /// Lays out an image directory named `name` as a build leaves it, built from `recipe`.
 fn image(root: &Path, name: &str, recipe: Recipe) {
@@ -28,7 +29,13 @@ async fn an_image_the_root_has_is_used_without_building() {
     image(root.path(), &recipe.id(), recipe.clone());
 
     let image = Images::new(root.path())
-        .ensure(&recipe, &NetworkManager::new().unwrap(), Accelerator::Tcg)
+        .ensure(
+            &recipe,
+            &CapabilityProvider {
+                network: NetworkManager::new().unwrap(),
+            },
+            Accelerator::Tcg,
+        )
         .await
         .unwrap();
     assert_eq!(image.disk, root.path().join(recipe.id()).join(IMAGE_DISK));

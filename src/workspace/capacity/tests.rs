@@ -18,7 +18,7 @@ fn workspace(state: WorkspaceState, cpus: u16, memory_mib: u32) -> WorkspaceReco
                 memory_mib: NonZeroU32::new(memory_mib).unwrap(),
             },
             gpu: None,
-            network: Default::default(),
+            capabilities: Default::default(),
         },
         image: None,
         checkpoint_pointer: None,

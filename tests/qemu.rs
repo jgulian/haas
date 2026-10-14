@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use haas::{
+    capabilities::{CapabilityProvider, NetworkManager},
     database::{
         Commit, Consistency, Database, EventId, Keyed, ModelCaller, NewEntry, NewThread, Target,
         ThreadId, ThreadMetadata, WorkspaceId, WorkspaceState,
@@ -10,7 +11,6 @@ use haas::{
         HarnessType,
         contract::{Request, Response},
     },
-    network::{NetworkManager, NetworkPolicy},
     tools::{
         AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool, WriteStdinRequest,
@@ -53,12 +53,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
     assert!(
         builder
             .clone()
-            .spawn(
-                None,
-                root.path(),
-                1,
-                NetworkManager::new()?.attach(NetworkPolicy::default())
-            )
+            .spawn(None, root.path(), 1, &capability_provider()?)
             .await
             .is_err()
     );
@@ -69,7 +64,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
                 None,
                 &root.path().join("missing"),
                 1,
-                NetworkManager::new()?.attach(NetworkPolicy::default())
+                &capability_provider()?
             )
             .await
             .is_err()
@@ -105,20 +100,15 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (image, metadata) = image().await?;
     let directory = vm_directory(root.path(), "vm")?;
-    let network = NetworkManager::new()?;
+    let capability_provider = capability_provider()?;
     let mut vm = Qemu::builder(&image.disk)
         .seed(&image.seed)
         .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
-        .spawn(
-            None,
-            &directory,
-            1,
-            network.attach(NetworkPolicy::default()),
-        )
+        .spawn(None, &directory, 1, &capability_provider)
         .await?;
-    vm.wait_until_ready().await?;
+    vm.wait_until_ready(&capability_provider).await?;
     let boot = tokio::time::timeout(
         Duration::from_secs(120),
         vm.guest().exec(&format!(
@@ -133,19 +123,15 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         boot.stderr
     );
     reach_gateway(&vm, &metadata.root).await?;
-    vm.persist("saves/persisted").await?;
+    vm.persist("saves/persisted", &capability_provider).await?;
     reach_gateway(&vm, &metadata.root).await?;
 
-    let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
+    let (manifest, stopped) = vm
+        .hibernate("saves/hibernated", &capability_provider)
+        .await?;
     stopped.kill().await?;
-    let mut restored = Qemu::restore(
-        manifest,
-        &directory,
-        2,
-        network.attach(NetworkPolicy::default()),
-    )
-    .await?;
-    restored.wait_until_ready().await?;
+    let mut restored = Qemu::restore(manifest, &directory, 2, &capability_provider).await?;
+    restored.wait_until_ready(&capability_provider).await?;
     reach_gateway(&restored, &metadata.root).await?;
     restored.kill().await?;
 
@@ -207,7 +193,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
             None,
             &vm_directory(root.path(), "vm")?,
             1,
-            NetworkManager::new()?.attach(NetworkPolicy::default()),
+            &capability_provider()?,
         )
         .await?;
     // Wait for cloud-init: SSH readiness alone does not imply boot setup is finished.
@@ -225,7 +211,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         }
     })
     .await?;
-    vm.wait_until_ready().await?;
+    vm.wait_until_ready(&capability_provider()?).await?;
     let routes = vm
         .guest()
         .exec(
@@ -322,10 +308,10 @@ async fn a_user_defined_image_adds_its_packages_and_script() -> anyhow::Result<(
             None,
             &vm_directory(root.path(), "vm")?,
             1,
-            NetworkManager::new()?.attach(NetworkPolicy::default()),
+            &capability_provider()?,
         )
         .await?;
-    vm.wait_until_ready().await?;
+    vm.wait_until_ready(&capability_provider()?).await?;
     let output = vm
         .guest()
         .exec("echo '{\"a\": 1}' | jq .a && cat /etc/haas-layer")
@@ -354,16 +340,12 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
-        .spawn(
-            None,
-            &directory,
-            1,
-            NetworkManager::new()?.attach(NetworkPolicy::default()),
-        )
+        .spawn(None, &directory, 1, &capability_provider()?)
         .await?;
-    vm.wait_until_ready().await?;
+    vm.wait_until_ready(&capability_provider()?).await?;
     assert!(vm.guest().exec("true").await?.success());
-    vm.persist("saves/persisted").await?;
+    vm.persist("saves/persisted", &capability_provider()?)
+        .await?;
     vm.kill().await?;
 
     Ok(())
@@ -383,10 +365,10 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
             None,
             &vm_directory(root.path(), "vm")?,
             1,
-            NetworkManager::new()?.attach(NetworkPolicy::default()),
+            &capability_provider()?,
         )
         .await?;
-    vm.wait_until_ready().await?;
+    vm.wait_until_ready(&capability_provider()?).await?;
 
     // The guest boots from the host's clock, at the RTC's one-second resolution.
     let host = SystemTime::now();
@@ -411,14 +393,9 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
-        .spawn(
-            None,
-            &directory,
-            1,
-            NetworkManager::new()?.attach(NetworkPolicy::default()),
-        )
+        .spawn(None, &directory, 1, &capability_provider()?)
         .await?;
-    vm.wait_until_ready().await?;
+    vm.wait_until_ready(&capability_provider()?).await?;
 
     // The VM's cgroup has measured the boot.
     let booted = vm.usage()?;
@@ -428,7 +405,8 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     );
 
     // A save pauses the guest while it captures memory.
-    vm.persist("saves/persisted").await?;
+    vm.persist("saves/persisted", &capability_provider()?)
+        .await?;
     let skew = clock_skew(&vm).await?;
     anyhow::ensure!(
         skew < Duration::from_secs(2),
@@ -437,16 +415,12 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
 
     // A restore resumes the guest long after the save captured its clock.
     let before = guest_monotonic(&vm).await?;
-    let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
+    let (manifest, stopped) = vm
+        .hibernate("saves/hibernated", &capability_provider()?)
+        .await?;
     stopped.kill().await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let restored = Qemu::restore(
-        manifest,
-        &directory,
-        2,
-        NetworkManager::new()?.attach(NetworkPolicy::default()),
-    )
-    .await?;
+    let restored = Qemu::restore(manifest, &directory, 2, &capability_provider()?).await?;
     let skew = clock_skew(&restored).await?;
     anyhow::ensure!(
         skew < Duration::from_secs(2),
@@ -555,10 +529,17 @@ async fn image() -> anyhow::Result<(Image, ImageMetadata)> {
     built(&Recipe::from(base()?)).await
 }
 
+/// This host's capability capability_provider, as the workspace service makes them.
+fn capability_provider() -> anyhow::Result<CapabilityProvider> {
+    Ok(CapabilityProvider {
+        network: NetworkManager::new()?,
+    })
+}
+
 /// `recipe`'s image and its metadata, built first if the root lacks it.
 async fn built(recipe: &Recipe) -> anyhow::Result<(Image, ImageMetadata)> {
     let image = Images::new(image_root()?)
-        .ensure(recipe, &NetworkManager::new()?, accelerator())
+        .ensure(recipe, &capability_provider()?, accelerator())
         .await?;
     let metadata = ImageMetadata::read(&image.disk).await?;
 
@@ -629,19 +610,14 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .seed(&image.seed)
         .identity(&image.identity_file)
         .accelerator(accelerator())
-        .spawn(
-            None,
-            &directory,
-            1,
-            NetworkManager::new()?.attach(NetworkPolicy::default()),
-        )
+        .spawn(None, &directory, 1, &capability_provider()?)
         .await?;
-    vm.wait_until_ready().await?;
+    vm.wait_until_ready(&capability_provider()?).await?;
 
     // Multifd needs a multi-channel transport, so the exec: migration fails after the freeze.
     let multifd = |state| json!({ "capabilities": [{ "capability": "multifd", "state": state }] });
     qmp(&vm, "migrate-set-capabilities", multifd(true)).await?;
-    let Err(failed) = vm.hibernate("saves/failed").await else {
+    let Err(failed) = vm.hibernate("saves/failed", &capability_provider()?).await else {
         anyhow::bail!("A hibernation without a working migration fails");
     };
     let vm = *failed.vm;
@@ -667,7 +643,9 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .exec("awk '$2 == \"/\" { print $1 }' /proc/mounts")
         .await?;
     assert!(root_device.success(), "{}", root_device.stderr);
-    let (manifest, stopped) = vm.hibernate("saves/hibernated").await?;
+    let (manifest, stopped) = vm
+        .hibernate("saves/hibernated", &capability_provider()?)
+        .await?;
     stopped.kill().await?;
     let (os, workspace) = chains(&directory, &manifest)?;
     assert_eq!((os.len(), workspace.len()), (1, 1));
@@ -761,7 +739,7 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
         runtime.spawn(workspace::run(
             database.clone(),
             store.clone(),
-            NetworkManager::new()?,
+            capability_provider()?,
             Flags::try_parse_from([
                 "workspace".into(),
                 "--workspace-image-root".into(),
@@ -925,7 +903,7 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
     service.spawn(workspace::run(
         database.clone(),
         store.clone(),
-        NetworkManager::new()?,
+        capability_provider()?,
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image-root".into(),
@@ -1050,7 +1028,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
     service.spawn(workspace::run(
         database.clone(),
         store.clone(),
-        NetworkManager::new()?,
+        capability_provider()?,
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image-root".into(),
@@ -1225,7 +1203,7 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
     service.spawn(workspace::run(
         database.clone(),
         store.clone(),
-        NetworkManager::new()?,
+        capability_provider()?,
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image-root".into(),

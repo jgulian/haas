@@ -5,7 +5,10 @@
 //! with [`Qemu::persist`] (keeps running on new overlays) or [`Qemu::hibernate`] (stops it,
 //! leaving a [`Hibernated`] VM to kill), and is started again from a save's [`Manifest`] with
 //! [`Qemu::restore`]. Callers name the directory a save's own files go in, and the manifest
-//! lists every file; the workspace service uploads them to the file store.
+//! lists every file; the workspace service uploads them to the file store. Every VM runs the
+//! secure core plus the [capabilities](crate::capabilities) its configuration selects, which
+//! these operations launch, plug, unplug and close at the points
+//! [`Capability`](crate::capabilities) describes.
 //!
 //! Start with [`Qemu`], which ties a running [`machine::Machine`] to its guest channel:
 //! - [`machine`]: the running QEMU process, its control clients, and the primitives saves use.
@@ -55,12 +58,14 @@ use anyhow::Result;
 use std::{fmt, path::Path, time::SystemTime};
 use tracing::instrument;
 
-use crate::{network::NetworkAttachment, vm::Usage};
+use crate::{capabilities::CapabilityProvider, vm::Usage};
 
 pub use builder::QemuBuilder;
 pub use checkpoint::{CheckpointKind, Manifest};
 pub use config::Accelerator;
+pub(crate) use config::Nic;
 pub use control::Guest;
+pub(crate) use control::Qmp;
 pub use disk::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
 pub use image::{Base, Image, ImageMetadata, Images, Recipe};
 
@@ -115,24 +120,35 @@ impl Qemu {
 
     /// Takes a crash-consistent save and keeps running. Writes the save's own files, such as
     /// its memory image, into `save`, a new `/`-separated path relative to the VM directory,
-    /// and returns the manifest naming every file of the save. The guest resumes even if the
-    /// save fails.
+    /// and returns the manifest naming every file of the save. The guest resumes, with its
+    /// capabilities plugged from `capability_provider` again, even if the save fails.
     ///
     /// # Errors
-    /// - QMP, migration, `qemu-img` or file system failures; `save` may hold a partial memory
-    ///   image. A guest that fails to resume stays stopped, and its error is attached.
-    pub async fn persist(&mut self, save: &str) -> Result<Manifest> {
-        checkpoint::persist(&mut self.machine, save).await
+    /// - A capability fails to unplug or plug, or QMP, migration, `qemu-img` or file system
+    ///   failures; `save` may hold a partial memory image. A guest that fails to resume stays
+    ///   stopped, and its error is attached.
+    pub async fn persist(
+        &mut self,
+        save: &str,
+        capability_provider: &CapabilityProvider,
+    ) -> Result<Manifest> {
+        checkpoint::persist(&mut self.machine, &self.guest, capability_provider, save).await
     }
 
-    /// Takes a flat-disk save as `persist` does, leaving the guest stopped and frozen, so the
-    /// VM can only be killed.
+    /// Takes a flat-disk save as `persist` does, leaving the guest stopped and frozen with its
+    /// capabilities unplugged, so the VM can only be killed.
     ///
     /// # Errors
-    /// - Guest, QMP, migration, `qemu-img` or file system failures, with the VM handed back,
-    ///   resumed and thawed; `save` may hold a partial memory image.
-    pub async fn hibernate(mut self, save: &str) -> Result<(Manifest, Hibernated), Unhibernated> {
-        match checkpoint::hibernate(&mut self.machine, &self.guest, save).await {
+    /// - A capability fails to unplug, or guest, QMP, migration, `qemu-img` or file system
+    ///   failures, with the VM handed back, resumed, thawed and plugged from `capability_provider`;
+    ///   `save` may hold a partial memory image.
+    pub async fn hibernate(
+        mut self,
+        save: &str,
+        capability_provider: &CapabilityProvider,
+    ) -> Result<(Manifest, Hibernated), Unhibernated> {
+        match checkpoint::hibernate(&mut self.machine, &self.guest, capability_provider, save).await
+        {
             Ok(manifest) => Ok((
                 manifest,
                 Hibernated {
@@ -146,23 +162,25 @@ impl Qemu {
         }
     }
 
-    /// Starts a new runtime from a save, writing to new overlays on its disks. Disk files it
+    /// Starts a new runtime from a save, writing to new overlays on its disks, with the
+    /// capabilities the save's configuration selects launched from `capability_provider`. Disk files it
     /// creates are named with `token`, so VMs with different tokens can share `directory`.
     ///
     /// # Assumptions
     /// - `directory` holds every file `manifest` lists, and no VM still runs in `directory`.
     ///
     /// # Errors
-    /// - File system, `qemu-img`, launch or migration failures, or a hibernated guest that
-    ///   does not thaw. A partly started runtime is left behind; the next restore replaces it.
+    /// - File system, `qemu-img`, capability launch, QEMU launch or migration failures, or a
+    ///   hibernated guest that does not thaw. A partly started runtime is left behind; the next
+    ///   restore replaces it.
     #[instrument(name = "restore", skip_all)]
     pub async fn restore(
         manifest: Manifest,
         directory: &Path,
         token: i64,
-        attachment: NetworkAttachment,
+        capability_provider: &CapabilityProvider,
     ) -> Result<Self> {
-        Self::new(checkpoint::restore(manifest, directory, token, attachment).await?).await
+        Self::new(checkpoint::restore(manifest, directory, token, capability_provider).await?).await
     }
 
     /// The guest, for running commands in it.
@@ -170,13 +188,23 @@ impl Qemu {
         &self.guest
     }
 
-    /// Waits for guest SSH and the guest agent without changing guest configuration.
+    /// Waits for guest SSH and the guest agent, then plugs the VM's capabilities from
+    /// `capability_provider`, as each must be once its guest first answers after a spawn or a restore.
     ///
     /// # Errors
-    /// - QEMU exits.
+    /// - QEMU exits, or a capability fails to plug.
     #[instrument(skip_all)]
-    pub async fn wait_until_ready(&mut self) -> Result<()> {
-        self.machine.wait_until_ready(&self.guest).await
+    pub async fn wait_until_ready(
+        &mut self,
+        capability_provider: &CapabilityProvider,
+    ) -> Result<()> {
+        self.machine.wait_until_ready(&self.guest).await?;
+
+        self.machine
+            .process
+            .lives
+            .plug(capability_provider, &self.machine.qmp, &self.guest)
+            .await
     }
 
     /// The guest's clock, read through the guest agent.

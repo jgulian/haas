@@ -151,9 +151,9 @@ use self::{
     save::Saves,
 };
 use crate::{
+    capabilities::CapabilityProvider,
     database::{Database, WorkspaceLease},
     file_store::FileStore,
-    network::NetworkManager,
     timing::{POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
     vm::qemu::{Accelerator, Base},
 };
@@ -207,15 +207,16 @@ pub struct WorkspaceArgs {
 
 /// Claims workspaces with work as they appear and serves each one on its own task. It claims
 /// only workspaces whose VMs fit in the CPUs and memory its held workspaces leave free and ask
-/// for no GPU, and frees a workspace's share when its task ends. A task that fails logs the
-/// failure, stops its VM and lets its lease expire, so the next holder restores the latest save.
+/// for no GPU, and frees a workspace's share when its task ends. Each VM's capabilities draw on
+/// `capability_provider`. A task that fails logs the failure, stops its VM and lets its lease expire, so
+/// the next holder restores the latest save.
 ///
 /// # Errors
 /// - The work root can't be created, or the database fails while claiming.
 pub async fn run(
     database: Database,
     file_store: Arc<dyn FileStore>,
-    network: NetworkManager,
+    capability_provider: CapabilityProvider,
     args: WorkspaceArgs,
 ) -> Result<()> {
     tokio::fs::create_dir_all(&args.workspace_root)
@@ -246,11 +247,18 @@ pub async fn run(
         let resources = free.reserve(lease.workspace());
         let database = database.clone();
         let file_store = file_store.clone();
-        let network = network.clone();
+        let capability_provider = capability_provider.clone();
         let args = args.clone();
         let holder = holders.spawn(async move {
             let workspace = lease.workspace().id;
-            if let Err(error) = serve(&database, file_store.as_ref(), &network, &args, lease).await
+            if let Err(error) = serve(
+                &database,
+                file_store.as_ref(),
+                &capability_provider,
+                &args,
+                lease,
+            )
+            .await
             {
                 tracing::error!("Workspace {}: {error:#}", workspace.0);
             }
@@ -271,7 +279,7 @@ pub async fn run(
 async fn serve(
     database: &Database,
     file_store: &dyn FileStore,
-    network: &NetworkManager,
+    capability_provider: &CapabilityProvider,
     args: &WorkspaceArgs,
     lease: WorkspaceLease,
 ) -> Result<()> {
@@ -283,7 +291,7 @@ async fn serve(
         ),
     );
     let ended = tokio::select! {
-        ended = holder.lifecycle(database, file_store, network, args) => ended,
+        ended = holder.lifecycle(database, file_store, capability_provider, args) => ended,
         lost = keep_renewed(&lease) => lost,
     };
     if let Some(vm) = holder.vm.take()

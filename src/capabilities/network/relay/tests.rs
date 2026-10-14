@@ -1,5 +1,5 @@
 use super::*;
-use crate::network::{CHANNEL_CAPACITY, GUEST, GUEST_V6, NetworkAttachment};
+use crate::capabilities::network::{CHANNEL_CAPACITY, GUEST, GUEST_V6, NetworkAttachment};
 use anyhow::Result;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use tokio::net::{TcpListener, UdpSocket};

@@ -1,0 +1,251 @@
+//! The network capability: a workspace VM reaches the network only through a relay on its own
+//! host, attached to the guest's data card, `eth1`. Start at [`Network`]. `relay` terminates
+//! the guest's TCP and dials out from the host, as `policy` admits; `socket` carries frames
+//! between QEMU and an attachment.
+mod policy;
+mod relay;
+mod socket;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::fd::{AsRawFd, OwnedFd},
+    path::Path,
+    sync::Arc,
+};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::{process::Command, sync::mpsc};
+use tracing::instrument;
+
+use self::socket::SocketAdapter;
+use super::Capability;
+use crate::vm::qemu::{Guest, Nic, Qmp};
+
+pub use self::policy::NetworkPolicy;
+
+/// `eth1`: the data card, through this host's relay. Its slot follows the channel card's, as
+/// [`Nic`] requires.
+pub(crate) const DATA_NIC: Nic = Nic {
+    slot: 4,
+    mac: "52:54:00:12:34:57",
+};
+
+/// Frames buffered in each direction between a VM and its relay.
+const CHANNEL_CAPACITY: usize = 64;
+
+/// The data network's addresses. The relay answers as the gateway, which is also the guest's
+/// DNS server, and the guest image configures its side with the guest's address.
+pub(crate) const GATEWAY: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+pub(crate) const GUEST: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
+
+pub(crate) const PREFIX: u8 = 24;
+
+/// The gateway's IPv6 address, in a unique local prefix. Guests prefer IPv4 over a unique local
+/// source for destinations that have both, so they use IPv6 mainly where it's the only way.
+pub(crate) const GATEWAY_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+
+pub(crate) const GUEST_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+
+pub(crate) const PREFIX_V6: u8 = 64;
+
+/// The host file naming its DNS resolvers.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// The network capability: the data card, `eth1`, through a relay on this host that admits
+/// what `policy` admits. Stored as the policy alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Network {
+    pub policy: NetworkPolicy,
+}
+
+/// This host's provider of the network capability, created once per process as part of its
+/// [`CapabilityProvider`](super::CapabilityProvider).
+/// It scales with the workspaces on its host: each attachment gets its own relay, which
+/// forwards the guest's DNS to the host's resolver.
+#[derive(Clone)]
+pub struct NetworkManager {
+    resolver: SocketAddr,
+}
+
+impl NetworkManager {
+    /// Uses the first `nameserver` in the host's `/etc/resolv.conf` as the guests' resolver.
+    ///
+    /// # Errors
+    /// - The file can't be read or names no nameserver.
+    pub fn new() -> Result<Self> {
+        let path = Path::new(RESOLV_CONF);
+        let contents =
+            std::fs::read_to_string(path).with_context(|| format!("Read {}", path.display()))?;
+        let resolver = nameserver(&contents)
+            .with_context(|| format!("{} names no nameserver", path.display()))?;
+
+        Ok(Self {
+            resolver: (resolver, relay::DNS_PORT).into(),
+        })
+    }
+
+    /// Starts a relay for one QEMU process, admitting the connections `policy` admits, and
+    /// returns the VM's end. The relay runs until the attachment is dropped, which happens when
+    /// the VM's network adapter closes.
+    #[instrument(skip_all)]
+    fn attach(&self, policy: NetworkPolicy) -> NetworkAttachment {
+        let (outbound, from_guest) = mpsc::channel(CHANNEL_CAPACITY);
+        let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
+        tokio::spawn(relay::run(
+            from_guest,
+            to_guest,
+            self.resolver,
+            Arc::new(policy),
+        ));
+
+        NetworkAttachment { outbound, inbound }
+    }
+}
+
+/// A VM's end of its relay. Each message is one complete Ethernet frame.
+struct NetworkAttachment {
+    outbound: mpsc::Sender<Bytes>,
+    inbound: mpsc::Receiver<Bytes>,
+}
+
+impl Capability for Network {
+    type Provider = NetworkManager;
+
+    type Live = SocketAdapter;
+
+    /// Starts a relay for this policy, and the adapter carrying its frames, then adds the data
+    /// card on the adapter's socket.
+    ///
+    /// Launching the network capability, each time QEMU starts:
+    ///
+    /// ```mermaid
+    /// sequenceDiagram
+    ///     %% title: Launching the network capability
+    ///     %% profile: vm-create
+    ///     participant WS as Workspace service
+    ///     participant R as Relay
+    ///     participant A as Socket adapter
+    ///     participant Q as QEMU
+    ///     loop each QEMU process started with the network capability
+    ///         %% span: capabilities::launch > network::launch
+    ///         WS->>WS: launch the network capability [takes {{network::launch}}]
+    ///         %% span: network::launch > network::attach
+    ///         WS->>R: start a relay task that admits what the policy admits and forwards DNS to the host's resolver [takes {{network::attach}}]
+    ///         %% span: network::launch > socket::start
+    ///         WS->>A: create a socket pair and start the task carrying frames between one end and the relay [takes {{socket::start}}]
+    ///         %% span: network::launch > network::attach_data_nic
+    ///         WS->>Q: add the data card, eth1, at its fixed slot and MAC, on the pair's other end, which only QEMU inherits [takes {{network::attach_data_nic}}]
+    ///     end
+    /// ```
+    #[instrument(skip_all)]
+    fn launch(&self, provider: &NetworkManager, command: &mut Command) -> Result<SocketAdapter> {
+        let (socket, adapter) = SocketAdapter::start(provider.attach(self.policy.clone()))?;
+        attach_data_nic(command, socket);
+
+        Ok(adapter)
+    }
+
+    /// Attaches nothing: the data card's state saves with the guest's memory, and its relay and
+    /// adapter run on the host.
+    ///
+    /// Plugging the network capability, each time the guest becomes runnable:
+    ///
+    /// ```mermaid
+    /// sequenceDiagram
+    ///     %% title: Plugging the network capability
+    ///     %% profile: vm-save
+    ///     participant WS as Workspace service
+    ///     loop each time a guest with the network capability becomes runnable
+    ///         %% span: capabilities::plug > network::plug
+    ///         WS->>WS: attach nothing [takes {{network::plug}}]
+    ///     end
+    /// ```
+    #[instrument(skip_all)]
+    async fn plug(
+        &self,
+        _provider: &NetworkManager,
+        _live: &mut SocketAdapter,
+        _qmp: &Qmp,
+        _guest: &Guest,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Detaches nothing, as for `plug`.
+    ///
+    /// Unplugging the network capability, before each save:
+    ///
+    /// ```mermaid
+    /// sequenceDiagram
+    ///     %% title: Unplugging the network capability
+    ///     %% profile: vm-save
+    ///     participant WS as Workspace service
+    ///     loop each save of a guest with the network capability
+    ///         %% span: capabilities::unplug > network::unplug
+    ///         WS->>WS: detach nothing [takes {{network::unplug}}]
+    ///     end
+    /// ```
+    #[instrument(skip_all)]
+    async fn unplug(&self, _live: &mut SocketAdapter, _qmp: &Qmp, _guest: &Guest) -> Result<()> {
+        Ok(())
+    }
+
+    /// Closes the adapter, which ends the relay.
+    ///
+    /// Closing the network capability, each time QEMU stops:
+    ///
+    /// ```mermaid
+    /// sequenceDiagram
+    ///     %% title: Closing the network capability
+    ///     %% profile: vm-hibernate
+    ///     participant WS as Workspace service
+    ///     participant A as Socket adapter
+    ///     participant R as Relay
+    ///     loop each QEMU process with the network capability that stops
+    ///         %% span: capabilities::close > network::close
+    ///         WS->>WS: close the network capability, while QEMU still runs [takes {{network::close}}]
+    ///         %% span: network::close > socket::close
+    ///         WS->>A: abort the adapter's task and wait for it to end [takes {{socket::close}}]
+    ///         %% span end: network::close > socket::close
+    ///         A->>R: the task's end drops the relay's attachment, so the relay task ends
+    ///     end
+    /// ```
+    #[instrument(skip_all)]
+    async fn close(live: SocketAdapter) -> Result<()> {
+        live.close().await
+    }
+}
+
+/// Attaches the data card, `eth1`, to the relay at the other end of `socket`.
+#[instrument(skip_all)]
+fn attach_data_nic(command: &mut Command, socket: OwnedFd) {
+    command.args([
+        "-netdev",
+        &format!("socket,id=data,fd={}", socket.as_raw_fd()),
+        "-device",
+        &DATA_NIC.device("data"),
+    ]);
+
+    // Only the child clears CLOEXEC; other concurrent spawns cannot inherit this FD.
+    unsafe {
+        command.pre_exec(move || {
+            rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::empty()).map_err(Into::into)
+        });
+    }
+}
+
+/// The first `nameserver` address in a resolv.conf.
+fn nameserver(resolv_conf: &str) -> Option<IpAddr> {
+    resolv_conf.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some("nameserver"))
+            .then(|| words.next()?.parse().ok())
+            .flatten()
+    })
+}

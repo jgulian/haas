@@ -9,13 +9,13 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use haas::{
+    capabilities::{Capabilities, Network, NetworkPolicy},
     database::{
         EntryType, EventId, Keyed, ModelCaller, NewEntry, NewThread, Target, ThreadId,
         ThreadMetadata, WorkspaceId,
     },
     file_store::ObjectKey,
     harness::HarnessType,
-    network::NetworkPolicy,
     vm::{
         DeviceConfig, Gpu, Resources, Usage,
         qemu::{Base, Recipe},
@@ -130,10 +130,14 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
                 kind: "nvidia-l4".into(),
                 count: NonZeroU16::new(2).unwrap(),
             }),
-            network: NetworkPolicy::new(
-                Some(vec!["pypi.org".into(), "files.pythonhosted.org".into()]),
-                vec!["files.pythonhosted.org".into()],
-            )?,
+            capabilities: Capabilities {
+                network: Some(Network {
+                    policy: NetworkPolicy::new(
+                        Some(vec!["pypi.org".into(), "files.pythonhosted.org".into()]),
+                        vec!["files.pythonhosted.org".into()],
+                    )?,
+                }),
+            },
         }
     );
     assert_eq!(

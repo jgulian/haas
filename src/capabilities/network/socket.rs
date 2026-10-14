@@ -1,3 +1,5 @@
+//! Carries Ethernet frames between QEMU's socket network and a relay's attachment. Start at
+//! [`SocketAdapter::start`].
 #[cfg(test)]
 mod tests;
 
@@ -11,16 +13,26 @@ use tokio::{
     task::JoinHandle,
 };
 
+use tracing::instrument;
+
 use super::NetworkAttachment;
 
 const MAX_FRAME: usize = 65536;
 
+/// The task carrying one QEMU process's data card frames to and from its relay, which ends when
+/// QEMU closes its end or the adapter is closed or dropped.
 pub(crate) struct SocketAdapter {
     task: JoinHandle<Result<()>>,
 }
 
 impl SocketAdapter {
-    pub(crate) fn start(attachment: NetworkAttachment) -> Result<(OwnedFd, Self)> {
+    /// Starts carrying `attachment`'s frames over a new socket pair, and returns the end QEMU
+    /// takes.
+    ///
+    /// # Errors
+    /// - The socket pair can't be created.
+    #[instrument(skip_all)]
+    pub(super) fn start(attachment: NetworkAttachment) -> Result<(OwnedFd, Self)> {
         let (stream, peer) = UnixStream::pair()?;
         let peer = peer.into_std()?.into();
         let task = tokio::spawn(async move { exchange(stream, attachment).await });
@@ -28,7 +40,12 @@ impl SocketAdapter {
         Ok((peer, Self { task }))
     }
 
-    pub(crate) async fn close(mut self) -> Result<()> {
+    /// Stops the task and waits for it to end.
+    ///
+    /// # Errors
+    /// - The task failed before it was stopped.
+    #[instrument(skip_all)]
+    pub(super) async fn close(mut self) -> Result<()> {
         self.task.abort();
         match (&mut self.task).await {
             Ok(result) => result,

@@ -9,7 +9,7 @@ use std::{
 use tokio::time::{sleep, timeout};
 use tracing::{Instrument, info_span, instrument};
 
-use crate::{network::NetworkAttachment, vm::Usage};
+use crate::{capabilities::CapabilityProvider, vm::Usage};
 
 use super::{
     config::Config,
@@ -35,7 +35,8 @@ pub(super) struct Machine {
 }
 
 impl Machine {
-    /// Starts QEMU on `disks` and waits until QMP answers.
+    /// Starts QEMU on `disks`, with the capabilities `config` selects launched from `capability_provider`,
+    /// and waits until QMP answers.
     ///
     /// With `restore_version`, QEMU waits paused for incoming migration instead of booting.
     ///
@@ -43,7 +44,7 @@ impl Machine {
     /// - The runtime directory exists and is empty; `disks` exist in the VM's `disks/`.
     ///
     /// # Errors
-    /// - Invalid `config`.
+    /// - Invalid `config`, or a capability fails to launch.
     /// - QEMU fails to start, exits, or does not answer QMP in time; the error includes its log.
     /// - The running QEMU's version differs from `restore_version`.
     #[instrument(skip_all)]
@@ -54,7 +55,7 @@ impl Machine {
         restore_version: Option<&Value>,
         token: i64,
         platform: String,
-        attachment: NetworkAttachment,
+        capability_provider: &CapabilityProvider,
     ) -> Result<Self> {
         let mut process = Process::spawn(
             &config,
@@ -62,7 +63,7 @@ impl Machine {
             disks,
             &Guest::qemu_arguments(),
             restore_version.is_some(),
-            attachment,
+            capability_provider,
         )?;
 
         let version = wait_for_qmp(&mut process, &Runtime::of(&directory).qemu_log()).await?;

@@ -3,7 +3,7 @@
 use anyhow::Result;
 use clap::Parser;
 use haas::{
-    network::NetworkManager,
+    capabilities::{CapabilityProvider, NetworkManager},
     service::{SharedArgs, shutdown_signal},
     workspace::{self, WorkspaceArgs},
 };
@@ -26,9 +26,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     cli.shared.init_tracing()?;
     let (database, file_store) = cli.shared.open().await?;
-    let network = NetworkManager::new()?;
+    let capability_provider = CapabilityProvider {
+        network: NetworkManager::new()?,
+    };
     tokio::select! {
-        ran = workspace::run(database, file_store, network, cli.workspace) => ran?,
+        ran = workspace::run(database, file_store, capability_provider, cli.workspace) => ran?,
         stopped = shutdown_signal() => stopped?,
     }
 

@@ -41,7 +41,7 @@ use super::{
     layout::{DiskFiles, IMAGE_DISK, IMAGE_IDENTITY, IMAGE_SEED},
 };
 use crate::{
-    network::{NetworkManager, NetworkPolicy},
+    capabilities::CapabilityProvider,
     vm::{
         fs::{publish, sync_file},
         quote,
@@ -128,7 +128,8 @@ impl Images {
 
     /// The image `recipe` describes, built first, along with its parent, when this root lacks
     /// it. Building takes minutes and runs one at a time on a root; a VM that bakes it runs with
-    /// `accelerator` on a relay from `network` that admits every connection.
+    /// `accelerator` and the default capabilities from `capability_provider`, whose network admits every
+    /// connection.
     ///
     /// # Errors
     /// - The root can't be created or locked, or a file system operation fails.
@@ -141,7 +142,7 @@ impl Images {
     pub async fn ensure(
         &self,
         recipe: &Recipe,
-        network: &NetworkManager,
+        capability_provider: &CapabilityProvider,
         accelerator: Accelerator,
     ) -> Result<Image> {
         let id = recipe.id();
@@ -151,7 +152,9 @@ impl Images {
         }
 
         let parent = match recipe.parent() {
-            Some(parent) => Some(Box::pin(self.ensure(&parent, network, accelerator)).await?),
+            Some(parent) => {
+                Some(Box::pin(self.ensure(&parent, capability_provider, accelerator)).await?)
+            }
             None => None,
         };
         tokio::fs::create_dir_all(&self.root)
@@ -172,7 +175,7 @@ impl Images {
             &id,
             parent.as_ref(),
             staging.path(),
-            network,
+            capability_provider,
             accelerator,
         )
         .await?;
@@ -276,7 +279,7 @@ impl Images {
         id: &str,
         parent: Option<&Image>,
         staging: &Path,
-        network: &NetworkManager,
+        capability_provider: &CapabilityProvider,
         accelerator: Accelerator,
     ) -> Result<()> {
         let image = Image::in_directory(staging);
@@ -333,12 +336,7 @@ impl Images {
             .seed(&image.seed)
             .identity(&image.identity_file)
             .accelerator(accelerator)
-            .spawn(
-                None,
-                &vm_directory,
-                1,
-                network.attach(NetworkPolicy::default()),
-            )
+            .spawn(None, &vm_directory, 1, capability_provider)
             .await?;
         let baked = timeout(BAKE_TIMEOUT, bake(vm, recipe))
             .await

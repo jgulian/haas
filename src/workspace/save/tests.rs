@@ -13,6 +13,7 @@ fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
             "accelerator": "tcg",
             "machine": "q35",
             "cpu": "qemu64",
+            "capabilities": { "network": { "allow": null, "deny": [] } },
         },
         "qemu_version": {},
         "platform": "alpine",

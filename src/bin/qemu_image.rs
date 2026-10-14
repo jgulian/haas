@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use haas::{
-    network::NetworkManager,
+    capabilities::{CapabilityProvider, NetworkManager},
     vm::qemu::{Accelerator, Base, Images, Recipe},
 };
 
@@ -42,7 +42,13 @@ async fn main() -> Result<()> {
     match options.command {
         Operation::Build { base, accelerator } => {
             let image = images
-                .ensure(&Recipe::from(base), &NetworkManager::new()?, accelerator)
+                .ensure(
+                    &Recipe::from(base),
+                    &CapabilityProvider {
+                        network: NetworkManager::new()?,
+                    },
+                    accelerator,
+                )
                 .await?;
             println!(
                 "{}",

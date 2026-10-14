@@ -6,8 +6,8 @@ use axum::Router;
 use clap::Parser;
 use haas::{
     api::{self, ApiArgs},
+    capabilities::{CapabilityProvider, NetworkManager},
     harness::manager::{self, HarnessManagerArgs},
-    network::NetworkManager,
     service::{SharedArgs, shutdown_signal},
     workspace::{self, WorkspaceArgs},
 };
@@ -35,7 +35,9 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     cli.shared.init_tracing()?;
     let (database, file_store) = cli.shared.open().await?;
-    let network = NetworkManager::new()?;
+    let capability_provider = CapabilityProvider {
+        network: NetworkManager::new()?,
+    };
     let router = Router::new().merge(api::router(database.clone(), file_store.clone()));
 
     let listen = cli.api.api_listen;
@@ -45,7 +47,7 @@ async fn main() -> Result<()> {
     tokio::select! {
         served = axum::serve(listener, router) => served?,
         managed = manager::run(database.clone(), file_store.clone(), cli.harness) => managed?,
-        ran = workspace::run(database, file_store, network, cli.workspace) => ran?,
+        ran = workspace::run(database, file_store, capability_provider, cli.workspace) => ran?,
         stopped = shutdown_signal() => stopped?,
     }
 

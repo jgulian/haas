@@ -7,7 +7,7 @@ use std::{
 use tracing::instrument;
 
 use crate::{
-    network::NetworkAttachment,
+    capabilities::{Capabilities, CapabilityProvider},
     vm::{
         Resources,
         fs::{copy_sync, sync_file},
@@ -41,6 +41,7 @@ impl QemuBuilder {
                 accelerator: Accelerator::Kvm,
                 machine: "q35".into(),
                 cpu: "qemu64".into(),
+                capabilities: Capabilities::default(),
             },
             disk: disk.as_ref().into(),
             seed: None,
@@ -51,6 +52,12 @@ impl QemuBuilder {
 
     pub fn resources(mut self, value: Resources) -> Self {
         self.config.resources = value;
+
+        self
+    }
+
+    pub fn capabilities(mut self, value: Capabilities) -> Self {
+        self.config.capabilities = value;
 
         self
     }
@@ -86,7 +93,8 @@ impl QemuBuilder {
     }
 
     /// Prepares `directory` for a new VM whose workspace disk holds `archive`'s files, or none,
-    /// then launches it there, as a restore unpacks a save before launching.
+    /// then launches it there with its capabilities from `capability_provider`, as a restore unpacks a save
+    /// before launching.
     ///
     /// # Assumptions
     /// - `directory` contains no runtime, disks or image files yet.
@@ -100,7 +108,7 @@ impl QemuBuilder {
         archive: Option<&Path>,
         directory: &Path,
         token: i64,
-        attachment: NetworkAttachment,
+        capability_provider: &CapabilityProvider,
     ) -> Result<Qemu> {
         let directory = tokio::fs::canonicalize(directory)
             .await
@@ -115,7 +123,7 @@ impl QemuBuilder {
                 None,
                 token,
                 platform,
-                attachment,
+                capability_provider,
             )
             .await?,
         )

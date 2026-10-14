@@ -1,5 +1,5 @@
 use super::*;
-use crate::network::CHANNEL_CAPACITY;
+use crate::capabilities::network::CHANNEL_CAPACITY;
 use tokio::sync::mpsc;
 use tokio::time::{Duration, timeout};
 

@@ -19,7 +19,8 @@
 //! - [`vm`]: the VMs behind workspaces, with QEMU as the backend.
 //! - [`tools`]: the workspace operations harnesses request.
 //! - [`timing`]: the poll intervals, lease durations and timeouts the units choose.
-//! - [`network`]: relay networking attached to workspace VMs.
+//! - [`capabilities`]: what a workspace VM is given beyond the secure core, such as relay
+//!   networking.
 //!
 //! Clients use the [HTTP API](../api/) or the [Python SDK](../python/) built on it, whose
 //! references `scripts/docs.py` builds beside these docs, with an [index of every
@@ -109,10 +110,10 @@
 //! metadata and clock, which run no command of the client's, and the model and client answers are
 //! scripted.
 pub mod api;
+pub mod capabilities;
 pub mod database;
 pub mod file_store;
 pub mod harness;
-pub mod network;
 pub mod service;
 mod timing;
 pub mod tools;

@@ -1,6 +1,5 @@
-//! What a workspace's VM is given: its size, its GPUs and the network policy its data card
-//! follows. Fixed when the workspace is created and stored with it. It imports only
-//! [`crate::network`].
+//! What a workspace's VM is given: its size, its GPUs and its capabilities. Fixed when the
+//! workspace is created and stored with it. It imports only [`crate::capabilities`].
 
 #[cfg(test)]
 mod tests;
@@ -10,7 +9,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::network::NetworkPolicy;
+use crate::capabilities::Capabilities;
 
 /// How large a VM is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,5 +44,5 @@ pub struct Gpu {
 pub struct DeviceConfig {
     pub resources: Resources,
     pub gpu: Option<Gpu>,
-    pub network: NetworkPolicy,
+    pub capabilities: Capabilities,
 }

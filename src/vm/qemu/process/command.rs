@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use std::{fs::File, path::Path, process::Stdio};
 use tokio::process::Command;
 
-use crate::network::{NetworkAttachment, socket::SocketAdapter};
+use crate::capabilities::{CapabilityProvider, Lives};
 
 use super::{
     super::{
@@ -15,24 +15,25 @@ use super::{
             DiskChains, DiskFiles, ImageFiles, OS_DISK, Runtime, WORKSPACE_DISK, disk_format,
         },
     },
-    Sockets, network,
+    Sockets,
 };
 
 /// Builds the command that starts QEMU on the tops of `disks`, with its QMP and guest agent
-/// sockets in `sockets`, the guest channel's network from `channel`, and starting the data
-/// NIC's adapter.
+/// sockets in `sockets`, the guest channel's network from `channel`, and the devices of the
+/// capabilities `config` selects, launching them from `capability_provider`. Their devices come after
+/// the channel's card and before the disks, so their fixed slots stay free.
 ///
 /// # Errors
-/// - Paths are not UTF-8, the QEMU log cannot be created, or the adapter fails to start.
+/// - Paths are not UTF-8, the QEMU log cannot be created, or a capability fails to launch.
 pub(super) fn build(
     config: &Config,
     directory: &Path,
     disks: &DiskChains,
     sockets: &Sockets,
     channel: &[String],
-    attachment: NetworkAttachment,
+    capability_provider: &CapabilityProvider,
     incoming: bool,
-) -> Result<(Command, SocketAdapter)> {
+) -> Result<(Command, Lives)> {
     let logs = Runtime::of(directory);
     let seed = ImageFiles::of(directory).seed();
     let files = DiskFiles::of(directory);
@@ -87,8 +88,7 @@ pub(super) fn build(
             "virtserialport,bus=serial0.0,chardev=qga0,name=org.qemu.guest_agent.0",
         ]);
     cmd.args(channel);
-    let (socket, adapter) = SocketAdapter::start(attachment)?;
-    network::socket(&mut cmd, socket);
+    let lives = config.capabilities.launch(capability_provider, &mut cmd)?;
 
     cmd.args(["-drive", &drive_of(WORKSPACE_DISK, &disks.workspace)?]);
 
@@ -100,7 +100,7 @@ pub(super) fn build(
         cmd.args(["-incoming", "defer", "-S"]);
     }
 
-    Ok((cmd, adapter))
+    Ok((cmd, lives))
 }
 
 fn qmp_option(socket: &Path) -> Result<String> {

@@ -18,7 +18,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use haas::{
-    network::{NetworkManager, NetworkPolicy},
+    capabilities::{CapabilityProvider, NetworkManager},
     vm::{
         Resources,
         qemu::{Accelerator, Base, Image, Images, Manifest, Qemu, Recipe},
@@ -265,7 +265,7 @@ impl TrialRecord {
         &mut self,
         options: &Options,
         image: &Image,
-        network: &NetworkManager,
+        capability_provider: &CapabilityProvider,
         directory: &Path,
         spans: &SpanTimings,
     ) -> Result<()> {
@@ -277,11 +277,11 @@ impl TrialRecord {
             .seed(&image.seed)
             .identity(&image.identity_file)
             .accelerator(options.accelerator)
-            .spawn(None, directory, 1, network.attach(NetworkPolicy::default()))
+            .spawn(None, directory, 1, capability_provider)
             .await?;
         self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
 
-        vm.wait_until_ready().await?;
+        vm.wait_until_ready(capability_provider).await?;
         self.boot_to_ssh_seconds = Some(timer.elapsed().as_secs_f64());
         self.migration_parameters = Some(configure(&vm, options).await?);
 
@@ -319,7 +319,8 @@ impl TrialRecord {
                 output.stderr
             );
             generation += 1;
-            let (record, manifest) = persist(&mut vm, directory, generation, spans).await?;
+            let (record, manifest) =
+                persist(&mut vm, capability_provider, directory, generation, spans).await?;
             self.persists.push(record);
             last = Some(manifest);
         }
@@ -337,7 +338,9 @@ impl TrialRecord {
         generation += 1;
         let timer = Instant::now();
         spans.clear();
-        let hibernated = vm.hibernate(&save_name(generation)).await;
+        let hibernated = vm
+            .hibernate(&save_name(generation), capability_provider)
+            .await;
         self.guest_sync_seconds = spans.seconds("guest_sync");
         self.fsfreeze_seconds = spans.seconds("fsfreeze");
         self.freeze_to_stop_seconds = spans.seconds("stop");
@@ -355,20 +358,14 @@ impl TrialRecord {
 
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(
-            hibernated,
-            directory,
-            2,
-            network.attach(NetworkPolicy::default()),
-        )
-        .await;
+        let restored = Qemu::restore(hibernated, directory, 2, capability_provider).await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
         let mut restored = restored?;
         self.restore_seconds = Some(timer.elapsed().as_secs_f64());
 
-        restored.wait_until_ready().await?;
+        restored.wait_until_ready(capability_provider).await?;
         self.restore_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());
 
         let after = probe(&restored).await?;
@@ -381,20 +378,21 @@ impl TrialRecord {
 
         configure(&restored, options).await?;
         generation += 1;
-        let (_, persisted) = persist(&mut restored, directory, generation, spans).await?;
+        let (_, persisted) = persist(
+            &mut restored,
+            capability_provider,
+            directory,
+            generation,
+            spans,
+        )
+        .await?;
         restored.kill().await?;
         tokio::fs::rename(&runtime, directory.join("restored-runtime")).await?;
 
         let timer = Instant::now();
-        let mut recovered = Qemu::restore(
-            persisted,
-            directory,
-            3,
-            network.attach(NetworkPolicy::default()),
-        )
-        .await?;
+        let mut recovered = Qemu::restore(persisted, directory, 3, capability_provider).await?;
         self.recover_seconds = Some(timer.elapsed().as_secs_f64());
-        recovered.wait_until_ready().await?;
+        recovered.wait_until_ready(capability_provider).await?;
         self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());
         let state = probe(&recovered).await?;
         self.recovered = Some(state.clone());
@@ -414,13 +412,16 @@ fn save_name(generation: u64) -> String {
 
 async fn persist(
     vm: &mut Qemu,
+    capability_provider: &CapabilityProvider,
     directory: &Path,
     generation: u64,
     spans: &SpanTimings,
 ) -> Result<(PersistRecord, Manifest)> {
     spans.clear();
     let timer = Instant::now();
-    let manifest = vm.persist(&save_name(generation)).await?;
+    let manifest = vm
+        .persist(&save_name(generation), capability_provider)
+        .await?;
     let seconds = timer.elapsed().as_secs_f64();
 
     let chains = chains(&manifest)?;
@@ -645,9 +646,15 @@ async fn main() -> Result<()> {
         .context("run directory must be new under an existing parent")?;
     options.output = tokio::fs::canonicalize(&options.output).await?;
 
-    let network = NetworkManager::new()?;
+    let capability_provider = CapabilityProvider {
+        network: NetworkManager::new()?,
+    };
     let image = Images::new(&options.image_root)
-        .ensure(&Recipe::from(options.image), &network, options.accelerator)
+        .ensure(
+            &Recipe::from(options.image),
+            &capability_provider,
+            options.accelerator,
+        )
         .await?;
     let metadata = manifest(&options, &image).await?;
     tokio::fs::write(
@@ -674,7 +681,7 @@ async fn main() -> Result<()> {
             .run(
                 &options,
                 &image,
-                &network,
+                &capability_provider,
                 &options.output.join(format!("trial-{index}")),
                 &spans,
             )
