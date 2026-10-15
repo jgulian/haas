@@ -39,6 +39,23 @@ export function environmentBlock(system: string[]): EnvironmentBlock | undefined
   }
 }
 
+// The paragraphs of OpenCode's shell description that it renders from this host: its OS, its
+// `$SHELL` and its temporary directory. The shell's commands run in the workspace, whose platform
+// the environment block names, so none of them may reach the model.
+const hostParagraphs = [
+  /^Be aware: OS: [^\n]*, Shell: [^\n]*\n\n/m,
+  /^Use `[^`\n]*` for temporary work outside the workspace\.[^\n]*\n\n/m,
+];
+
+/** The shell description without the paragraphs that describe this host. */
+export function withoutHostDetails(description: string): string {
+  return hostParagraphs.reduce((text, paragraph) => {
+    if (!paragraph.test(text))
+      throw new Error(`Unrecognized OpenCode shell description: missing ${paragraph}`);
+    return text.replace(paragraph, "");
+  }, description);
+}
+
 export function replaceEnvironment(
   system: string[],
   block: EnvironmentBlock,

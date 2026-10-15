@@ -10,8 +10,21 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# The TMPDIR every check runs with, so every temporary file the tests and the HaaS processes
+# they start make lands here, under this checkout. Do not change it or let the environment
+# override it: the system default may be a small RAM-backed tmpfs that VM snapshots fill, and
+# concurrent runs from other checkouts must not share it.
+TMPDIR = ROOT / "target/tmp"
 PYTHON = ["uv", "run", "--frozen", "--all-packages", "--all-extras"]
-PYTEST = [*PYTHON, "pytest", "-c", "sdk/python/pyproject.toml"]
+# Only a failed test keeps its tmp_path, for inspection.
+PYTEST = [
+    *PYTHON,
+    "pytest",
+    "-c",
+    "sdk/python/pyproject.toml",
+    "-o",
+    "tmp_path_retention_policy=failed",
+]
 PYTHON_SOURCES = [
     "sdk/python",
     "tests/support/sim",
@@ -129,6 +142,9 @@ def main():
         ]:
             if shutil.which(executable) is None:
                 parser.error(f"{executable} must be on PATH for --qemu")
+
+    TMPDIR.mkdir(parents=True, exist_ok=True)
+    os.environ["TMPDIR"] = str(TMPDIR)
 
     run(["python3", "third_party/codex/fetch.py", "--check"])
     run(["cargo", "fmt", "--all", "--", "--check"])

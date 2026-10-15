@@ -336,7 +336,13 @@ async fn the_git_root_is_the_nearest_directory_holding_git_or_none() -> Result<(
         call(&sessions, found(&repository)).await?,
         json!(repository.to_str().unwrap())
     );
-    assert_eq!(call(&sessions, found(&outside)).await?, Value::Null);
+    // The temporary directory may itself sit in a checkout, so a directory beside the
+    // repository resolves to whatever holds that directory.
+    assert_eq!(
+        call(&sessions, found(&outside)).await?,
+        call(&sessions, found(root.path())).await?
+    );
+    assert_eq!(call(&sessions, found(Path::new("/"))).await?, Value::Null);
     assert!(!sessions.exists(), "the lookup creates no sessions");
 
     Ok(())

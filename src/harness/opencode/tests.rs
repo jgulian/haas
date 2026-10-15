@@ -224,6 +224,9 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
     // Nothing from the host user's home, such as their Claude Code skills, reaches the prompt.
     let home = std::env::var("HOME").unwrap();
     assert!(!body.to_string().contains(&home), "{body}");
+    // Nor does anything else of this host's, such as the temporary directory OpenCode offers.
+    let temp = std::env::temp_dir();
+    assert!(!body.to_string().contains(temp.to_str().unwrap()), "{body}");
     // Today's date comes from the workspace's clock, not this host's.
     assert!(
         body.to_string().contains("Today's date: Wed Sep 30 2026"),

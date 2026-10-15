@@ -1,6 +1,11 @@
 import { tool } from "@opencode-ai/plugin";
 import type { PatchedHooks, PatchedInput } from "./hooks.ts";
-import { environmentBlock, replaceEnvironment } from "./bridge.ts";
+import {
+  environmentBlock,
+  environmentSchema,
+  replaceEnvironment,
+  withoutHostDetails,
+} from "./bridge.ts";
 
 // The OpenCode harness writes this record into each session's metadata; the plugin keeps no
 // state of its own, so a session replayed on another server behaves the same.
@@ -16,16 +21,7 @@ const threadSchema = s
         })
         .strict(),
     ),
-    environment: s
-      .object({
-        directory: s.string().min(1),
-        worktree: s.string().min(1),
-        is_git_repo: s.boolean(),
-        platform: s.string().min(1),
-        date: s.string().min(1),
-      })
-      .strict()
-      .optional(),
+    environment: environmentSchema.strict().optional(),
   })
   .strict();
 
@@ -69,6 +65,9 @@ export const HaasThreadPlugin = async (input: PatchedInput): Promise<PatchedHook
       output.builtins = builtins;
       for (const { name, description, parameters } of (await thread(input.sessionID)).tools)
         output.tools.push({ id: name, description, parameters });
+    },
+    "tool.definition": async (input, output) => {
+      if (input.toolID === "bash") output.description = withoutHostDetails(output.description);
     },
     "tool.execute.override": async (input, output) => {
       if (input.origin.type === "local" && local.includes(input.tool)) return;
