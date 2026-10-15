@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use std::{fs::File, path::Path, process::Stdio};
 use tokio::process::Command;
 
-use crate::capabilities::{CapabilityProvider, Lives};
+use crate::capabilities::{CapabilityHandles, CapabilityProvider, Lives};
 
 use super::{
     super::{
@@ -20,11 +20,15 @@ use super::{
 
 /// Builds the command that starts QEMU on the tops of `disks`, with its QMP and guest agent
 /// sockets in `sockets`, the guest channel's network from `channel`, and the devices of the
-/// capabilities `config` selects, launching them from `capability_provider`. Their devices come after
+/// capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`. Their devices come after
 /// the channel's card and before the disks, so their fixed slots stay free.
 ///
 /// # Errors
 /// - Paths are not UTF-8, the QEMU log cannot be created, or a capability fails to launch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each service is passed on its own"
+)]
 pub(super) fn build(
     config: &Config,
     directory: &Path,
@@ -32,6 +36,7 @@ pub(super) fn build(
     sockets: &Sockets,
     channel: &[String],
     capability_provider: &CapabilityProvider,
+    capability_handles: &CapabilityHandles,
     incoming: bool,
 ) -> Result<(Command, Lives)> {
     let logs = Runtime::of(directory);
@@ -88,7 +93,9 @@ pub(super) fn build(
             "virtserialport,bus=serial0.0,chardev=qga0,name=org.qemu.guest_agent.0",
         ]);
     cmd.args(channel);
-    let lives = config.capabilities.launch(capability_provider, &mut cmd)?;
+    let lives = config
+        .capabilities
+        .launch(capability_provider, capability_handles, &mut cmd)?;
 
     cmd.args(["-drive", &drive_of(WORKSPACE_DISK, &disks.workspace)?]);
 

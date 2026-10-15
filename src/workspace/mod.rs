@@ -2,11 +2,12 @@
 //! workspace requests in order, saving the VM to the file store after every request that asks
 //! for a checkpoint, hibernates and releases a workspace left idle, answers what file reads and
 //! writes it can while hibernated, and takes a final save once it's deleted. It meets the other
-//! units only through the database and the file store, and drives the QEMU backend directly.
-//! Start at [`run`]; [`capacity`] tracks what this host has left to give, [`holder`] serves
-//! one claim of a workspace, [`save`] names a save's objects and moves them, [`runner`] runs
-//! commands inside the guest, [`files`] copies files in and out of it, and [`offline`] answers
-//! file requests from a hibernation's disk.
+//! units through the database and the file store, except that the API connects to its tunnel
+//! listener to carry the tunnels of the workspaces it holds, and drives the QEMU backend
+//! directly. Start at [`run`]; [`capacity`] tracks what this host has left to give, [`holder`]
+//! serves one claim of a workspace, [`save`] names a save's objects and moves them, [`runner`]
+//! runs commands inside the guest, [`files`] copies files in and out of it, [`offline`] answers
+//! file requests from a hibernation's disk, and [`tunnel`] is the tunnel listener.
 //!
 //! A workspace's life under one holder. A holder that loses its lease or fails kills the VM
 //! without saving and lets the lease expire, so the next holder restores from the checkpoint.
@@ -132,10 +133,12 @@ mod holder;
 mod offline;
 mod runner;
 mod save;
+pub(crate) mod tunnel;
 
 use std::{
     collections::HashMap,
     io::ErrorKind,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -149,9 +152,10 @@ use self::{
     capacity::Capacity,
     holder::{End, Holder},
     save::Saves,
+    tunnel::Tunnels,
 };
 use crate::{
-    capabilities::CapabilityProvider,
+    capabilities::{CapabilityHandles, CapabilityProvider},
     database::{Database, WorkspaceLease},
     file_store::FileStore,
     timing::{POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
@@ -203,16 +207,26 @@ pub struct WorkspaceArgs {
         value_delimiter = ','
     )]
     workspace_gpus: Vec<String>,
+    /// Where this host listens for the API to carry the tunnels of the workspaces it holds. The
+    /// API must reach it at the address it binds; port 0 picks a free port.
+    #[arg(
+        long,
+        env = "HAAS_WORKSPACE_TUNNEL_LISTEN",
+        default_value = "127.0.0.1:0"
+    )]
+    workspace_tunnel_listen: SocketAddr,
 }
 
 /// Claims workspaces with work as they appear and serves each one on its own task. It claims
 /// only workspaces whose VMs fit in the CPUs and memory its held workspaces leave free and ask
 /// for no GPU, and frees a workspace's share when its task ends. Each VM's capabilities draw on
 /// `capability_provider`. A task that fails logs the failure, stops its VM and lets its lease expire, so
-/// the next holder restores the latest save.
+/// the next holder restores the latest save. Meanwhile it serves the tunnels of the workspaces
+/// it holds.
 ///
 /// # Errors
-/// - The work root can't be created, or the database fails while claiming.
+/// - The work root can't be created, the tunnel listener can't be bound or fails, or the
+///   database fails while claiming.
 pub async fn run(
     database: Database,
     file_store: Arc<dyn FileStore>,
@@ -222,6 +236,24 @@ pub async fn run(
     tokio::fs::create_dir_all(&args.workspace_root)
         .await
         .context("Create the workspace root")?;
+    let (tunnels, listener) = Tunnels::bind(args.workspace_tunnel_listen).await?;
+    tokio::select! {
+        claimed = claim(database, file_store, capability_provider, &tunnels, args) => claimed,
+        served = tunnels.serve(listener) => served,
+    }
+}
+
+/// Claims workspaces and serves each one on its own task, as [`run`] describes.
+///
+/// # Errors
+/// - The database fails while claiming.
+async fn claim(
+    database: Database,
+    file_store: Arc<dyn FileStore>,
+    capability_provider: CapabilityProvider,
+    tunnels: &Tunnels,
+    args: WorkspaceArgs,
+) -> Result<()> {
     let args = Arc::new(args);
     let owner = format!("workspace-service-{}", Uuid::new_v4());
     let mut free = Capacity::new(args.workspace_cpus, args.workspace_memory_mib);
@@ -248,6 +280,7 @@ pub async fn run(
         let database = database.clone();
         let file_store = file_store.clone();
         let capability_provider = capability_provider.clone();
+        let tunnels = tunnels.clone();
         let args = args.clone();
         let holder = holders.spawn(async move {
             let workspace = lease.workspace().id;
@@ -255,6 +288,7 @@ pub async fn run(
                 &database,
                 file_store.as_ref(),
                 &capability_provider,
+                &tunnels,
                 &args,
                 lease,
             )
@@ -270,7 +304,7 @@ pub async fn run(
 }
 
 /// Holds one claimed workspace until it dies, hibernates, its lease is lost, or something
-/// fails, renewing the lease throughout. Whatever ends it, the VM is stopped. A dead
+/// fails, renewing the lease throughout and serving its tunnel through `tunnels`. Whatever ends it, the VM is stopped. A dead
 /// workspace's host directory is then removed and it is marked deleted, which releases it; if
 /// the removal fails, the lease expires and the next holder cleans up again; a hibernated one's keeps
 /// only its save's files and its lease is released; otherwise the directory keeps the latest
@@ -280,9 +314,13 @@ async fn serve(
     database: &Database,
     file_store: &dyn FileStore,
     capability_provider: &CapabilityProvider,
+    tunnels: &Tunnels,
     args: &WorkspaceArgs,
     lease: WorkspaceLease,
 ) -> Result<()> {
+    let capability_handles = CapabilityHandles::default();
+    let _holding = tunnels.hold(lease.workspace().id, capability_handles.network.clone());
+    lease.advertise_tunnel(tunnels.address()).await?;
     let mut holder = Holder::new(
         &lease,
         Saves::new(
@@ -291,7 +329,7 @@ async fn serve(
         ),
     );
     let ended = tokio::select! {
-        ended = holder.lifecycle(database, file_store, capability_provider, args) => ended,
+        ended = holder.lifecycle(database, file_store, capability_provider, &capability_handles, args) => ended,
         lost = keep_renewed(&lease) => lost,
     };
     if let Some(vm) = holder.vm.take()

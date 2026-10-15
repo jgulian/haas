@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use haas::{
-    capabilities::{CapabilityProvider, NetworkManager},
+    capabilities::{CapabilityHandles, CapabilityProvider, NetworkManager},
     database::{
         Commit, Consistency, Database, EventId, Keyed, ModelCaller, NewEntry, NewThread, Target,
         ThreadId, ThreadMetadata, WorkspaceId, WorkspaceState,
@@ -53,7 +53,13 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
     assert!(
         builder
             .clone()
-            .spawn(None, root.path(), 1, &capability_provider()?)
+            .spawn(
+                None,
+                root.path(),
+                1,
+                &capability_provider()?,
+                &CapabilityHandles::default()
+            )
             .await
             .is_err()
     );
@@ -64,7 +70,8 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
                 None,
                 &root.path().join("missing"),
                 1,
-                &capability_provider()?
+                &capability_provider()?,
+                &CapabilityHandles::default(),
             )
             .await
             .is_err()
@@ -106,7 +113,13 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
-        .spawn(None, &directory, 1, &capability_provider)
+        .spawn(
+            None,
+            &directory,
+            1,
+            &capability_provider,
+            &CapabilityHandles::default(),
+        )
         .await?;
     vm.wait_until_ready(&capability_provider).await?;
     let boot = tokio::time::timeout(
@@ -130,7 +143,14 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .hibernate("saves/hibernated", &capability_provider)
         .await?;
     stopped.kill().await?;
-    let mut restored = Qemu::restore(manifest, &directory, 2, &capability_provider).await?;
+    let mut restored = Qemu::restore(
+        manifest,
+        &directory,
+        2,
+        &capability_provider,
+        &CapabilityHandles::default(),
+    )
+    .await?;
     restored.wait_until_ready(&capability_provider).await?;
     reach_gateway(&restored, &metadata.root).await?;
     restored.kill().await?;
@@ -194,6 +214,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
             &vm_directory(root.path(), "vm")?,
             1,
             &capability_provider()?,
+            &CapabilityHandles::default(),
         )
         .await?;
     // Wait for cloud-init: SSH readiness alone does not imply boot setup is finished.
@@ -309,6 +330,7 @@ async fn a_user_defined_image_adds_its_packages_and_script() -> anyhow::Result<(
             &vm_directory(root.path(), "vm")?,
             1,
             &capability_provider()?,
+            &CapabilityHandles::default(),
         )
         .await?;
     vm.wait_until_ready(&capability_provider()?).await?;
@@ -340,7 +362,13 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
         .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
-        .spawn(None, &directory, 1, &capability_provider()?)
+        .spawn(
+            None,
+            &directory,
+            1,
+            &capability_provider()?,
+            &CapabilityHandles::default(),
+        )
         .await?;
     vm.wait_until_ready(&capability_provider()?).await?;
     assert!(vm.guest().exec("true").await?.success());
@@ -366,6 +394,7 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
             &vm_directory(root.path(), "vm")?,
             1,
             &capability_provider()?,
+            &CapabilityHandles::default(),
         )
         .await?;
     vm.wait_until_ready(&capability_provider()?).await?;
@@ -393,7 +422,13 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(SMALL)
-        .spawn(None, &directory, 1, &capability_provider()?)
+        .spawn(
+            None,
+            &directory,
+            1,
+            &capability_provider()?,
+            &CapabilityHandles::default(),
+        )
         .await?;
     vm.wait_until_ready(&capability_provider()?).await?;
 
@@ -420,7 +455,14 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .await?;
     stopped.kill().await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let restored = Qemu::restore(manifest, &directory, 2, &capability_provider()?).await?;
+    let restored = Qemu::restore(
+        manifest,
+        &directory,
+        2,
+        &capability_provider()?,
+        &CapabilityHandles::default(),
+    )
+    .await?;
     let skew = clock_skew(&restored).await?;
     anyhow::ensure!(
         skew < Duration::from_secs(2),
@@ -610,7 +652,13 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .seed(&image.seed)
         .identity(&image.identity_file)
         .accelerator(accelerator())
-        .spawn(None, &directory, 1, &capability_provider()?)
+        .spawn(
+            None,
+            &directory,
+            1,
+            &capability_provider()?,
+            &CapabilityHandles::default(),
+        )
         .await?;
     vm.wait_until_ready(&capability_provider()?).await?;
 

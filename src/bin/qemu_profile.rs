@@ -18,7 +18,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use haas::{
-    capabilities::{CapabilityProvider, NetworkManager},
+    capabilities::{CapabilityHandles, CapabilityProvider, NetworkManager},
     vm::{
         Resources,
         qemu::{Accelerator, Base, Image, Images, Manifest, Qemu, Recipe},
@@ -277,7 +277,13 @@ impl TrialRecord {
             .seed(&image.seed)
             .identity(&image.identity_file)
             .accelerator(options.accelerator)
-            .spawn(None, directory, 1, capability_provider)
+            .spawn(
+                None,
+                directory,
+                1,
+                capability_provider,
+                &CapabilityHandles::default(),
+            )
             .await?;
         self.spawn_seconds = Some(timer.elapsed().as_secs_f64());
 
@@ -358,7 +364,14 @@ impl TrialRecord {
 
         let timer = Instant::now();
         spans.clear();
-        let restored = Qemu::restore(hibernated, directory, 2, capability_provider).await;
+        let restored = Qemu::restore(
+            hibernated,
+            directory,
+            2,
+            capability_provider,
+            &CapabilityHandles::default(),
+        )
+        .await;
         self.unpack_seconds = spans.seconds("unpack");
         self.load_seconds = spans.seconds("load");
         self.thaw_seconds = spans.seconds("thaw");
@@ -390,7 +403,14 @@ impl TrialRecord {
         tokio::fs::rename(&runtime, directory.join("restored-runtime")).await?;
 
         let timer = Instant::now();
-        let mut recovered = Qemu::restore(persisted, directory, 3, capability_provider).await?;
+        let mut recovered = Qemu::restore(
+            persisted,
+            directory,
+            3,
+            capability_provider,
+            &CapabilityHandles::default(),
+        )
+        .await?;
         self.recover_seconds = Some(timer.elapsed().as_secs_f64());
         recovered.wait_until_ready(capability_provider).await?;
         self.recover_to_first_command_seconds = Some(timer.elapsed().as_secs_f64());

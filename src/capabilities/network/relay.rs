@@ -6,14 +6,14 @@ mod sniff;
 mod tests;
 
 use std::{
-    collections::{HashMap, hash_map::RandomState},
+    collections::{BTreeSet, HashMap, hash_map::RandomState},
     hash::{BuildHasher, Hasher},
     net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use bytes::{Buf, Bytes, BytesMut};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
@@ -27,13 +27,19 @@ use smoltcp::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, ToSocketAddrs, UdpSocket},
+    net::{
+        TcpStream, ToSocketAddrs, UdpSocket,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
     sync::{Notify, mpsc},
     task::{JoinHandle, JoinSet},
 };
 
 use self::sniff::Sniffed;
-use super::{GATEWAY, GATEWAY_V6, NetworkPolicy, PREFIX, PREFIX_V6};
+use super::{
+    GATEWAY, GATEWAY_V6, GUEST, NetworkPolicy, PREFIX, PREFIX_V6,
+    tunnel::{Caller, Inbound, RelayEnds, Routed, TunnelStream},
+};
 
 const BUFFER_SIZE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 128;
@@ -54,6 +60,9 @@ const NAME_WAIT: Duration = Duration::from_secs(2);
 /// The most of a connection's first bytes the relay holds while reading its name: a TLS
 /// record's largest plaintext and header, rounded up.
 const MAX_FIRST_BYTES: usize = 32 * 1024;
+/// The first of the ports the relay opens connections into the guest from, which run to the
+/// last port.
+const FIRST_LOCAL_PORT: u16 = 49152;
 
 struct FrameDevice {
     incoming: Option<Bytes>,
@@ -180,70 +189,46 @@ struct Connection {
 }
 
 impl Connection {
-    /// Accepts the guest's connection and dials `destination` for it. Under a `policy`, the
-    /// relay first reads the connection's name, refuses it with a reset unless the policy
-    /// admits it, and dials the name as the host resolves it, so the address the guest chose
-    /// can't pair an admitted name with another server; a connection without a name still
-    /// goes to `destination`.
-    fn new(
-        handle: SocketHandle,
-        destination: SocketAddr,
-        policy: Option<Arc<NetworkPolicy>>,
-        wake: Arc<Notify>,
-    ) -> Self {
+    /// Accepts the guest's connection, or opens one to it, and carries it to `peer`. A
+    /// connection the peer can't take, or that fails, resets the guest.
+    fn new(handle: SocketHandle, peer: Peer, wake: Arc<Notify>) -> Self {
         let (upstream, mut outgoing) = mpsc::channel::<Bytes>(1);
         let (incoming, downstream) = mpsc::channel(1);
 
         let task = tokio::spawn(async move {
             let transfer = async {
                 let mut first = BytesMut::new();
-                let stream = match policy {
-                    None => connect(destination).await?,
-                    Some(policy) => {
-                        let name = read_name(&mut outgoing, &mut first, &wake).await;
-                        ensure!(
-                            policy.admits(name.as_deref()),
-                            "The network policy refuses {}",
-                            name.as_deref().unwrap_or("a connection without a name")
-                        );
-                        match name {
-                            Some(name) => connect((name, destination.port())).await?,
-                            None => connect(destination).await?,
-                        }
-                    }
-                };
-                let (mut reader, mut writer) = stream.into_split();
+                let (mut reader, mut writer) = peer.open(&mut outgoing, &mut first, &wake).await?;
 
                 let read = async {
                     let mut buffer = vec![0; BUFFER_SIZE];
 
                     loop {
-                        let length = reader.read(&mut buffer).await?;
-                        let message = if length == 0 {
-                            Incoming::Eof
-                        } else {
-                            Incoming::Data(Bytes::copy_from_slice(&buffer[..length]))
+                        let message = match reader.read(&mut buffer).await? {
+                            Some(bytes) => Incoming::Data(bytes),
+                            None => Incoming::Eof,
                         };
+                        let ended = matches!(message, Incoming::Eof);
 
                         incoming.send(message).await?;
                         wake.notify_one();
 
-                        if length == 0 {
+                        if ended {
                             return Ok::<_, anyhow::Error>(());
                         }
                     }
                 };
 
                 let write = async {
-                    writer.write_all(&first).await?;
+                    if !first.is_empty() {
+                        writer.write(first.freeze()).await?;
+                    }
                     while let Some(bytes) = outgoing.recv().await {
                         wake.notify_one();
-                        writer.write_all(&bytes).await?;
+                        writer.write(bytes).await?;
                     }
 
-                    writer.shutdown().await?;
-
-                    Ok::<_, anyhow::Error>(())
+                    writer.finish().await
                 };
 
                 tokio::try_join!(read, write)?;
@@ -283,7 +268,10 @@ impl Connection {
             }
         } else if !socket.may_recv()
             && !socket.is_listening()
-            && socket.state() != tcp::State::SynReceived
+            && !matches!(
+                socket.state(),
+                tcp::State::SynReceived | tcp::State::SynSent | tcp::State::Closed
+            )
         {
             self.upstream.take();
         }
@@ -309,6 +297,163 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// Where a connection's other end is.
+enum Peer {
+    /// A host socket dialed to `destination`. Under a `policy`, the relay first reads the
+    /// connection's name, refuses it unless the policy admits it, and dials the name as the
+    /// host resolves it, so the address the guest chose can't pair an admitted name with
+    /// another server; a connection without a name still goes to `destination`.
+    Host {
+        destination: SocketAddr,
+        policy: Option<Arc<NetworkPolicy>>,
+    },
+    /// The workspace's caller, for a connection the guest opened to a routed address. Without
+    /// a caller the connection is refused.
+    Caller {
+        caller: Option<Caller>,
+        source: SocketAddr,
+        destination: SocketAddr,
+    },
+    /// A stream the host opened, for a connection the relay opens into the guest.
+    Stream(TunnelStream),
+}
+
+/// The half of a [`Peer`] the relay reads from.
+enum PeerReader {
+    Host(OwnedReadHalf),
+    Stream(mpsc::Receiver<Bytes>),
+}
+
+/// The half of a [`Peer`] the relay writes to.
+enum PeerWriter {
+    Host(OwnedWriteHalf),
+    Stream(mpsc::Sender<Bytes>),
+}
+
+impl Peer {
+    /// Opens the other end, reading the guest's first bytes into `first` when a policy needs
+    /// the connection's name.
+    ///
+    /// # Errors
+    /// - The policy refuses the connection, dialing fails, or no caller takes it.
+    async fn open(
+        self,
+        from_guest: &mut mpsc::Receiver<Bytes>,
+        first: &mut BytesMut,
+        wake: &Notify,
+    ) -> anyhow::Result<(PeerReader, PeerWriter)> {
+        let stream = match self {
+            Peer::Host {
+                destination,
+                policy: None,
+            } => connect(destination).await?,
+            Peer::Host {
+                destination,
+                policy: Some(policy),
+            } => {
+                let name = read_name(from_guest, first, wake).await;
+                ensure!(
+                    policy.admits(name.as_deref()),
+                    "The network policy refuses {}",
+                    name.as_deref().unwrap_or("a connection without a name")
+                );
+                match name {
+                    Some(name) => connect((name, destination.port())).await?,
+                    None => connect(destination).await?,
+                }
+            }
+            Peer::Caller {
+                caller,
+                source,
+                destination,
+            } => {
+                let (relay, caller_end) = TunnelStream::pair();
+                caller
+                    .context("No caller answers routed addresses")?
+                    .send(Routed {
+                        source,
+                        destination,
+                        stream: caller_end,
+                    })
+                    .await
+                    .ok()
+                    .context("The caller stopped answering routed addresses")?;
+
+                return Ok((
+                    PeerReader::Stream(relay.receiver),
+                    PeerWriter::Stream(relay.sender),
+                ));
+            }
+            Peer::Stream(stream) => {
+                return Ok((
+                    PeerReader::Stream(stream.receiver),
+                    PeerWriter::Stream(stream.sender),
+                ));
+            }
+        };
+        let (reader, writer) = stream.into_split();
+
+        Ok((PeerReader::Host(reader), PeerWriter::Host(writer)))
+    }
+}
+
+impl PeerReader {
+    /// The next bytes, using `buffer` for a host socket, or `None` at the end of the stream.
+    ///
+    /// # Errors
+    /// - The socket fails, or the stream's other end resets it.
+    async fn read(&mut self, buffer: &mut [u8]) -> anyhow::Result<Option<Bytes>> {
+        match self {
+            PeerReader::Host(reader) => {
+                let length = reader.read(buffer).await?;
+
+                Ok((length > 0).then(|| Bytes::copy_from_slice(&buffer[..length])))
+            }
+            PeerReader::Stream(receiver) => {
+                let bytes = receiver.recv().await.context("The stream was reset")?;
+
+                Ok((!bytes.is_empty()).then_some(bytes))
+            }
+        }
+    }
+}
+
+impl PeerWriter {
+    /// Sends `bytes`, which are never empty.
+    ///
+    /// # Errors
+    /// - The socket fails, or the stream's other end resets it.
+    async fn write(&mut self, bytes: Bytes) -> anyhow::Result<()> {
+        match self {
+            PeerWriter::Host(writer) => writer.write_all(&bytes).await?,
+            PeerWriter::Stream(sender) => sender
+                .send(bytes)
+                .await
+                .ok()
+                .context("The stream was reset")?,
+        }
+
+        Ok(())
+    }
+
+    /// Ends this direction of the stream.
+    ///
+    /// # Errors
+    /// - The socket fails, or the stream's other end resets it.
+    async fn finish(&mut self) -> anyhow::Result<()> {
+        match self {
+            PeerWriter::Host(writer) => writer.shutdown().await?,
+            PeerWriter::Stream(sender) => sender
+                .send(Bytes::new())
+                .await
+                .ok()
+                .context("The stream was reset")?,
+        }
+
+        Ok(())
     }
 }
 
@@ -440,15 +585,60 @@ async fn forward(query: Bytes, resolver: SocketAddr) -> anyhow::Result<Bytes> {
     Ok(answer.into())
 }
 
+/// The next port, from `next`, that no connection into the guest uses.
+fn local_port(next: &mut u16, connections: &HashMap<Flow, Connection>) -> u16 {
+    loop {
+        let port = *next;
+        *next = port.checked_add(1).unwrap_or(FIRST_LOCAL_PORT);
+        let used = connections.keys().any(|flow| {
+            flow.source.port() == port && flow.source.ip() == std::net::IpAddr::from(GATEWAY)
+        });
+        if !used {
+            return port;
+        }
+    }
+}
+
+/// Opens `flow`, from the gateway to a port on the guest, for `inbound`'s stream.
+fn open_inbound(
+    interface: &mut Interface,
+    sockets: &mut SocketSet<'static>,
+    flow: Flow,
+    inbound: Inbound,
+    wake: &Arc<Notify>,
+) -> Connection {
+    let mut socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
+        tcp::SocketBuffer::new(vec![0; BUFFER_SIZE]),
+    );
+    socket
+        .connect(
+            interface.context(),
+            (
+                IpAddress::from(flow.destination.ip()),
+                flow.destination.port(),
+            ),
+            (IpAddress::from(flow.source.ip()), flow.source.port()),
+        )
+        .expect("A new socket connects from a nonzero local port to a nonzero guest port");
+    let handle = sockets.add(socket);
+
+    Connection::new(handle, Peer::Stream(inbound.stream), wake.clone())
+}
+
 /// Relays the guest's IPv4 and IPv6 TCP connections through host sockets, as `policy` admits
 /// them, and its DNS to `resolver`, until either end of the VM's attachment is dropped. DNS to
 /// port 53 on any address, over UDP or TCP, reaches `resolver` whatever the policy, so all of
-/// the guest's plain DNS uses the host's resolver.
+/// the guest's plain DNS uses the host's resolver. A connection to one of `routes` goes to the
+/// caller `ends` names when it's opened, whatever the policy, and the connections `ends`
+/// receives are opened into the guest, from the gateway's address.
 pub(super) async fn run(
     mut from_guest: mpsc::Receiver<Bytes>,
     to_guest: mpsc::Sender<Bytes>,
     resolver: SocketAddr,
     policy: Arc<NetworkPolicy>,
+    routes: BTreeSet<SocketAddr>,
+    mut ends: RelayEnds,
 ) {
     let mut device = FrameDevice {
         incoming: None,
@@ -483,6 +673,7 @@ pub(super) async fn run(
     let mut dns = Dns::new(&mut sockets, resolver);
     let wake = Arc::new(Notify::new());
     let started = std::time::Instant::now();
+    let mut next_local_port = FIRST_LOCAL_PORT;
 
     loop {
         let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
@@ -505,13 +696,24 @@ pub(super) async fn run(
                 .is_ok()
             {
                 let handle = sockets.add(socket);
-                let connection = if flow.destination.port() == DNS_PORT {
-                    Connection::new(handle, resolver, None, wake.clone())
+                let peer = if flow.destination.port() == DNS_PORT {
+                    Peer::Host {
+                        destination: resolver,
+                        policy: None,
+                    }
+                } else if routes.contains(&flow.destination) {
+                    Peer::Caller {
+                        caller: ends.caller(),
+                        source: flow.source,
+                        destination: flow.destination,
+                    }
                 } else {
-                    let policy = policy.inspects().then(|| policy.clone());
-                    Connection::new(handle, flow.destination, policy, wake.clone())
+                    Peer::Host {
+                        destination: flow.destination,
+                        policy: policy.inspects().then(|| policy.clone()),
+                    }
                 };
-                connections.insert(flow, connection);
+                connections.insert(flow, Connection::new(handle, peer, wake.clone()));
             }
         }
 
@@ -547,6 +749,17 @@ pub(super) async fn run(
                 device.incoming = Some(frame);
             }
             _ = to_guest.closed() => return,
+            Some(inbound) = ends.inbound.recv() => {
+                if connections.len() < MAX_CONNECTIONS {
+                    let local = local_port(&mut next_local_port, &connections);
+                    let flow = Flow {
+                        source: SocketAddr::new(GATEWAY.into(), local),
+                        destination: SocketAddr::new(GUEST.into(), inbound.port.get()),
+                    };
+                    let connection = open_inbound(&mut interface, &mut sockets, flow, inbound, &wake);
+                    connections.insert(flow, connection);
+                }
+            }
             _ = wake.notified() => {},
             permit = to_guest.reserve(), if to_guest.capacity() == 0 => {
                 if permit.is_err() { return }

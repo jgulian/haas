@@ -1,4 +1,5 @@
 use std::{
+    net::SocketAddr,
     num::NonZeroU16,
     sync::atomic::{AtomicU32, Ordering},
     time::Duration,
@@ -475,6 +476,50 @@ async fn a_response_must_answer_an_existing_request_once() -> Result<()> {
                 .await?,
             Append::NotAnswerable,
             "{name}: one response per request"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tunnel_is_reachable_only_through_the_lease_that_advertised_it() -> Result<()> {
+    for TestDatabase { database, name, .. } in databases().await? {
+        let (workspace, _) = thread(&database).await?;
+        let address = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let crashed = database
+            .claim_workspace("crashed", Duration::from_millis(300), |_| true)
+            .await?
+            .unwrap();
+        crashed.advertise_tunnel(address(7000)).await?;
+        assert_eq!(
+            database.workspace_tunnel(workspace).await?,
+            Some(address(7000)),
+            "{name}"
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            database.workspace_tunnel(workspace).await?,
+            None,
+            "{name}: an expired lease advertises nothing"
+        );
+
+        let current = database
+            .claim_workspace("current", LEASE, |_| true)
+            .await?
+            .unwrap();
+        current.advertise_tunnel(address(7001)).await?;
+        crashed.advertise_tunnel(address(7000)).await?;
+        assert_eq!(
+            database.workspace_tunnel(workspace).await?,
+            Some(address(7001)),
+            "{name}: a lost lease can't advertise"
+        );
+        current.release().await?;
+        assert_eq!(
+            database.workspace_tunnel(workspace).await?,
+            None,
+            "{name}: a released lease advertises nothing"
         );
     }
 

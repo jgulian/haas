@@ -1,7 +1,8 @@
 use super::*;
-use crate::capabilities::network::{CHANNEL_CAPACITY, GUEST, GUEST_V6, NetworkAttachment};
+use crate::capabilities::network::{CHANNEL_CAPACITY, GUEST_V6, NetworkAttachment, Relay};
 use anyhow::Result;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+use std::num::NonZeroU16;
 use tokio::net::{TcpListener, UdpSocket};
 
 /// A resolver for tests that never use DNS.
@@ -63,6 +64,15 @@ impl Guest {
         self.sockets.add(socket)
     }
 
+    fn listen(&mut self, port: u16) -> SocketHandle {
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 4096]),
+            tcp::SocketBuffer::new(vec![0; 4096]),
+        );
+        socket.listen(port).unwrap();
+        self.sockets.add(socket)
+    }
+
     fn socket(&mut self, handle: SocketHandle) -> &mut tcp::Socket<'static> {
         self.sockets.get_mut(handle)
     }
@@ -100,9 +110,36 @@ fn setup(resolver: SocketAddr) -> (Guest, JoinHandle<()>) {
 }
 
 fn setup_with(resolver: SocketAddr, policy: NetworkPolicy) -> (Guest, JoinHandle<()>) {
+    let (guest, relay, _) = setup_routed(resolver, policy, &[]);
+    (guest, relay)
+}
+
+fn setup_routed(
+    resolver: SocketAddr,
+    policy: NetworkPolicy,
+    routes: &[SocketAddr],
+) -> (Guest, JoinHandle<()>, Relay) {
+    let handle = Relay::default();
+    let (guest, relay) = setup_bound(resolver, policy, routes, &handle);
+    (guest, relay, handle)
+}
+
+fn setup_bound(
+    resolver: SocketAddr,
+    policy: NetworkPolicy,
+    routes: &[SocketAddr],
+    handle: &Relay,
+) -> (Guest, JoinHandle<()>) {
     let (outbound, from_guest) = mpsc::channel(CHANNEL_CAPACITY);
     let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
-    let relay = tokio::spawn(run(from_guest, to_guest, resolver, Arc::new(policy)));
+    let relay = tokio::spawn(run(
+        from_guest,
+        to_guest,
+        resolver,
+        Arc::new(policy),
+        routes.iter().copied().collect(),
+        handle.ends(),
+    ));
     (Guest::new(NetworkAttachment { outbound, inbound }), relay)
 }
 
@@ -552,6 +589,198 @@ async fn a_blocklist_lets_connections_without_a_name_through_to_their_address() 
         assert_eq!((received.as_slice(), reset), (&b"ok"[..], false));
         server.await??;
         drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+/// A routed address that reaches nothing from the host.
+const ROUTE: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 5), 9418));
+
+/// Reads `stream` until its other end ends it, and returns the bytes, or `None` on a reset.
+async fn read_to_end(stream: &mut TunnelStream) -> Option<Vec<u8>> {
+    let mut received = Vec::new();
+    loop {
+        let bytes = stream.receiver.recv().await?;
+        if bytes.is_empty() {
+            return Some(received);
+        }
+        received.extend_from_slice(&bytes);
+    }
+}
+
+#[tokio::test]
+async fn a_routed_connection_goes_to_the_caller_whatever_the_policy() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut guest, relay, handle) =
+            setup_routed(NO_RESOLVER, allow(&["example.com"]), &[ROUTE]);
+        let (caller, mut routed) = mpsc::channel(1);
+        handle.answer_with(Some(caller));
+        let answer = tokio::spawn(async move {
+            let mut routed: Routed = routed.recv().await.unwrap();
+            assert_eq!(routed.destination, ROUTE);
+            assert_eq!(routed.source, SocketAddr::new(GUEST.into(), 40015));
+            let request = routed.stream.receiver.recv().await.unwrap();
+            routed
+                .stream
+                .sender
+                .send(Bytes::from_static(b"pong"))
+                .await
+                .unwrap();
+            routed.stream.sender.send(Bytes::new()).await.unwrap();
+            request
+        });
+        let (received, reset) = exchange(&mut guest, ROUTE, 40015, b"SSH-2.0-test\r\n").await?;
+        assert_eq!((received.as_slice(), reset), (&b"pong"[..], false));
+        assert_eq!(answer.await?, &b"SSH-2.0-test\r\n"[..]);
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_routed_connection_without_a_caller_is_reset() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut guest, relay, _handle) =
+            setup_routed(NO_RESOLVER, NetworkPolicy::default(), &[ROUTE]);
+        let (received, reset) = exchange(&mut guest, ROUTE, 40016, b"hello").await?;
+        assert_eq!((received.as_slice(), reset), (&b""[..], true));
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_caller_that_drops_its_end_resets_the_guest() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut guest, relay, handle) =
+            setup_routed(NO_RESOLVER, NetworkPolicy::default(), &[ROUTE]);
+        let (caller, mut routed) = mpsc::channel(1);
+        handle.answer_with(Some(caller));
+        let refuse = tokio::spawn(async move { drop(routed.recv().await) });
+        let (received, reset) = exchange(&mut guest, ROUTE, 40017, b"hello").await?;
+        assert_eq!((received.as_slice(), reset), (&b""[..], true));
+        refuse.await?;
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn the_host_opens_a_connection_to_a_port_on_the_guest() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut guest, relay, handle) = setup_routed(NO_RESOLVER, NetworkPolicy::default(), &[]);
+        let listening = guest.listen(3000);
+        let connect = tokio::spawn(async move {
+            let mut stream = handle
+                .connect(NonZeroU16::new(3000).unwrap())
+                .await
+                .unwrap();
+            stream
+                .sender
+                .send(Bytes::from_static(b"GET /"))
+                .await
+                .unwrap();
+            stream.sender.send(Bytes::new()).await.unwrap();
+            read_to_end(&mut stream).await
+        });
+        let mut received = Vec::new();
+        let mut answered = false;
+        while !connect.is_finished() {
+            guest.tick().await;
+            let socket = guest.socket(listening);
+            if socket.can_recv() {
+                socket.recv(|bytes| {
+                    received.extend_from_slice(bytes);
+                    (bytes.len(), ())
+                })?;
+            }
+            if !answered && !socket.may_recv() && socket.state() == tcp::State::CloseWait {
+                assert_eq!(
+                    socket.remote_endpoint().unwrap().addr,
+                    IpAddress::from(GATEWAY)
+                );
+                socket.send_slice(b"200 OK")?;
+                socket.close();
+                answered = true;
+            }
+        }
+        assert_eq!(received, b"GET /");
+        assert_eq!(connect.await?, Some(b"200 OK".to_vec()));
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_guest_port_nothing_listens_on_resets_the_stream() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut guest, relay, handle) = setup_routed(NO_RESOLVER, NetworkPolicy::default(), &[]);
+        let connect = tokio::spawn(async move {
+            let mut stream = handle
+                .connect(NonZeroU16::new(3001).unwrap())
+                .await
+                .unwrap();
+            read_to_end(&mut stream).await
+        });
+        while !connect.is_finished() {
+            guest.tick().await;
+        }
+        assert_eq!(connect.await?, None);
+        drop(guest);
+        relay.await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_relay_that_ended_refuses_new_connections_into_the_guest() -> Result<()> {
+    let (guest, relay, handle) = setup_routed(NO_RESOLVER, NetworkPolicy::default(), &[]);
+    drop(guest);
+    relay.await?;
+    assert!(
+        handle
+            .connect(NonZeroU16::new(3000).unwrap())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_handle_reaches_each_relay_bound_to_it_in_turn() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let handle = Relay::default();
+        let port = NonZeroU16::new(3000).unwrap();
+        assert!(handle.connect(port).await.is_err(), "no relay is bound yet");
+        let (caller, mut routed) = mpsc::channel(1);
+        handle.answer_with(Some(caller));
+
+        let (first, relay) = setup_bound(NO_RESOLVER, NetworkPolicy::default(), &[ROUTE], &handle);
+        drop(first);
+        relay.await?;
+        assert!(handle.connect(port).await.is_err(), "the bound relay ended");
+
+        let (mut second, relay) =
+            setup_bound(NO_RESOLVER, NetworkPolicy::default(), &[ROUTE], &handle);
+        assert!(
+            handle.connect(port).await.is_ok(),
+            "the next relay is bound"
+        );
+        let answered = tokio::spawn(async move { routed.recv().await.map(|r| r.destination) });
+        exchange(&mut second, ROUTE, 40018, b"hello").await?;
+        assert_eq!(answered.await?, Some(ROUTE));
+        drop(second);
         relay.await?;
         Ok::<_, anyhow::Error>(())
     })

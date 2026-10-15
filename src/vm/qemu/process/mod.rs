@@ -17,7 +17,7 @@ use tempfile::TempDir;
 use tokio::process::Child;
 
 use crate::{
-    capabilities::{CapabilityProvider, Lives},
+    capabilities::{CapabilityHandles, CapabilityProvider, Lives},
     vm::Usage,
 };
 
@@ -77,7 +77,7 @@ pub(super) struct Process {
 
 impl Process {
     /// Starts QEMU on the tops of `disks`, with the guest channel's network from `channel` and
-    /// the capabilities `config` selects launched from `capability_provider`; with `incoming`, it waits
+    /// the capabilities `config` selects launched from `capability_provider` and bound to `capability_handles`; with `incoming`, it waits
     /// paused for migration.
     ///
     /// # Errors
@@ -92,6 +92,7 @@ impl Process {
         channel: &[String],
         incoming: bool,
         capability_provider: &CapabilityProvider,
+        capability_handles: &CapabilityHandles,
     ) -> Result<Self> {
         let sockets = Sockets::create()?;
         let (mut cmd, lives) = command::build(
@@ -101,6 +102,7 @@ impl Process {
             &sockets,
             channel,
             capability_provider,
+            capability_handles,
             incoming,
         )?;
 

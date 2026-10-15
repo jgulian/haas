@@ -3,7 +3,8 @@
 `Haas` connects to the API and creates a `Workspace` from a directory, archive or Git source;
 each `Thread` on it runs an OpenCode or Codex harness. A `Responder` answers the threads' model
 calls, through a `Model` such as `haas.openai.OpenAIModel`, and their client `Tool`s. A thread's
-log is a list of `LogRow`s whose events are in `haas.events`. Start at `Haas`.
+log is a list of `LogRow`s whose events are in `haas.events`. A workspace's `Tunnel` carries
+`Stream`s between this machine and its guest. Start at `Haas`.
 """
 
 from ._api import Consistency, Gpu, NetworkConfig, Recipe, ResourcesConfig, VmUsage
@@ -34,6 +35,7 @@ from ._models import (
 )
 from ._responder import Responder
 from ._tools import Tool, tool
+from ._tunnel import Stream, Target, Tunnel
 
 __all__ = [
     "ALPINE_NETWORK_ALLOW",
@@ -59,10 +61,13 @@ __all__ = [
     "Recipe",
     "ResourcesConfig",
     "Responder",
+    "Stream",
+    "Target",
     "Thread",
     "ThreadBusy",
     "Tool",
     "ToolContext",
+    "Tunnel",
     "TurnFailed",
     "TurnResult",
     "VmUsage",

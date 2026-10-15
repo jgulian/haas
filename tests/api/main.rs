@@ -105,7 +105,11 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
         "consistency": { "model": true },
         "idempotency_key": "repo",
         "setup": "apk add python3",
-        "network": { "allow": ["PyPI.org.", "files.pythonhosted.org"], "deny": ["files.pythonhosted.org"] },
+        "network": {
+            "allow": ["PyPI.org.", "files.pythonhosted.org"],
+            "deny": ["files.pythonhosted.org"],
+            "routes": ["10.0.0.5:22"],
+        },
         "resources": { "cpus": 64, "gpu": { "kind": "nvidia-l4", "count": 2 } },
         "image": { "base": "ubuntu-26.04", "packages": ["jq"] },
     });
@@ -131,12 +135,13 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
                 count: NonZeroU16::new(2).unwrap(),
             }),
             capabilities: Capabilities {
-                network: Some(Network {
-                    policy: NetworkPolicy::new(
+                network: Some(Network::new(
+                    NetworkPolicy::new(
                         Some(vec!["pypi.org".into(), "files.pythonhosted.org".into()]),
                         vec!["files.pythonhosted.org".into()],
                     )?,
-                }),
+                    vec!["10.0.0.5:22".parse()?],
+                )?),
             },
         }
     );

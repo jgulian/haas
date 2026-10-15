@@ -293,7 +293,7 @@ use super::{
     save::{Save, Saves},
 };
 use crate::{
-    capabilities::CapabilityProvider,
+    capabilities::{CapabilityHandles, CapabilityProvider},
     database::{Database, SequenceIndex, WorkspaceEvent, WorkspaceLease, WorkspaceState},
     file_store::{FileStore, ObjectKey},
     harness::contract::{Request, Response},
@@ -379,6 +379,7 @@ impl<'a> Holder<'a> {
         database: &Database,
         file_store: &dyn FileStore,
         capability_provider: &CapabilityProvider,
+        capability_handles: &CapabilityHandles,
         args: &WorkspaceArgs,
     ) -> Result<End> {
         let workspace = self.lease.workspace();
@@ -396,7 +397,8 @@ impl<'a> Holder<'a> {
             }
             WorkspaceState::Deleted => unreachable!("A deleted workspace is never claimed"),
             WorkspaceState::Requested => {
-                self.build(file_store, capability_provider, args).await?;
+                self.build(file_store, capability_provider, capability_handles, args)
+                    .await?;
                 let runner = Runner::default();
                 let before = Usage::default();
                 let save = self
@@ -435,7 +437,8 @@ impl<'a> Holder<'a> {
                 match save.vm.kind() {
                     CheckpointKind::Hibernate => self.hibernated(file_store, save).await?,
                     CheckpointKind::Persist => {
-                        self.wake(file_store, capability_provider, save).await?
+                        self.wake(file_store, capability_provider, capability_handles, save)
+                            .await?
                     }
                 }
             }
@@ -451,7 +454,9 @@ impl<'a> Holder<'a> {
             if current.state == WorkspaceState::Dead {
                 // The final save is a hibernation, which needs the VM.
                 if let Residency::Hibernated { save, .. } = residency {
-                    residency = self.wake(file_store, capability_provider, save).await?;
+                    residency = self
+                        .wake(file_store, capability_provider, capability_handles, save)
+                        .await?;
                 }
                 let Residency::Running {
                     runner,
@@ -503,7 +508,9 @@ impl<'a> Holder<'a> {
                         let Residency::Hibernated { save, .. } = residency else {
                             unreachable!("The residency matched as hibernated");
                         };
-                        residency = self.wake(file_store, capability_provider, save).await?;
+                        residency = self
+                            .wake(file_store, capability_provider, capability_handles, save)
+                            .await?;
                         continue;
                     };
                     responded
@@ -533,9 +540,9 @@ impl<'a> Holder<'a> {
 
     /// Builds the workspace's image if this host lacks it, downloads the workspace's archive
     /// into a fresh host directory and starts its VM with the capabilities the workspace
-    /// selected, waiting until the runner can use it and its capabilities are plugged, then runs
-    /// the workspace's setup script as root in the workspace directory, which by then holds the
-    /// archive's files.
+    /// selected, bound to `capability_handles`, waiting until
+    /// the runner can use it and its capabilities are plugged, then runs the workspace's setup
+    /// script as root in the workspace directory, which by then holds the archive's files.
     ///
     /// # Errors
     /// - The image can't be built, the archive can't be downloaded, QEMU fails to start, or
@@ -547,6 +554,7 @@ impl<'a> Holder<'a> {
         &mut self,
         file_store: &dyn FileStore,
         capability_provider: &CapabilityProvider,
+        capability_handles: &CapabilityHandles,
         args: &WorkspaceArgs,
     ) -> Result<()> {
         let workspace = self.lease.workspace();
@@ -590,6 +598,7 @@ impl<'a> Holder<'a> {
                 directory,
                 self.lease.token(),
                 capability_provider,
+                capability_handles,
             )
             .await?;
         let started = self.vm.insert(started);
@@ -640,8 +649,8 @@ impl<'a> Holder<'a> {
     }
 
     /// Restores the VM from `save`, with the capabilities it was saved with, downloading only
-    /// the files the host directory lacks, then replays through it, in order, the writes
-    /// answered from its disk after it, so the VM holds every answered request.
+    /// the files the host directory lacks and binding them to `capability_handles`, then replays through it, in order, the writes answered from its disk
+    /// after it, so the VM holds every answered request.
     ///
     /// # Assumptions
     /// - The rollback left only the answers the checkpoint holds, so every answer after `save`
@@ -655,6 +664,7 @@ impl<'a> Holder<'a> {
         &mut self,
         file_store: &dyn FileStore,
         capability_provider: &CapabilityProvider,
+        capability_handles: &CapabilityHandles,
         save: Save,
     ) -> Result<Residency> {
         self.saves.download(file_store, &save).await?;
@@ -663,6 +673,7 @@ impl<'a> Holder<'a> {
             self.saves.directory(),
             self.lease.token(),
             capability_provider,
+            capability_handles,
         )
         .await?;
         let vm = self.vm.insert(restored);

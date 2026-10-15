@@ -27,7 +27,7 @@ use super::{
     layout::{self, DiskChains, DiskFiles, ImageFiles, Runtime},
     machine::Machine,
 };
-use crate::capabilities::CapabilityProvider;
+use crate::capabilities::{CapabilityHandles, CapabilityProvider};
 
 /// How a save was taken: `Persist` keeps the VM running and its disks crash-consistent;
 /// `Hibernate` stops it with flat disks and frozen filesystems, which a restore thaws.
@@ -299,6 +299,7 @@ pub(super) async fn restore(
     directory: &Path,
     token: i64,
     capability_provider: &CapabilityProvider,
+    capability_handles: &CapabilityHandles,
 ) -> Result<Machine> {
     let directory = tokio::fs::canonicalize(directory).await?;
     let memory = directory.join(&manifest.memory);
@@ -311,6 +312,7 @@ pub(super) async fn restore(
         token,
         manifest.platform,
         capability_provider,
+        capability_handles,
     )
     .await?;
     load(&machine.qmp, &memory).await?;

@@ -573,6 +573,148 @@
         }
       }
     },
+    "/workspaces/{id}/tunnel": {
+      "get": {
+        "tags": [
+          "tunnel"
+        ],
+        "summary": "Holds the workspace's tunnel until the client closes the websocket, sending a\n`TunnelMessage` for each connection the guest opens to one of the workspace's routes. A\nnewer connection takes the tunnel and closes this one with code 4000. While no workspace\nservice runs the workspace, the guest opens no connection, and the websocket waits.",
+        "operationId": "hold_tunnel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/WorkspaceId"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switched to the websocket"
+          },
+          "404": {
+            "description": "No such workspace",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/workspaces/{id}/tunnel/ports/{port}": {
+      "get": {
+        "tags": [
+          "tunnel"
+        ],
+        "summary": "Carries a new connection to `port` on the workspace's guest, from the guest's gateway. A\nguest that isn't running, or refuses the port, resets it.",
+        "operationId": "open_tunnel_port",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/WorkspaceId"
+            }
+          },
+          {
+            "name": "port",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switched to the websocket"
+          },
+          "409": {
+            "description": "No workspace service runs the workspace",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The workspace service is unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/workspaces/{id}/tunnel/streams/{stream}": {
+      "get": {
+        "tags": [
+          "tunnel"
+        ],
+        "summary": "Carries the connection the control websocket announced as `stream`.",
+        "operationId": "open_tunnel_stream",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/WorkspaceId"
+            }
+          },
+          {
+            "name": "stream",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switched to the websocket"
+          },
+          "409": {
+            "description": "No workspace service runs the workspace",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The workspace service is unreachable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/workspaces/{id}/usage": {
       "get": {
         "tags": [
@@ -911,7 +1053,7 @@
       },
       "NetworkConfig": {
         "type": "object",
-        "description": "Which names the workspace's guest may open TCP connections to, read from the TLS server\nname or HTTP `Host` each connection carries. Each entry is a domain name, matched exactly.\nA refused connection is reset. DNS is always answered. Fixed when the workspace is created.",
+        "description": "Which names the workspace's guest may open TCP connections to, read from the TLS server\nname or HTTP `Host` each connection carries, and which addresses its caller answers instead.\nEach name is a domain name, matched exactly. A refused connection is reset. DNS is always\nanswered. Fixed when the workspace is created.",
         "properties": {
           "allow": {
             "type": [
@@ -929,6 +1071,13 @@
               "type": "string"
             },
             "description": "Names refused even when `allow` lists them."
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Addresses, each an IP address and port such as `10.0.0.5:22`, whose connections go to\nthe workspace's tunnel instead of the network, whatever `allow` and `deny` say. While no\nclient holds the tunnel, they are reset."
           }
         },
         "additionalProperties": false
@@ -1325,6 +1474,41 @@
           }
         },
         "additionalProperties": false
+      },
+      "TunnelMessage": {
+        "oneOf": [
+          {
+            "type": "object",
+            "title": "OpenedStream",
+            "description": "The guest connected from `source` to `destination`, one of the workspace's routes. Open\n`/workspaces/{id}/tunnel/streams/{stream}` promptly to carry the connection: the guest's\nconnection is reset if its stream isn't opened soon.",
+            "required": [
+              "stream",
+              "source",
+              "destination",
+              "type"
+            ],
+            "properties": {
+              "destination": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "stream": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "stream"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A message on the tunnel's control websocket."
       },
       "Uploaded": {
         "type": "object",

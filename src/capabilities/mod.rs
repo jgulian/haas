@@ -22,6 +22,7 @@ use tracing::instrument;
 use crate::vm::qemu::{Guest, Qmp};
 
 pub use network::{Network, NetworkManager, NetworkPolicy};
+pub(crate) use network::{Relay, Routed, TunnelStream};
 
 /// One addition to the secure core VM. An implementor is the workspace's selection as a value,
 /// such as [`Network`]: fixed when the workspace is created, stored on its row and saved in every
@@ -35,6 +36,11 @@ trait Capability {
     /// provider, which dropping it gives back. Never saved: a restore on another host starts its
     /// own.
     type Live;
+
+    /// What the workspace's holder keeps for the capability across every QEMU process it
+    /// starts, so the host can reach what each process's launch starts without going through
+    /// that process.
+    type Handle;
 
     /// Adds this capability's devices to the QEMU command line, starting whatever they need on
     /// the host. A device whose state must not be in a save gets only an empty slot here and is
@@ -63,7 +69,12 @@ trait Capability {
     ///
     /// # Errors
     /// - The provider can't start what the devices need, such as a relay adapter's socket pair.
-    fn launch(&self, provider: &Self::Provider, command: &mut Command) -> Result<Self::Live>;
+    fn launch(
+        &self,
+        provider: &Self::Provider,
+        handle: &Self::Handle,
+        command: &mut Command,
+    ) -> Result<Self::Live>;
 
     /// Runs each time the guest becomes runnable: once it first answers after a build, before
     /// the setup script, or after a restore; and after the resume that follows a save. Attaches
@@ -178,6 +189,19 @@ pub struct CapabilityProvider {
     pub network: NetworkManager,
 }
 
+/// The handles a workspace's holder keeps on its capabilities across every QEMU process it
+/// starts, one per capability as [`CapabilityProvider`] bundles providers, and passed to
+/// whatever starts a VM.
+///
+/// Note: this exists only to carry the network capability's relay through the generic launch
+/// path. Refactoring capabilities to be cleaner is important, as is considering deleting the
+/// capabilities layer altogether now that GPU capabilities are no longer a priority.
+#[derive(Clone, Default)]
+pub struct CapabilityHandles {
+    /// The workspace's relay, which each process's network launch binds.
+    pub(crate) network: Relay,
+}
+
 /// What each selected capability's launch started, beside the selection itself, for one QEMU
 /// process. Only [`Capabilities::launch`] fills one, so it holds exactly the selected
 /// capabilities; a closed process keeps an empty one.
@@ -198,7 +222,7 @@ impl Default for Capabilities {
 
 impl Capabilities {
     /// Adds each selected capability's devices to `command`, starting what they need from
-    /// `capability_provider`.
+    /// `capability_provider` and binding it to `capability_handles`.
     ///
     /// # Errors
     /// - A capability's provider can't start what its devices need. What earlier capabilities
@@ -207,12 +231,17 @@ impl Capabilities {
     pub(crate) fn launch(
         &self,
         capability_provider: &CapabilityProvider,
+        capability_handles: &CapabilityHandles,
         command: &mut Command,
     ) -> Result<Lives> {
         let network = match &self.network {
             Some(network) => Some((
                 network.clone(),
-                network.launch(&capability_provider.network, command)?,
+                network.launch(
+                    &capability_provider.network,
+                    &capability_handles.network,
+                    command,
+                )?,
             )),
             None => None,
         };

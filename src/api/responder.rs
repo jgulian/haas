@@ -20,6 +20,7 @@ use tracing::instrument;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::SUPERSEDED;
 use crate::{
     database::{
         Append, Database, EntryType, EventId, PendingRequest, Target, ThreadId, WorkspaceId,
@@ -27,10 +28,6 @@ use crate::{
     harness::{Event, contract::Response},
     timing::POLL_INTERVAL,
 };
-
-/// The close code telling a client that a newer connection took one of its workspaces. It
-/// shouldn't reconnect, or the two would take the workspaces from each other forever.
-const SUPERSEDED: u16 = 4000;
 
 /// How many log rows to read at a time when looking for rows that close requests.
 const PAGE: i64 = 1000;

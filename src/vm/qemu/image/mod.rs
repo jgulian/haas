@@ -41,7 +41,7 @@ use super::{
     layout::{DiskFiles, IMAGE_DISK, IMAGE_IDENTITY, IMAGE_SEED},
 };
 use crate::{
-    capabilities::CapabilityProvider,
+    capabilities::{CapabilityHandles, CapabilityProvider},
     vm::{
         fs::{publish, sync_file},
         quote,
@@ -336,7 +336,13 @@ impl Images {
             .seed(&image.seed)
             .identity(&image.identity_file)
             .accelerator(accelerator)
-            .spawn(None, &vm_directory, 1, capability_provider)
+            .spawn(
+                None,
+                &vm_directory,
+                1,
+                capability_provider,
+                &CapabilityHandles::default(),
+            )
             .await?;
         let baked = timeout(BAKE_TIMEOUT, bake(vm, recipe))
             .await

@@ -20,7 +20,11 @@ fn arguments(command: &Command) -> Vec<String> {
 async fn a_vm_without_capabilities_gets_no_devices_beyond_the_core() {
     let mut command = Command::new("qemu-system-x86_64");
     let lives = Capabilities { network: None }
-        .launch(&capability_provider(), &mut command)
+        .launch(
+            &capability_provider(),
+            &CapabilityHandles::default(),
+            &mut command,
+        )
         .unwrap();
 
     assert!(arguments(&command).is_empty());
@@ -32,7 +36,11 @@ async fn a_vm_without_capabilities_gets_no_devices_beyond_the_core() {
 async fn the_network_capability_attaches_the_data_card_to_its_relay() {
     let mut command = Command::new("qemu-system-x86_64");
     let lives = Capabilities::default()
-        .launch(&capability_provider(), &mut command)
+        .launch(
+            &capability_provider(),
+            &CapabilityHandles::default(),
+            &mut command,
+        )
         .unwrap();
 
     let arguments = arguments(&command);

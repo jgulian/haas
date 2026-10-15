@@ -7,7 +7,7 @@ use std::{
 use tracing::instrument;
 
 use crate::{
-    capabilities::{Capabilities, CapabilityProvider},
+    capabilities::{Capabilities, CapabilityHandles, CapabilityProvider},
     vm::{
         Resources,
         fs::{copy_sync, sync_file},
@@ -93,7 +93,8 @@ impl QemuBuilder {
     }
 
     /// Prepares `directory` for a new VM whose workspace disk holds `archive`'s files, or none,
-    /// then launches it there with its capabilities from `capability_provider`, as a restore unpacks a save
+    /// then launches it there with its capabilities from `capability_provider`, bound to
+    /// `capability_handles`, as a restore unpacks a save
     /// before launching.
     ///
     /// # Assumptions
@@ -109,6 +110,7 @@ impl QemuBuilder {
         directory: &Path,
         token: i64,
         capability_provider: &CapabilityProvider,
+        capability_handles: &CapabilityHandles,
     ) -> Result<Qemu> {
         let directory = tokio::fs::canonicalize(directory)
             .await
@@ -124,6 +126,7 @@ impl QemuBuilder {
                 token,
                 platform,
                 capability_provider,
+                capability_handles,
             )
             .await?,
         )

@@ -2,6 +2,7 @@
 //! builds and cleans them up.
 
 use std::{
+    net::SocketAddr,
     num::{NonZeroU16, NonZeroU32},
     sync::Arc,
 };
@@ -46,8 +47,9 @@ pub(super) struct WorkspaceConfig {
 }
 
 /// Which names the workspace's guest may open TCP connections to, read from the TLS server
-/// name or HTTP `Host` each connection carries. Each entry is a domain name, matched exactly.
-/// A refused connection is reset. DNS is always answered. Fixed when the workspace is created.
+/// name or HTTP `Host` each connection carries, and which addresses its caller answers instead.
+/// Each name is a domain name, matched exactly. A refused connection is reset. DNS is always
+/// answered. Fixed when the workspace is created.
 #[derive(Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct NetworkConfig {
@@ -58,6 +60,12 @@ pub(super) struct NetworkConfig {
     /// Names refused even when `allow` lists them.
     #[serde(default)]
     deny: Vec<String>,
+    /// Addresses, each an IP address and port such as `10.0.0.5:22`, whose connections go to
+    /// the workspace's tunnel instead of the network, whatever `allow` and `deny` say. While no
+    /// client holds the tunnel, they are reset.
+    #[serde(default)]
+    #[schema(value_type = Vec<String>)]
+    routes: Vec<SocketAddr>,
 }
 
 /// How large the workspace's VM is. Each size left out takes the service's default. A workspace
@@ -138,10 +146,11 @@ pub(super) async fn create(
         resources: config.resources.resources(),
         gpu: config.resources.gpu,
         capabilities: Capabilities {
-            network: Some(Network {
-                policy: NetworkPolicy::new(config.network.allow, config.network.deny)
+            network: Some(
+                NetworkPolicy::new(config.network.allow, config.network.deny)
+                    .and_then(|policy| Network::new(policy, config.network.routes))
                     .map_err(|error| ApiError::bad_request(format!("Invalid network: {error}")))?,
-            }),
+            ),
         },
     };
     let archive = match multipart.next_field().await? {

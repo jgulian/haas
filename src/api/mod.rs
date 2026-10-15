@@ -1,14 +1,17 @@
 //! The HTTP API and websocket clients use: they create and delete workspaces and threads, send
-//! messages and interrupts, follow thread logs, answer model and client requests, and move
-//! files into and out of a thread's workspace. It
-//! reads and writes only the database and the file store, so any number of API processes can
-//! serve one database. Start at [`router`]; `responder` holds the websocket, and [`ApiDoc`]
-//! derives the OpenAPI description from the handlers and their types.
+//! messages and interrupts, follow thread logs, answer model and client requests, move files
+//! into and out of a thread's workspace, and hold a workspace's tunnel. It keeps no state of
+//! its own: it reads and writes the database and the file store, and carries tunnels to the
+//! workspace service holding the workspace, so any number of API processes can serve one
+//! database. Start at [`router`]; `responder` holds the responder websocket, `tunnel` the
+//! tunnel websockets, and [`ApiDoc`] derives the OpenAPI description from the handlers and
+//! their types.
 
 mod error;
 mod files;
 mod responder;
 mod threads;
+mod tunnel;
 mod workspaces;
 
 #[cfg(test)]
@@ -26,6 +29,11 @@ use tokio::net::TcpListener;
 use utoipa::{Modify, OpenApi, openapi};
 
 use crate::{database::Database, file_store::FileStore};
+
+/// The close code telling a client that a newer connection took one of its workspaces, or a
+/// workspace's tunnel. It shouldn't reconnect, or the two would take them from each other
+/// forever.
+const SUPERSEDED: u16 = 4000;
 
 /// The API's flags. They carry an `api-` prefix so every unit's flags fit in one command.
 #[derive(Debug, clap::Args)]
@@ -64,6 +72,12 @@ pub fn router(database: Database, file_store: Arc<dyn FileStore>) -> Router {
         .route("/workspaces", post(workspaces::create))
         .route("/workspaces/{id}", delete(workspaces::delete))
         .route("/workspaces/{id}/usage", get(workspaces::usage))
+        .route("/workspaces/{id}/tunnel", get(tunnel::control))
+        .route(
+            "/workspaces/{id}/tunnel/streams/{stream}",
+            get(tunnel::stream),
+        )
+        .route("/workspaces/{id}/tunnel/ports/{port}", get(tunnel::port))
         .route("/threads", post(threads::create))
         .route("/threads/{id}", delete(threads::delete))
         .route("/threads/{id}/messages", post(threads::send))
@@ -84,7 +98,8 @@ pub fn router(database: Database, file_store: Arc<dyn FileStore>) -> Router {
 
 /// The API's OpenAPI description, served at `/openapi.json`. `tests/fixtures/openapi.json` pins
 /// it, and the SDKs' wire types are generated from that file. The responder websocket's messages
-/// are its `ClientMessage` and `ServerMessage` schemas.
+/// are its `ClientMessage` and `ServerMessage` schemas, and the tunnel's control websocket's
+/// its `TunnelMessage` schema.
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -95,6 +110,9 @@ pub fn router(database: Database, file_store: Arc<dyn FileStore>) -> Router {
         workspaces::create,
         workspaces::usage,
         workspaces::delete,
+        tunnel::control,
+        tunnel::stream,
+        tunnel::port,
         threads::create,
         threads::delete,
         threads::send,
@@ -105,7 +123,11 @@ pub fn router(database: Database, file_store: Arc<dyn FileStore>) -> Router {
         files::download,
         responder::connect,
     ),
-    components(schemas(responder::ClientMessage, responder::ServerMessage)),
+    components(schemas(
+        responder::ClientMessage,
+        responder::ServerMessage,
+        tunnel::TunnelMessage
+    )),
     modifiers(&ApiDoc)
 )]
 struct ApiDoc;

@@ -58,7 +58,10 @@ use anyhow::Result;
 use std::{fmt, path::Path, time::SystemTime};
 use tracing::instrument;
 
-use crate::{capabilities::CapabilityProvider, vm::Usage};
+use crate::{
+    capabilities::{CapabilityHandles, CapabilityProvider},
+    vm::Usage,
+};
 
 pub use builder::QemuBuilder;
 pub use checkpoint::{CheckpointKind, Manifest};
@@ -163,7 +166,8 @@ impl Qemu {
     }
 
     /// Starts a new runtime from a save, writing to new overlays on its disks, with the
-    /// capabilities the save's configuration selects launched from `capability_provider`. Disk files it
+    /// capabilities the save's configuration selects launched from `capability_provider` and bound to
+    /// `capability_handles`. Disk files it
     /// creates are named with `token`, so VMs with different tokens can share `directory`.
     ///
     /// # Assumptions
@@ -179,8 +183,19 @@ impl Qemu {
         directory: &Path,
         token: i64,
         capability_provider: &CapabilityProvider,
+        capability_handles: &CapabilityHandles,
     ) -> Result<Self> {
-        Self::new(checkpoint::restore(manifest, directory, token, capability_provider).await?).await
+        Self::new(
+            checkpoint::restore(
+                manifest,
+                directory,
+                token,
+                capability_provider,
+                capability_handles,
+            )
+            .await?,
+        )
+        .await
     }
 
     /// The guest, for running commands in it.

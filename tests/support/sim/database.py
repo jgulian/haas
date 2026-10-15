@@ -31,7 +31,7 @@ DEFAULT_DEVICE_CONFIG = json.dumps(
     {
         "resources": {"cpus": 1, "memory_mib": 4096},
         "gpu": None,
-        "network": {"allow": None, "deny": []},
+        "capabilities": {"network": {"allow": None, "deny": []}},
     }
 )
 

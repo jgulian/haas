@@ -34,7 +34,12 @@ CREATE TABLE IF NOT EXISTS workspaces (
     lease_expiration BIGINT,
     lease_owner TEXT,
     -- Increases on every claim; every leased write checks it.
-    lease_token BIGINT NOT NULL DEFAULT 0
+    lease_token BIGINT NOT NULL DEFAULT 0,
+    -- Where the lease's holder listens for the API to carry the workspace's tunnel. Only
+    -- meaningful while the lease is held.
+    -- TODO: this is bad and should not be a field. it should be coupled with something else
+    -- maybe placed into device config
+    tunnel_address TEXT
 );
 
 CREATE TABLE IF NOT EXISTS threads (

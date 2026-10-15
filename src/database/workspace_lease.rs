@@ -1,6 +1,6 @@
 //! A workspace worker's lease on one workspace, and the writes it fences.
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
@@ -55,6 +55,20 @@ impl WorkspaceLease {
         .await?;
 
         Ok(renewed.is_some())
+    }
+
+    /// Records where this lease's holder listens for the workspace's tunnel. Does nothing if
+    /// the lease is no longer held.
+    #[instrument(skip_all)]
+    pub async fn advertise_tunnel(&self, address: SocketAddr) -> Result<()> {
+        sqlx::query("UPDATE workspaces SET tunnel_address = $1 WHERE id = $2 AND lease_token = $3")
+            .bind(address.to_string())
+            .bind(self.workspace.id.0)
+            .bind(self.token)
+            .execute(&self.database.pool)
+            .await?;
+
+        Ok(())
     }
 
     /// Records that the workspace is cleaned up, so nothing claims it again, and ends the

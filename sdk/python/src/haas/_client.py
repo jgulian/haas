@@ -53,6 +53,7 @@ from ._models import (
 from ._responder import Responder
 from ._retry import Retryable, retry
 from ._state import State
+from ._tunnel import Target, Tunnel
 from .events import Content, Failed, TurnFinished, TurnStarted
 
 if TYPE_CHECKING:
@@ -509,6 +510,17 @@ class Workspace:
         created = ThreadCreated.model_validate(body)
         client._save("threads", saved_as, created.thread_id)
         return Thread(client, created.thread_id, workspace_id=self.id)
+
+    def tunnel(
+        self,
+        *,
+        routes: Mapping[str, Target] | None = None,
+        forwards: Mapping[int, int] | None = None,
+    ) -> Tunnel:
+        """Hold the workspace's tunnel: answer the connections its guest opens to the routes
+        it was created with, through `routes`, and carry each connection to a local port in
+        `forwards` to the guest's port it maps to. See `Tunnel`."""
+        return Tunnel(self, routes=routes or {}, forwards=forwards or {})
 
     async def vm_usage(self) -> VmUsage:
         """What the workspace's VM has used on the host, as of its newest answer or save; zero

@@ -23,7 +23,7 @@ mod records;
 mod thread_lease;
 mod workspace_lease;
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use chrono::Utc;
 
@@ -210,6 +210,28 @@ impl Database {
         .fetch_optional(&self.pool)
         .await?
         .map(|row| WorkspaceRecord::from_row(&row))
+        .transpose()
+    }
+
+    /// Where the workspace service holding `id` listens for its tunnel, or `None` while no
+    /// service holds it.
+    #[instrument(skip_all)]
+    pub async fn workspace_tunnel(&self, id: WorkspaceId) -> Result<Option<SocketAddr>> {
+        let row = sqlx::query(
+            "SELECT tunnel_address FROM workspaces \
+             WHERE id = $1 AND lease_expiration >= $2 AND tunnel_address IS NOT NULL",
+        )
+        .bind(id.0)
+        .bind(Utc::now().timestamp_millis())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(|row| {
+            Ok(row
+                .try_get::<String, _>("tunnel_address")?
+                .parse()
+                .expect("tunnel_address holds the address haas wrote"))
+        })
         .transpose()
     }
 

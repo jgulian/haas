@@ -10,7 +10,8 @@
 //! should be shutdown and in the next request restarted. The guest should not under failure go
 //! back to a previous checkpoint, that could cause a loop of failures and restarts.
 //!
-//! - [`api`]: the HTTP API and websocket clients use, backed only by the database and file store.
+//! - [`api`]: the HTTP API and websocket clients use, backed by the database and file store, which
+//!   carries a workspace's tunnel to the workspace service holding it.
 //! - [`service`]: what every unit's binary shares: flags, handles and the shutdown signal.
 //! - [`database`]: the shared tables the services coordinate through, on SQLite or Postgres.
 //! - [`file_store`]: durable storage of immutable files, kept in a local directory.
@@ -36,7 +37,7 @@
     )
 )]
 //!
-//! A turn, end to end. The units never call each other: each one polls the database every
+//! A turn, end to end. The units never call each other for a turn: each one polls the database every
 //! [`timing::POLL_INTERVAL`] for work and writes its answer back. `thread` requests, a subagent's
 //! spawn or wait, take the same path as model requests but are answered by the harness manager.
 //!

@@ -1,21 +1,24 @@
 //! The network capability: a workspace VM reaches the network only through a relay on its own
 //! host, attached to the guest's data card, `eth1`. Start at [`Network`]. `relay` terminates
-//! the guest's TCP and dials out from the host, as `policy` admits; `socket` carries frames
-//! between QEMU and an attachment.
+//! the guest's TCP and dials out from the host, as `policy` admits, or hands it to the
+//! workspace's caller; `tunnel` is the relay's side of the caller's tunnel; `socket` carries
+//! frames between QEMU and an attachment.
 mod policy;
 mod relay;
 mod socket;
 #[cfg(test)]
 mod tests;
+mod tunnel;
 
 use std::{
+    collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::{AsRawFd, OwnedFd},
     path::Path,
     sync::Arc,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, sync::mpsc};
@@ -26,6 +29,7 @@ use super::Capability;
 use crate::vm::qemu::{Guest, Nic, Qmp};
 
 pub use self::policy::NetworkPolicy;
+pub(crate) use self::tunnel::{Relay, Routed, TunnelStream};
 
 /// `eth1`: the data card, through this host's relay. Its slot follows the channel card's, as
 /// [`Nic`] requires.
@@ -57,11 +61,16 @@ pub(crate) const PREFIX_V6: u8 = 64;
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
 /// The network capability: the data card, `eth1`, through a relay on this host that admits
-/// what `policy` admits. Stored as the policy alone.
+/// what `policy` admits and hands connections to `routes` to the workspace's caller. Stored as
+/// the policy's fields, with the routes beside them when there are any.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
 pub struct Network {
-    pub policy: NetworkPolicy,
+    #[serde(flatten)]
+    policy: NetworkPolicy,
+    /// Addresses whose connections go to the workspace's caller instead of being dialed from
+    /// the host, whatever the policy. Without a caller attached they are reset.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    routes: BTreeSet<SocketAddr>,
 }
 
 /// This host's provider of the network capability, created once per process as part of its
@@ -71,6 +80,25 @@ pub struct Network {
 #[derive(Clone)]
 pub struct NetworkManager {
     resolver: SocketAddr,
+}
+
+impl Network {
+    /// # Errors
+    /// - A route's port is 0, or the DNS port, which always reaches the host's resolver.
+    pub fn new(policy: NetworkPolicy, routes: Vec<SocketAddr>) -> Result<Self> {
+        for route in &routes {
+            ensure!(
+                route.port() != 0 && route.port() != relay::DNS_PORT,
+                "`{route}` can't be routed: its port must be neither 0 nor {}",
+                relay::DNS_PORT
+            );
+        }
+
+        Ok(Self {
+            policy,
+            routes: routes.into_iter().collect(),
+        })
+    }
 }
 
 impl NetworkManager {
@@ -90,18 +118,21 @@ impl NetworkManager {
         })
     }
 
-    /// Starts a relay for one QEMU process, admitting the connections `policy` admits, and
-    /// returns the VM's end. The relay runs until the attachment is dropped, which happens when
-    /// the VM's network adapter closes.
+    /// Starts a relay for one QEMU process, bound to the workspace's `relay` handle, admitting
+    /// the connections `network`'s policy admits and handing those to its routes to the
+    /// handle's caller, and returns the VM's end. The relay runs until the attachment is
+    /// dropped, which happens when the VM's network adapter closes.
     #[instrument(skip_all)]
-    fn attach(&self, policy: NetworkPolicy) -> NetworkAttachment {
+    fn attach(&self, network: &Network, relay: &Relay) -> NetworkAttachment {
         let (outbound, from_guest) = mpsc::channel(CHANNEL_CAPACITY);
         let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
         tokio::spawn(relay::run(
             from_guest,
             to_guest,
             self.resolver,
-            Arc::new(policy),
+            Arc::new(network.policy.clone()),
+            network.routes.clone(),
+            relay.ends(),
         ));
 
         NetworkAttachment { outbound, inbound }
@@ -114,10 +145,18 @@ struct NetworkAttachment {
     inbound: mpsc::Receiver<Bytes>,
 }
 
+/// What the network capability's launch started for one QEMU process: the adapter carrying its
+/// frames to and from the relay.
+pub(crate) struct NetworkLive {
+    adapter: SocketAdapter,
+}
+
 impl Capability for Network {
     type Provider = NetworkManager;
 
-    type Live = SocketAdapter;
+    type Live = NetworkLive;
+
+    type Handle = Relay;
 
     /// Starts a relay for this policy, and the adapter carrying its frames, then adds the data
     /// card on the adapter's socket.
@@ -136,7 +175,7 @@ impl Capability for Network {
     ///         %% span: capabilities::launch > network::launch
     ///         WS->>WS: launch the network capability [takes {{network::launch}}]
     ///         %% span: network::launch > network::attach
-    ///         WS->>R: start a relay task that admits what the policy admits and forwards DNS to the host's resolver [takes {{network::attach}}]
+    ///         WS->>R: start a relay task, bound to the workspace's relay handle, that admits what the policy admits and forwards DNS to the host's resolver [takes {{network::attach}}]
     ///         %% span: network::launch > socket::start
     ///         WS->>A: create a socket pair and start the task carrying frames between one end and the relay [takes {{socket::start}}]
     ///         %% span: network::launch > network::attach_data_nic
@@ -144,11 +183,17 @@ impl Capability for Network {
     ///     end
     /// ```
     #[instrument(skip_all)]
-    fn launch(&self, provider: &NetworkManager, command: &mut Command) -> Result<SocketAdapter> {
-        let (socket, adapter) = SocketAdapter::start(provider.attach(self.policy.clone()))?;
+    fn launch(
+        &self,
+        provider: &NetworkManager,
+        relay: &Relay,
+        command: &mut Command,
+    ) -> Result<NetworkLive> {
+        let attachment = provider.attach(self, relay);
+        let (socket, adapter) = SocketAdapter::start(attachment)?;
         attach_data_nic(command, socket);
 
-        Ok(adapter)
+        Ok(NetworkLive { adapter })
     }
 
     /// Attaches nothing: the data card's state saves with the guest's memory, and its relay and
@@ -170,7 +215,7 @@ impl Capability for Network {
     async fn plug(
         &self,
         _provider: &NetworkManager,
-        _live: &mut SocketAdapter,
+        _live: &mut NetworkLive,
         _qmp: &Qmp,
         _guest: &Guest,
     ) -> Result<()> {
@@ -192,7 +237,7 @@ impl Capability for Network {
     ///     end
     /// ```
     #[instrument(skip_all)]
-    async fn unplug(&self, _live: &mut SocketAdapter, _qmp: &Qmp, _guest: &Guest) -> Result<()> {
+    async fn unplug(&self, _live: &mut NetworkLive, _qmp: &Qmp, _guest: &Guest) -> Result<()> {
         Ok(())
     }
 
@@ -217,8 +262,8 @@ impl Capability for Network {
     ///     end
     /// ```
     #[instrument(skip_all)]
-    async fn close(live: SocketAdapter) -> Result<()> {
-        live.close().await
+    async fn close(live: NetworkLive) -> Result<()> {
+        live.adapter.close().await
     }
 }
 

@@ -92,8 +92,9 @@ class Interrupt(BaseModel):
 class NetworkConfig(BaseModel):
     """
     Which names the workspace's guest may open TCP connections to, read from the TLS server
-    name or HTTP `Host` each connection carries. Each entry is a domain name, matched exactly.
-    A refused connection is reset. DNS is always answered. Fixed when the workspace is created.
+    name or HTTP `Host` each connection carries, and which addresses its caller answers instead.
+    Each name is a domain name, matched exactly. A refused connection is reset. DNS is always
+    answered. Fixed when the workspace is created.
     """
 
     model_config = ConfigDict(
@@ -109,6 +110,12 @@ class NetworkConfig(BaseModel):
     deny: list[str] | None = None
     """
     Names refused even when `allow` lists them.
+    """
+    routes: list[str] | None = None
+    """
+    Addresses, each an IP address and port such as `10.0.0.5:22`, whose connections go to
+    the workspace's tunnel instead of the network, whatever `allow` and `deny` say. While no
+    client holds the tunnel, they are reset.
     """
 
 
@@ -289,6 +296,28 @@ class ToolDefinition(BaseModel):
     """
     JSON Schema the model is shown for the tool's arguments.
     """
+
+
+class OpenedStream(BaseModel):
+    """
+    The guest connected from `source` to `destination`, one of the workspace's routes. Open
+    `/workspaces/{id}/tunnel/streams/{stream}` promptly to carry the connection: the guest's
+    connection is reset if its stream isn't opened soon.
+    """
+
+    model_config = ConfigDict(
+        frozen=True,
+    )
+    destination: str
+    source: str
+    stream: Annotated[int, Field(ge=0)]
+    type: Literal["stream"]
+
+
+TunnelMessage = TypeAliasType("TunnelMessage", OpenedStream)
+"""
+A message on the tunnel's control websocket.
+"""
 
 
 class Uploaded(BaseModel):

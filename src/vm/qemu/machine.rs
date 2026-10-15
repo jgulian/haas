@@ -9,7 +9,10 @@ use std::{
 use tokio::time::{sleep, timeout};
 use tracing::{Instrument, info_span, instrument};
 
-use crate::{capabilities::CapabilityProvider, vm::Usage};
+use crate::{
+    capabilities::{CapabilityHandles, CapabilityProvider},
+    vm::Usage,
+};
 
 use super::{
     config::Config,
@@ -48,6 +51,10 @@ impl Machine {
     /// - QEMU fails to start, exits, or does not answer QMP in time; the error includes its log.
     /// - The running QEMU's version differs from `restore_version`.
     #[instrument(skip_all)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each service is passed on its own"
+    )]
     pub(super) async fn launch(
         config: Config,
         directory: PathBuf,
@@ -56,6 +63,7 @@ impl Machine {
         token: i64,
         platform: String,
         capability_provider: &CapabilityProvider,
+        capability_handles: &CapabilityHandles,
     ) -> Result<Self> {
         let mut process = Process::spawn(
             &config,
@@ -64,6 +72,7 @@ impl Machine {
             &Guest::qemu_arguments(),
             restore_version.is_some(),
             capability_provider,
+            capability_handles,
         )?;
 
         let version = wait_for_qmp(&mut process, &Runtime::of(&directory).qemu_log()).await?;
