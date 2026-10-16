@@ -25,6 +25,8 @@ def vm_life(harness: str) -> Scenario:
     return Scenario(
         harness=harness,
         model="gpt-5.1-codex",
+        # It takes about 35 seconds.
+        timeout=105,
         consistency={"workspace": True},
         env={"HAAS_WORKSPACE_IDLE_TIMEOUT_SECS": str(IDLE_TIMEOUT)},
         steps=steps,
@@ -39,6 +41,8 @@ def vm_crash(harness: str) -> Scenario:
     return Scenario(
         harness=harness,
         model="gpt-5.1-codex",
+        # It takes about 50 seconds.
+        timeout=150,
         consistency={"workspace": True},
         steps=[
             Start("haas"),

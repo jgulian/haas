@@ -95,9 +95,7 @@ def main():
     for run in range(args.runs):
         for scenario in (vm_life, vm_crash):
             with tempfile.TemporaryDirectory() as directory:
-                recorded = asyncio.run(
-                    scenario(args.harness).run(Path(directory), timeout=900)
-                )
+                recorded = asyncio.run(scenario(args.harness).run(Path(directory)))
             for flow, samples in flows(spans(recorded)).items():
                 profiled.setdefault(flow, []).extend(samples)
         print(f"{run + 1} of {args.runs} runs profiled", file=sys.stderr)

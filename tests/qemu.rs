@@ -123,7 +123,8 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         .await?;
     vm.wait_until_ready(&capability_provider).await?;
     let boot = tokio::time::timeout(
-        Duration::from_secs(120),
+        // The test takes about 30 seconds.
+        Duration::from_secs(80),
         vm.guest().exec(&format!(
             "while [ ! -f /var/lib/cloud/instance/boot-finished ]; do sleep 1; done; \
              {DATA_NIC}; ip -4 addr show dev $data | grep -q '192.0.2.2/24'"
@@ -218,7 +219,8 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         )
         .await?;
     // Wait for cloud-init: SSH readiness alone does not imply boot setup is finished.
-    tokio::time::timeout(Duration::from_secs(240), async {
+    // The test takes about 20 seconds.
+    tokio::time::timeout(Duration::from_secs(55), async {
         loop {
             if let Ok(output) = vm
                 .guest()
@@ -675,7 +677,8 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
         .exec_with_input(
             "echo thawed > /home/haas/thawed && sync",
             &[],
-            Some(Duration::from_secs(60)),
+            // The test takes about 15 seconds.
+            Some(Duration::from_secs(45)),
         )
         .await?;
     assert!(thawed.success(), "{}", thawed.stderr);
@@ -774,6 +777,8 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
 fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
+    // It takes about 60 seconds.
+    let timeout = Duration::from_secs(175);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
     let url = format!(
@@ -835,7 +840,8 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     // The first holder builds the VM, runs the command and, as it asked, commits its answer
     // with a save.
     let first = service("host-one")?;
-    let (answered, result, before_crash) = control.block_on(answer(database, thread, started))?;
+    let (answered, result, before_crash) =
+        control.block_on(answer(database, thread, started, timeout))?;
     assert_eq!(before_crash.step_ms, before_crash.total_ms);
     let output = command(result)?;
     assert_eq!(output.output, "started\n");
@@ -866,7 +872,8 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     let written = control.block_on(harness_request(database, answered, &write))?;
     let crashed = Instant::now();
     let second = service("host-two")?;
-    let (_, result, after_restore) = control.block_on(answer(database, thread, written))?;
+    let (_, result, after_restore) =
+        control.block_on(answer(database, thread, written, timeout))?;
     let output = command(result)?;
     assert_eq!(
         output.output, "hello\n",
@@ -895,7 +902,7 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     control.block_on(database.mark_workspace_dead(workspace))?;
     let host = root.path().join(format!("host-two/{}", workspace.0));
     control.block_on(async {
-        tokio::time::timeout(Duration::from_secs(600), async {
+        tokio::time::timeout(timeout, async {
             while host.exists() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -939,6 +946,8 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
 fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
+    // It takes about 20 seconds.
+    let timeout = Duration::from_secs(55);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
     let url = format!(
@@ -981,7 +990,7 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
             checkpoint: false,
         };
         let asked = control.block_on(harness_request(database, after, &request))?;
-        let (answered, result, _) = control.block_on(answer(database, thread, asked))?;
+        let (answered, result, _) = control.block_on(answer(database, thread, asked, timeout))?;
         after = answered;
         Ok(result)
     };
@@ -1064,6 +1073,8 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
 fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
+    // It takes about 35 seconds.
+    let timeout = Duration::from_secs(95);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
     let url = format!(
@@ -1133,7 +1144,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
         message,
         &shell("echo kept > /home/haas/value; sleep 6", Some(500)),
     ))?;
-    let (answered, result, _) = control.block_on(answer(database, thread, running))?;
+    let (answered, result, _) = control.block_on(answer(database, thread, running, timeout))?;
     assert_eq!(command(result)?.session_id, Some(1));
     std::thread::sleep(Duration::from_secs(4));
     assert_eq!(
@@ -1147,7 +1158,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
     let waited = Instant::now();
     while kind()? != json!("hibernate") {
         anyhow::ensure!(
-            waited.elapsed() < Duration::from_secs(300),
+            waited.elapsed() < timeout,
             "the idle workspace never hibernated"
         );
         std::thread::sleep(Duration::from_millis(200));
@@ -1193,7 +1204,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
         answered,
         &shell("cat /home/haas/value", None),
     ))?;
-    let (_, result, _) = control.block_on(answer(database, thread, read))?;
+    let (_, result, _) = control.block_on(answer(database, thread, read, timeout))?;
     assert_eq!(command(result)?.output, "kept\n");
 
     // Deleted while it sleeps, it is claimed once more to clean up its host directory.
@@ -1209,7 +1220,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
         == rested
     {
         anyhow::ensure!(
-            waited.elapsed() < Duration::from_secs(300),
+            waited.elapsed() < timeout,
             "the woken workspace never hibernated again"
         );
         std::thread::sleep(Duration::from_millis(200));
@@ -1223,7 +1234,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
         != WorkspaceState::Deleted
     {
         anyhow::ensure!(
-            waited.elapsed() < Duration::from_secs(300),
+            waited.elapsed() < timeout,
             "the sleeping workspace was never cleaned up"
         );
         std::thread::sleep(Duration::from_millis(200));
@@ -1239,6 +1250,8 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
 fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
+    // It takes about 25 seconds.
+    let timeout = Duration::from_secs(70);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
     let url = format!(
@@ -1304,7 +1317,7 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
                 return Ok(());
             }
             anyhow::ensure!(
-                waited.elapsed() < Duration::from_secs(300),
+                waited.elapsed() < timeout,
                 "the idle workspace never hibernated"
             );
             std::thread::sleep(Duration::from_millis(200));
@@ -1329,7 +1342,7 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
         })?;
     let mut ask = |request: &WorkspaceRequest| -> anyhow::Result<WorkspaceResult> {
         let asked = control.block_on(harness_request(database, after, request))?;
-        let (answered, result, _) = control.block_on(answer(database, thread, asked))?;
+        let (answered, result, _) = control.block_on(answer(database, thread, asked, timeout))?;
         after = answered;
         Ok(result)
     };
@@ -1475,8 +1488,9 @@ async fn answer(
     database: &Database,
     thread: ThreadId,
     request: EventId,
+    timeout: Duration,
 ) -> anyhow::Result<(EventId, WorkspaceResult, CommandTime)> {
-    tokio::time::timeout(Duration::from_secs(900), async {
+    tokio::time::timeout(timeout, async {
         loop {
             let log = database.read_log(thread, request, 100).await?;
             if let Some(row) = log.iter().find(|row| row.responds_to == Some(request)) {

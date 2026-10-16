@@ -51,7 +51,7 @@ class Api:
 
     def __init__(self, url: str) -> None:
         self.url = url
-        self._http = httpx.AsyncClient(base_url=url, timeout=120)
+        self._http = httpx.AsyncClient(base_url=url, timeout=30)
 
     async def __aenter__(self) -> Self:
         return self

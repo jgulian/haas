@@ -124,11 +124,14 @@ class Scenario:
     steps: Sequence[Step]
     harness: str
     model: str
+    # How long run() lets the steps take, in seconds: about three times what they take on an
+    # idle machine, and at least 30.
+    timeout: float
     tools: Sequence[dict[str, Any]] = ()
     consistency: dict[str, bool] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
 
-    async def run(self, directory: Path, timeout: float = 600) -> list[Recorded]:
+    async def run(self, directory: Path) -> list[Recorded]:
         """Runs the steps with processes that share the database and file store in
         `directory`, checks the result, and returns what the run recorded: every process's span
         trace and the client's marks: `send` as it sends a message and `read` for its first read
@@ -148,7 +151,7 @@ class Scenario:
         processes: dict[str, Process] = {}
         marks: list[Recorded] = []
         try:
-            await asyncio.wait_for(self._run(directory, processes, marks), timeout)
+            await asyncio.wait_for(self._run(directory, processes, marks), self.timeout)
         finally:
             for process in processes.values():
                 process.stop()

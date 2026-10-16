@@ -53,4 +53,11 @@ def client_tool_turn(harness: str, turns: int = 1) -> Scenario:
                 },
             ),
         ]
-    return Scenario(harness=harness, model="gpt-5.1-codex", tools=[ECHO], steps=steps)
+    # The first turn, which builds the VM, takes about 20 seconds.
+    return Scenario(
+        harness=harness,
+        model="gpt-5.1-codex",
+        timeout=60 * turns,
+        tools=[ECHO],
+        steps=steps,
+    )

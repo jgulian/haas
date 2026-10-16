@@ -11,7 +11,7 @@ NETWORK = ROOT / "src/capabilities/network/mod.rs"
 
 
 def test_a_vm_is_built_saved_hibernated_and_woken(tmp_path: Path):
-    recorded = asyncio.run(vm_life("codex").run(tmp_path, timeout=900))
+    recorded = asyncio.run(vm_life("codex").run(tmp_path))
     for title in [
         "Creating a VM for a new workspace",
         "Saving a running VM",
@@ -36,7 +36,7 @@ def test_a_vm_is_built_saved_hibernated_and_woken(tmp_path: Path):
 
 
 def test_a_vm_is_restored_from_a_save_after_a_crash(tmp_path: Path):
-    recorded = asyncio.run(vm_crash("codex").run(tmp_path, timeout=900))
+    recorded = asyncio.run(vm_crash("codex").run(tmp_path))
     for title in [
         "Creating a VM for a new workspace",
         "Saving a running VM",

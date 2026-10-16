@@ -79,7 +79,7 @@ def test_the_api_serves_a_turn_that_a_mocked_harness_and_workspace_write(
             assert await api.log(thread) == database.log(thread)
 
     try:
-        asyncio.run(asyncio.wait_for(run(), 120))
+        asyncio.run(asyncio.wait_for(run(), 30))
     finally:
         process.stop()
     assert not process.panicked()
@@ -116,7 +116,7 @@ def test_the_harness_manager_runs_a_turn_with_a_mocked_api_and_workspace(
         await wait_for_turn(database, thread)
 
     try:
-        asyncio.run(asyncio.wait_for(run(), 300))
+        asyncio.run(asyncio.wait_for(run(), 30))
     finally:
         process.stop()
     assert not process.panicked()
@@ -149,7 +149,7 @@ def test_the_workspace_service_answers_a_mocked_harness(tmp_path: Path):
             await asyncio.sleep(0.5)
 
     try:
-        meta, command = asyncio.run(asyncio.wait_for(run(), 600))
+        meta, command = asyncio.run(asyncio.wait_for(run(), 60))
     finally:
         process.stop()
     assert not process.panicked()

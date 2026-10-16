@@ -24,6 +24,8 @@ def test_a_turn_resumes_after_a_crash_once_its_client_request_is_committed(
     scenario = Scenario(
         harness=harness,
         model="gpt-5.1-codex",
+        # It takes about 55 seconds.
+        timeout=165,
         tools=[ECHO],
         consistency={"workspace": True},
         steps=[

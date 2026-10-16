@@ -310,7 +310,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
         .unwrap();
 
     // The turn ends with nothing unanswered, so the manager releases the thread.
-    tokio::time::timeout(Duration::from_secs(120), driven)
+    tokio::time::timeout(Duration::from_secs(30), driven)
         .await
         .expect("the manager finishes the turn")
         .unwrap()
