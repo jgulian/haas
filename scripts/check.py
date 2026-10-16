@@ -38,6 +38,12 @@ PYTHON_SOURCES = [
 ]
 
 
+def opencode_binary() -> Path:
+    """The patched OpenCode third_party/opencode/build.py builds, as source.json places it."""
+    source = json.loads((ROOT / "third_party/opencode/source.json").read_text())
+    return ROOT / source["directory"] / source["binary"]
+
+
 def codex_binary() -> Path:
     """The codex-cli build third_party/codex/fetch.py installs, as release.json places it."""
     release = json.loads((ROOT / "third_party/codex/release.json").read_text())
@@ -114,8 +120,10 @@ def main():
         parser.error(
             "Set HAAS_TEST_POSTGRES_URL to a Postgres server whose user can create databases"
         )
-    if args.opencode and not os.access(ROOT / ".haas/bin/opencode", os.X_OK):
-        parser.error("OpenCode is missing; run bun run setup first")
+    if args.opencode and not os.access(opencode_binary(), os.X_OK):
+        parser.error(
+            f"OpenCode is missing; run bun run setup to build {opencode_binary()}"
+        )
     if args.codex and not (
         os.environ.get("HAAS_CODEX_BIN") or codex_binary().is_file()
     ):

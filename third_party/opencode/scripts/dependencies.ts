@@ -1,9 +1,10 @@
 import { mkdir, copyFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import source from "../source.json";
 
 export const root = resolve(import.meta.dir, "../../..");
-/** This checkout's own build output for the thread plugin, which no other checkout shares. */
-export const output = join(root, "target", "opencode");
+/** This checkout's own OpenCode build output, which no other checkout shares. */
+export const output = join(root, source.directory);
 export const dependencies = join(output, "dependencies");
 
 await mkdir(dependencies, { recursive: true });

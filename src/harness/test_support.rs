@@ -418,16 +418,28 @@ fn stream(id: &str, items: Vec<Value>, deltas: Vec<Value>) -> Response {
     Response::Model { events }
 }
 
-/// The repository root, where `bun run setup` puts OpenCode under `.haas`.
+/// The repository root, which `bun run setup` builds OpenCode under.
 pub(crate) fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
-pub(crate) fn repository_path(relative: &str) -> PathBuf {
-    root().join(relative)
+/// The OpenCode build manifest, which places the build output in this checkout's `target`.
+fn opencode_source() -> Value {
+    serde_json::from_str(include_str!("../../third_party/opencode/source.json"))
+        .expect("source.json is valid JSON")
 }
 
-/// The thread plugin `bun run build` bundles into this checkout's `target`.
+/// This checkout's OpenCode build output, as `source.json` places it.
+fn opencode_output() -> PathBuf {
+    root().join(opencode_source()["directory"].as_str().unwrap())
+}
+
+/// The thread plugin `bun run build` bundles into this checkout's OpenCode build output.
 pub(crate) fn thread_plugin() -> PathBuf {
-    repository_path("target/opencode/thread.js")
+    opencode_output().join("thread.js")
+}
+
+/// The patched OpenCode `bun run setup` builds into this checkout's OpenCode build output.
+pub(crate) fn opencode_binary() -> PathBuf {
+    opencode_output().join(opencode_source()["binary"].as_str().unwrap())
 }

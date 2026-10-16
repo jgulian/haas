@@ -17,7 +17,7 @@ use crate::{
     harness::{
         contract::{NativeCall, ToolResult},
         test_support::{
-            TestStore, clock, endpoint, items_result, metadata, repository_path, root, text_result,
+            TestStore, clock, endpoint, items_result, metadata, opencode_binary, root, text_result,
             thread_plugin, workspace_answer,
         },
     },
@@ -271,7 +271,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
         .unwrap();
 
     let harness = OpenCodeHarness::start(OpenCodeHarnessConfig {
-        binary: repository_path(".haas/bin/opencode"),
+        binary: opencode_binary(),
         plugin: thread_plugin(),
         context_limit: 100_000,
         output_limit: 4_000,

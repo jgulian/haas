@@ -47,7 +47,7 @@ const PAGE: i64 = 500;
 /// command.
 #[derive(Debug, clap::Args)]
 pub struct HarnessManagerArgs {
-    /// The patched OpenCode executable, `.haas/bin/opencode` after `bun run setup`.
+    /// The patched OpenCode executable, `target/opencode/bin/opencode` after `bun run setup`.
     #[arg(long, env = "HAAS_HARNESS_OPENCODE_BIN")]
     harness_opencode_bin: PathBuf,
     /// The bundled thread plugin, `target/opencode/thread.js` after `bun run build`.

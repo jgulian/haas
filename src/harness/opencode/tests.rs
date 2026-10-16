@@ -7,7 +7,7 @@ use super::*;
 use crate::database::{ModelCaller, ThreadId};
 use crate::harness::contract::LogEntry;
 use crate::harness::test_support::{
-    TestLog, TestStore, answer, call_result, events, interrupt, repository_path, requests,
+    TestLog, TestStore, answer, call_result, events, interrupt, opencode_binary, requests,
     text_result, thread, thread_plugin, tool_events, user, workspace_answer,
 };
 use crate::tools::{
@@ -21,7 +21,7 @@ async fn start() -> OpenCodeHarness {
 
 async fn start_with(store: &TestStore) -> OpenCodeHarness {
     OpenCodeHarness::start(OpenCodeHarnessConfig {
-        binary: repository_path(".haas/bin/opencode"),
+        binary: opencode_binary(),
         plugin: thread_plugin(),
         context_limit: 100_000,
         output_limit: 4_000,
@@ -98,7 +98,7 @@ async fn real_opencode_requests_encrypted_reasoning_only_for_reasoning_models() 
 #[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_signs_and_holds_again_the_model_calls_its_thread_makes_itself() {
     let harness = OpenCodeHarness::start(OpenCodeHarnessConfig {
-        binary: repository_path(".haas/bin/opencode"),
+        binary: opencode_binary(),
         plugin: thread_plugin(),
         context_limit: 100_000,
         output_limit: 4_000,

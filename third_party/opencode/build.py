@@ -1,4 +1,8 @@
-"""Build the pinned, patched OpenCode runtime in ignored local storage."""
+"""Build the pinned, patched OpenCode runtime into this checkout's own `target`.
+
+source.json's `directory` holds the upstream checkout under `upstream` and the binary at its
+`binary`, beside a `.build.json` stamp that lets an unchanged build skip rebuilding.
+"""
 
 import hashlib
 import json
@@ -44,7 +48,8 @@ def install():
     fingerprint.update(Path(__file__).read_bytes())
     fingerprint.update(run("bun", "--version", cwd=ROOT, capture_output=True).stdout)
     build_id = fingerprint.hexdigest()
-    binary = ROOT / ".haas/bin/opencode"
+    directory = ROOT / source["directory"]
+    binary = directory / source["binary"]
     stamp = binary.with_suffix(".build.json")
     if binary.exists() and stamp.exists():
         saved = json.loads(stamp.read_text())
@@ -55,7 +60,7 @@ def install():
             print(f"Patched OpenCode {source['version']} is already installed")
             return
 
-    checkout = ROOT / ".haas/upstream/opencode"
+    checkout = directory / "upstream"
     if not checkout.exists():
         checkout.parent.mkdir(parents=True, exist_ok=True)
         run("git", "init", str(checkout), cwd=ROOT)

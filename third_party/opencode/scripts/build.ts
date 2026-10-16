@@ -10,7 +10,7 @@ const result = await Bun.build({
     {
       name: "local-dependencies",
       setup(build) {
-        // Resolve from the locked dependency tree under .haas.
+        // Resolve from the locked dependency tree under this checkout's build output.
         build.onResolve({ filter: /^[^./]/ }, (args) => ({
           path: Bun.resolveSync(args.path, dependencies),
         }));

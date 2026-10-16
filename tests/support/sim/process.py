@@ -10,6 +10,9 @@ from functools import cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+# Where `bun run setup` builds OpenCode and its thread plugin, as source.json places them.
+OPENCODE = json.loads((ROOT / "third_party/opencode/source.json").read_text())
+OPENCODE_DIRECTORY = ROOT / OPENCODE["directory"]
 
 # What Rust prints when a thread panics.
 PANIC = "panicked at"
@@ -97,8 +100,10 @@ class Process:
         defaults = {"RUST_LOG": "info"}
         if service in ("all", "harness"):
             defaults |= {
-                "HAAS_HARNESS_OPENCODE_BIN": str(ROOT / ".haas/bin/opencode"),
-                "HAAS_HARNESS_OPENCODE_PLUGIN": str(ROOT / "target/opencode/thread.js"),
+                "HAAS_HARNESS_OPENCODE_BIN": str(
+                    OPENCODE_DIRECTORY / OPENCODE["binary"]
+                ),
+                "HAAS_HARNESS_OPENCODE_PLUGIN": str(OPENCODE_DIRECTORY / "thread.js"),
                 "HAAS_HARNESS_CONTEXT_LIMIT": "200000",
                 "HAAS_HARNESS_OUTPUT_LIMIT": "32000",
                 "HAAS_HARNESS_CODEX_ROOT": str(ROOT),
