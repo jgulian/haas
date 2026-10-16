@@ -82,7 +82,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
 }
 
 #[tokio::test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
+#[ignore = "requires QEMU"]
 async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     /// Checks that the guest resolves the relay's gateway to the relay's MAC address.
     async fn reach_gateway(vm: &Qemu, root: &str) -> anyhow::Result<()> {
@@ -198,7 +198,7 @@ async fn serve_payload(
 }
 
 #[tokio::test]
-#[ignore = "requires QEMU, HAAS_QEMU_IMAGE_ROOT and host IPv6"]
+#[ignore = "requires QEMU and host IPv6"]
 async fn socket_network_tcp_download() -> anyhow::Result<()> {
     let body = "relay-data-0123456789\n".repeat(16384);
     let (address, server) = serve_payload("192.0.2.1:80", body.clone()).await?;
@@ -303,7 +303,7 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
 /// A user-defined image is an overlay on its base's image, and a VM booted from it has its
 /// packages and what its script left.
 #[tokio::test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
+#[ignore = "requires QEMU"]
 async fn a_user_defined_image_adds_its_packages_and_script() -> anyhow::Result<()> {
     let recipe = Recipe {
         base: base()?,
@@ -350,7 +350,7 @@ async fn a_user_defined_image_adds_its_packages_and_script() -> anyhow::Result<(
 /// A VM directory long enough that `<runtime>/qmp.sock` alone exceeds the 108-byte
 /// `sockaddr_un.sun_path` limit, which used to make QMP startup time out misleadingly.
 #[tokio::test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
+#[ignore = "requires QEMU"]
 async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() -> anyhow::Result<()>
 {
     let root = tempfile::tempdir()?;
@@ -382,7 +382,7 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
 }
 
 #[tokio::test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
+#[ignore = "requires QEMU"]
 async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (image, _) = image().await?;
@@ -414,7 +414,7 @@ async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
+#[ignore = "requires QEMU"]
 async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (image, _) = image().await?;
@@ -554,14 +554,33 @@ fn accelerator() -> Accelerator {
     }
 }
 
-/// The built-in image the real-VM tests boot: `HAAS_QEMU_IMAGE`, or `alpine-3.24` without it.
+/// The built-in image the real-VM tests boot: `HAAS_QEMU_IMAGE`, or the default base without
+/// it.
 fn image_name() -> String {
-    std::env::var("HAAS_QEMU_IMAGE").unwrap_or_else(|_| "alpine-3.24".into())
+    std::env::var("HAAS_QEMU_IMAGE").unwrap_or_else(|_| {
+        Base::default()
+            .to_possible_value()
+            .expect("every base has a name")
+            .get_name()
+            .to_owned()
+    })
 }
 
-/// Where the real-VM tests keep their images: `HAAS_QEMU_IMAGE_ROOT`.
-fn image_root() -> anyhow::Result<PathBuf> {
-    Ok(std::env::var("HAAS_QEMU_IMAGE_ROOT")?.into())
+/// Where the real-VM tests keep their images: `HAAS_QEMU_IMAGE_ROOT`, or without it the
+/// `directory` `tests/support/images.json` names in this checkout.
+fn image_root() -> PathBuf {
+    std::env::var_os("HAAS_QEMU_IMAGE_ROOT").map_or_else(
+        || {
+            let images: Value = serde_json::from_str(include_str!("support/images.json"))
+                .expect("images.json is JSON");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                images["directory"]
+                    .as_str()
+                    .expect("images.json names a directory"),
+            )
+        },
+        PathBuf::from,
+    )
 }
 
 fn base() -> anyhow::Result<Base> {
@@ -582,7 +601,7 @@ fn capability_provider() -> anyhow::Result<CapabilityProvider> {
 
 /// `recipe`'s image and its metadata, built first if the root lacks it.
 async fn built(recipe: &Recipe) -> anyhow::Result<(Image, ImageMetadata)> {
-    let image = Images::new(image_root()?)
+    let image = Images::new(image_root())
         .ensure(recipe, &capability_provider()?, accelerator())
         .await?;
     let metadata = ImageMetadata::read(&image.disk).await?;
@@ -645,7 +664,7 @@ fn host(command: &mut Command) -> anyhow::Result<String> {
 
 /// Requires qemu-img, sfdisk, mkfs.ext4, e2fsck and debugfs on the host.
 #[tokio::test]
-#[ignore = "requires QEMU, HAAS_QEMU_IMAGE_ROOT, and e2fsprogs"]
+#[ignore = "requires QEMU and e2fsprogs"]
 async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::Result<()> {
     let (image, _) = image().await?;
     let root = tempfile::tempdir()?;
@@ -773,7 +792,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
 /// and a restore on another host from the file store alone, with the command session the
 /// crashed holder started still running, then death's final hibernation.
 #[test]
-#[ignore = "requires QEMU, HAAS_QEMU_IMAGE_ROOT, e2fsprogs and several minutes"]
+#[ignore = "requires QEMU, e2fsprogs and several minutes"]
 fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
@@ -796,7 +815,7 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
             Flags::try_parse_from([
                 "workspace".into(),
                 "--workspace-image-root".into(),
-                image_root()?.into_os_string(),
+                image_root().into_os_string(),
                 "--workspace-default-image".into(),
                 image_name().into(),
                 "--workspace-root".into(),
@@ -942,7 +961,7 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
 /// A real workspace copies a binary file in and out byte for byte, answers a missing file with
 /// an error, and snapshots only what the include and exclude globs select.
 #[test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
+#[ignore = "requires QEMU"]
 fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
@@ -964,7 +983,7 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image-root".into(),
-            image_root()?.into_os_string(),
+            image_root().into_os_string(),
             "--workspace-default-image".into(),
             image_name().into(),
             "--workspace-root".into(),
@@ -1069,7 +1088,7 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
 }
 
 #[test]
-#[ignore = "requires QEMU and HAAS_QEMU_IMAGE_ROOT"]
+#[ignore = "requires QEMU"]
 fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
@@ -1091,7 +1110,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image-root".into(),
-            image_root()?.into_os_string(),
+            image_root().into_os_string(),
             "--workspace-default-image".into(),
             image_name().into(),
             "--workspace-root".into(),
@@ -1246,7 +1265,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
 }
 
 #[test]
-#[ignore = "requires QEMU, HAAS_QEMU_IMAGE_ROOT and e2fsprogs"]
+#[ignore = "requires QEMU and e2fsprogs"]
 fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
@@ -1268,7 +1287,7 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
         Flags::try_parse_from([
             "workspace".into(),
             "--workspace-image-root".into(),
-            image_root()?.into_os_string(),
+            image_root().into_os_string(),
             "--workspace-default-image".into(),
             image_name().into(),
             "--workspace-root".into(),

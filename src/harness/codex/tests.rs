@@ -79,7 +79,7 @@ fn transcript(body: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_freezes_during_model_and_tool_calls() {
     let harness = start().await;
     let thread = thread();
@@ -252,7 +252,7 @@ async fn real_codex_freezes_during_model_and_tool_calls() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_signs_and_holds_again_the_model_calls_its_thread_makes_itself() {
     let directory = tempfile::TempDir::new().unwrap();
     let auth = directory.path().join("auth.json");
@@ -334,7 +334,7 @@ async fn real_codex_signs_and_holds_again_the_model_calls_its_thread_makes_itsel
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_reopens_after_a_rollback() {
     let harness = start().await;
     let thread = thread();
@@ -426,7 +426,7 @@ async fn real_codex_reopens_after_a_rollback() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_answers_native_tools_through_haas() {
     let harness = start().await;
     let thread = ThreadConfiguration {
@@ -657,7 +657,7 @@ async fn real_codex_answers_native_tools_through_haas() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
     let harness = start().await;
     let thread = thread();
@@ -787,7 +787,7 @@ async fn real_codex_runs_parallel_calls_interrupts_and_failures() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_offers_native_code_mode_tools_to_a_catalog_model() {
     let harness = start().await;
     let thread = ThreadConfiguration {
@@ -918,7 +918,7 @@ fn a_full_fork_copies_through_the_last_finished_turn_without_abandoned_requests(
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_runs_exec_scripts_and_resumes_them_from_the_log() {
     let harness = start().await;
     let thread = ThreadConfiguration {
@@ -1097,7 +1097,7 @@ fn new_input_ends_a_v2_wait_and_its_late_answer_is_dropped() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_reads_the_clock_again_after_an_interrupt_before_the_turn() {
     let harness = start().await;
     let thread = thread();
@@ -1144,7 +1144,7 @@ async fn real_codex_reads_the_clock_again_after_an_interrupt_before_the_turn() {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_shows_the_model_an_image_from_the_workspace() {
     let store = TestStore::new();
     let harness = start_with(&store).await;
@@ -1341,7 +1341,7 @@ async fn echo_step(
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_compacts_past_the_limit_and_reopens_from_the_summary() {
     let harness = start().await;
     let thread = thread();

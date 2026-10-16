@@ -25,7 +25,8 @@ struct Options {
 enum Operation {
     /// Build a built-in image unless the root already has it, and print its directory.
     Build {
-        #[arg(value_enum)]
+        /// The image to build; without it, the one a workspace boots by default.
+        #[arg(value_enum, default_value_t = Base::default())]
         base: Base,
         /// How QEMU runs the VM that bakes the image: `kvm`, or `tcg` where KVM isn't available.
         #[arg(long, value_enum, default_value_t = Accelerator::Kvm)]

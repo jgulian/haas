@@ -1090,7 +1090,7 @@ async fn finish_fork(directory: &Path, thread: ThreadId) -> Vec<Value> {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_forks_of_a_suspended_exec_cell_finish_identically() {
     let original = TempDir::new().unwrap();
     let (database, workspace, thread) = codex_thread(original.path()).await;
@@ -1209,7 +1209,7 @@ fn call_output<'a>(body: &'a Value, call_id: &str) -> &'a Value {
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned codex-cli that bun run setup fetches into .haas/codex/bin; HAAS_CODEX_BIN overrides it"]
+#[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_v2_agents_spawn_wait_and_list_through_the_answerer() {
     let directory = TempDir::new().unwrap();
     let (database, workspace, parent) = codex_thread(directory.path()).await;

@@ -16,7 +16,7 @@ async fn only_the_pinned_codex_release_starts() {
             .unwrap();
         path
     };
-    let release: Value = serde_json::from_str(RELEASE).unwrap();
+    let release = release();
     let pinned = release["version"].as_str().unwrap();
 
     assert!(check_version(&fake("pinned", pinned)).await.is_ok());

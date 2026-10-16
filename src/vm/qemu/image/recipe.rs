@@ -55,9 +55,13 @@ pub struct Recipe {
     pub script: Option<String>,
 }
 
-/// A built-in base image: a distro's cloud image, pinned by URL and SHA-256.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema, ValueEnum)]
+/// A built-in base image: a distro's cloud image, pinned by URL and SHA-256. The default is
+/// the one a workspace boots when neither it nor its host names one.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema, ValueEnum,
+)]
 pub enum Base {
+    #[default]
     #[serde(rename = "alpine-3.24")]
     #[value(name = "alpine-3.24")]
     Alpine324,

@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parents[3]
 # Where `bun run setup` builds OpenCode and its thread plugin, as source.json places them.
 OPENCODE = json.loads((ROOT / "third_party/opencode/source.json").read_text())
 OPENCODE_DIRECTORY = ROOT / OPENCODE["directory"]
+# Where the tests keep guest images without HAAS_QEMU_IMAGE_ROOT, as images.json places them.
+IMAGES = json.loads((ROOT / "tests/support/images.json").read_text())
 
 # What Rust prints when a thread panics.
 PANIC = "panicked at"
@@ -93,9 +95,9 @@ class Process:
         process there; its log is `<name>.log` and its workspaces are under
         `<name>-workspaces`.
 
-        Assumptions: `bun run setup` ran, QEMU is on PATH, and HAAS_QEMU_IMAGE_ROOT names
-        the directory guest images are kept in. HAAS_QEMU_IMAGE, when set, names the built-in
-        image workspaces boot.
+        Assumptions: `bun run setup` ran and QEMU is on PATH. Guest images are kept in
+        HAAS_QEMU_IMAGE_ROOT, or without it in the `directory` images.json names in this
+        checkout. HAAS_QEMU_IMAGE, when set, names the built-in image workspaces boot.
         """
         defaults = {"RUST_LOG": "info"}
         if service in ("all", "harness"):
@@ -110,7 +112,9 @@ class Process:
             }
         if service in ("all", "workspace"):
             defaults |= {
-                "HAAS_WORKSPACE_IMAGE_ROOT": os.environ["HAAS_QEMU_IMAGE_ROOT"],
+                "HAAS_WORKSPACE_IMAGE_ROOT": os.environ.get(
+                    "HAAS_QEMU_IMAGE_ROOT", str(ROOT / IMAGES["directory"])
+                ),
                 "HAAS_WORKSPACE_ROOT": str(directory / f"{name}-workspaces"),
                 "HAAS_WORKSPACE_CPUS": "4",
                 "HAAS_WORKSPACE_MEMORY_MIB": "16384",

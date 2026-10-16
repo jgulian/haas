@@ -44,21 +44,36 @@ pub(super) struct Upstream {
     pub(super) agent_names: Vec<String>,
 }
 
-/// The codex-cli build setup fetched for this platform (`third_party/codex/fetch.py`), under the
-/// directory `release.json` names, relative to `root`, where setup ran.
+/// The parsed `release.json`.
+fn release() -> Value {
+    serde_json::from_str(RELEASE).expect("the Codex release manifest is JSON")
+}
+
+/// Where setup fetched Codex's files: the `directory` `release.json` names, relative to `root`,
+/// where setup ran.
+fn directory(root: &Path) -> PathBuf {
+    root.join(
+        release()["directory"]
+            .as_str()
+            .expect("release.json names a directory"),
+    )
+}
+
+/// The codex-cli build setup fetched for this platform (`third_party/codex/fetch.py`), at the
+/// `binary` path `release.json` names under [`directory`].
 pub(super) fn binary(root: &Path) -> PathBuf {
-    let release: Value = serde_json::from_str(RELEASE).expect("the Codex release manifest is JSON");
-    root.join(release["directory"].as_str().unwrap_or_default())
-        .join(release["binary"]["path"].as_str().unwrap_or_default())
+    directory(root).join(
+        release()["binary"]["path"]
+            .as_str()
+            .expect("release.json names the binary's path"),
+    )
 }
 
 impl Upstream {
     /// # Errors
     /// Fails when setup has not fetched a file, or it is not what Codex ships.
     pub(super) fn load(root: &Path) -> Result<Self, ()> {
-        let release: Value =
-            serde_json::from_str(RELEASE).expect("the Codex release manifest is JSON");
-        let directory = root.join(release["directory"].as_str().unwrap_or_default());
+        let directory = directory(root);
         let read = |name: &str| {
             let path = directory.join(name);
             std::fs::read_to_string(&path).map_err(|error| {
@@ -111,10 +126,11 @@ impl Upstream {
 /// # Errors
 /// Fails when `binary` cannot run, or reports another version.
 pub(super) async fn check_version(binary: &Path) -> Result<(), ()> {
-    let release: Value = serde_json::from_str(RELEASE).expect("the Codex release manifest is JSON");
     let expected = format!(
         "codex-cli {}",
-        release["version"].as_str().unwrap_or_default()
+        release()["version"]
+            .as_str()
+            .expect("release.json names a version")
     );
     let output = Command::new(binary)
         .arg("--version")

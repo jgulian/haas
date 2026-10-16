@@ -5,9 +5,8 @@ each kept turn recorded, with when it started and ended, to `target/profiles/tur
 profile the turn diagram names. The docs fill its `{{span}}` templates with means over these
 turns.
 
-Run it with the workspace's environment and a guest image root, such as
-`HAAS_QEMU_IMAGE_ROOT=.haas/images uv run python scripts/profile_turn.py`. Runs alternate
-between the harnesses.
+Run it with the workspace's environment, as `uv run python scripts/profile_turn.py`; its VMs
+boot from the image root the simulation tests use. Runs alternate between the harnesses.
 """
 
 import argparse

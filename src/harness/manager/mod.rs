@@ -59,11 +59,12 @@ pub struct HarnessManagerArgs {
     /// The output limit, in tokens, OpenCode assumes for every model.
     #[arg(long, env = "HAAS_HARNESS_OUTPUT_LIMIT")]
     harness_output_limit: u64,
-    /// A codex-cli to run instead of the pinned build `bun run setup` fetches into
-    /// `.haas/codex/bin/codex` under the Codex root; it must be the same pinned version.
+    /// A codex-cli to run instead of the pinned build `bun run setup` fetches under the Codex
+    /// root; it must be the same pinned version.
     #[arg(long, env = "HAAS_HARNESS_CODEX_BIN")]
     harness_codex_bin: Option<PathBuf>,
-    /// Where `bun run setup` ran: Codex's fetched files are under its `.haas/codex`.
+    /// Where `bun run setup` ran: Codex's fetched files are under the `directory`
+    /// `third_party/codex/release.json` names, relative to it.
     #[arg(long, env = "HAAS_HARNESS_CODEX_ROOT")]
     harness_codex_root: PathBuf,
     /// The `auth.json` a `codex login` wrote, whose login signs the model calls of Codex threads

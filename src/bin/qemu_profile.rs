@@ -55,7 +55,7 @@ struct Options {
     image_root: PathBuf,
 
     /// The built-in image the VMs boot.
-    #[arg(long, value_enum, default_value_t = Base::Alpine324)]
+    #[arg(long, value_enum, default_value_t = Base::default())]
     image: Base,
 
     /// New run directory under an existing parent. All artifacts are retained.

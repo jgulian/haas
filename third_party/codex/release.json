@@ -2,7 +2,7 @@
   "package": "@openai/codex",
   "version": "0.159.0",
   "tag": "rust-v0.159.0",
-  "directory": ".haas/codex",
+  "directory": "target/codex",
   "files": {
     "models.json": {
       "path": "codex-rs/models-manager/models.json",

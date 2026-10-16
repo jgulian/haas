@@ -12,8 +12,9 @@ The flows, and the window each sample covers:
 - `wake` and `restore`: from fetching the save's manifest to the end of waking the VM, from a
   hibernation or from a save taken while it ran.
 
-Run it with the workspace's environment and a prepared guest image, such as
-`HAAS_QEMU_IMAGE=.haas/alpine-workspace uv run python scripts/profile_vm.py --runs 3`.
+Run it with the workspace's environment, as `uv run python scripts/profile_vm.py --runs 3`.
+Its VMs boot from the image root the simulation tests use; build their image there first with
+the `qemu-image` binary, as `scripts/check.py --sim` does, or `create` times that build too.
 """
 
 import argparse

@@ -174,7 +174,7 @@ pub struct WorkspaceArgs {
         long,
         env = "HAAS_WORKSPACE_DEFAULT_IMAGE",
         value_enum,
-        default_value_t = Base::Alpine324
+        default_value_t = Base::default()
     )]
     workspace_default_image: Base,
     /// Where workspaces keep their VMs' files on this host, one directory per workspace

@@ -1,4 +1,4 @@
-# Generated OpenCode builds, dependencies, and local runtime files
+# Local experiment output; every build goes to target/ instead
 /.haas
 node_modules/
 

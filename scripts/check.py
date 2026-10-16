@@ -50,6 +50,15 @@ def codex_binary() -> Path:
     return ROOT / release["directory"] / release["binary"]["path"]
 
 
+def image_root() -> Path:
+    """Where the QEMU and simulation tests keep guest images: HAAS_QEMU_IMAGE_ROOT, or without
+    it the directory tests/support/images.json places them in."""
+    images = json.loads((ROOT / "tests/support/images.json").read_text())
+    return Path(
+        os.environ.get("HAAS_QEMU_IMAGE_ROOT") or ROOT / images["directory"]
+    ).resolve()
+
+
 def images() -> list[str]:
     """The built-in images, as the API's pinned description names them."""
     openapi = json.loads((ROOT / "tests/fixtures/openapi.json").read_text())
@@ -89,8 +98,8 @@ def main():
         "--qemu",
         action="store_true",
         help=(
-            "Also run real QEMU integrations once per selected image; requires "
-            "HAAS_QEMU_IMAGE_ROOT, where missing images are built"
+            "Also run real QEMU integrations once per selected image, built first into "
+            f"{image_root()}; HAAS_QEMU_IMAGE_ROOT overrides where"
         ),
     )
     parser.add_argument(
@@ -133,12 +142,7 @@ def main():
     if args.sim:
         args.opencode = args.codex = args.qemu = True
     if args.qemu:
-        root = os.environ.get("HAAS_QEMU_IMAGE_ROOT")
-        if not root:
-            parser.error(
-                "Set HAAS_QEMU_IMAGE_ROOT to a directory to keep guest images in"
-            )
-        os.environ["HAAS_QEMU_IMAGE_ROOT"] = str(Path(root).resolve())
+        os.environ["HAAS_QEMU_IMAGE_ROOT"] = str(image_root())
         for executable in [
             "qemu-system-x86_64",
             "qemu-img",
@@ -180,6 +184,32 @@ def main():
     run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 
+    selected = args.images or [None]
+    if args.qemu:
+        # Build each selected image now, so no test waits for one inside its timeout. An image
+        # the root already has, built from its current recipe, is not built again. It bakes
+        # with the accelerator the QEMU tests boot with.
+        accelerator = (
+            "kvm" if os.environ.get("HAAS_QEMU_ACCELERATOR") == "kvm" else "tcg"
+        )
+        for image in selected:
+            run(
+                [
+                    "cargo",
+                    "run",
+                    "--locked",
+                    "--bin",
+                    "qemu-image",
+                    "--",
+                    "--root",
+                    os.environ["HAAS_QEMU_IMAGE_ROOT"],
+                    "build",
+                    *([] if image is None else [image]),
+                    "--accelerator",
+                    accelerator,
+                ]
+            )
+
     if args.postgres:
         run(["cargo", "test", "--locked", "--test", "database"])
     if args.opencode:
@@ -196,7 +226,6 @@ def main():
         )
     if args.codex:
         run(["cargo", "test", "--locked", "--lib", "harness::codex", "--", "--ignored"])
-    selected = args.images or [None]
     if args.qemu:
         for image in selected:
             run(
