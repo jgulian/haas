@@ -2,7 +2,9 @@ import { mkdir, copyFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 export const root = resolve(import.meta.dir, "../../..");
-export const dependencies = join(root, ".haas", "dependencies");
+/** This checkout's own build output for the thread plugin, which no other checkout shares. */
+export const output = join(root, "target", "opencode");
+export const dependencies = join(output, "dependencies");
 
 await mkdir(dependencies, { recursive: true });
 // Keep the root manifest and lockfile authoritative, without root node_modules.

@@ -114,7 +114,7 @@ const TEMPLATE_MODEL: &str = "default";
 
 pub(crate) struct OpenCodeHarnessConfig {
     pub(crate) binary: PathBuf,
-    /// The bundled thread plugin, `.haas/build/thread.js`.
+    /// The bundled thread plugin, `target/opencode/thread.js` after `bun run build`.
     pub(crate) plugin: PathBuf,
     /// The context and output limits OpenCode assumes for every model; each thread's model name
     /// comes from its configuration.

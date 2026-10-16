@@ -98,7 +98,7 @@ class Process:
         if service in ("all", "harness"):
             defaults |= {
                 "HAAS_HARNESS_OPENCODE_BIN": str(ROOT / ".haas/bin/opencode"),
-                "HAAS_HARNESS_OPENCODE_PLUGIN": str(ROOT / ".haas/build/thread.js"),
+                "HAAS_HARNESS_OPENCODE_PLUGIN": str(ROOT / "target/opencode/thread.js"),
                 "HAAS_HARNESS_CONTEXT_LIMIT": "200000",
                 "HAAS_HARNESS_OUTPUT_LIMIT": "32000",
                 "HAAS_HARNESS_CODEX_ROOT": str(ROOT),

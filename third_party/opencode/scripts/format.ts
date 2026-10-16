@@ -16,7 +16,7 @@ const result = Bun.spawnSync(
     "--ignore-path",
     ".gitignore",
     "--cache-location",
-    ".haas/cache/prettier",
+    "target/opencode/prettier",
     "third_party/opencode/**/*.{ts,json,md}",
     "package.json",
     "tsconfig.json",

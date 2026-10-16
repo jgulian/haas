@@ -165,6 +165,8 @@ def main():
     run([*PYTHON, "pyright", "sdk/python", "tests/support/sim", "tests/sim"])
     run(["bun", "run", "format", "--check"])
     run(["bun", "run", "typecheck"])
+    # The harness tests load the thread plugin this checkout builds, so it matches the source.
+    run(["bun", "run", "build"])
     run(["cargo", "test", "--locked"])
     run([*PYTHON, "python", "scripts/sdk_types.py", "--check"])
     run(["python3", "scripts/docs.py", "build"])

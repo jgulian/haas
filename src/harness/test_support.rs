@@ -418,11 +418,16 @@ fn stream(id: &str, items: Vec<Value>, deltas: Vec<Value>) -> Response {
     Response::Model { events }
 }
 
-/// The repository root, where `bun run setup` puts OpenCode and its plugin under `.haas`.
+/// The repository root, where `bun run setup` puts OpenCode under `.haas`.
 pub(crate) fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
 pub(crate) fn repository_path(relative: &str) -> PathBuf {
     root().join(relative)
+}
+
+/// The thread plugin `bun run build` bundles into this checkout's `target`.
+pub(crate) fn thread_plugin() -> PathBuf {
+    repository_path("target/opencode/thread.js")
 }

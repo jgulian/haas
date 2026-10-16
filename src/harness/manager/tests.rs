@@ -18,7 +18,7 @@ use crate::{
         contract::{NativeCall, ToolResult},
         test_support::{
             TestStore, clock, endpoint, items_result, metadata, repository_path, root, text_result,
-            workspace_answer,
+            thread_plugin, workspace_answer,
         },
     },
     tools::{AfterExit, CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
@@ -220,7 +220,7 @@ async fn requested(database: &Database, thread: ThreadId, target: Target) -> dat
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_runs_a_turn_through_the_database() {
     let directory = TempDir::new().unwrap();
     let url = format!(
@@ -272,7 +272,7 @@ async fn real_opencode_runs_a_turn_through_the_database() {
 
     let harness = OpenCodeHarness::start(OpenCodeHarnessConfig {
         binary: repository_path(".haas/bin/opencode"),
-        plugin: repository_path(".haas/build/thread.js"),
+        plugin: thread_plugin(),
         context_limit: 100_000,
         output_limit: 4_000,
         file_store: TestStore::new().store,

@@ -8,7 +8,7 @@ use crate::database::{ModelCaller, ThreadId};
 use crate::harness::contract::LogEntry;
 use crate::harness::test_support::{
     TestLog, TestStore, answer, call_result, events, interrupt, repository_path, requests,
-    text_result, thread, tool_events, user, workspace_answer,
+    text_result, thread, thread_plugin, tool_events, user, workspace_answer,
 };
 use crate::tools::{
     AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus, CommandResult,
@@ -22,7 +22,7 @@ async fn start() -> OpenCodeHarness {
 async fn start_with(store: &TestStore) -> OpenCodeHarness {
     OpenCodeHarness::start(OpenCodeHarnessConfig {
         binary: repository_path(".haas/bin/opencode"),
-        plugin: repository_path(".haas/build/thread.js"),
+        plugin: thread_plugin(),
         context_limit: 100_000,
         output_limit: 4_000,
         file_store: store.store.clone(),
@@ -61,7 +61,7 @@ fn model_body(entries: &[LogEntry]) -> &Value {
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_requests_encrypted_reasoning_only_for_reasoning_models() {
     let harness = start().await;
     for (model, include) in [
@@ -95,11 +95,11 @@ async fn real_opencode_requests_encrypted_reasoning_only_for_reasoning_models() 
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_signs_and_holds_again_the_model_calls_its_thread_makes_itself() {
     let harness = OpenCodeHarness::start(OpenCodeHarnessConfig {
         binary: repository_path(".haas/bin/opencode"),
-        plugin: repository_path(".haas/build/thread.js"),
+        plugin: thread_plugin(),
         context_limit: 100_000,
         output_limit: 4_000,
         file_store: TestStore::new().store,
@@ -173,7 +173,7 @@ async fn real_opencode_signs_and_holds_again_the_model_calls_its_thread_makes_it
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_freezes_during_model_and_tool_calls() {
     let harness = start().await;
     let thread = thread();
@@ -379,7 +379,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_reopens_after_a_rollback() {
     let harness = start().await;
     let thread = thread();
@@ -489,7 +489,7 @@ fn outputs(body: &Value) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
     let harness = start().await;
     let thread = thread();
@@ -683,7 +683,7 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_runs_todos_itself_and_asks_the_user_through_the_client() {
     let harness = start().await;
     let thread = thread();
@@ -764,7 +764,7 @@ async fn real_opencode_runs_todos_itself_and_asks_the_user_through_the_client() 
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_allows_its_doom_loop_and_answers_parallel_calls() {
     let harness = start().await;
     let thread = thread();
@@ -828,7 +828,7 @@ async fn real_opencode_allows_its_doom_loop_and_answers_parallel_calls() {
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_reads_the_clock_again_after_an_interrupt_before_the_turn() {
     let harness = start().await;
     let thread = thread();
@@ -875,7 +875,7 @@ async fn real_opencode_reads_the_clock_again_after_an_interrupt_before_the_turn(
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_attaches_an_image_it_reads_for_the_model() {
     let store = TestStore::new();
     let harness = start_with(&store).await;
@@ -989,7 +989,7 @@ async fn first_tools(harness: &OpenCodeHarness, thread: &ThreadConfiguration) ->
 }
 
 #[tokio::test]
-#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin under .haas"]
+#[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_runs_a_task_as_a_child_thread_and_waits_for_it() {
     let harness = start().await;
     let thread = thread();

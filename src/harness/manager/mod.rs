@@ -50,7 +50,7 @@ pub struct HarnessManagerArgs {
     /// The patched OpenCode executable, `.haas/bin/opencode` after `bun run setup`.
     #[arg(long, env = "HAAS_HARNESS_OPENCODE_BIN")]
     harness_opencode_bin: PathBuf,
-    /// The bundled thread plugin, `.haas/build/thread.js` after `bun run setup`.
+    /// The bundled thread plugin, `target/opencode/thread.js` after `bun run build`.
     #[arg(long, env = "HAAS_HARNESS_OPENCODE_PLUGIN")]
     harness_opencode_plugin: PathBuf,
     /// The context limit, in tokens, OpenCode assumes for every model.

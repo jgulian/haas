@@ -1,9 +1,9 @@
-import { dependencies, root } from "./dependencies.ts";
-import { resolve } from "node:path";
+import { dependencies, output, root } from "./dependencies.ts";
+import { join, relative, resolve } from "node:path";
 
 const result = await Bun.build({
   entrypoints: [resolve(root, "third_party/opencode/thread.ts")],
-  outdir: resolve(root, ".haas/build"),
+  outdir: output,
   target: "bun",
   format: "esm",
   plugins: [
@@ -22,4 +22,4 @@ if (!result.success) {
   for (const log of result.logs) console.error(log);
   process.exit(1);
 }
-console.log("Built .haas/build/thread.js");
+console.log(`Built ${relative(root, join(output, "thread.js"))}`);
