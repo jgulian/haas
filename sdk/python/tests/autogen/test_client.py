@@ -19,10 +19,7 @@ from haas import (
     ToolContext,
     tool,
 )
-
-
-def run(scenario):
-    return asyncio.run(scenario())
+from support.common import run
 
 
 def rows_of(thread_log):
@@ -100,6 +97,53 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
                 await workspace.create_thread(model="gpt-5")
 
     run(scenario)
+    # The API exposes neither workspaces nor threads, so their rows are read directly.
+    with sqlite3.connect(server.database) as database:
+        workspaces = database.execute(
+            "SELECT setup, device_config, model_consistency, external_tool_consistency, "
+            "workspace_consistency, artifact_pointer FROM workspaces ORDER BY id"
+        ).fetchall()
+        threads = database.execute(
+            "SELECT harness, available_tools, metadata FROM threads ORDER BY id"
+        ).fetchall()
+    no_network = {"network": {"allow": None, "deny": []}}
+    [(setup, device, model, tool_, work, pointer), second] = workspaces
+    assert (setup, json.loads(device), model, tool_, work) == (
+        "true",
+        {
+            "resources": {"cpus": 4, "memory_mib": 4096},
+            "gpu": None,
+            "capabilities": no_network,
+        },
+        1,
+        0,
+        0,
+    )
+    assert (server.store / pointer).read_bytes() == b"archive"
+    assert json.loads(second[1]) == {
+        "resources": {"cpus": 1, "memory_mib": 4096},
+        "gpu": {"kind": "nvidia-l4", "count": 1},
+        "capabilities": no_network,
+    }
+    assert [(h, json.loads(t), json.loads(m)) for h, t, m in threads] == [
+        ("opencode", [], {"model": "gpt-5", "depth": 0, "model_calls": "harness"}),
+        (
+            "codex",
+            [
+                {
+                    "name": "lookup",
+                    "description": "Read a ticket.",
+                    "parameters": {
+                        "type": "object",
+                        "title": "lookup",
+                        "properties": {"ticket": {"title": "Ticket", "type": "string"}},
+                        "required": ["ticket"],
+                    },
+                }
+            ],
+            {"model": "gpt-5", "name": "Ada", "reasoning_effort": "high", "depth": 0},
+        ),
+    ]
 
 
 def test_idempotency_keys_create_and_send_once_across_restarts(server, tmp_path):

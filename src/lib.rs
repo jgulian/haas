@@ -106,7 +106,7 @@
 //! `tests/sim/test_turn.py` runs a turn and checks its trace against them. A bracketed `{{span}}`
 //! in a label is that span's mean length and `{{a -> b}}` the mean time from the end of `a` to the
 //! start (or `end of`) `b`, over the samples of the profile `%% profile:` names, which
-//! `scripts/profile_turn.py` last wrote; the docs fill them in, or leave the brackets out without a
+//! `scripts/profile.py turn` last wrote; the docs fill them in, or leave the brackets out without a
 //! profile. Each is HaaS's own latency: the profiled turns' workspace requests are the harness's
 //! metadata and clock, which run no command of the client's, and the model and client answers are
 //! scripted.

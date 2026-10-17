@@ -345,36 +345,34 @@ async fn state(
 }
 
 /// A thread's status from its own log. It is running while a turn is open or while input that
-/// starts a turn waits after its harness's last entry. Otherwise its last turn's outcome
-/// decides, with the last assistant text as a completed turn's answer.
+/// starts a turn has arrived since its last turn finished, including while its harness prepares
+/// that turn without having started it. Otherwise its last turn's outcome decides, with the
+/// last assistant text as a completed turn's answer.
 fn status(log: &[LogRow]) -> AgentStatus {
-    let mut harness_last = EventId(0);
+    let mut finished_last = EventId(0);
     let mut input_last = EventId(0);
     let mut open = false;
     let mut outcome = None;
     let mut answer = None;
     for row in log {
         match &row.entry {
-            LogEntry::Request { .. } => harness_last = row.id,
-            LogEntry::Log { event, .. } => {
-                harness_last = row.id;
-                match event {
-                    Some(Event::TurnStarted) => {
-                        open = true;
-                        answer = None;
-                    }
-                    Some(Event::TurnFinished { outcome: finished }) => {
-                        open = false;
-                        outcome = Some(finished.clone());
-                    }
-                    Some(Event::Content {
-                        kind: ContentKind::Text,
-                        text,
-                        ..
-                    }) => answer = Some(text.clone()),
-                    _ => {}
+            LogEntry::Log { event, .. } => match event {
+                Some(Event::TurnStarted) => {
+                    open = true;
+                    answer = None;
                 }
-            }
+                Some(Event::TurnFinished { outcome: finished }) => {
+                    open = false;
+                    finished_last = row.id;
+                    outcome = Some(finished.clone());
+                }
+                Some(Event::Content {
+                    kind: ContentKind::Text,
+                    text,
+                    ..
+                }) => answer = Some(text.clone()),
+                _ => {}
+            },
             LogEntry::Response {
                 response:
                     Response::UserMessage { .. }
@@ -386,7 +384,7 @@ fn status(log: &[LogRow]) -> AgentStatus {
             _ => {}
         }
     }
-    if open || input_last > harness_last {
+    if open || input_last > finished_last {
         return AgentStatus::Running;
     }
     match outcome {

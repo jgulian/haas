@@ -29,7 +29,7 @@ DIAGRAM_INDEX = ROOT / "scripts/diagram-index.html"
 DIAGRAM_STYLE = ROOT / "scripts/diagram.css"
 # What the Rust docs and diagram.html share when they draw a diagram.
 DIAGRAM_SCRIPT = ROOT / "scripts/diagram.js"
-# The profiles scripts/profile_turn.py last wrote, whose means fill the diagrams' timing
+# The profiles scripts/profile.py last wrote, whose means fill the diagrams' timing
 # templates. They're measurements of one machine, so only a local build has them.
 PROFILES = ROOT / "target/profiles"
 # A diagram in a built page, with the paragraph that introduces it when there is one.

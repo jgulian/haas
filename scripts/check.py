@@ -2,19 +2,23 @@
 """Run formatting, type checks, and fast tests; opt into external runtimes explicitly."""
 
 import argparse
+import fcntl
 import json
 import os
 import shlex
 import shutil
 import subprocess
+import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-# The TMPDIR every check runs with, so every temporary file the tests and the HaaS processes
-# they start make lands here, under this checkout. Do not change it or let the environment
-# override it: the system default may be a small RAM-backed tmpfs that VM snapshots fill, and
-# concurrent runs from other checkouts must not share it.
-TMPDIR = ROOT / "target/tmp"
+sys.path.insert(0, str(ROOT / "tests/support"))
+
+from sim import scratch
+
+# The opt-in tiers, each its own flag, which --merge runs together.
+TIERS = ["postgres", "opencode", "codex", "qemu", "sim"]
 PYTHON = ["uv", "run", "--frozen", "--all-packages", "--all-extras"]
 # Only a failed test keeps its tmp_path, for inspection.
 PYTEST = [
@@ -65,6 +69,23 @@ def images() -> list[str]:
     return openapi["components"]["schemas"]["Base"]["enum"]
 
 
+@contextmanager
+def machine_lock():
+    """Holds the machine-wide lock the VM tiers of every checkout's checks take, so concurrent
+    checks from different worktrees boot their VMs one at a time instead of overloading the
+    machine. It lives in the user's cache, not a temporary directory, so every checkout finds
+    the same one."""
+    path = Path.home() / ".cache/haas/check.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"\nWaiting for another check's VM tiers ({path})", flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def run(command, image=None):
     """Runs `command`, with HAAS_QEMU_IMAGE naming `image` when one is given; without one,
     the tests boot their own default image."""
@@ -76,6 +97,11 @@ def run(command, image=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--merge",
+        action="store_true",
+        help=f"Run every opt-in tier: {', '.join(f'--{tier}' for tier in TIERS)}",
+    )
     parser.add_argument(
         "--postgres",
         action="store_true",
@@ -121,6 +147,9 @@ def main():
         ),
     )
     args = parser.parse_args()
+    if args.merge:
+        for tier in TIERS:
+            setattr(args, tier, True)
 
     for executable in ["cargo", "cargo-modules", "bun", "uv"]:
         if shutil.which(executable) is None:
@@ -155,8 +184,8 @@ def main():
             if shutil.which(executable) is None:
                 parser.error(f"{executable} must be on PATH for --qemu")
 
-    TMPDIR.mkdir(parents=True, exist_ok=True)
-    os.environ["TMPDIR"] = str(TMPDIR)
+    # Every temporary file the checks and the HaaS processes they start make lands there.
+    scratch.use()
 
     run(["python3", "third_party/codex/fetch.py", "--check"])
     run(["cargo", "fmt", "--all", "--", "--check"])
@@ -184,57 +213,57 @@ def main():
     run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 
-    selected = args.images or [None]
-    if args.qemu:
-        # Build each selected image now, so no test waits for one inside its timeout. An image
-        # the root already has, built from its current recipe, is not built again. It bakes
-        # with the accelerator the QEMU tests boot with.
-        accelerator = (
-            "kvm" if os.environ.get("HAAS_QEMU_ACCELERATOR") == "kvm" else "tcg"
-        )
-        for image in selected:
+    if args.postgres:
+        run(["cargo", "test", "--locked", "--test", "database"])
+    # A real harness test is ignored and named after its harness, real_<harness>_..., wherever
+    # in the library it lives, so that prefix selects every one.
+    for harness in ["opencode", "codex"]:
+        if getattr(args, harness):
             run(
                 [
                     "cargo",
-                    "run",
+                    "test",
                     "--locked",
-                    "--bin",
-                    "qemu-image",
+                    "--lib",
+                    f"real_{harness}_",
                     "--",
-                    "--root",
-                    os.environ["HAAS_QEMU_IMAGE_ROOT"],
-                    "build",
-                    *([] if image is None else [image]),
-                    "--accelerator",
-                    accelerator,
+                    "--ignored",
                 ]
             )
-
-    if args.postgres:
-        run(["cargo", "test", "--locked", "--test", "database"])
-    if args.opencode:
-        run(
-            [
-                "cargo",
-                "test",
-                "--locked",
-                "--lib",
-                "harness::opencode",
-                "--",
-                "--ignored",
-            ]
-        )
-    if args.codex:
-        run(["cargo", "test", "--locked", "--lib", "harness::codex", "--", "--ignored"])
+    selected = args.images or [None]
     if args.qemu:
-        for image in selected:
-            run(
-                ["cargo", "test", "--locked", "--test", "qemu", "--", "--ignored"],
-                image,
+        with machine_lock():
+            # Build each selected image now, so no test waits for one inside its timeout. An
+            # image the root already has, built from its current recipe, is not built again. It
+            # bakes with the accelerator the QEMU tests boot with.
+            accelerator = (
+                "kvm" if os.environ.get("HAAS_QEMU_ACCELERATOR") == "kvm" else "tcg"
             )
-    if args.sim:
-        for image in selected:
-            run([*PYTEST, "tests/sim", "-ra"], image)
+            for image in selected:
+                run(
+                    [
+                        "cargo",
+                        "run",
+                        "--locked",
+                        "--bin",
+                        "qemu-image",
+                        "--",
+                        "--root",
+                        os.environ["HAAS_QEMU_IMAGE_ROOT"],
+                        "build",
+                        *([] if image is None else [image]),
+                        "--accelerator",
+                        accelerator,
+                    ]
+                )
+            for image in selected:
+                run(
+                    ["cargo", "test", "--locked", "--test", "qemu", "--", "--ignored"],
+                    image,
+                )
+            if args.sim:
+                for image in selected:
+                    run([*PYTEST, "tests/sim", "-ra"], image)
 
     print("\nAll selected checks passed.")
 

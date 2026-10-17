@@ -64,9 +64,13 @@ async fn an_exit_with_frames_unread_ends_the_exchange() -> Result<()> {
     let (outbound, _from_guest) = mpsc::channel(CHANNEL_CAPACITY);
     let (to_guest, inbound) = mpsc::channel(CHANNEL_CAPACITY);
     let (peer, mut adapter) = SocketAdapter::start(NetworkAttachment { outbound, inbound })?;
+    let mut peer = UnixStream::from_std(std::os::unix::net::UnixStream::from(peer))?;
+    // The first frame arriving shows the adapter is writing; the second is left unread.
     to_guest.send(Bytes::from_static(&[1, 2, 3])).await?;
-    tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    to_guest.send(Bytes::from_static(&[4, 5, 6])).await?;
+    let mut frame = [0; 7];
+    timeout(Duration::from_secs(2), peer.read_exact(&mut frame)).await??;
+    assert_eq!(frame, [0, 0, 0, 3, 1, 2, 3]);
     drop(peer);
     timeout(Duration::from_secs(2), &mut adapter.task).await???;
 

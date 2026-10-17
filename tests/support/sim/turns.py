@@ -2,7 +2,7 @@
 client_tool_turn."""
 
 from . import answers
-from .scenario import Answer, At, Finish, Scenario, Send, Span, Start, Step
+from .scenario import Answer, Ended, Finish, Scenario, Send, Start, Step
 
 # A client tool that echoes its argument.
 ECHO = {
@@ -36,7 +36,7 @@ def client_tool_turn(harness: str, turns: int = 1) -> Scenario:
             ),
         ]
         if not turn:
-            steps.append(At(Span("thread_lease::commit", "haas", nth=3)))
+            steps.append(Ended("thread_lease::commit", "haas", nth=3))
         steps += [
             Answer(
                 "client",

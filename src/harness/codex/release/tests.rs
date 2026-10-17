@@ -9,18 +9,28 @@ use crate::harness::{
 #[tokio::test]
 async fn only_the_pinned_codex_release_starts() {
     let directory = tempfile::tempdir().unwrap();
+    // Another process writes each fake, so no thread here holds it open for writing, which a
+    // concurrent test's fork could inherit and make running it fail with ETXTBSY.
     let fake = |name: &str, version: &str| {
         let path = directory.path().join(name);
-        std::fs::write(&path, format!("#!/bin/sh\necho 'codex-cli {version}'\n")).unwrap();
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        let written = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\necho %s\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+            ])
+            .arg("sh")
+            .arg(&path)
+            .arg(format!("'codex-cli {version}'"))
+            .status()
             .unwrap();
+        assert!(written.success());
         path
     };
     let release = release();
     let pinned = release["version"].as_str().unwrap();
 
-    assert!(check_version(&fake("pinned", pinned)).await.is_ok());
-    assert!(check_version(&fake("newer", "0.160.0")).await.is_err());
+    assert_eq!(check_version(&fake("pinned", pinned)).await, Ok(()));
+    assert_eq!(check_version(&fake("newer", "0.160.0")).await, Err(()));
     assert!(
         check_version(&directory.path().join("missing"))
             .await
@@ -72,8 +82,15 @@ fn a_signed_app_server_signs_its_model_calls_with_its_login() {
             .find(|arg| arg.starts_with("model_providers.haas="))
             .expect("the provider is set")
     };
-    assert!(provider(true).contains("requires_openai_auth=true"));
-    assert!(provider(false).contains("requires_openai_auth=false"));
+    let expected = |signed| {
+        format!(
+            "model_providers.haas={{name=\"haas\", base_url=\"http://127.0.0.1:1/v1\", \
+             wire_api=\"responses\", requires_openai_auth={signed}, request_max_retries=0, \
+             stream_max_retries=0, stream_idle_timeout_ms=86400000}}"
+        )
+    };
+    assert_eq!(provider(true), expected(true));
+    assert_eq!(provider(false), expected(false));
 }
 
 /// `upstream` with `gpt-5.5`'s catalog entry changed by `change`.

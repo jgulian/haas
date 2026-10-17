@@ -1,15 +1,20 @@
 //! The API against a real SQLite file and file store, driven over HTTP and the websocket. The
 //! harness manager is played through the public database API.
 
+#[path = "../support/database.rs"]
+#[allow(
+    dead_code,
+    reason = "this crate makes its rows over HTTP but for requests"
+)]
+mod shared;
 mod support;
 
-use std::{num::NonZeroU16, time::Duration};
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
 use haas::{
-    capabilities::{Capabilities, Network, NetworkPolicy},
     database::{
         EntryType, EventId, Keyed, ModelCaller, NewEntry, NewThread, Target, ThreadId,
         ThreadMetadata, WorkspaceId,
@@ -17,11 +22,12 @@ use haas::{
     file_store::ObjectKey,
     harness::HarnessType,
     vm::{
-        DeviceConfig, Gpu, Resources, Usage,
+        Usage,
         qemu::{Base, Recipe},
     },
 };
-use support::{Server, harness_writes, request};
+use shared::request;
+use support::{Server, harness_writes};
 
 #[tokio::test]
 async fn a_client_answers_a_model_call_and_follows_the_thread() -> Result<()> {
@@ -124,26 +130,18 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
     assert!(!record.consistency.workspace);
     assert_eq!(record.setup.as_deref(), Some("apk add python3"));
     assert_eq!(
-        record.device_config,
-        DeviceConfig {
-            resources: Resources {
-                cpus: NonZeroU16::new(64).unwrap(),
-                memory_mib: Resources::default().memory_mib,
+        serde_json::to_value(&record.device_config)?,
+        json!({
+            "resources": { "cpus": 64, "memory_mib": 4096 },
+            "gpu": { "kind": "nvidia-l4", "count": 2 },
+            "capabilities": {
+                "network": {
+                    "allow": ["files.pythonhosted.org", "pypi.org"],
+                    "deny": ["files.pythonhosted.org"],
+                    "routes": ["10.0.0.5:22"],
+                },
             },
-            gpu: Some(Gpu {
-                kind: "nvidia-l4".into(),
-                count: NonZeroU16::new(2).unwrap(),
-            }),
-            capabilities: Capabilities {
-                network: Some(Network::new(
-                    NetworkPolicy::new(
-                        Some(vec!["pypi.org".into(), "files.pythonhosted.org".into()]),
-                        vec!["files.pythonhosted.org".into()],
-                    )?,
-                    vec!["10.0.0.5:22".parse()?],
-                )?),
-            },
-        }
+        })
     );
     assert_eq!(
         record.image,
@@ -169,39 +167,12 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
         "the repeated upload is deleted"
     );
 
+    // A malformed config is refused before anything is stored; the workspaces module's unit
+    // tests cover which configs are malformed.
     let (status, _) = server
         .post_workspace(json!({ "unknown": 1 }), Some(b"bad"))
         .await?;
     assert_eq!(status, 400);
-    let (status, _) = server
-        .post_workspace(
-            json!({ "network": { "allow": ["10.0.0.5"] } }),
-            Some(b"bad"),
-        )
-        .await?;
-    assert_eq!(status, 400, "an address is not a name");
-    let refused = [
-        (json!({ "cpus": 0 }), "a VM has a CPU"),
-        (json!({ "memory_mib": 0 }), "a VM has memory"),
-        (
-            json!({ "gpu": { "kind": "nvidia-l4", "count": 0 } }),
-            "a GPU request asks for one",
-        ),
-        (
-            json!({ "gpu": { "kind": "nvidia-l4" } }),
-            "a GPU request has a count",
-        ),
-    ];
-    for (resources, reason) in refused {
-        let (status, body) = server
-            .post_workspace(json!({ "resources": resources }), Some(b"bad"))
-            .await?;
-        assert_eq!(status, 400, "{reason}: {body}");
-    }
-    let (status, _) = server
-        .post_workspace(json!({ "image": { "base": "debian-13" } }), Some(b"bad"))
-        .await?;
-    assert_eq!(status, 400, "only built-in bases");
     assert_eq!(server.file_store.list(&archives).await?.len(), 1);
 
     Ok(())
@@ -432,7 +403,10 @@ async fn only_model_and_client_requests_are_delivered_and_answers_are_checked() 
     );
 
     socket.send_json(answer(ids[1], output.clone())).await?;
-    assert_eq!(socket.next_json().await?["type"], "accepted");
+    assert_eq!(
+        socket.next_json().await?,
+        json!({ "type": "accepted", "thread_id": thread, "request_id": ids[1].0 })
+    );
     socket.send_json(answer(ids[1], output.clone())).await?;
     assert_eq!(socket.next_json().await?, rejected(ids[1], "not_pending"));
     let stored = server
@@ -638,11 +612,16 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
     server
         .post(&format!("/threads/{thread}/interrupt"), json!({}))
         .await?;
-    let withdrawn = [socket.next_json().await?, socket.next_json().await?];
-    assert!(
-        withdrawn
+    let mut withdrawn = vec![socket.next_json().await?, socket.next_json().await?];
+    withdrawn.sort_by_key(|message| message["request_id"].as_i64());
+    assert_eq!(
+        withdrawn,
+        interrupted
             .iter()
-            .all(|message| message["type"] == "withdrawn")
+            .map(|request| json!({
+                "type": "withdrawn", "thread_id": thread, "request_id": request.0,
+            }))
+            .collect::<Vec<_>>()
     );
     socket
         .send_json(json!({
@@ -652,7 +631,15 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
             "data": { "type": "client", "output": "late" },
         }))
         .await?;
-    assert_eq!(socket.next_json().await?["reason"], "not_pending");
+    assert_eq!(
+        socket.next_json().await?,
+        json!({
+            "type": "rejected",
+            "thread_id": thread,
+            "request_id": interrupted[0].0,
+            "reason": "not_pending",
+        })
+    );
 
     // A turn end closes the requests before it, so they're never delivered.
     harness_writes(
@@ -710,7 +697,10 @@ async fn the_newest_subscriber_takes_the_workspace_even_through_another_process(
     refused
         .send_json(json!({ "type": "subscribe", "workspaces": [999] }))
         .await?;
-    assert_eq!(refused.next_json().await?["type"], "error");
+    assert_eq!(
+        refused.next_json().await?,
+        json!({ "type": "error", "message": "A workspace is missing or dead" })
+    );
 
     Ok(())
 }

@@ -58,28 +58,23 @@ async fn calls_without_a_live_route_fail() {
     assert_eq!(post(&gateway, Some("a")).await.status(), StatusCode::GONE);
 
     let mut calls = gateway.calls("a");
-    let url = format!("{}/responses", gateway.base_url());
-    let response = tokio::spawn(async move {
-        reqwest::Client::new()
-            .post(url)
-            .header("x-route", "a")
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap()
+    let (response, ()) = tokio::join!(post(&gateway, Some("a")), async {
+        // Dropping the reply abandons the call.
+        drop(calls.next().await.unwrap());
     });
-    // Dropping the reply abandons the call.
-    drop(calls.next().await.unwrap());
-    assert_eq!(response.await.unwrap().status(), StatusCode::GONE);
+    assert_eq!(response.status(), StatusCode::GONE);
 }
 
 #[tokio::test]
 async fn dropping_an_old_receiver_keeps_a_newer_one() {
     let gateway = Gateway::start("x-route").await.unwrap();
     let old = gateway.calls("a");
-    let _new = gateway.calls("a");
+    let mut new = gateway.calls("a");
     drop(old);
-    assert!(gateway.routes.lock().unwrap().contains_key("a"));
+    let (response, ()) = tokio::join!(post(&gateway, Some("a")), async {
+        new.next().await.unwrap().held.answer(Vec::new());
+    });
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]

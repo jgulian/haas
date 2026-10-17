@@ -30,9 +30,27 @@ use crate::{
     database::{EventId, ModelCaller},
     file_store::{FileStore, LocalFileStore, ObjectKey},
     tools::{
-        CommandResult, CommandTime, FileError, WorkspaceMetadata, WorkspaceResult, WorkspaceTool,
+        CommandResult, CommandTime, FileError, WorkspaceMetadata, WorkspaceRequest,
+        WorkspaceResult, WorkspaceTool,
     },
 };
+
+/// A 1x1 PNG, within every harness's image limits.
+pub(super) const PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// The log row `id` holding `entry`.
+pub(super) fn row(id: i64, entry: LogEntry) -> LogRow {
+    LogRow {
+        id: EventId(id),
+        entry,
+    }
+}
 
 /// What a fake Responses API endpoint was sent: each call's headers and body.
 pub(super) type Received = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
@@ -237,6 +255,15 @@ impl TestLog {
     }
 }
 
+/// Advances `session` with `rows` and returns what the harness logged.
+pub(super) async fn step<H: Harness>(
+    harness: &H,
+    session: &mut H::Session,
+    rows: Vec<LogRow>,
+) -> Vec<LogEntry> {
+    harness.advance(session, rows).await.unwrap().entries
+}
+
 pub(super) fn requests(entries: &[LogEntry]) -> Vec<&Request> {
     entries
         .iter()
@@ -245,6 +272,35 @@ pub(super) fn requests(entries: &[LogEntry]) -> Vec<&Request> {
             _ => None,
         })
         .collect()
+}
+
+/// The kind of each request among `entries`, by a short name.
+pub(super) fn kinds(entries: &[LogEntry]) -> Vec<&'static str> {
+    requests(entries)
+        .into_iter()
+        .map(|request| match request {
+            Request::Model { .. } => "model",
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Metadata,
+                ..
+            }) => "metadata",
+            Request::Workspace(WorkspaceRequest {
+                tool: WorkspaceTool::Clock,
+                ..
+            }) => "clock",
+            Request::Workspace(_) => "workspace",
+            Request::Agent(_) => "agent",
+            Request::Client(_) => "tool",
+        })
+        .collect()
+}
+
+/// The body of the one model request among `entries`.
+pub(super) fn model_body(entries: &[LogEntry]) -> &Value {
+    match requests(entries)[..] {
+        [Request::Model { body }] => body,
+        _ => panic!("expected one model request, got {:?}", kinds(entries)),
+    }
 }
 
 pub(super) fn events(entries: &[LogEntry]) -> Vec<&super::Event> {
@@ -291,7 +347,7 @@ pub(super) fn thread() -> ThreadConfiguration {
     }
 }
 
-pub(crate) fn metadata() -> WorkspaceMetadata {
+pub(super) fn metadata() -> WorkspaceMetadata {
     WorkspaceMetadata {
         directory: "/workspace/project".into(),
         git_root: Some("/workspace/project".into()),
@@ -300,7 +356,7 @@ pub(crate) fn metadata() -> WorkspaceMetadata {
 }
 
 /// The workspace's answer `result`, measuring no command time.
-pub(crate) fn workspace_answer(result: WorkspaceResult) -> Response {
+pub(super) fn workspace_answer(result: WorkspaceResult) -> Response {
     Response::Workspace {
         result,
         command_time: CommandTime {
@@ -311,7 +367,7 @@ pub(crate) fn workspace_answer(result: WorkspaceResult) -> Response {
 }
 
 /// The workspace's answer to a clock request.
-pub(crate) fn clock() -> Response {
+pub(super) fn clock() -> Response {
     workspace_answer(WorkspaceResult::Clock(
         "2026-09-30T12:00:00Z".parse().unwrap(),
     ))
@@ -353,7 +409,7 @@ pub(super) fn answer(request: EventId, response: Response) -> LogEntry {
 }
 
 /// A stream answering with one assistant message.
-pub(crate) fn text_result(id: &str, text: &str) -> Response {
+pub(super) fn text_result(id: &str, text: &str) -> Response {
     let item = json!({
         "type": "message", "id": format!("msg_{id}"), "role": "assistant", "status": "completed",
         "content": [{ "type": "output_text", "text": text, "annotations": [] }],
@@ -368,12 +424,12 @@ pub(crate) fn text_result(id: &str, text: &str) -> Response {
     )
 }
 
-/// A stream answering with function calls, given as `(call ID, tool, arguments)`.
 /// A model result made of these output items.
 pub(super) fn items_result(id: &str, items: Vec<Value>) -> Response {
     stream(id, items, Vec::new())
 }
 
+/// A stream answering with function calls, given as `(call ID, tool, arguments)`.
 pub(super) fn call_result(id: &str, calls: &[(&str, &str, Value)]) -> Response {
     let items = calls
         .iter()
@@ -419,7 +475,7 @@ fn stream(id: &str, items: Vec<Value>, deltas: Vec<Value>) -> Response {
 }
 
 /// The repository root, which `bun run setup` builds OpenCode under.
-pub(crate) fn root() -> &'static Path {
+pub(super) fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
@@ -435,11 +491,11 @@ fn opencode_output() -> PathBuf {
 }
 
 /// The thread plugin `bun run build` bundles into this checkout's OpenCode build output.
-pub(crate) fn thread_plugin() -> PathBuf {
+pub(super) fn thread_plugin() -> PathBuf {
     opencode_output().join("thread.js")
 }
 
 /// The patched OpenCode `bun run setup` builds into this checkout's OpenCode build output.
-pub(crate) fn opencode_binary() -> PathBuf {
+pub(super) fn opencode_binary() -> PathBuf {
     opencode_output().join(opencode_source()["binary"].as_str().unwrap())
 }

@@ -1,6 +1,9 @@
 //! Creating and deleting workspaces, and reading what their VMs used. The workspace manager
 //! builds and cleans them up.
 
+#[cfg(test)]
+mod tests;
+
 use std::{
     net::SocketAddr,
     num::{NonZeroU16, NonZeroU32},

@@ -5,13 +5,17 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 from haas import CommandTime, Conflict, Haas, HaasError, NotFound, VmUsage
+from support.common import new_thread
+from support.poll import eventually
 
 
 async def next_request(harness, thread_id):
     """Waits for the thread's one unanswered workspace request."""
-    while not (requests := harness.workspace_requests(thread_id)):
-        await asyncio.sleep(0.05)
-    [request] = requests
+
+    async def requests():
+        return harness.workspace_requests(thread_id) or None
+
+    [request] = await eventually(requests, "a workspace request")
     return request
 
 
@@ -24,17 +28,12 @@ def stored_file(server, data):
     return key
 
 
-async def thread_with_workspace(haas):
-    workspace = await haas.create_workspace()
-    return await workspace.create_thread(model="gpt-5")
-
-
 def test_reads_writes_snapshots_and_the_clock_are_client_workspace_requests(
     server, harness, tmp_path
 ):
     async def scenario():
         async with Haas(server.url, poll_interval=0.05) as haas:
-            thread = await thread_with_workspace(haas)
+            _, thread = await new_thread(haas)
             workspace = thread.workspace
 
             write = asyncio.create_task(workspace.write("notes/a.md", b"\x00hello"))
@@ -92,7 +91,7 @@ def test_reads_writes_snapshots_and_the_clock_are_client_workspace_requests(
 def test_a_rollback_that_undoes_the_request_raises(server, harness):
     async def scenario():
         async with Haas(server.url, poll_interval=0.05) as haas:
-            thread = await thread_with_workspace(haas)
+            _, thread = await new_thread(haas)
             read = asyncio.create_task(thread.workspace.read("a.txt"))
             event_id, _, _ = await next_request(harness, thread.id)
             harness.rollback(thread.id, event_id)
@@ -105,7 +104,7 @@ def test_a_rollback_that_undoes_the_request_raises(server, harness):
 def test_the_route_takes_only_file_work_and_not_mid_step(server, harness):
     async def scenario():
         async with Haas(server.url, poll_interval=0.05) as haas:
-            thread = await thread_with_workspace(haas)
+            _, thread = await new_thread(haas)
             async with httpx.AsyncClient(base_url=server.url) as http:
                 shell = await http.post(
                     f"/threads/{thread.id}/workspace",
@@ -143,7 +142,7 @@ def test_the_route_takes_only_file_work_and_not_mid_step(server, harness):
 def test_command_time_is_the_newest_surviving_workspace_answer(server, harness):
     async def scenario():
         async with Haas(server.url, poll_interval=0.05) as haas:
-            thread = await thread_with_workspace(haas)
+            _, thread = await new_thread(haas)
             assert await thread.command_time() == 0
 
             answered = []
@@ -172,7 +171,7 @@ def test_command_time_is_the_newest_surviving_workspace_answer(server, harness):
 def test_a_workspace_reports_its_vm_usage(server, harness):
     async def scenario():
         async with Haas(server.url, poll_interval=0.05) as haas:
-            thread = await thread_with_workspace(haas)
+            _, thread = await new_thread(haas)
             workspace = thread.workspace
             assert await workspace.vm_usage() == VmUsage(
                 cpu_ms=0,

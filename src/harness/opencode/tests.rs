@@ -7,8 +7,9 @@ use super::*;
 use crate::database::{ModelCaller, ThreadId};
 use crate::harness::contract::LogEntry;
 use crate::harness::test_support::{
-    TestLog, TestStore, answer, call_result, events, interrupt, opencode_binary, requests,
-    text_result, thread, thread_plugin, tool_events, user, workspace_answer,
+    PNG, TestLog, TestStore, answer, call_result, events, interrupt, kinds, model_body,
+    opencode_binary, requests, step, text_result, thread, thread_plugin, tool_events, user,
+    workspace_answer,
 };
 use crate::tools::{
     AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus, CommandResult,
@@ -33,33 +34,6 @@ async fn start_with(store: &TestStore) -> OpenCodeHarness {
     .expect("OpenCode starts")
 }
 
-fn kinds(entries: &[LogEntry]) -> Vec<&'static str> {
-    requests(entries)
-        .into_iter()
-        .map(|request| match request {
-            Request::Model { .. } => "model",
-            Request::Workspace(WorkspaceRequest {
-                tool: WorkspaceTool::Metadata,
-                ..
-            }) => "metadata",
-            Request::Workspace(WorkspaceRequest {
-                tool: WorkspaceTool::Clock,
-                ..
-            }) => "clock",
-            Request::Workspace(_) => "workspace",
-            Request::Agent(_) => "agent",
-            Request::Client(_) => "tool",
-        })
-        .collect()
-}
-
-fn model_body(entries: &[LogEntry]) -> &Value {
-    match requests(entries)[..] {
-        [Request::Model { body }] => body,
-        _ => panic!("expected one model request, got {:?}", kinds(entries)),
-    }
-}
-
 #[tokio::test]
 #[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_requests_encrypted_reasoning_only_for_reasoning_models() {
@@ -75,18 +49,10 @@ async fn real_opencode_requests_encrypted_reasoning_only_for_reasoning_models() 
         let mut log = TestLog::default();
         let mut session = log.open(&harness, &thread).await.unwrap();
         let responses = log.deliver(|| vec![user("Echo hello")]);
-        let out = harness
-            .advance(&mut session, responses)
-            .await
-            .unwrap()
-            .entries;
+        let out = step(&harness, &mut session, responses).await;
         log.commit(out);
         let responses = log.answer_turn();
-        let out = harness
-            .advance(&mut session, responses)
-            .await
-            .unwrap()
-            .entries;
+        let out = step(&harness, &mut session, responses).await;
         let body = model_body(&out);
 
         assert_eq!(body["model"], model);
@@ -115,18 +81,10 @@ async fn real_opencode_signs_and_holds_again_the_model_calls_its_thread_makes_it
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Say hi")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["model"]);
     let ids = log.commit(out);
 
@@ -143,22 +101,14 @@ async fn real_opencode_signs_and_holds_again_the_model_calls_its_thread_makes_it
     harness.freeze(session).await.unwrap();
     let mut session = log.open(&harness, &thread).await.unwrap();
     assert!(harness.native_call(&session).is_none());
-    let out = harness
-        .advance(&mut session, Vec::new())
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, Vec::new()).await;
     assert!(requests(&out).is_empty(), "{out:?}");
     let call = harness.native_call(&session).expect("OpenCode asked again");
     assert_eq!(call.headers["authorization"], "Bearer sk-haas-test");
     log.commit(out);
 
     let responses = log.deliver(|| vec![answer(ids[0], text_result("r1", "Hi."))]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert!(matches!(
         out.last(),
         Some(LogEntry::Log {
@@ -182,20 +132,12 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
 
     // The first message waits for the workspace's metadata and clock, asked together.
     let responses = log.deliver(|| vec![user("Echo hello")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["metadata", "clock"]);
     log.commit(out);
 
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let body = model_body(&out);
     let mut tools: Vec<&str> = body["tools"]
         .as_array()
@@ -255,11 +197,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
             call_result("r1", &[("call_1", "echo", json!({ "text": "hello" }))]),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     match requests(&out)[..] {
         [Request::Client(ToolCall { name, arguments })] => {
             assert_eq!(name, "echo");
@@ -279,11 +217,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
             Response::Client(ToolResult::Output("hello".into())),
         )]
     });
-    let out = other
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&other, &mut session, responses).await;
     let body = model_body(&out);
     let outputs: Vec<&Value> = body["input"]
         .as_array()
@@ -298,11 +232,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
 
     // The harness manager keeps this session, so the result goes to the held call directly.
     let responses = log.deliver(|| vec![answer(ids[0], text_result("r2", "Done."))]);
-    let out = other
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&other, &mut session, responses).await;
     assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
     let finished = events(&out);
     assert!(finished.iter().any(|event| matches!(
@@ -319,11 +249,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
 
     // The next turn reads the clock again and is dated by it.
     let responses = log.deliver(|| vec![user("Again")]);
-    let out = other
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&other, &mut session, responses).await;
     assert_eq!(kinds(&out), ["clock"]);
     let ids = log.commit(out);
     let responses = log.deliver(|| {
@@ -333,11 +259,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
             workspace_answer(WorkspaceResult::Clock(time)),
         )]
     });
-    let out = other
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&other, &mut session, responses).await;
     let body = model_body(&out);
     assert!(
         body.to_string().contains("Today's date: Thu Oct 01 2026"),
@@ -358,11 +280,7 @@ async fn real_opencode_freezes_during_model_and_tool_calls() {
             },
         )]
     });
-    let out = other
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&other, &mut session, responses).await;
     assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
     assert!(
         matches!(
@@ -387,19 +305,11 @@ async fn real_opencode_reopens_after_a_rollback() {
     let mut session = log.open(&harness, &thread).await.unwrap();
 
     let responses = log.deliver(|| vec![user("Echo hello")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["metadata", "clock"]);
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let ids = log.commit(out);
     let responses = log.deliver(|| {
         vec![answer(
@@ -407,11 +317,7 @@ async fn real_opencode_reopens_after_a_rollback() {
             call_result("r1", &[("call_1", "echo", json!({ "text": "hello" }))]),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let tool = log.commit(out)[0];
 
     // The session moves on from a speculative result before the rollback.
@@ -422,11 +328,7 @@ async fn real_opencode_reopens_after_a_rollback() {
             Response::Client(ToolResult::Output("speculative".into())),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(
         outputs(model_body(&out)),
         [("call_1".to_owned(), r#""speculative""#.to_owned())]
@@ -444,11 +346,7 @@ async fn real_opencode_reopens_after_a_rollback() {
             Response::Client(ToolResult::Output("replacement".into())),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let body = model_body(&out);
     assert_eq!(
         outputs(body),
@@ -458,11 +356,7 @@ async fn real_opencode_reopens_after_a_rollback() {
     let ids = log.commit(out);
 
     let responses = log.deliver(|| vec![answer(ids[0], text_result("r2", "Done."))]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert!(matches!(
         events(&out).last(),
         Some(Event::TurnFinished {
@@ -496,19 +390,11 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Say hi, then echo twice")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["metadata", "clock"]);
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let ids = log.commit(out);
 
     // The session is kept throughout, so results name requests it never learned the IDs of.
@@ -519,11 +405,7 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
             call_result("r1", &[("call_bash", "bash", bash.clone())]),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     match requests(&out)[..] {
         [
             Request::Workspace(WorkspaceRequest {
@@ -559,11 +441,7 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
             })),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let body = model_body(&out);
     assert_eq!(
         outputs(body),
@@ -591,21 +469,13 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
             ),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["tool", "tool"]);
     log.commit(out);
 
     // An interrupt fails the open calls and ends the turn; the next message starts a new one.
     let responses = log.deliver(|| vec![interrupt()]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert!(requests(&out).is_empty());
     assert!(matches!(
         events(&out).last(),
@@ -622,19 +492,11 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
     log.commit(out);
 
     let responses = log.deliver(|| vec![user("Again")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["clock"]);
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert!(matches!(events(&out).first(), Some(Event::TurnStarted)));
     let body = model_body(&out);
     let failed: Vec<String> = outputs(body).into_iter().map(|(call, _)| call).collect();
@@ -650,11 +512,7 @@ async fn real_opencode_runs_workspace_tools_and_interrupts_open_calls() {
     // The whole log replays, including the interrupted turn.
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![answer(ids[0], text_result("r3", "Stopped."))]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
     assert!(
         matches!(
@@ -690,19 +548,11 @@ async fn real_opencode_runs_todos_itself_and_asks_the_user_through_the_client() 
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Plan, then ask me")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["metadata", "clock"]);
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let ids = log.commit(out);
 
     let todos = json!({ "todos": [{ "content": "Ask", "status": "pending", "priority": "high" }] });
@@ -722,11 +572,7 @@ async fn real_opencode_runs_todos_itself_and_asks_the_user_through_the_client() 
             ),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     // The todo list is OpenCode's own; only the question leaves the harness, as it is.
     match requests(&out)[..] {
         [Request::Client(ToolCall { name, arguments })] => {
@@ -744,11 +590,7 @@ async fn real_opencode_runs_todos_itself_and_asks_the_user_through_the_client() 
             Response::Client(ToolResult::Output(reply.into())),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let outputs = outputs(model_body(&out));
     assert_eq!(outputs[0].0, "call_todo");
     assert!(
@@ -771,19 +613,11 @@ async fn real_opencode_allows_its_doom_loop_and_answers_parallel_calls() {
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Echo x three times")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["metadata", "clock"]);
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let ids = log.commit(out);
 
     // Three identical calls in one step are OpenCode's doom loop, which is allowed without asking.
@@ -794,11 +628,7 @@ async fn real_opencode_allows_its_doom_loop_and_answers_parallel_calls() {
         ("call_3", "echo", same),
     ];
     let responses = log.deliver(|| vec![answer(ids[0], call_result("r1", &calls))]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["tool", "tool", "tool"]);
     let ids = log.commit(out);
 
@@ -813,11 +643,7 @@ async fn real_opencode_allows_its_doom_loop_and_answers_parallel_calls() {
             ),
         ]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let outputs = outputs(model_body(&out));
     let calls: Vec<&str> = outputs.iter().map(|(call, _)| call.as_str()).collect();
     assert_eq!(calls, ["call_1", "call_2", "call_3"]);
@@ -835,28 +661,16 @@ async fn real_opencode_reads_the_clock_again_after_an_interrupt_before_the_turn(
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Hi")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["metadata", "clock"]);
     log.commit(out);
 
     // The interrupt clears the message before the answers arrive, so no turn starts.
     let responses = log.deliver(|| vec![interrupt()]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert!(requests(&out).is_empty(), "{:?}", kinds(&out));
     assert!(events(&out).is_empty(), "{:?}", events(&out));
     log.commit(out);
@@ -864,11 +678,7 @@ async fn real_opencode_reads_the_clock_again_after_an_interrupt_before_the_turn(
     // The next message reads the clock again instead of using the one read for the cleared
     // message.
     let responses = log.deliver(|| vec![user("Again")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["clock"]);
     log.commit(out);
     harness.freeze(session).await.unwrap();
@@ -883,29 +693,15 @@ async fn real_opencode_attaches_an_image_it_reads_for_the_model() {
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Look")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(kinds(&out), ["model"]);
     let ids = log.commit(out);
 
     // A 1x1 PNG, within OpenCode's limits, so the model gets its bytes unchanged.
-    let png: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
-        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
-        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
-        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
+    let png = PNG;
     let directory = tempfile::tempdir().unwrap();
     let frame = directory.path().join("frame.png");
     std::fs::write(&frame, png).unwrap();
@@ -922,11 +718,7 @@ async fn real_opencode_attaches_an_image_it_reads_for_the_model() {
             ),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let read = match requests(&out)[..] {
         [Request::Workspace(WorkspaceRequest { tool, .. })] => tool.clone(),
         _ => panic!("expected one read_file request, got {:?}", kinds(&out)),
@@ -935,11 +727,7 @@ async fn real_opencode_attaches_an_image_it_reads_for_the_model() {
 
     let file = store.read_locally(&read).await;
     let responses = log.deliver(|| vec![answer(ids[0], workspace_answer(file.clone()))]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     // OpenCode passes the image's reference to the model request as it is.
     let stored = Image::store(&*store.store, "image/png".into(), Bytes::from_static(png));
     let reference = stored.await.unwrap().url;
@@ -965,18 +753,10 @@ async fn first_tools(harness: &OpenCodeHarness, thread: &ThreadConfiguration) ->
     let mut log = TestLog::default();
     let mut session = log.open(harness, thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Hi")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(harness, &mut session, responses).await;
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(harness, &mut session, responses).await;
     let mut tools: Vec<String> = model_body(&out)["tools"]
         .as_array()
         .unwrap()
@@ -996,18 +776,10 @@ async fn real_opencode_runs_a_task_as_a_child_thread_and_waits_for_it() {
     let mut log = TestLog::default();
     let mut session = log.open(&harness, &thread).await.unwrap();
     let responses = log.deliver(|| vec![user("Delegate")]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     log.commit(out);
     let responses = log.answer_turn();
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let ids = log.commit(out);
 
     let task =
@@ -1018,11 +790,7 @@ async fn real_opencode_runs_a_task_as_a_child_thread_and_waits_for_it() {
             call_result("r1", &[("call_task", "task", task.clone())]),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     let spawn = AgentSpawn {
         prompt: "Find the bug".into(),
         name: None,
@@ -1045,11 +813,7 @@ async fn real_opencode_runs_a_task_as_a_child_thread_and_waits_for_it() {
             Response::Agent(AgentResponse::Spawned { thread: child }),
         )]
     });
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(
         requests(&out),
         [&Request::Agent(AgentRequest::Wait {
@@ -1074,11 +838,7 @@ async fn real_opencode_runs_a_task_as_a_child_thread_and_waits_for_it() {
         timed_out: false,
     };
     let responses = log.deliver(|| vec![answer(ids[0], Response::Agent(waited.clone()))]);
-    let out = harness
-        .advance(&mut session, responses)
-        .await
-        .unwrap()
-        .entries;
+    let out = step(&harness, &mut session, responses).await;
     assert_eq!(
         outputs(model_body(&out)),
         [(

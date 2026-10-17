@@ -5,16 +5,14 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::{
-    database::{
-        Append, Commit, Consistency, EntryType, Keyed, ModelCaller, NewEntry, NewThread,
-        ThreadMetadata,
-    },
+    database::{Commit, Consistency, EntryType, ModelCaller, NewEntry},
     harness::{
         HarnessType,
+        manager::tests::{plain_thread, thread_database},
         test_support::{TestStore, endpoint},
     },
     timing::THREAD_LEASE,
-    vm::{DeviceConfig, Usage},
+    vm::Usage,
 };
 
 const INTERVAL: Duration = Duration::from_millis(20);
@@ -29,58 +27,22 @@ fn committed(commit: Commit) -> (Vec<EventId>, EventId) {
 #[tokio::test]
 async fn a_call_waits_for_the_checkpoint_its_consistency_asks_for_then_answers_its_request() {
     let directory = TempDir::new().unwrap();
-    let url = format!(
-        "sqlite:{}?mode=rwc",
-        directory.path().join("haas.sqlite").display()
-    );
-    let database = Database::open(&url).await.unwrap();
-    let Keyed::Created(workspace) = database
-        .create_workspace(
-            None,
-            None,
-            &DeviceConfig::default(),
-            None,
-            Consistency {
-                model: true,
-                ..Consistency::default()
-            },
-            None,
-        )
-        .await
-        .unwrap()
-    else {
-        unreachable!("a workspace without a key is always created");
+    let consistency = Consistency {
+        model: true,
+        ..Consistency::default()
     };
-    let thread = NewThread {
-        parent_thread_id: None,
-        workspace_id: workspace,
-        harness: HarnessType::Codex,
-        system_prompt: None,
-        available_tools: json!([]),
-        metadata: ThreadMetadata {
-            model: "gpt-5".into(),
-            name: None,
-            agent: None,
-            reasoning_effort: None,
-            forked_through: None,
-            depth: 0,
-            model_calls: ModelCaller::Harness,
+    let (database, _, thread) = thread_database(
+        directory.path(),
+        consistency,
+        |workspace| {
+            let mut thread = plain_thread(workspace, HarnessType::Codex);
+            thread.metadata.model_calls = ModelCaller::Harness;
+            thread
         },
-    };
-    let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await.unwrap() else {
-        unreachable!("the workspace is alive");
-    };
-    let Append::Appended(message) = database
-        .append_response(
-            thread,
-            None,
-            &json!({ "type": "user_message", "text": "Hi" }),
-        )
-        .await
-        .unwrap()
-    else {
-        unreachable!("the thread is alive");
-    };
+        "Hi",
+    )
+    .await;
+    let message = database.read_log(thread, EventId(0), 1).await.unwrap()[0].event_id;
     let lease = database
         .claim_thread("test", THREAD_LEASE)
         .await
@@ -165,15 +127,19 @@ async fn a_call_waits_for_the_checkpoint_its_consistency_asks_for_then_answers_i
         .await
         .unwrap()
         .unwrap();
-    let answer = loop {
-        call.progress(&lease, &database, &*test.store, &client, INTERVAL)
-            .await
-            .unwrap();
-        let rows = database.read_log(thread, model, 100).await.unwrap();
-        if let Some(row) = rows.into_iter().find(|row| row.responds_to == Some(model)) {
-            break row;
+    let answer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            call.progress(&lease, &database, &*test.store, &client, INTERVAL)
+                .await
+                .unwrap();
+            let rows = database.read_log(thread, model, 100).await.unwrap();
+            if let Some(row) = rows.into_iter().find(|row| row.responds_to == Some(model)) {
+                return row;
+            }
         }
-    };
+    })
+    .await
+    .expect("the released call is sent and answered");
 
     assert_eq!(answer.entry_type, EntryType::Response);
     assert_eq!(

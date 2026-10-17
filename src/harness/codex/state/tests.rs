@@ -6,26 +6,12 @@ use crate::{
     database::EventId,
     harness::{
         TurnOutcome,
-        test_support::{TestStore, answer, call_result, request_row, workspace_answer},
+        test_support::{
+            PNG, TestStore, answer, call_result, request_row, row, text_result, workspace_answer,
+        },
     },
     tools::ToolCall,
 };
-
-/// A 1x1 PNG.
-const PNG: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
-    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
-    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-];
-
-fn row(id: i64, entry: LogEntry) -> LogRow {
-    LogRow {
-        id: EventId(id),
-        entry,
-    }
-}
 
 /// The state a log rebuilds, in a test that reads no images.
 async fn read(history: &[LogRow]) -> State {
@@ -451,8 +437,7 @@ async fn the_log_rebuilds_a_compaction_and_the_history_it_left() {
 
 /// A text result counting a million tokens.
 fn counting_result() -> Response {
-    let Response::Model { mut events } = crate::harness::test_support::text_result("c", "summary")
-    else {
+    let Response::Model { mut events } = text_result("c", "summary") else {
         unreachable!("text_result is a model result");
     };
     events.last_mut().unwrap()["response"]["usage"]["total_tokens"] = json!(1_000_000);

@@ -3,6 +3,8 @@
 //! holds the durable ones. Start at [`FileStore`]; [`LocalFileStore`] keeps it in a directory.
 
 mod local;
+#[cfg(test)]
+mod tests;
 
 use std::{fmt, path::Path};
 

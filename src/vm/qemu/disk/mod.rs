@@ -10,6 +10,6 @@ mod qemu_img;
 mod workspace;
 
 pub(super) use chain::{flatten, overlays};
-pub use offline::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
+pub(crate) use offline::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
 pub(super) use qemu_img::{convert, create_overlay, rebase, resize};
 pub(super) use workspace::create as create_workspace;

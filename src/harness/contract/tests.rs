@@ -2,7 +2,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use reqwest::Client;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use std::net::Ipv4Addr;
+use tokio::net::TcpSocket;
 
 use super::{Event, NativeCall, Request, Response};
 use crate::harness::test_support::endpoint;
@@ -106,24 +107,38 @@ async fn a_native_call_sends_the_body_with_the_runtimes_headers_and_returns_each
 #[tokio::test]
 async fn a_refused_or_unreachable_native_call_is_answered_with_one_error_event() {
     let (url, _) = endpoint(StatusCode::UNAUTHORIZED, "token expired").await;
-    let events = call(url).send(&Client::new(), &json!({})).await;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["type"], "error");
-    let message = events[0]["message"].as_str().unwrap();
-    assert!(
-        message.contains("401") && message.contains("token expired"),
-        "{message}"
+    let events = call(url.clone()).send(&Client::new(), &json!({})).await;
+    assert_eq!(
+        json!(events),
+        json!([{
+            "type": "error",
+            "message": format!("{url} answered 401 Unauthorized: token expired"),
+        }])
     );
 
     let (url, _) = endpoint(StatusCode::OK, "data: not json\n\n").await;
     let events = call(url).send(&Client::new(), &json!({})).await;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["type"], "error");
+    assert_eq!(
+        json!(events),
+        json!([{
+            "type": "error",
+            "message": "The model stream sent an event that is not JSON: expected ident at line 1 \
+                        column 2",
+        }])
+    );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed = format!("http://{}/responses", listener.local_addr().unwrap());
-    drop(listener);
-    let events = call(closed).send(&Client::new(), &json!({})).await;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["type"], "error");
+    // Bound, so no one else takes the port, but never listening, so it refuses.
+    let refusing = TcpSocket::new_v4().unwrap();
+    refusing.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let closed = format!("http://{}/responses", refusing.local_addr().unwrap());
+    let events = call(closed.clone()).send(&Client::new(), &json!({})).await;
+    assert_eq!(
+        json!(events),
+        json!([{
+            "type": "error",
+            "message": format!(
+                "Send the model call to {closed}: error sending request for url ({closed})"
+            ),
+        }])
+    );
 }

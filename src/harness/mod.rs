@@ -18,7 +18,7 @@ mod image;
 pub mod manager;
 pub(crate) mod opencode;
 #[cfg(test)]
-pub(crate) mod test_support;
+mod test_support;
 #[cfg(test)]
 mod tests;
 

@@ -6,17 +6,10 @@ use crate::{
     harness::{
         TurnOutcome,
         contract::{Request, ToolResult},
-        test_support::{answer, request_row},
+        test_support::{answer, request_row, row},
     },
     tools::{ToolCall, WorkspaceRequest, WorkspaceTool},
 };
-
-fn row(id: i64, entry: LogEntry) -> LogRow {
-    LogRow {
-        id: EventId(id),
-        entry,
-    }
-}
 
 fn native_row(id: i64, native: Native) -> LogRow {
     row(

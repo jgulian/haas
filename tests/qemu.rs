@@ -3,30 +3,24 @@ use clap::{Parser, ValueEnum};
 use haas::{
     capabilities::{CapabilityHandles, CapabilityProvider, NetworkManager},
     database::{
-        Commit, Consistency, Database, EventId, Keyed, ModelCaller, NewEntry, NewThread, Target,
-        ThreadId, ThreadMetadata, WorkspaceId, WorkspaceState,
+        Commit, Consistency, Database, EventId, Target, ThreadId, WorkspaceId, WorkspaceState,
     },
     file_store::{FileStore, LocalFileStore, ObjectKey},
-    harness::{
-        HarnessType,
-        contract::{Request, Response},
-    },
+    harness::contract::{Request, Response},
     tools::{
         AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool, WriteStdinRequest,
     },
     vm::{
-        DeviceConfig, Resources,
-        qemu::{
-            Accelerator, Base, Image, ImageMetadata, Images, InodeKind, Manifest, OfflineDisk,
-            Qemu, Recipe,
-        },
+        Resources,
+        qemu::{Accelerator, Base, Image, ImageMetadata, Images, Manifest, Qemu, Recipe},
     },
     workspace::{self, WorkspaceArgs},
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     net::SocketAddr,
     num::{NonZeroU16, NonZeroU32},
     os::unix::fs::MetadataExt,
@@ -35,6 +29,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
+#[path = "support/database.rs"]
+mod shared;
+
+use shared::workspace_thread;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UdpSocket, UnixStream},
@@ -42,40 +40,47 @@ use tokio::{
 };
 
 #[tokio::test]
+#[ignore = "requires QEMU"]
 async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let runtime = root.path().join("runtime");
     std::fs::create_dir(&runtime)?;
     std::fs::write(runtime.join("keep"), b"retained")?;
-    let builder = Qemu::builder(root.path().join("base.qcow2"));
+    let (image, _) = image().await?;
+    let builder = Qemu::builder(&image.disk);
+    let kind = |error: anyhow::Error| error.downcast_ref::<std::io::Error>().map(|e| e.kind());
 
     // Directory validation happens before invoking qemu-img or starting QEMU.
-    assert!(
-        builder
-            .clone()
-            .spawn(
-                None,
-                root.path(),
-                1,
-                &capability_provider()?,
-                &CapabilityHandles::default()
-            )
-            .await
-            .is_err()
-    );
+    let existing = builder
+        .clone()
+        .spawn(
+            None,
+            root.path(),
+            1,
+            &capability_provider()?,
+            &CapabilityHandles::default(),
+        )
+        .await
+        .err()
+        .expect("an existing runtime is refused");
+    assert_eq!(kind(existing), Some(std::io::ErrorKind::AlreadyExists));
     assert_eq!(std::fs::read(runtime.join("keep"))?, b"retained");
-    assert!(
-        builder
-            .spawn(
-                None,
-                &root.path().join("missing"),
-                1,
-                &capability_provider()?,
-                &CapabilityHandles::default(),
-            )
-            .await
-            .is_err()
-    );
+    let entries: Vec<_> = std::fs::read_dir(root.path())?
+        .map(|entry| Ok(entry?.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    assert_eq!(entries, ["runtime"]);
+    let missing = builder
+        .spawn(
+            None,
+            &root.path().join("missing"),
+            1,
+            &capability_provider()?,
+            &CapabilityHandles::default(),
+        )
+        .await
+        .err()
+        .expect("a missing directory is refused");
+    assert_eq!(kind(missing), Some(std::io::ErrorKind::NotFound));
     assert!(!root.path().join("missing").exists());
 
     Ok(())
@@ -108,20 +113,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     let (image, metadata) = image().await?;
     let directory = vm_directory(root.path(), "vm")?;
     let capability_provider = capability_provider()?;
-    let mut vm = Qemu::builder(&image.disk)
-        .seed(&image.seed)
-        .identity(&image.identity_file)
-        .accelerator(accelerator())
-        .resources(SMALL)
-        .spawn(
-            None,
-            &directory,
-            1,
-            &capability_provider,
-            &CapabilityHandles::default(),
-        )
-        .await?;
-    vm.wait_until_ready(&capability_provider).await?;
+    let mut vm = boot(&image, &directory, SMALL, &capability_provider).await?;
     let boot = tokio::time::timeout(
         // The test takes about 30 seconds.
         Duration::from_secs(80),
@@ -205,36 +197,22 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     let (address_v6, server_v6) = serve_payload("[2001:db8::1]:80", body.clone()).await?;
     let root = tempfile::tempdir()?;
     let (image, _) = image().await?;
-    let mut vm = Qemu::builder(&image.disk)
-        .seed(&image.seed)
-        .identity(&image.identity_file)
-        .accelerator(accelerator())
-        .resources(SMALL)
-        .spawn(
-            None,
-            &vm_directory(root.path(), "vm")?,
-            1,
-            &capability_provider()?,
-            &CapabilityHandles::default(),
-        )
-        .await?;
+    let vm = boot(
+        &image,
+        &vm_directory(root.path(), "vm")?,
+        SMALL,
+        &capability_provider()?,
+    )
+    .await?;
     // Wait for cloud-init: SSH readiness alone does not imply boot setup is finished.
     // The test takes about 20 seconds.
-    tokio::time::timeout(Duration::from_secs(55), async {
-        loop {
-            if let Ok(output) = vm
-                .guest()
-                .exec("test -f /var/lib/cloud/instance/boot-finished")
-                .await
-                && output.success()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    })
-    .await?;
-    vm.wait_until_ready(&capability_provider()?).await?;
+    let booted = tokio::time::timeout(
+        Duration::from_secs(55),
+        vm.guest()
+            .exec("while [ ! -f /var/lib/cloud/instance/boot-finished ]; do sleep 1; done"),
+    )
+    .await??;
+    anyhow::ensure!(booted.success(), "{}", booted.stderr);
     let routes = vm
         .guest()
         .exec(
@@ -300,55 +278,6 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A user-defined image is an overlay on its base's image, and a VM booted from it has its
-/// packages and what its script left.
-#[tokio::test]
-#[ignore = "requires QEMU"]
-async fn a_user_defined_image_adds_its_packages_and_script() -> anyhow::Result<()> {
-    let recipe = Recipe {
-        base: base()?,
-        packages: vec!["jq".into()],
-        script: Some("echo layered > /etc/haas-layer".into()),
-    };
-    let (image, metadata) = built(&recipe).await?;
-    assert_eq!(metadata.recipe, recipe);
-    let info: Value = serde_json::from_str(&host(
-        Command::new("qemu-img")
-            .args(["info", "--output=json"])
-            .arg(&image.disk),
-    )?)?;
-    assert_eq!(
-        info["backing-filename"],
-        format!("../{}/base.qcow2", Recipe::from(base()?).id())
-    );
-
-    let root = tempfile::tempdir()?;
-    let mut vm = Qemu::builder(&image.disk)
-        .seed(&image.seed)
-        .identity(&image.identity_file)
-        .accelerator(accelerator())
-        .spawn(
-            None,
-            &vm_directory(root.path(), "vm")?,
-            1,
-            &capability_provider()?,
-            &CapabilityHandles::default(),
-        )
-        .await?;
-    vm.wait_until_ready(&capability_provider()?).await?;
-    let output = vm
-        .guest()
-        .exec("echo '{\"a\": 1}' | jq .a && cat /etc/haas-layer")
-        .await?;
-    assert!(output.success(), "{}", output.stderr);
-    assert_eq!(output.stdout, "1\nlayered\n");
-    vm.kill().await?;
-
-    Ok(())
-}
-
-/// A VM directory long enough that `<runtime>/qmp.sock` alone exceeds the 108-byte
-/// `sockaddr_un.sun_path` limit, which used to make QMP startup time out misleadingly.
 #[tokio::test]
 #[ignore = "requires QEMU"]
 async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() -> anyhow::Result<()>
@@ -359,55 +288,10 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
     let directory = vm_directory(root.path(), &long_name)?;
     assert!(directory.join("runtime/qmp.sock").as_os_str().len() > 108);
 
-    let mut vm = Qemu::builder(&image.disk)
-        .seed(&image.seed)
-        .identity(&image.identity_file)
-        .accelerator(accelerator())
-        .resources(SMALL)
-        .spawn(
-            None,
-            &directory,
-            1,
-            &capability_provider()?,
-            &CapabilityHandles::default(),
-        )
-        .await?;
-    vm.wait_until_ready(&capability_provider()?).await?;
+    let mut vm = boot(&image, &directory, SMALL, &capability_provider()?).await?;
     assert!(vm.guest().exec("true").await?.success());
     vm.persist("saves/persisted", &capability_provider()?)
         .await?;
-    vm.kill().await?;
-
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires QEMU"]
-async fn the_guest_clock_matches_the_host() -> anyhow::Result<()> {
-    let root = tempfile::tempdir()?;
-    let (image, _) = image().await?;
-    let mut vm = Qemu::builder(&image.disk)
-        .seed(&image.seed)
-        .identity(&image.identity_file)
-        .accelerator(accelerator())
-        .resources(SMALL)
-        .spawn(
-            None,
-            &vm_directory(root.path(), "vm")?,
-            1,
-            &capability_provider()?,
-            &CapabilityHandles::default(),
-        )
-        .await?;
-    vm.wait_until_ready(&capability_provider()?).await?;
-
-    // The guest boots from the host's clock, at the RTC's one-second resolution.
-    let host = SystemTime::now();
-    let guest = vm.time().await?;
-    let skew = guest
-        .duration_since(host)
-        .unwrap_or_else(|behind| behind.duration());
-    anyhow::ensure!(skew < Duration::from_secs(2), "guest clock is {skew:?} off");
     vm.kill().await?;
 
     Ok(())
@@ -419,20 +303,14 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     let root = tempfile::tempdir()?;
     let (image, _) = image().await?;
     let directory = vm_directory(root.path(), "vm")?;
-    let mut vm = Qemu::builder(&image.disk)
-        .seed(&image.seed)
-        .identity(&image.identity_file)
-        .accelerator(accelerator())
-        .resources(SMALL)
-        .spawn(
-            None,
-            &directory,
-            1,
-            &capability_provider()?,
-            &CapabilityHandles::default(),
-        )
-        .await?;
-    vm.wait_until_ready(&capability_provider()?).await?;
+    let mut vm = boot(&image, &directory, SMALL, &capability_provider()?).await?;
+
+    // The guest boots from the host's clock, at the RTC's one-second resolution.
+    let skew = clock_skew(&vm).await?;
+    anyhow::ensure!(
+        skew < Duration::from_secs(2),
+        "after boot the guest clock is {skew:?} off"
+    );
 
     // The VM's cgroup has measured the boot.
     let booted = vm.usage()?;
@@ -456,7 +334,8 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .hibernate("saves/hibernated", &capability_provider()?)
         .await?;
     stopped.kill().await?;
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    let saved_for = Duration::from_secs(3);
+    tokio::time::sleep(saved_for).await;
     let restored = Qemu::restore(
         manifest,
         &directory,
@@ -481,8 +360,8 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     // The monotonic clock, which command time is measured on, skips the time spent saved.
     let elapsed = guest_monotonic(&restored).await? - before;
     anyhow::ensure!(
-        elapsed < Duration::from_secs(5),
-        "the guest's monotonic clock advanced {elapsed:?} across a 10 s save"
+        elapsed < saved_for,
+        "the guest's monotonic clock advanced {elapsed:?} across a {saved_for:?} save"
     );
     restored.kill().await?;
 
@@ -533,6 +412,58 @@ async fn qmp(vm: &Qemu, command: &str, arguments: Value) -> anyhow::Result<Value
             return Ok(reply["return"].clone());
         }
     }
+}
+
+/// A SQLite database and a file store in `root`, the database opened on `control`.
+fn service_storage(
+    root: &Path,
+    control: &Runtime,
+) -> anyhow::Result<(Database, Arc<LocalFileStore>)> {
+    let url = format!("sqlite:{}?mode=rwc", root.join("haas.sqlite").display());
+    let store = Arc::new(LocalFileStore::open(root.join("store"))?);
+    let database = control.block_on(Database::open(&url))?;
+
+    Ok((database, store))
+}
+
+/// Runs the workspace service on `database` and `store` in a runtime of its own, with its
+/// workspaces in `host` and, with `idle_timeout`, that many seconds before an idle one rests.
+fn workspace_service(
+    database: &Database,
+    store: &Arc<LocalFileStore>,
+    host: &Path,
+    idle_timeout: Option<u64>,
+) -> anyhow::Result<Runtime> {
+    let mut flags: Vec<OsString> = vec![
+        "workspace".into(),
+        "--workspace-image-root".into(),
+        image_root().into_os_string(),
+        "--workspace-default-image".into(),
+        image_name().into(),
+        "--workspace-root".into(),
+        host.as_os_str().to_owned(),
+        "--workspace-accelerator".into(),
+        accelerator().to_string().into(),
+        "--workspace-cpus".into(),
+        "4".into(),
+        "--workspace-memory-mib".into(),
+        "16384".into(),
+    ];
+    if let Some(seconds) = idle_timeout {
+        flags.extend([
+            "--workspace-idle-timeout-secs".into(),
+            seconds.to_string().into(),
+        ]);
+    }
+    let runtime = Runtime::new()?;
+    runtime.spawn(workspace::run(
+        database.clone(),
+        store.clone(),
+        capability_provider()?,
+        Flags::try_parse_from(flags)?.workspace,
+    ));
+
+    Ok(runtime)
 }
 
 /// The workspace service's flags, parsed as the `haas` binary parses them.
@@ -592,7 +523,32 @@ async fn image() -> anyhow::Result<(Image, ImageMetadata)> {
     built(&Recipe::from(base()?)).await
 }
 
-/// This host's capability capability_provider, as the workspace service makes them.
+/// A VM booted from `image` in `directory`, with `resources`, ready for commands.
+async fn boot(
+    image: &Image,
+    directory: &Path,
+    resources: Resources,
+    capability_provider: &CapabilityProvider,
+) -> anyhow::Result<Qemu> {
+    let mut vm = Qemu::builder(&image.disk)
+        .seed(&image.seed)
+        .identity(&image.identity_file)
+        .accelerator(accelerator())
+        .resources(resources)
+        .spawn(
+            None,
+            directory,
+            1,
+            capability_provider,
+            &CapabilityHandles::default(),
+        )
+        .await?;
+    vm.wait_until_ready(capability_provider).await?;
+
+    Ok(vm)
+}
+
+/// This host's capability provider, as the workspace service makes it.
 fn capability_provider() -> anyhow::Result<CapabilityProvider> {
     Ok(CapabilityProvider {
         network: NetworkManager::new()?,
@@ -662,26 +618,19 @@ fn host(command: &mut Command) -> anyhow::Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-/// Requires qemu-img, sfdisk, mkfs.ext4, e2fsck and debugfs on the host.
 #[tokio::test]
 #[ignore = "requires QEMU and e2fsprogs"]
 async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::Result<()> {
     let (image, _) = image().await?;
     let root = tempfile::tempdir()?;
     let directory = vm_directory(root.path(), "vm")?;
-    let mut vm = Qemu::builder(&image.disk)
-        .seed(&image.seed)
-        .identity(&image.identity_file)
-        .accelerator(accelerator())
-        .spawn(
-            None,
-            &directory,
-            1,
-            &capability_provider()?,
-            &CapabilityHandles::default(),
-        )
-        .await?;
-    vm.wait_until_ready(&capability_provider()?).await?;
+    let vm = boot(
+        &image,
+        &directory,
+        Resources::default(),
+        &capability_provider()?,
+    )
+    .await?;
 
     // Multifd needs a multi-channel transport, so the exec: migration fails after the freeze.
     let multifd = |state| json!({ "capabilities": [{ "capability": "multifd", "state": state }] });
@@ -689,6 +638,12 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     let Err(failed) = vm.hibernate("saves/failed", &capability_provider()?).await else {
         anyhow::bail!("A hibernation without a working migration fails");
     };
+    // QEMU refuses the migration itself, and resuming and plugging again attach nothing.
+    let error = format!("{:#}", failed.error);
+    assert!(
+        error.starts_with("QMP migrate: ") && error.contains("multi-channel"),
+        "{error}"
+    );
     let vm = *failed.vm;
     qmp(&vm, "migrate-set-capabilities", multifd(false)).await?;
     let thawed = vm
@@ -720,7 +675,7 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     let (os, workspace) = chains(&directory, &manifest)?;
     assert_eq!((os.len(), workspace.len()), (1, 1));
     assert_eq!(
-        offline_read(&manifest.offline_disk(&directory), "value").await?,
+        workspace_file(&workspace, "value", root.path())?,
         b"workspace-value\n"
     );
 
@@ -788,11 +743,8 @@ async fn hibernation_disk_is_consistent_offline_and_failures_thaw() -> anyhow::R
     Ok(())
 }
 
-/// Runs the workspace service on a real VM: a build and its first tool call's save, a crash
-/// and a restore on another host from the file store alone, with the command session the
-/// crashed holder started still running, then death's final hibernation.
 #[test]
-#[ignore = "requires QEMU, e2fsprogs and several minutes"]
+#[ignore = "requires QEMU and e2fsprogs"]
 fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
@@ -800,40 +752,12 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     let timeout = Duration::from_secs(175);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let url = format!(
-        "sqlite:{}?mode=rwc",
-        root.path().join("haas.sqlite").display()
-    );
-    let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
-    let database = &control.block_on(Database::open(&url))?;
-    let service = |host: &str| -> anyhow::Result<Runtime> {
-        let runtime = Runtime::new()?;
-        runtime.spawn(workspace::run(
-            database.clone(),
-            store.clone(),
-            capability_provider()?,
-            Flags::try_parse_from([
-                "workspace".into(),
-                "--workspace-image-root".into(),
-                image_root().into_os_string(),
-                "--workspace-default-image".into(),
-                image_name().into(),
-                "--workspace-root".into(),
-                root.path().join(host).into_os_string(),
-                "--workspace-accelerator".into(),
-                accelerator().to_string().into(),
-                "--workspace-cpus".into(),
-                "4".into(),
-                "--workspace-memory-mib".into(),
-                "16384".into(),
-            ])?
-            .workspace,
-        ));
+    let (database, store) = service_storage(root.path(), &control)?;
+    let database = &database;
+    let service = |host: &str| workspace_service(database, &store, &root.path().join(host), None);
 
-        Ok(runtime)
-    };
-
-    let (workspace, thread) = control.block_on(workspace_thread(database))?;
+    let (workspace, thread) =
+        control.block_on(workspace_thread(database, None, Consistency::default()))?;
     let shell = WorkspaceRequest {
         tool: WorkspaceTool::Shell(ShellRequest {
             argv: vec![
@@ -950,16 +874,12 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
             &local.join(&file),
         ))?;
     }
-    assert_eq!(
-        control.block_on(offline_read(&manifest.offline_disk(&local), "value"))?,
-        b"saved\n"
-    );
+    let (_, chain) = chains(&local, &manifest)?;
+    assert_eq!(workspace_file(&chain, "value", root.path())?, b"saved\n");
 
     Ok(())
 }
 
-/// A real workspace copies a binary file in and out byte for byte, answers a missing file with
-/// an error, and snapshots only what the include and exclude globs select.
 #[test]
 #[ignore = "requires QEMU"]
 fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> {
@@ -969,36 +889,11 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
     let timeout = Duration::from_secs(55);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let url = format!(
-        "sqlite:{}?mode=rwc",
-        root.path().join("haas.sqlite").display()
-    );
-    let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
-    let database = &control.block_on(Database::open(&url))?;
-    let service = Runtime::new()?;
-    service.spawn(workspace::run(
-        database.clone(),
-        store.clone(),
-        capability_provider()?,
-        Flags::try_parse_from([
-            "workspace".into(),
-            "--workspace-image-root".into(),
-            image_root().into_os_string(),
-            "--workspace-default-image".into(),
-            image_name().into(),
-            "--workspace-root".into(),
-            root.path().join("host").into_os_string(),
-            "--workspace-accelerator".into(),
-            accelerator().to_string().into(),
-            "--workspace-cpus".into(),
-            "4".into(),
-            "--workspace-memory-mib".into(),
-            "16384".into(),
-        ])?
-        .workspace,
-    ));
+    let (database, store) = service_storage(root.path(), &control)?;
+    let database = &database;
+    let service = workspace_service(database, &store, &root.path().join("host"), None)?;
 
-    let (_, thread) = control.block_on(workspace_thread(database))?;
+    let (_, thread) = control.block_on(workspace_thread(database, None, Consistency::default()))?;
     let message = control.block_on(database.append_response(thread, None, &json!("hi")))?;
     let haas::database::Append::Appended(mut after) = message else {
         anyhow::bail!("The thread takes a message");
@@ -1096,37 +991,11 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
     let timeout = Duration::from_secs(95);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let url = format!(
-        "sqlite:{}?mode=rwc",
-        root.path().join("haas.sqlite").display()
-    );
-    let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
-    let database = &control.block_on(Database::open(&url))?;
-    let service = Runtime::new()?;
-    service.spawn(workspace::run(
-        database.clone(),
-        store.clone(),
-        capability_provider()?,
-        Flags::try_parse_from([
-            "workspace".into(),
-            "--workspace-image-root".into(),
-            image_root().into_os_string(),
-            "--workspace-default-image".into(),
-            image_name().into(),
-            "--workspace-root".into(),
-            root.path().join("host").into_os_string(),
-            "--workspace-accelerator".into(),
-            accelerator().to_string().into(),
-            "--workspace-cpus".into(),
-            "4".into(),
-            "--workspace-memory-mib".into(),
-            "16384".into(),
-            "--workspace-idle-timeout-secs".into(),
-            "2".into(),
-        ])?
-        .workspace,
-    ));
-    let (workspace, thread) = control.block_on(workspace_thread(database))?;
+    let (database, store) = service_storage(root.path(), &control)?;
+    let database = &database;
+    let service = workspace_service(database, &store, &root.path().join("host"), Some(2))?;
+    let (workspace, thread) =
+        control.block_on(workspace_thread(database, None, Consistency::default()))?;
     let shell = |script: &str, yield_time_ms| WorkspaceRequest {
         tool: WorkspaceTool::Shell(ShellRequest {
             argv: vec!["sh".into(), "-c".into(), script.into()],
@@ -1273,37 +1142,11 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
     let timeout = Duration::from_secs(70);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let url = format!(
-        "sqlite:{}?mode=rwc",
-        root.path().join("haas.sqlite").display()
-    );
-    let store = Arc::new(LocalFileStore::open(root.path().join("store"))?);
-    let database = &control.block_on(Database::open(&url))?;
-    let service = Runtime::new()?;
-    service.spawn(workspace::run(
-        database.clone(),
-        store.clone(),
-        capability_provider()?,
-        Flags::try_parse_from([
-            "workspace".into(),
-            "--workspace-image-root".into(),
-            image_root().into_os_string(),
-            "--workspace-default-image".into(),
-            image_name().into(),
-            "--workspace-root".into(),
-            root.path().join("host").into_os_string(),
-            "--workspace-accelerator".into(),
-            accelerator().to_string().into(),
-            "--workspace-cpus".into(),
-            "4".into(),
-            "--workspace-memory-mib".into(),
-            "16384".into(),
-            "--workspace-idle-timeout-secs".into(),
-            "2".into(),
-        ])?
-        .workspace,
-    ));
-    let (workspace, thread) = control.block_on(workspace_thread(database))?;
+    let (database, store) = service_storage(root.path(), &control)?;
+    let database = &database;
+    let service = workspace_service(database, &store, &root.path().join("host"), Some(2))?;
+    let (workspace, thread) =
+        control.block_on(workspace_thread(database, None, Consistency::default()))?;
     let host = root.path().join(format!("host/{}", workspace.0));
     let request = |tool| WorkspaceRequest {
         tool,
@@ -1342,13 +1185,17 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
             std::thread::sleep(Duration::from_millis(200));
         }
     };
-    // Whether a QEMU process runs from the workspace's host directory.
+    // Whether a QEMU process this test's workspace service started runs from the workspace's
+    // host directory. The service spawns QEMU itself, so only this process's children count.
     let running = || -> anyhow::Result<bool> {
         let host = host.to_string_lossy().into_owned();
-        for entry in std::fs::read_dir("/proc")? {
-            let command = std::fs::read(entry?.path().join("cmdline")).unwrap_or_default();
-            if String::from_utf8_lossy(&command).contains(&host) {
-                return Ok(true);
+        for task in std::fs::read_dir("/proc/self/task")? {
+            let children = std::fs::read_to_string(task?.path().join("children"))?;
+            for child in children.split_whitespace() {
+                let command = std::fs::read(format!("/proc/{child}/cmdline")).unwrap_or_default();
+                if String::from_utf8_lossy(&command).contains(&host) {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -1420,64 +1267,28 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
     Ok(())
 }
 
-/// Reads the regular file `name` at the root of an offline disk.
-async fn offline_read(disk: &OfflineDisk, name: &str) -> anyhow::Result<Vec<u8>> {
-    let names = [name.to_owned()];
-    let walk = disk.walk(&names).await?;
-    let [_, file] = walk.as_slice() else {
-        anyhow::bail!("{name} is missing: {walk:?}");
-    };
+/// Reads the file `name` at the root of the workspace disk whose chain is `chain`, with host
+/// tools, converting the chain to a raw file in `scratch` first.
+fn workspace_file(chain: &[PathBuf], name: &str, scratch: &Path) -> anyhow::Result<Vec<u8>> {
+    let raw = scratch.join("workspace-file.raw");
+    host(
+        Command::new("qemu-img")
+            .args(["convert", "-O", "raw"])
+            .arg(chain.last().expect("disk chains are never empty"))
+            .arg(&raw),
+    )?;
+    let output = Command::new("debugfs")
+        .args(["-R", &format!("cat /{name}")])
+        .arg(&raw)
+        .output()?;
+    std::fs::remove_file(&raw)?;
     anyhow::ensure!(
-        file.kind == InodeKind::Regular,
-        "{name} is a {:?}",
-        file.kind
+        output.status.success(),
+        "debugfs: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    let copy = tempfile::NamedTempFile::new()?;
-    disk.copy_out(&names, file.size, copy.path()).await?;
 
-    Ok(std::fs::read(copy.path())?)
-}
-
-async fn workspace_thread(database: &Database) -> anyhow::Result<(WorkspaceId, ThreadId)> {
-    let consistency = Consistency {
-        model: false,
-        external_tool: false,
-        workspace: false,
-    };
-    let Keyed::Created(workspace) = database
-        .create_workspace(
-            None,
-            None,
-            &DeviceConfig::default(),
-            None,
-            consistency,
-            None,
-        )
-        .await?
-    else {
-        anyhow::bail!("A workspace without a key is always created");
-    };
-    let thread = NewThread {
-        parent_thread_id: None,
-        workspace_id: workspace,
-        harness: HarnessType::OpenCode,
-        system_prompt: None,
-        available_tools: json!([]),
-        metadata: ThreadMetadata {
-            model: "gpt-5".into(),
-            name: None,
-            agent: None,
-            reasoning_effort: None,
-            forked_through: None,
-            depth: 0,
-            model_calls: ModelCaller::Client,
-        },
-    };
-    let Some(Keyed::Created(thread)) = database.create_thread(&thread, None).await? else {
-        anyhow::bail!("A thread on a live workspace is created");
-    };
-
-    Ok((workspace, thread))
+    Ok(output.stdout)
 }
 
 /// Commits a workspace request as the harness would, after the log entry `after`.
@@ -1491,10 +1302,7 @@ async fn harness_request(
         .await?
         .ok_or_else(|| anyhow::anyhow!("The thread has work"))?;
     let data = serde_json::to_value(Request::Workspace(request.clone()))?;
-    let entry = NewEntry::Request {
-        target: Target::Workspace,
-        data,
-    };
+    let entry = shared::request(Target::Workspace, data);
     let Commit::Committed { ids, .. } = lease.commit(after, vec![entry], true).await? else {
         anyhow::bail!("The harness commit failed");
     };

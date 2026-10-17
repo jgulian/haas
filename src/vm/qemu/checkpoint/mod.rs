@@ -94,7 +94,7 @@ impl Manifest {
     /// # Assumptions
     /// - The save is a hibernation, which flattens the workspace chain into one raw disk, and
     ///   `directory` holds its files.
-    pub fn offline_disk(&self, directory: &Path) -> OfflineDisk {
+    pub(crate) fn offline_disk(&self, directory: &Path) -> OfflineDisk {
         let [raw] = self.disks.workspace.as_slice() else {
             unreachable!("hibernation flattens the workspace chain into one raw disk");
         };

@@ -224,12 +224,15 @@ async fn a_running_step_leaves_the_runtime_free() {
             counter.fetch_add(1, Ordering::SeqCst);
         }
     });
-    // The script's top level runs for a while on the cell's thread; this runtime's only thread
-    // keeps running the ticker meanwhile.
-    let code = "let n = 0; for (let i = 0; i < 3e7; i++) n += i; text(String(n > 0));";
-    let (_, outcome) = start(code, 1).await;
+    // The script's top level runs on the cell's thread until its budget stops it; this
+    // runtime's only thread keeps running the ticker meanwhile.
+    let code = "text('looping'); while (true) {}";
+    let (_, _, outcome) = Engine::start(launch(code, 1), Some(Duration::from_millis(200)))
+        .await
+        .unwrap();
     ticker.abort();
-    assert_eq!(texts(&outcome.effects), ["true"]);
+    assert_eq!(outcome.killed, Some(Kill::Budget));
+    assert_eq!(texts(&outcome.effects), ["looping"]);
     assert!(ticks.load(Ordering::SeqCst) >= 5);
 }
 
@@ -282,7 +285,6 @@ text(String(new Date().getTime()));
 text(new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric" }).format());
 "#;
     let (_, first) = start(code, 1).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
     let (_, later) = start(code, 1).await;
     assert_eq!(texts(&later.effects), texts(&first.effects));
     assert_eq!(
@@ -396,7 +398,7 @@ async fn script_errors_and_rejections_end_the_cell_as_codex_does() {
     assert!(error.starts_with("Error: boom"), "{error}");
 
     let (_, outcome) = start("import('fs');", 1).await;
-    assert!(finished(&outcome.effects).is_some());
+    assert_eq!(finished(&outcome.effects), Some(&None));
 
     let (mut engine, _) = start("await tools.echo();", 1).await;
     let input = Input::Tool {
@@ -410,7 +412,7 @@ async fn script_errors_and_rejections_end_the_cell_as_codex_does() {
 #[tokio::test]
 async fn a_step_over_its_budget_is_stopped() {
     let code = "text('before'); while (true) {}";
-    let (_, _, outcome) = Engine::start(launch(code, 1), Some(Duration::from_secs(2)))
+    let (_, _, outcome) = Engine::start(launch(code, 1), Some(Duration::from_millis(100)))
         .await
         .unwrap();
     assert_eq!(outcome.killed, Some(Kill::Budget));
@@ -451,7 +453,7 @@ async fn a_heap_over_its_limit_is_stopped() {
 #[should_panic(expected = "an exec cell")]
 async fn a_finished_cell_takes_no_more_inputs() {
     let (mut engine, outcome) = start("text('done');", 1).await;
-    assert!(finished(&outcome.effects).is_some());
+    assert_eq!(finished(&outcome.effects), Some(&None));
     engine
         .step(Input::Timer { id: 1 }, 1, Some(CODE_MODE_STEP_BUDGET))
         .await;

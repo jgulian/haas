@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    os::unix::fs::{FileExt, MetadataExt},
-    path::Path,
-};
+use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -10,27 +6,6 @@ use haas::file_store::{FileStore, LocalFileStore, ObjectKey};
 
 fn key(key: &str) -> ObjectKey {
     ObjectKey::new(key).unwrap()
-}
-
-#[test]
-fn keys_reject_empty_hidden_and_parent_segments() {
-    for bad in [
-        "",
-        "/a",
-        "a/",
-        "a//b",
-        "a/./b",
-        "a/../b",
-        ".partial-x",
-        "a/.b",
-        "a\0b",
-    ] {
-        assert!(ObjectKey::new(bad).is_err(), "{bad:?}");
-    }
-    assert_eq!(
-        key("workspaces/7/disks/os-3.qcow2").as_str(),
-        "workspaces/7/disks/os-3.qcow2"
-    );
 }
 
 #[tokio::test]
@@ -49,7 +24,10 @@ async fn bytes_round_trip_and_a_key_is_never_rewritten() -> Result<()> {
         store.get_bytes(&manifest).await?,
         Bytes::from_static(b"first")
     );
-    assert!(store.get_bytes(&key("missing")).await.is_err());
+    assert_eq!(
+        kind(store.get_bytes(&key("missing")).await),
+        ErrorKind::NotFound
+    );
     assert!(store.exists(&manifest).await?);
     assert!(!store.exists(&key("missing")).await?);
 
@@ -71,58 +49,18 @@ async fn files_on_one_filesystem_are_linked_not_copied() -> Result<()> {
 
     assert_eq!(fs::read(&downloaded)?, b"disk");
     assert_eq!(inode(&downloaded)?, inode(&source)?);
-    assert!(
-        store.get_file(&disk, &downloaded).await.is_err(),
+    assert_eq!(
+        kind(store.get_file(&disk, &downloaded).await),
+        ErrorKind::AlreadyExists,
         "a download never replaces a file"
     );
-    assert!(
-        store
-            .get_file(&key("missing"), &root.path().join("x"))
-            .await
-            .is_err()
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn files_from_another_filesystem_are_copied_sparsely() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let other = tempfile::tempdir_in("/dev/shm")?;
-    assert_ne!(
-        fs::metadata(root.path())?.dev(),
-        fs::metadata(other.path())?.dev(),
-        "the test needs two filesystems"
-    );
-    let store = LocalFileStore::open(root.path().join("store"))?;
-    let source = other.path().join("workspace-1.raw");
-    let file = fs::File::create(&source)?;
-    file.set_len(64 << 20)?;
-    file.write_all_at(b"data", 32 << 20)?;
-    let disk = key("workspaces/1/disks/workspace-1.raw");
-
-    store.put_file(&disk, &source).await?;
-    let stored = root.path().join("store/workspaces/1/disks/workspace-1.raw");
-    assert_ne!(inode(&stored)?, inode(&source)?);
-    assert!(
-        fs::read(&stored)? == fs::read(&source)?,
-        "the stored copy differs"
-    );
-    assert!(
-        fs::metadata(&stored)?.blocks() * 512 < 1 << 20,
-        "holes stay holes"
-    );
-
-    let downloaded = other.path().join("cache/workspace-1.raw");
-    store.get_file(&disk, &downloaded).await?;
-    assert!(
-        fs::read(&downloaded)? == fs::read(&source)?,
-        "the download differs"
-    );
     assert_eq!(
-        store.list(&key("workspaces/1")).await?,
-        [disk],
-        "no temporary files are left behind"
+        kind(
+            store
+                .get_file(&key("missing"), &root.path().join("x"))
+                .await
+        ),
+        ErrorKind::NotFound
     );
 
     Ok(())
@@ -162,4 +100,15 @@ async fn listing_finds_every_key_under_a_prefix_and_deleting_is_idempotent() -> 
 
 fn inode(path: &Path) -> Result<u64> {
     Ok(fs::metadata(path)?.ino())
+}
+
+/// The kind of I/O error `result` failed with.
+fn kind<T>(result: Result<T>) -> ErrorKind {
+    let Err(error) = result else {
+        panic!("the call succeeded");
+    };
+    error
+        .downcast_ref::<std::io::Error>()
+        .unwrap_or_else(|| panic!("not an I/O error: {error:#}"))
+        .kind()
 }

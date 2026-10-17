@@ -1,9 +1,10 @@
 import asyncio
 import sqlite3
-import tarfile
 
 from haas import Haas, ModelCall, TurnResult
 from haas.events import Completed
+from support.common import archive_files, content, finished, started
+from support.poll import eventually
 
 
 class Silent:
@@ -13,29 +14,32 @@ class Silent:
         return []
 
 
-def log(harness, thread_id, event):
-    return harness.write(thread_id, "log", {"event": event, "native": None})
-
-
 async def only_thread(server):
     """Waits for the one thread the query creates and returns its ID."""
-    while True:
+
+    async def threads():
         with sqlite3.connect(server.database) as connection:
-            rows = connection.execute("SELECT id FROM threads").fetchall()
-        if rows:
-            [(thread_id,)] = rows
-            return thread_id
-        await asyncio.sleep(0.05)
+            return connection.execute("SELECT id FROM threads").fetchall() or None
+
+    [(thread_id,)] = await eventually(threads, "the query's thread")
+    return thread_id
 
 
 async def sent_message(haas, thread_id):
     thread = haas.thread(thread_id)
-    while True:
+
+    async def message():
         page = await thread.read(limit=1000)
-        for row in page.rows:
-            if row.type == "response" and row.data["type"] == "user_message":
-                return row.data
-        await asyncio.sleep(0.05)
+        return next(
+            (
+                row.data
+                for row in page.rows
+                if row.type == "response" and row.data["type"] == "user_message"
+            ),
+            None,
+        )
+
+    return await eventually(message, "the query's message")
 
 
 def test_query_runs_one_turn_on_a_workspace_of_the_directory_then_deletes_it(
@@ -58,25 +62,26 @@ def test_query_runs_one_turn_on_a_workspace_of_the_directory_then_deletes_it(
             )
             thread_id = await only_thread(server)
             message = await sent_message(haas, thread_id)
-            assert "What is here?" in str(message)
+            assert message == {
+                "type": "user_message",
+                "text": "What is here?",
+                "idempotency_key": message["idempotency_key"],
+            }
+            with sqlite3.connect(server.database) as connection:
+                [(prompt,)] = connection.execute(
+                    "SELECT system_prompt FROM threads"
+                ).fetchall()
+            assert prompt == "Be brief."
 
             [archive] = (server.store / "archives").iterdir()
-            with tarfile.open(archive) as tarball:
-                names = sorted(m.name for m in tarball.getmembers() if m.isfile())
-            assert names == ["a.txt", "sub/b.txt"]
+            assert archive_files(archive) == ["a.txt", "sub/b.txt"]
 
             for event in [
-                {"type": "turn_started"},
-                {
-                    "type": "content",
-                    "message_id": "m",
-                    "part_id": "p",
-                    "kind": "text",
-                    "text": "Two files.",
-                },
-                {"type": "turn_finished", "outcome": {"type": "completed"}},
+                started(),
+                content("Two files.", part_id="p"),
+                finished(),
             ]:
-                log(harness, thread_id, event)
+                harness.log(thread_id, event)
             assert await query == TurnResult(
                 text="Two files.", outcome=Completed(type="completed")
             )

@@ -153,13 +153,12 @@ def test_calls_without_a_rate_limit_start_at_once(endpoint):
     assert arrivals[-1] - arrivals[0] < 0.1
 
 
-def test_a_chatgpt_plan_session_refreshes_its_expired_token_and_turns_store_off(
-    endpoint, tmp_path, monkeypatch
-):
-    url, requests, _ = endpoint
-    monkeypatch.setenv("HOME", str(tmp_path))
+def expired_session(url, home, monkeypatch):
+    """Signs in with ChatGPT under `home`, with an expired access token whose refresh goes to
+    the endpoint at `url`; returns the session file."""
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr("haas.openai.TOKEN_URL", url.removesuffix("/v1") + "/token")
-    session = tmp_path / ".config/openhaas/chatgpt.json"
+    session = home / ".config/openhaas/chatgpt.json"
     session.parent.mkdir(parents=True)
     session.write_text(
         json.dumps(
@@ -173,6 +172,14 @@ def test_a_chatgpt_plan_session_refreshes_its_expired_token_and_turns_store_off(
             }
         )
     )
+    return session
+
+
+def test_a_chatgpt_plan_session_refreshes_its_expired_token_and_turns_store_off(
+    endpoint, tmp_path, monkeypatch
+):
+    url, requests, _ = endpoint
+    session = expired_session(url, tmp_path, monkeypatch)
     model = OpenAIModel("gpt-test", base_url=url, sign_in_with_chatgpt=True)
 
     asyncio.run(model.respond(call({"input": [], "store": True})))
@@ -203,22 +210,7 @@ def test_models_signed_in_with_chatgpt_share_one_session(
     endpoint, tmp_path, monkeypatch
 ):
     url, requests, _ = endpoint
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr("haas.openai.TOKEN_URL", url.removesuffix("/v1") + "/token")
-    session = tmp_path / ".config/openhaas/chatgpt.json"
-    session.parent.mkdir(parents=True)
-    session.write_text(
-        json.dumps(
-            {
-                "host_id": "urn:uuid:host",
-                "client_id": "oaiapp_1",
-                "id_token": "id-1",
-                "access_token": "access-1",
-                "refresh_token": "refresh-1",
-                "expires_at": time.time() - 1,
-            }
-        )
-    )
+    expired_session(url, tmp_path, monkeypatch)
     first = OpenAIModel("gpt-a", base_url=url, sign_in_with_chatgpt=True)
     second = OpenAIModel("gpt-b", base_url=url, sign_in_with_chatgpt=True)
 

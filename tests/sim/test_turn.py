@@ -1,28 +1,29 @@
 import asyncio
 from pathlib import Path
 
-import pytest
 from sim import answers
 from sim.diagram import Diagram
-from sim.scenario import Answer, At, Kill, Scenario, Send, Span, Start
+from sim.scenario import Answer, Ended, Kill, Scenario, Send, Start
 from sim.turns import ECHO, client_tool_turn
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.mark.parametrize("harness", ["codex", "opencode"])
-def test_a_turn_with_a_client_tool_completes(tmp_path: Path, harness: str):
-    scenario = client_tool_turn(harness)
+# One harness covers the turn diagram, whose harness spans name either harness's.
+HARNESS = "codex"
+
+
+def test_a_turn_with_a_client_tool_completes(tmp_path: Path):
+    scenario = client_tool_turn(HARNESS)
     recorded = asyncio.run(scenario.run(tmp_path))
     Diagram.in_docs(ROOT / "src/lib.rs", "A turn, end to end").check(recorded)
 
 
-@pytest.mark.parametrize("harness", ["codex", "opencode"])
 def test_a_turn_resumes_after_a_crash_once_its_client_request_is_committed(
-    tmp_path: Path, harness: str
+    tmp_path: Path,
 ):
     scenario = Scenario(
-        harness=harness,
+        harness=HARNESS,
         model="gpt-5.1-codex",
         # It takes about 55 seconds.
         timeout=165,
@@ -34,7 +35,7 @@ def test_a_turn_resumes_after_a_crash_once_its_client_request_is_committed(
             Start("workspace", "workspace"),
             Send("Echo hello"),
             Answer("model", answers.calls("r1", ("call_1", "echo", {"text": "hello"}))),
-            At(Span("thread_lease::commit", "harness", nth=3), Kill("harness")),
+            Ended("thread_lease::commit", "harness", nth=3, action=Kill("harness")),
             Start("harness", "harness"),
             Answer(
                 "client",

@@ -1,4 +1,5 @@
-"""Plays the harness manager by writing thread log rows straight into the SQLite file."""
+"""Plays the harness manager by writing thread log rows straight into the SQLite file, in the
+shapes `tests/fixtures/event_data.json` pins. Start at FakeHarness."""
 
 import json
 import sqlite3
@@ -6,6 +7,16 @@ from pathlib import Path
 from typing import Any
 
 from haas import VmUsage
+
+
+def _allocate(connection: sqlite3.Connection, thread_id: int) -> int:
+    """Takes the thread's next event ID, as every write to its log does."""
+    (next_event_id,) = connection.execute(
+        "UPDATE threads SET next_event_id = next_event_id + 1 WHERE id = ? "
+        "RETURNING next_event_id",
+        (thread_id,),
+    ).fetchone()
+    return next_event_id - 1
 
 
 class FakeHarness:
@@ -20,12 +31,7 @@ class FakeHarness:
     ) -> int:
         """Appends a request or log row, as a harness commit would; returns its event ID."""
         with self._connect() as connection:
-            (next_event_id,) = connection.execute(
-                "UPDATE threads SET next_event_id = next_event_id + 1 WHERE id = ? "
-                "RETURNING next_event_id",
-                (thread_id,),
-            ).fetchone()
-            event_id = next_event_id - 1
+            event_id = _allocate(connection, thread_id)
             connection.execute(
                 "INSERT INTO thread_log (thread_id, event_id, type, target, event_data) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -33,15 +39,22 @@ class FakeHarness:
             )
         return event_id
 
+    def log(self, thread_id: int, event: Any) -> int:
+        """Appends a log row carrying `event`; returns its event ID."""
+        return self.write(thread_id, "log", {"event": event, "native": None})
+
     def request_model(self, thread_id: int, body: dict[str, Any]) -> int:
         return self.write(
-            thread_id, "request", {"type": "model", "body": body}, "model"
+            thread_id,
+            "request",
+            {"type": "model", "body": body, "native": None},
+            "model",
         )
 
     def request_tool(
         self, thread_id: int, name: str, arguments: Any, target: str = "client"
     ) -> int:
-        data = {"type": target, "name": name, "arguments": arguments}
+        data = {"type": target, "name": name, "arguments": arguments, "native": None}
         return self.write(thread_id, "request", data, target)
 
     def response_to(self, thread_id: int, request_id: int) -> Any:
@@ -73,12 +86,7 @@ class FakeHarness:
         request's issuer, with the thread's command time at `total_ms`; returns the answer's
         event ID."""
         with self._connect() as connection:
-            (next_event_id,) = connection.execute(
-                "UPDATE threads SET next_event_id = next_event_id + 1 WHERE id = ? "
-                "RETURNING next_event_id",
-                (thread_id,),
-            ).fetchone()
-            event_id = next_event_id - 1
+            event_id = _allocate(connection, thread_id)
             connection.execute(
                 "INSERT INTO thread_log "
                 "(thread_id, event_id, type, responds_to, event_data, issuer) "
@@ -126,12 +134,7 @@ class FakeHarness:
                 "DELETE FROM thread_log WHERE thread_id = ? AND event_id >= ?",
                 (thread_id, first),
             )
-            (next_event_id,) = connection.execute(
-                "UPDATE threads SET next_event_id = next_event_id + 1 WHERE id = ? "
-                "RETURNING next_event_id",
-                (thread_id,),
-            ).fetchone()
-            marker = next_event_id - 1
+            marker = _allocate(connection, thread_id)
             connection.execute(
                 "INSERT INTO thread_log (thread_id, event_id, type, event_data) "
                 "VALUES (?, ?, 'rollback', ?)",

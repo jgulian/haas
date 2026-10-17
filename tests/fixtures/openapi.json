@@ -769,7 +769,7 @@
       },
       "Base": {
         "type": "string",
-        "description": "A built-in base image: a distro's cloud image, pinned by URL and SHA-256.",
+        "description": "A built-in base image: a distro's cloud image, pinned by URL and SHA-256. The default is\nthe one a workspace boots when neither it nor its host names one.",
         "enum": [
           "alpine-3.24",
           "ubuntu-26.04"

@@ -9,8 +9,8 @@ use anyhow::Result;
 use haas::{
     database::{
         Append, ClientRequest, Commit, Consistency, Database, EntryType, EventId, Issuer, Keyed,
-        LogRow, ModelCaller, NewEntry, NewThread, SequenceIndex, Target, ThreadId, ThreadMetadata,
-        WorkspaceId, WorkspaceRecord, WorkspaceState,
+        LogRow, ModelCaller, NewEntry, SequenceIndex, Target, ThreadId, WorkspaceId,
+        WorkspaceRecord, WorkspaceState,
     },
     harness::HarnessType,
     vm::{DeviceConfig, Resources, Usage},
@@ -19,13 +19,57 @@ use serde_json::{Value, json};
 use sqlx::{AnyConnection, AssertSqlSafe, Connection, any::install_default_drivers, raw_sql};
 use tempfile::TempDir;
 
+#[path = "support/database.rs"]
+mod shared;
+
+use shared::{new_thread, request, workspace_thread};
+
 const LEASE: Duration = Duration::from_secs(30);
 
-/// A fresh, empty database, kept alive for the test.
+/// A fresh, empty database, kept alive for the test by `_kept`.
 struct TestDatabase {
     database: Database,
     name: &'static str,
-    _directory: Option<TempDir>,
+    _kept: Kept,
+}
+
+/// What keeps a test database's storage, removing it once the test ends.
+enum Kept {
+    Sqlite { _directory: TempDir },
+    Postgres { _created: Created },
+}
+
+/// A database this test run created on the Postgres server `server`, dropped with its open
+/// connections when this is.
+struct Created {
+    server: String,
+    name: String,
+}
+
+impl Drop for Created {
+    fn drop(&mut self) {
+        let (server, name) = (self.server.clone(), self.name.clone());
+        // The test's runtime may be the one dropping this, so the drop runs on its own.
+        let dropped = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(async {
+                    let mut admin = AnyConnection::connect(&server).await?;
+                    raw_sql(AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
+                        .execute(&mut admin)
+                        .await?;
+                    anyhow::Ok(())
+                })
+        })
+        .join()
+        .expect("dropping a test database doesn't panic");
+        if let Err(error) = dropped
+            && !std::thread::panicking()
+        {
+            panic!("Drop the test database {}: {error:#}", self.name);
+        }
+    }
 }
 
 /// A fresh SQLite file, and a fresh Postgres database when `HAAS_TEST_POSTGRES_URL` names a
@@ -39,7 +83,9 @@ async fn databases() -> Result<Vec<TestDatabase>> {
     let mut databases = vec![TestDatabase {
         database: Database::open(&url).await?,
         name: "sqlite",
-        _directory: Some(directory),
+        _kept: Kept::Sqlite {
+            _directory: directory,
+        },
     }];
 
     if let Ok(server) = std::env::var("HAAS_TEST_POSTGRES_URL") {
@@ -54,63 +100,28 @@ async fn databases() -> Result<Vec<TestDatabase>> {
         raw_sql(AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&mut admin)
             .await?;
+        let created = Created {
+            server: server.clone(),
+            name: name.clone(),
+        };
         let (base, _) = server.rsplit_once('/').expect("the URL names a database");
         databases.push(TestDatabase {
             database: Database::open(&format!("{base}/{name}")).await?,
             name: "postgres",
-            _directory: None,
+            _kept: Kept::Postgres { _created: created },
         });
     }
 
     Ok(databases)
 }
 
-async fn thread(database: &Database) -> Result<(WorkspaceId, ThreadId)> {
-    let workspace = database
-        .create_workspace(
-            Some("workspaces/1/archive.tar.gz"),
-            None,
-            &DeviceConfig::default(),
-            None,
-            Consistency {
-                model: true,
-                external_tool: false,
-                workspace: false,
-            },
-            None,
-        )
-        .await?;
-    let Keyed::Created(workspace) = workspace else {
-        panic!("a workspace without a key is always created");
-    };
-    let Some(Keyed::Created(thread)) = database
-        .create_thread(&new_thread(workspace, None), None)
-        .await?
-    else {
-        panic!("a thread on a live workspace is created");
-    };
-
-    Ok((workspace, thread))
-}
-
-fn new_thread(workspace: WorkspaceId, parent: Option<ThreadId>) -> NewThread {
-    NewThread {
-        parent_thread_id: parent,
-        workspace_id: workspace,
-        harness: HarnessType::OpenCode,
-        system_prompt: Some("Answer briefly.".into()),
-        available_tools: json!([{ "name": "echo" }]),
-        metadata: ThreadMetadata {
-            model: "gpt-5".into(),
-            name: None,
-            agent: None,
-            reasoning_effort: None,
-            forked_through: None,
-            depth: 0,
-            model_calls: ModelCaller::Client,
-        },
-    }
-}
+/// The archive and consistency of the workspace most tests run on.
+const ARCHIVE: Option<&str> = Some("workspaces/1/archive.tar.gz");
+const MODEL_WAITS: Consistency = Consistency {
+    model: true,
+    external_tool: false,
+    workspace: false,
+};
 
 async fn append(
     database: &Database,
@@ -122,10 +133,6 @@ async fn append(
         Append::Appended(id) => Ok(id),
         other => panic!("expected an append, got {other:?}"),
     }
-}
-
-fn request(target: Target, data: Value) -> NewEntry {
-    NewEntry::Request { target, data }
 }
 
 fn committed(commit: Commit) -> Vec<EventId> {
@@ -149,40 +156,63 @@ fn kinds(rows: &[LogRow]) -> Vec<(i64, EntryType, Option<i64>)> {
 
 #[tokio::test]
 async fn only_sqlite_files_and_postgres_urls_open() {
-    for url in [
-        "sqlite::memory:",
-        "sqlite:haas.sqlite?mode=memory",
-        "mysql://localhost/haas",
+    for (url, refusal) in [
+        (
+            "sqlite::memory:",
+            "Use a SQLite file, not an in-memory database",
+        ),
+        (
+            "sqlite:haas.sqlite?mode=memory",
+            "Use a SQLite file, not an in-memory database",
+        ),
+        (
+            "mysql://localhost/haas",
+            "Unsupported database URL; use sqlite: or postgres:",
+        ),
     ] {
-        assert!(Database::open(url).await.is_err(), "{url}");
+        let Err(error) = Database::open(url).await else {
+            panic!("{url} opened");
+        };
+        assert_eq!(error.to_string(), refusal, "{url}");
     }
 }
 
 #[tokio::test]
 async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
 
         let record = database.workspace(workspace).await?.unwrap();
         assert_eq!(record.state, WorkspaceState::Requested, "{name}");
         assert_eq!(
             record.artifact_pointer.as_deref(),
-            Some("workspaces/1/archive.tar.gz")
+            Some("workspaces/1/archive.tar.gz"),
+            "{name}"
         );
-        assert_eq!(record.checkpoint_pointer, None);
+        assert_eq!(record.checkpoint_pointer, None, "{name}");
         assert_eq!(
             record.consistency,
             Consistency {
                 model: true,
                 external_tool: false,
                 workspace: false,
-            }
+            },
+            "{name}"
         );
         let record = database.thread(thread).await?.unwrap();
         assert!(record.alive, "{name}");
-        assert_eq!(record.workspace_id, workspace);
-        assert_eq!(record.harness, HarnessType::OpenCode);
-        assert_eq!(record.available_tools, json!([{ "name": "echo" }]));
+        assert_eq!(record.workspace_id, workspace, "{name}");
+        assert_eq!(record.harness, HarnessType::OpenCode, "{name}");
+        assert_eq!(
+            record.available_tools,
+            json!([{ "name": "echo" }]),
+            "{name}"
+        );
 
         database.mark_thread_dead(thread).await?;
         database.mark_thread_dead(thread).await?;
@@ -190,7 +220,8 @@ async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
         assert!(!database.thread(thread).await?.unwrap().alive, "{name}");
         assert_eq!(
             database.workspace(workspace).await?.unwrap().state,
-            WorkspaceState::Dead
+            WorkspaceState::Dead,
+            "{name}"
         );
         assert_eq!(
             database
@@ -206,7 +237,10 @@ async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
             ClientRequest::ThreadNotAlive,
             "{name}: a dead thread takes no client requests"
         );
-        assert!(database.claim_thread("worker", LEASE).await?.is_none());
+        assert!(
+            database.claim_thread("worker", LEASE).await?.is_none(),
+            "{name}"
+        );
         // The dead workspace is claimed once more, to clean it up.
         let lease = database
             .claim_workspace("worker", LEASE, |_| true)
@@ -218,7 +252,8 @@ async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
             database
                 .claim_workspace("worker", LEASE, |_| true)
                 .await?
-                .is_none()
+                .is_none(),
+            "{name}"
         );
     }
 
@@ -227,7 +262,12 @@ async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
 
 #[tokio::test]
 async fn a_claim_skips_workspaces_the_caller_does_not_admit() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
         let large = DeviceConfig {
             resources: Resources {
                 cpus: NonZeroU16::new(8).unwrap(),
@@ -282,8 +322,13 @@ async fn a_claim_skips_workspaces_the_caller_does_not_admit() -> Result<()> {
 
 #[tokio::test]
 async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         assert!(
             database.claim_thread("harness", LEASE).await?.is_none(),
             "{name}"
@@ -299,7 +344,11 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
         let responses = database
             .read_log(thread, lease.consumed_through(), 100)
             .await?;
-        assert_eq!(kinds(&responses), [(1, EntryType::Response, None)]);
+        assert_eq!(
+            kinds(&responses),
+            [(1, EntryType::Response, None)],
+            "{name}"
+        );
 
         let ids = committed(
             lease
@@ -315,18 +364,21 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
                 .await?,
         );
         assert_eq!(ids, [EventId(2), EventId(3), EventId(4)], "{name}");
-        assert!(database.claim_thread("harness", LEASE).await?.is_none());
+        assert!(
+            database.claim_thread("harness", LEASE).await?.is_none(),
+            "{name}"
+        );
 
         // The workspace service takes the workspace request, and only that one.
         let workspace_lease = database
             .claim_workspace("workspace", LEASE, |_| true)
             .await?
             .unwrap();
-        assert_eq!(workspace_lease.workspace().id, workspace);
+        assert_eq!(workspace_lease.workspace().id, workspace, "{name}");
         let event = workspace_lease.next_event().await?.unwrap();
         assert_eq!(event.request, EventId(3), "{name}");
-        assert_eq!(event.sequence_index, SequenceIndex(1));
-        assert_eq!(event.data, json!({ "tool": "echo" }));
+        assert_eq!(event.sequence_index, SequenceIndex(1), "{name}");
+        assert_eq!(event.data, json!({ "tool": "echo" }), "{name}");
         let response = workspace_lease
             .respond(
                 &event,
@@ -337,7 +389,7 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
             )
             .await?
             .unwrap();
-        assert_eq!(response, EventId(5));
+        assert_eq!(response, EventId(5), "{name}");
         assert!(workspace_lease.next_event().await?.is_none(), "{name}");
         workspace_lease.release().await?;
         let record = database.workspace(workspace).await?.unwrap();
@@ -353,7 +405,11 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
         let responses = database
             .read_log(thread, lease.consumed_through(), 100)
             .await?;
-        assert_eq!(kinds(&responses), [(5, EntryType::Response, Some(3))]);
+        assert_eq!(
+            kinds(&responses),
+            [(5, EntryType::Response, Some(3))],
+            "{name}"
+        );
         let log = database.read_log(thread, message, 100).await?;
         assert_eq!(
             kinds(&log),
@@ -362,9 +418,10 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
                 (3, EntryType::Request, None),
                 (4, EntryType::Request, None),
                 (5, EntryType::Response, Some(3)),
-            ]
+            ],
+            "{name}"
         );
-        assert_eq!(log[2].target, Some(Target::Client));
+        assert_eq!(log[2].target, Some(Target::Client), "{name}");
         lease.release().await?;
     }
 
@@ -374,8 +431,13 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
 #[tokio::test]
 async fn a_clients_workspace_work_is_queued_in_order_but_never_work_for_the_harness() -> Result<()>
 {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (_, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, thread, None, json!({ "user": "Hi" })).await?;
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
         assert_eq!(
@@ -452,8 +514,13 @@ async fn a_clients_workspace_work_is_queued_in_order_but_never_work_for_the_harn
 
 #[tokio::test]
 async fn a_response_must_answer_an_existing_request_once() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (_, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, thread, None, json!("hi")).await?;
         assert_eq!(
             database
@@ -485,7 +552,7 @@ async fn a_response_must_answer_an_existing_request_once() -> Result<()> {
 #[tokio::test]
 async fn a_tunnel_is_reachable_only_through_the_lease_that_advertised_it() -> Result<()> {
     for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, _) = thread(&database).await?;
+        let (workspace, _) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let address = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
         let crashed = database
             .claim_workspace("crashed", Duration::from_millis(300), |_| true)
@@ -528,8 +595,13 @@ async fn a_tunnel_is_reachable_only_through_the_lease_that_advertised_it() -> Re
 
 #[tokio::test]
 async fn a_taken_over_lease_can_no_longer_write() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (_, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, thread, None, json!("hi")).await?;
 
         // A worker that dies without releasing leaves the thread claimable once its lease
@@ -546,7 +618,8 @@ async fn a_taken_over_lease_can_no_longer_write() -> Result<()> {
             crashed
                 .commit(message, vec![NewEntry::Log(json!("stale"))], false)
                 .await?,
-            Commit::LeaseLost
+            Commit::LeaseLost,
+            "{name}"
         );
         crashed.release().await?;
         assert!(
@@ -566,8 +639,13 @@ async fn a_taken_over_lease_can_no_longer_write() -> Result<()> {
 
 #[tokio::test]
 async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (_, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, thread, None, json!("hi")).await?;
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
         let first = committed(
@@ -612,7 +690,7 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
                 .await?,
         );
         assert_eq!(first, [EventId(2)], "{name}");
-        assert_eq!(second, [EventId(4)]);
+        assert_eq!(second, [EventId(4)], "{name}");
 
         // Rolling back from the speculative result deletes it and everything after it, and leaves
         // a marker naming what it deleted.
@@ -621,8 +699,12 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
             cpu_ms: 400,
             ..Usage::default()
         };
-        assert!(workspace.rollback(&checkpointed).await?);
-        assert_eq!(database.workspace_usage(id).await?, Some(checkpointed));
+        assert!(workspace.rollback(&checkpointed).await?, "{name}");
+        assert_eq!(
+            database.workspace_usage(id).await?,
+            Some(checkpointed),
+            "{name}"
+        );
         let log = database.read_log(thread, EventId(0), 100).await?;
         assert_eq!(
             kinds(&log),
@@ -630,7 +712,8 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
                 (1, EntryType::Response, None),
                 (2, EntryType::Request, None),
                 (5, EntryType::Rollback, None),
-            ]
+            ],
+            "{name}"
         );
         assert_eq!(log[2].data, json!({ "from": 3 }), "{name}");
         assert_eq!(
@@ -650,13 +733,13 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
 
         // The first request is queued again, and new events never reuse rolled-back IDs.
         let event = workspace.next_event().await?.unwrap();
-        assert_eq!(event.request, first[0]);
+        assert_eq!(event.request, first[0], "{name}");
         let replacement = workspace
             .respond(&event, &json!("replacement"), None, None, &Usage::default())
             .await?
             .unwrap();
         assert_eq!(replacement, EventId(6), "{name}");
-        assert!(workspace.next_event().await?.is_none());
+        assert!(workspace.next_event().await?.is_none(), "{name}");
 
         // The replacement is new to the harness, which picks up after its last kept entry.
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
@@ -666,7 +749,8 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
             [
                 (5, EntryType::Rollback, None),
                 (6, EntryType::Response, Some(2)),
-            ]
+            ],
+            "{name}"
         );
     }
 
@@ -676,8 +760,13 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
 #[tokio::test]
 async fn a_spawn_creates_its_forked_child_and_answers_the_request_in_one_transaction() -> Result<()>
 {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, parent) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, parent) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, parent, None, json!("hi")).await?;
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
         let ids = committed(
@@ -706,7 +795,7 @@ async fn a_spawn_creates_its_forked_child_and_answers_the_request_in_one_transac
 
         let children = database.children(Some(parent), false).await?;
         assert_eq!(children.len(), 1, "{name}");
-        assert_eq!(children[0].workspace_id, workspace);
+        assert_eq!(children[0].workspace_id, workspace, "{name}");
         assert_eq!(children[0].metadata.forked_through, Some(message), "{name}");
         let log = database.read_log(children[0].id, EventId(0), 100).await?;
         assert_eq!(
@@ -714,12 +803,25 @@ async fn a_spawn_creates_its_forked_child_and_answers_the_request_in_one_transac
             [
                 (1, EntryType::Response, None),
                 (2, EntryType::Response, None),
-            ]
+            ],
+            "{name}"
         );
-        assert_eq!((&log[0].data, &log[1].data), (&json!("hi"), &prompt));
+        assert_eq!(
+            (&log[0].data, &log[1].data),
+            (&json!("hi"), &prompt),
+            "{name}"
+        );
         let parent_log = database.read_log(parent, ids[0], 100).await?;
-        assert_eq!(kinds(&parent_log), [(3, EntryType::Response, Some(2))]);
-        assert_eq!(parent_log[0].data, json!({ "child": children[0].id }));
+        assert_eq!(
+            kinds(&parent_log),
+            [(3, EntryType::Response, Some(2))],
+            "{name}"
+        );
+        assert_eq!(
+            parent_log[0].data,
+            json!({ "child": children[0].id }),
+            "{name}"
+        );
 
         // An answered spawn creates no second child.
         let again = database
@@ -740,8 +842,13 @@ async fn a_spawn_creates_its_forked_child_and_answers_the_request_in_one_transac
 
 #[tokio::test]
 async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (_, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let first = append(&database, thread, None, json!("first")).await?;
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
 
@@ -754,7 +861,11 @@ async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
             Commit::Stale,
             "{name}"
         );
-        assert_eq!(database.read_log(thread, EventId(0), 100).await?.len(), 2);
+        assert_eq!(
+            database.read_log(thread, EventId(0), 100).await?.len(),
+            2,
+            "{name}"
+        );
         assert!(
             lease.renew(LEASE).await?,
             "{name}: a stale batch keeps the lease"
@@ -774,11 +885,12 @@ async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
             Commit::Committed {
                 ids: Vec::new(),
                 through: EventId(5),
-            }
+            },
+            "{name}"
         );
         let log = database.read_log(thread, empty, 100).await?;
-        assert_eq!(kinds(&log), [(5, EntryType::Log, None)]);
-        assert_eq!(log[0].data, Value::Null);
+        assert_eq!(kinds(&log), [(5, EntryType::Log, None)], "{name}");
+        assert_eq!(log[0].data, Value::Null, "{name}");
         assert!(
             database.claim_thread("harness", LEASE).await?.is_none(),
             "{name}: nothing is new to the harness"
@@ -790,7 +902,12 @@ async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
 
 #[tokio::test]
 async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
         let consistency = Consistency::default();
         let Keyed::Created(workspace) = database
             .create_workspace(
@@ -830,7 +947,8 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
             database
                 .create_thread(&new_thread(workspace, None), Some("main"))
                 .await?,
-            Some(Keyed::Existing(thread))
+            Some(Keyed::Existing(thread)),
+            "{name}"
         );
         let Keyed::Created(other) = database
             .create_workspace(
@@ -861,8 +979,13 @@ async fn a_repeated_idempotency_key_returns_what_the_first_call_created() -> Res
 
 #[tokio::test]
 async fn a_dead_workspace_kills_its_threads_and_takes_no_new_ones() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         database.mark_workspace_dead(workspace).await?;
 
         assert!(!database.thread(thread).await?.unwrap().alive, "{name}");
@@ -870,7 +993,8 @@ async fn a_dead_workspace_kills_its_threads_and_takes_no_new_ones() -> Result<()
             database
                 .create_thread(&new_thread(workspace, None), None)
                 .await?,
-            None
+            None,
+            "{name}"
         );
         assert_eq!(
             database
@@ -886,8 +1010,13 @@ async fn a_dead_workspace_kills_its_threads_and_takes_no_new_ones() -> Result<()
 
 #[tokio::test]
 async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, thread, None, json!("hi")).await?;
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
         committed(
@@ -904,7 +1033,10 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
             .claim_workspace("first", Duration::from_millis(1), |_| true)
             .await?
             .unwrap();
-        assert!(first.mark_ready("saves/1", &Usage::default()).await?);
+        assert!(
+            first.mark_ready("saves/1", &Usage::default()).await?,
+            "{name}"
+        );
         let event = first.next_event().await?.unwrap();
         let answered = first
             .respond(
@@ -916,17 +1048,18 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
             )
             .await?
             .unwrap();
-        assert!(
-            first
-                .respond(
-                    &event,
-                    &json!("again"),
-                    None,
-                    Some("saves/3"),
-                    &Usage::default()
-                )
-                .await
-                .is_err(),
+        let again = first
+            .respond(
+                &event,
+                &json!("again"),
+                None,
+                Some("saves/3"),
+                &Usage::default(),
+            )
+            .await;
+        assert_eq!(
+            again.map_err(|error| error.to_string()),
+            Err("Record the workspace response".into()),
             "{name}: one response per request"
         );
         let record = database.workspace(workspace).await?.unwrap();
@@ -967,8 +1100,14 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
             None,
             "{name}"
         );
-        assert!(!first.mark_ready("stale", &Usage::default()).await?);
-        assert!(!first.set_checkpoint("stale", &Usage::default()).await?);
+        assert!(
+            !first.mark_ready("stale", &Usage::default()).await?,
+            "{name}"
+        );
+        assert!(
+            !first.set_checkpoint("stale", &Usage::default()).await?,
+            "{name}"
+        );
         assert_eq!(
             database
                 .workspace(workspace)
@@ -982,10 +1121,17 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
 
         // A workspace deleted while it was built stays dead, keeping its first save.
         database.mark_workspace_dead(workspace).await?;
-        assert!(second.mark_ready("saves/4", &Usage::default()).await?);
+        assert!(
+            second.mark_ready("saves/4", &Usage::default()).await?,
+            "{name}"
+        );
         let record = database.workspace(workspace).await?.unwrap();
         assert_eq!(record.state, WorkspaceState::Dead, "{name}");
-        assert_eq!(record.checkpoint_pointer.as_deref(), Some("saves/4"));
+        assert_eq!(
+            record.checkpoint_pointer.as_deref(),
+            Some("saves/4"),
+            "{name}"
+        );
     }
 
     Ok(())
@@ -993,8 +1139,13 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
 
 #[tokio::test]
 async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, _) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, _) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let lease = database
             .claim_workspace("crashed", Duration::from_millis(1), |_| true)
             .await?
@@ -1002,7 +1153,8 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
         assert!(
             lease
                 .mark_ready("workspaces/1/saves/1", &Usage::default())
-                .await?
+                .await?,
+            "{name}"
         );
         database.mark_workspace_dead(workspace).await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1052,8 +1204,13 @@ async fn a_dead_workspace_is_claimed_only_to_finish_a_dead_holders_work() -> Res
 
 #[tokio::test]
 async fn a_released_workspace_deleted_later_is_claimed_once_to_clean_it_up() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, _) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, _) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let lease = database
             .claim_workspace("idle", LEASE, |_| true)
             .await?
@@ -1061,7 +1218,8 @@ async fn a_released_workspace_deleted_later_is_claimed_once_to_clean_it_up() -> 
         assert!(
             lease
                 .mark_ready("workspaces/1/saves/1", &Usage::default())
-                .await?
+                .await?,
+            "{name}"
         );
         // It went idle and released its lease, so nothing holds it.
         lease.release().await?;
@@ -1098,8 +1256,13 @@ async fn a_released_workspace_deleted_later_is_claimed_once_to_clean_it_up() -> 
 
 #[tokio::test]
 async fn pending_requests_name_who_makes_their_threads_model_calls() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, _) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, _) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let mut harness = new_thread(workspace, None);
         harness.metadata.model_calls = ModelCaller::Harness;
         let Some(Keyed::Created(thread)) = database.create_thread(&harness, None).await? else {
@@ -1137,8 +1300,13 @@ async fn pending_requests_name_who_makes_their_threads_model_calls() -> Result<(
 
 #[tokio::test]
 async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, thread, None, json!("hi")).await?;
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
         let ids = committed(
@@ -1163,8 +1331,15 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
             "{name}: nobody owns the workspace yet"
         );
 
-        assert!(database.take_responder(&[workspace], "first").await?);
-        assert_eq!(database.owned_workspaces("first").await?, [workspace]);
+        assert!(
+            database.take_responder(&[workspace], "first").await?,
+            "{name}"
+        );
+        assert_eq!(
+            database.owned_workspaces("first").await?,
+            [workspace],
+            "{name}"
+        );
         let pending = database.pending_requests(Some("first"), &targets).await?;
         assert_eq!(
             pending
@@ -1174,15 +1349,16 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
             [(ids[0], Target::Model), (ids[2], Target::Client)],
             "{name}"
         );
-        assert_eq!(pending[0].workspace_id, workspace);
-        assert_eq!(pending[0].thread_id, thread);
-        assert_eq!(pending[0].data, json!({ "call": 1 }));
+        assert_eq!(pending[0].workspace_id, workspace, "{name}");
+        assert_eq!(pending[0].thread_id, thread, "{name}");
+        assert_eq!(pending[0].data, json!({ "call": 1 }), "{name}");
         assert_eq!(
             database
                 .pending_requests(Some("first"), &[Target::Client])
                 .await?
                 .len(),
-            1
+            1,
+            "{name}"
         );
 
         append(&database, thread, Some(ids[0]), json!("answer")).await?;
@@ -1195,20 +1371,28 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
             "{name}: an answered request is no longer pending"
         );
 
-        assert!(database.take_responder(&[workspace], "second").await?);
-        assert!(database.owned_workspaces("first").await?.is_empty());
+        assert!(
+            database.take_responder(&[workspace], "second").await?,
+            "{name}"
+        );
+        assert!(
+            database.owned_workspaces("first").await?.is_empty(),
+            "{name}"
+        );
         assert!(
             database
                 .pending_requests(Some("first"), &targets)
                 .await?
-                .is_empty()
+                .is_empty(),
+            "{name}"
         );
         assert_eq!(
             database
                 .pending_requests(Some("second"), &targets)
                 .await?
                 .len(),
-            1
+            1,
+            "{name}"
         );
 
         database.mark_thread_dead(thread).await?;
@@ -1220,8 +1404,15 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
             "{name}: a dead thread's requests are not pending"
         );
         database.mark_workspace_dead(workspace).await?;
-        assert!(!database.take_responder(&[workspace], "third").await?);
-        assert_eq!(database.owned_workspaces("second").await?, [workspace]);
+        assert!(
+            !database.take_responder(&[workspace], "third").await?,
+            "{name}"
+        );
+        assert_eq!(
+            database.owned_workspaces("second").await?,
+            [workspace],
+            "{name}"
+        );
     }
 
     Ok(())
@@ -1229,8 +1420,13 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
 
 #[tokio::test]
 async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (_, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, thread, None, json!("hi")).await?;
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
         let ids = committed(
@@ -1258,7 +1454,7 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
             .respond(&event, &json!("first"), None, None, &Usage::default())
             .await?
             .unwrap();
-        assert!(workspace.rollback(&Usage::default()).await?);
+        assert!(workspace.rollback(&Usage::default()).await?, "{name}");
 
         // The marker isn't a harness entry, so the model result is still new work.
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
@@ -1271,7 +1467,8 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
             [
                 (model.0, EntryType::Response, Some(ids[0].0)),
                 (speculative.0 + 1, EntryType::Rollback, None),
-            ]
+            ],
+            "{name}"
         );
     }
 
@@ -1280,8 +1477,13 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
 
 #[tokio::test]
 async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, first) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, first) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let Some(Keyed::Created(second)) = database
             .create_thread(&new_thread(workspace, None), None)
             .await?
@@ -1344,7 +1546,7 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
 
         // Each thread loses its answers past the checkpoint, and their requests run again in
         // their original order.
-        assert!(lease.rollback(&Usage::default()).await?);
+        assert!(lease.rollback(&Usage::default()).await?, "{name}");
         assert_eq!(
             kinds(&database.read_log(first, EventId(0), 100).await?),
             [
@@ -1366,22 +1568,33 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
             "{name}"
         );
         let event = lease.next_event().await?.unwrap();
-        assert_eq!((event.thread_id, event.request), (second, requests[1]));
+        assert_eq!(
+            (event.thread_id, event.request),
+            (second, requests[1]),
+            "{name}"
+        );
         lease
             .respond(&event, &json!("again"), None, None, &Usage::default())
             .await?
             .unwrap();
         let event = lease.next_event().await?.unwrap();
-        assert_eq!((event.thread_id, event.request), (first, third[0]));
+        assert_eq!(
+            (event.thread_id, event.request),
+            (first, third[0]),
+            "{name}"
+        );
         lease
             .respond(&event, &json!("again"), None, None, &Usage::default())
             .await?
             .unwrap();
 
         // A checkpoint taken without an answer holds every answered request.
-        assert!(lease.set_checkpoint("saves/2", &Usage::default()).await?);
+        assert!(
+            lease.set_checkpoint("saves/2", &Usage::default()).await?,
+            "{name}"
+        );
         let before = database.read_log(first, EventId(0), 100).await?;
-        assert!(lease.rollback(&Usage::default()).await?);
+        assert!(lease.rollback(&Usage::default()).await?, "{name}");
         assert_eq!(
             database.read_log(first, EventId(0), 100).await?,
             before,
@@ -1394,8 +1607,13 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
 
 #[tokio::test]
 async fn answers_given_offline_after_a_save_survive_a_rollback_to_be_replayed() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (_, thread) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, thread, None, json!("hi")).await?;
         let harness = database.claim_thread("harness", LEASE).await?.unwrap();
         let tools = ["saved", "offline", "speculative"];
@@ -1424,7 +1642,7 @@ async fn answers_given_offline_after_a_save_survive_a_rollback_to_be_replayed() 
                 .await?
                 .unwrap();
         }
-        assert!(lease.rollback(&Usage::default()).await?);
+        assert!(lease.rollback(&Usage::default()).await?, "{name}");
 
         let answered = |after| {
             let lease = &lease;
@@ -1457,7 +1675,12 @@ async fn answers_given_offline_after_a_save_survive_a_rollback_to_be_replayed() 
 
 #[tokio::test]
 async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
         let Keyed::Created(workspace) = database
             .create_workspace(
                 None,
@@ -1575,8 +1798,13 @@ async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
 
 #[tokio::test]
 async fn a_request_after_a_speculative_result_waits_until_a_checkpoint_holds_it() -> Result<()> {
-    for TestDatabase { database, name, .. } in databases().await? {
-        let (workspace, first) = thread(&database).await?;
+    for TestDatabase {
+        database,
+        name,
+        _kept,
+    } in databases().await?
+    {
+        let (workspace, first) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
         let message = append(&database, first, None, json!("hi")).await?;
         let lease = database.claim_thread("harness", LEASE).await?.unwrap();
         let before = committed(

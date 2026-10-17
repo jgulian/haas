@@ -51,22 +51,26 @@ def test_a_call_validates_the_arguments_and_passes_the_context_first():
     asyncio.run(scenario())
 
 
-def test_functions_that_cannot_be_tools_are_refused():
-    def sync(ctx: ToolContext) -> str:
-        """Not async."""
-        return ""
+def sync(ctx: ToolContext) -> str:
+    """Not async."""
+    return ""
 
-    async def undocumented(ctx: ToolContext) -> str:
-        return ""
 
-    async def untyped(ctx: ToolContext, ticket) -> str:
-        """No type hint."""
-        return ticket
+async def undocumented(ctx: ToolContext) -> str:
+    return ""
 
-    async def no_context(ticket: str) -> str:
-        """No context."""
-        return ticket
 
-    for function in [sync, undocumented, untyped, no_context]:
-        with pytest.raises(TypeError):
-            tool(function)  # type: ignore[arg-type]
+async def untyped(ctx: ToolContext, ticket) -> str:
+    """No type hint."""
+    return ticket
+
+
+async def no_context(ticket: str) -> str:
+    """No context."""
+    return ticket
+
+
+@pytest.mark.parametrize("function", [sync, undocumented, untyped, no_context])
+def test_functions_that_cannot_be_tools_are_refused(function):
+    with pytest.raises(TypeError):
+        tool(function)  # type: ignore[arg-type]

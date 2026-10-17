@@ -14,7 +14,7 @@ use super::*;
 use crate::{
     harness::{
         image::INVALID,
-        test_support::{TestStore, run_locally},
+        test_support::{PNG, TestStore, run_locally},
     },
     tools::WorkspaceResult,
 };
@@ -53,11 +53,7 @@ impl Workspace {
 
     fn call_with(&self, tool: &str, call_id: &str, input: Value) -> CallOutcome {
         let root = self.root();
-        let place = Place {
-            directory: &root,
-            worktree: &root,
-            loaded: Vec::new(),
-        };
+        let place = place(&root);
         match plan(tool, call_id, &input, &place).expect("a translated tool") {
             Plan::Done(outcome) => outcome,
             Plan::Workspace { request, context } => {
@@ -67,6 +63,25 @@ impl Workspace {
             Plan::Client => panic!("{tool} goes to the client"),
             Plan::Agent { .. } => panic!("only `task` makes agent requests"),
         }
+    }
+}
+
+/// A file the code under test writes outside the test's own directory, at the path it plans for
+/// the guest, removed when the test ends however it ends.
+struct Outside(String);
+
+impl Drop for Outside {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Where a call runs: `root`, which is also the worktree, with no instructions loaded.
+fn place(root: &str) -> Place<'_> {
+    Place {
+        directory: root,
+        worktree: root,
+        loaded: Vec::new(),
     }
 }
 
@@ -123,9 +138,10 @@ fn output_of(workspace: &Workspace, command: &str) -> String {
 fn bash_keeps_the_tail_and_saves_the_full_output_in_the_workspace() {
     let workspace = Workspace::new();
     let call_id = format!("test_{}", uuid::Uuid::new_v4().simple());
+    let file = format!("{TRUNCATION_DIR}/tool_{call_id}");
+    let _saved = Outside(file.clone());
     let outcome = workspace.call_with("bash", &call_id, json!({ "command": "seq 1 3000" }));
     let output = output(outcome);
-    let file = format!("{TRUNCATION_DIR}/tool_{call_id}");
     // The last 2000 of the 3001 pieces between newlines, the empty one after `3000` included.
     let header = format!("...output truncated...\n\nFull output saved to: {file}\n\n");
     assert!(output.starts_with(&format!("{header}1002\n1003\n")));
@@ -138,42 +154,54 @@ fn bash_keeps_the_tail_and_saves_the_full_output_in_the_workspace() {
     );
     let saved = fs::read_to_string(&file).unwrap();
     assert!(saved.starts_with("1\n2\n") && saved.ends_with("3000\n"));
-    fs::remove_file(file).unwrap();
 
     // Short output leaves no file behind.
     let call_id = format!("test_{}", uuid::Uuid::new_v4().simple());
+    let file = format!("{TRUNCATION_DIR}/tool_{call_id}");
+    let _short = Outside(file.clone());
     workspace.call_with("bash", &call_id, json!({ "command": "echo hi" }));
-    assert!(!Path::new(&format!("{TRUNCATION_DIR}/tool_{call_id}")).exists());
+    assert!(!Path::new(&file).exists());
 }
 
 #[test]
 fn bash_ends_when_the_command_exits_though_a_background_job_holds_its_output() {
     let workspace = Workspace::new();
     let started = Instant::now();
-    assert_eq!(output_of(&workspace, "sleep 5 & echo started"), "started\n");
+    let job = output_of(&workspace, "sleep 5 & echo $!");
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "{:?}",
         started.elapsed()
     );
+    let job: u32 = job.trim_end().parse().unwrap();
+    assert!(
+        Command::new("kill")
+            .arg(job.to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[test]
 fn a_terminated_command_prints_what_it_wrote() {
-    let file = format!(
-        "{TRUNCATION_DIR}/tool_test_{}",
-        uuid::Uuid::new_v4().simple()
-    );
+    let directory = TempDir::new().unwrap();
+    let file = directory.path().join("tool_output");
     // Standard error joins standard output, as in the workspace.
     let (mut reader, writer) = std::io::pipe().unwrap();
     let mut child = Command::new("bash")
-        .args(["-c", BASH, "bash", "echo partial; sleep 10", &file])
+        .args(["-c", BASH, "bash", "echo partial; sleep 10"])
+        .arg(&file)
         .process_group(0)
         .stdout(writer.try_clone().unwrap())
         .stderr(writer)
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(&file).ok().as_deref() != Some("partial\n") {
+        assert!(Instant::now() < deadline, "the command never wrote");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let group = format!("-{}", child.id());
     assert!(
         Command::new("kill")
@@ -187,10 +215,7 @@ fn a_terminated_command_prints_what_it_wrote() {
 
     assert_eq!(output, "partial\n");
     assert_eq!(child.wait().unwrap().code(), Some(143));
-    assert!(
-        !Path::new(&file).exists(),
-        "short output leaves no file behind"
-    );
+    assert!(!file.exists(), "short output leaves no file behind");
 }
 
 #[test]
@@ -389,38 +414,37 @@ fn file_tools_fail_as_effects_file_system_fails() {
     );
 
     fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
-    // Permissions don't bind root.
-    if fs::read(&file).is_err() {
-        assert_eq!(
-            error(workspace.call("read", json!({ "filePath": file }))),
-            format!("PermissionDenied: FileSystem.open ({file})")
-        );
-        assert_eq!(
-            error(workspace.call(
-                "edit",
-                json!({ "filePath": file, "oldString": "alpha", "newString": "beta" })
-            )),
-            format!("PermissionDenied: FileSystem.readFile ({file})")
-        );
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
-        assert_eq!(
-            error(workspace.call("write", json!({ "filePath": file, "content": "x" }))),
-            format!("PermissionDenied: FileSystem.writeFile ({file})")
-        );
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(
-            error(workspace.call("read", json!({ "filePath": directory }))),
-            format!(
-                "Filesystem operation failed: readDirectoryEntries: EACCES: permission denied, \
-                 scandir '{directory}'"
-            )
-        );
-        assert_eq!(
-            error(workspace.call("read", json!({ "filePath": format!("{directory}/b.txt") }))),
-            format!("PermissionDenied: FileSystem.stat ({directory}/b.txt)")
-        );
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // Permissions don't bind root, so the tests must run as another user.
+    assert!(fs::read(&file).is_err(), "the tests run as root");
+    assert_eq!(
+        error(workspace.call("read", json!({ "filePath": file }))),
+        format!("PermissionDenied: FileSystem.open ({file})")
+    );
+    assert_eq!(
+        error(workspace.call(
+            "edit",
+            json!({ "filePath": file, "oldString": "alpha", "newString": "beta" })
+        )),
+        format!("PermissionDenied: FileSystem.readFile ({file})")
+    );
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    assert_eq!(
+        error(workspace.call("write", json!({ "filePath": file, "content": "x" }))),
+        format!("PermissionDenied: FileSystem.writeFile ({file})")
+    );
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        error(workspace.call("read", json!({ "filePath": directory }))),
+        format!(
+            "Filesystem operation failed: readDirectoryEntries: EACCES: permission denied, \
+             scandir '{directory}'"
+        )
+    );
+    assert_eq!(
+        error(workspace.call("read", json!({ "filePath": format!("{directory}/b.txt") }))),
+        format!("PermissionDenied: FileSystem.stat ({directory}/b.txt)")
+    );
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]
@@ -505,11 +529,7 @@ fn glob_and_grep_search_with_ripgrep() {
 
 #[test]
 fn questions_go_to_the_client_as_they_are() {
-    let place = Place {
-        directory: "/w",
-        worktree: "/w",
-        loaded: Vec::new(),
-    };
+    let place = place("/w");
     let input = json!({ "questions": [{ "question": "Which?", "options": [] }] });
     assert!(matches!(
         plan("question", "c", &input, &place),
@@ -531,20 +551,10 @@ fn paths_resolve_like_node() {
 #[tokio::test]
 async fn reading_an_image_attaches_it() {
     let workspace = Workspace::new();
-    let png: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
-        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
-        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
-        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
+    let png = PNG;
     fs::write(workspace.dir.path().join("frame.PNG"), png).unwrap();
     let root = workspace.root();
-    let place = Place {
-        directory: &root,
-        worktree: &root,
-        loaded: Vec::new(),
-    };
+    let place = place(&root);
     let input = json!({ "filePath": "frame.PNG" });
     let Some(Plan::Workspace { request, .. }) = plan("read", "call_1", &input, &place) else {
         panic!("an image read is a workspace call");
@@ -599,11 +609,7 @@ async fn reading_an_image_attaches_it() {
 
 #[test]
 fn a_refused_image_read_fails_as_opencode_fails_it() {
-    let place = Place {
-        directory: "/work",
-        worktree: "/work",
-        loaded: Vec::new(),
-    };
+    let place = place("/work");
     let input = json!({ "filePath": "frame.png" });
     let refused = |refused| error(refuse_image(&input, refused, &place));
 

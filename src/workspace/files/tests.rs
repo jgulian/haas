@@ -99,17 +99,19 @@ async fn a_read_tells_a_path_it_cannot_search_from_a_file_it_cannot_open() -> Re
         PermissionsExt::from_mode(0o000),
     )?;
     std::fs::set_permissions(root.join("closed"), PermissionsExt::from_mode(0o000))?;
-    // Permissions don't bind root.
-    if std::fs::read(root.join("unreadable.txt")).is_err() {
-        assert_eq!(
-            read(root, "closed/a.txt").await?,
-            Err(FileError::SearchDenied)
-        );
-        assert_eq!(
-            read(root, "unreadable.txt").await?,
-            Err(FileError::PermissionDenied)
-        );
-    }
+    // Permissions don't bind root, so the tests must run as another user.
+    assert!(
+        std::fs::read(root.join("unreadable.txt")).is_err(),
+        "the tests run as root"
+    );
+    assert_eq!(
+        read(root, "closed/a.txt").await?,
+        Err(FileError::SearchDenied)
+    );
+    assert_eq!(
+        read(root, "unreadable.txt").await?,
+        Err(FileError::PermissionDenied)
+    );
     std::fs::set_permissions(root.join("closed"), PermissionsExt::from_mode(0o755))?;
 
     Ok(())

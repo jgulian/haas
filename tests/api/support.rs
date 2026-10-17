@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use haas::{
     api,
-    database::{Commit, Database, EventId, NewEntry, Target, ThreadId},
+    database::{Commit, Database, EventId, NewEntry, ThreadId},
     file_store::{FileStore, LocalFileStore},
 };
 use serde_json::{Value, json};
@@ -224,10 +224,6 @@ impl Socket {
             }
         }
     }
-}
-
-pub(super) fn request(target: Target, data: Value) -> NewEntry {
-    NewEntry::Request { target, data }
 }
 
 /// Plays the harness manager: claims the thread, which must have a new response, and commits

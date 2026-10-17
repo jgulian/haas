@@ -3,7 +3,7 @@ use crate::capabilities::network::{CHANNEL_CAPACITY, GUEST_V6, NetworkAttachment
 use anyhow::Result;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use std::num::NonZeroU16;
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 
 /// A resolver for tests that never use DNS.
 const NO_RESOLVER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9));
@@ -105,11 +105,7 @@ impl Guest {
     }
 }
 
-fn setup(resolver: SocketAddr) -> (Guest, JoinHandle<()>) {
-    setup_with(resolver, NetworkPolicy::default())
-}
-
-fn setup_with(resolver: SocketAddr, policy: NetworkPolicy) -> (Guest, JoinHandle<()>) {
+fn setup(resolver: SocketAddr, policy: NetworkPolicy) -> (Guest, JoinHandle<()>) {
     let (guest, relay, _) = setup_routed(resolver, policy, &[]);
     (guest, relay)
 }
@@ -167,7 +163,7 @@ async fn concurrent_streams_backpressure_and_guest_half_close() -> Result<()> {
             }
             Ok::<_, anyhow::Error>(())
         });
-        let (mut guest, relay) = setup(NO_RESOLVER);
+        let (mut guest, relay) = setup(NO_RESOLVER, NetworkPolicy::default());
         let handles = [
             guest.connect(destination, 40001),
             guest.connect(destination, 40002),
@@ -208,15 +204,22 @@ async fn concurrent_streams_backpressure_and_guest_half_close() -> Result<()> {
     .await?
 }
 
+/// A loopback port that refuses connections while this lives: bound, so no one else takes it,
+/// but never listening.
+fn refusing() -> Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
+    Ok(socket)
+}
+
 #[tokio::test]
 async fn upstream_refusal_resets_guest() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let std::net::SocketAddr::V4(destination) = listener.local_addr()? else {
+        let refusing = refusing()?;
+        let std::net::SocketAddr::V4(destination) = refusing.local_addr()? else {
             unreachable!()
         };
-        drop(listener);
-        let (mut guest, relay) = setup(NO_RESOLVER);
+        let (mut guest, relay) = setup(NO_RESOLVER, NetworkPolicy::default());
         let handle = guest.connect(destination, 40003);
         while guest.socket(handle).state() != tcp::State::Closed {
             guest.tick().await;
@@ -235,7 +238,7 @@ async fn dropping_the_attachment_closes_upstream() -> Result<()> {
         let std::net::SocketAddr::V4(destination) = listener.local_addr()? else {
             unreachable!()
         };
-        let (mut guest, relay) = setup(NO_RESOLVER);
+        let (mut guest, relay) = setup(NO_RESOLVER, NetworkPolicy::default());
         let handle = guest.connect(destination, 40004);
         while guest.socket(handle).state() != tcp::State::Established {
             guest.tick().await;
@@ -270,7 +273,7 @@ async fn duplicate_syn_and_upstream_half_close() -> Result<()> {
             );
             Ok::<_, anyhow::Error>(())
         });
-        let (mut guest, relay) = setup(NO_RESOLVER);
+        let (mut guest, relay) = setup(NO_RESOLVER, NetworkPolicy::default());
         let (sender, mut receiver) = mpsc::channel::<Bytes>(64);
         let outgoing = std::mem::replace(&mut guest.device.outgoing, sender);
         let duplicate = tokio::spawn(async move {
@@ -341,7 +344,7 @@ async fn udp_dns_reaches_the_resolver(destination: SocketAddr) -> Result<()> {
             resolver.send_to(b"answer", client).await?;
             Ok::<_, anyhow::Error>(())
         });
-        let (mut guest, relay) = setup(address);
+        let (mut guest, relay) = setup(address, NetworkPolicy::default());
         let handle = guest.bind_udp(40006);
         let endpoint = (IpAddress::from(destination.ip()), destination.port());
         guest.udp(handle).send_slice(b"query", endpoint)?;
@@ -373,7 +376,7 @@ async fn tcp_dns_to_any_address_reaches_the_resolver() -> Result<()> {
 async fn tcp_dns_reaches_the_resolver(destination: SocketAddr) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let resolver = TcpListener::bind("127.0.0.1:0").await?;
-        let (mut guest, relay) = setup(resolver.local_addr()?);
+        let (mut guest, relay) = setup(resolver.local_addr()?, NetworkPolicy::default());
         let handle = guest.connect(destination, 40007);
         let accepted = resolver.accept();
         tokio::pin!(accepted);
@@ -404,34 +407,10 @@ async fn ipv6_streams_round_trip() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let destination = mapped_loopback(listener.local_addr()?.port());
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await?;
-            let mut request = [0; 4];
-            stream.read_exact(&mut request).await?;
-            assert_eq!(&request, b"ping");
-            stream.write_all(b"pong").await?;
-            stream.shutdown().await?;
-            Ok::<_, anyhow::Error>(())
-        });
-        let (mut guest, relay) = setup(NO_RESOLVER);
-        let handle = guest.connect(destination, 40009);
-        let mut sent = false;
-        let mut received = Vec::new();
-        while guest.socket(handle).may_recv() || !sent {
-            guest.tick().await;
-            let socket = guest.socket(handle);
-            if !sent && socket.can_send() {
-                socket.send_slice(b"ping")?;
-                sent = true;
-            }
-            if socket.can_recv() {
-                socket.recv(|bytes| {
-                    received.extend_from_slice(bytes);
-                    (bytes.len(), ())
-                })?;
-            }
-        }
-        assert_eq!(received, b"pong");
+        let server = tokio::spawn(answer_once(listener, b"ping".to_vec(), b"pong"));
+        let (mut guest, relay) = setup(NO_RESOLVER, NetworkPolicy::default());
+        let (received, reset) = exchange(&mut guest, destination, 40009, b"ping").await?;
+        assert_eq!((received.as_slice(), reset), (&b"pong"[..], false));
         server.await??;
         drop(guest);
         relay.await?;
@@ -443,10 +422,9 @@ async fn ipv6_streams_round_trip() -> Result<()> {
 #[tokio::test]
 async fn a_refused_ipv6_connection_resets_the_guest_at_once() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(2), async {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let destination = mapped_loopback(listener.local_addr()?.port());
-        drop(listener);
-        let (mut guest, relay) = setup(NO_RESOLVER);
+        let refusing = refusing()?;
+        let destination = mapped_loopback(refusing.local_addr()?.port());
+        let (mut guest, relay) = setup(NO_RESOLVER, NetworkPolicy::default());
         let handle = guest.connect(destination, 40010);
         while guest.socket(handle).state() != tcp::State::Closed {
             guest.tick().await;
@@ -521,7 +499,7 @@ async fn an_allowed_name_is_dialed_in_place_of_the_address_the_guest_chose() -> 
         let port = listener.local_addr()?.port();
         let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let server = tokio::spawn(answer_once(listener, request.to_vec(), b"ok"));
-        let (mut guest, relay) = setup_with(NO_RESOLVER, allow(&["localhost"]));
+        let (mut guest, relay) = setup(NO_RESOLVER, allow(&["localhost"]));
         // A documentation address, which reaches nothing.
         let chosen = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), port);
         let (received, reset) = exchange(&mut guest, chosen.into(), 40011, request).await?;
@@ -539,7 +517,7 @@ async fn a_name_the_allowlist_lacks_is_reset_without_dialing() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let destination = listener.local_addr()?;
-        let (mut guest, relay) = setup_with(NO_RESOLVER, allow(&["example.com"]));
+        let (mut guest, relay) = setup(NO_RESOLVER, allow(&["example.com"]));
         let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let (received, reset) = exchange(&mut guest, destination, 40012, request).await?;
         assert_eq!((received.as_slice(), reset), (&b""[..], true));
@@ -560,7 +538,7 @@ async fn an_allowlist_resets_connections_without_a_name() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let destination = listener.local_addr()?;
-        let (mut guest, relay) = setup_with(NO_RESOLVER, allow(&["localhost"]));
+        let (mut guest, relay) = setup(NO_RESOLVER, allow(&["localhost"]));
         let (received, reset) =
             exchange(&mut guest, destination, 40013, b"SSH-2.0-test\r\n").await?;
         assert_eq!((received.as_slice(), reset), (&b""[..], true));
@@ -584,7 +562,7 @@ async fn a_blocklist_lets_connections_without_a_name_through_to_their_address() 
         let request = b"SSH-2.0-test\r\n";
         let server = tokio::spawn(answer_once(listener, request.to_vec(), b"ok"));
         let policy = NetworkPolicy::new(None, vec!["localhost".into()]).unwrap();
-        let (mut guest, relay) = setup_with(NO_RESOLVER, policy);
+        let (mut guest, relay) = setup(NO_RESOLVER, policy);
         let (received, reset) = exchange(&mut guest, destination, 40014, request).await?;
         assert_eq!((received.as_slice(), reset), (&b"ok"[..], false));
         server.await??;

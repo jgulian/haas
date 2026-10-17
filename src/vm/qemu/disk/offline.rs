@@ -25,7 +25,7 @@ const ORDINARY_FLAGS: u32 = 0x8_0000 | 0x1000 | 0x4_0000 | 0x1000_0000 | 0x80;
 
 /// What an inode is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InodeKind {
+pub(crate) enum InodeKind {
     Regular,
     Directory,
     Symlink,
@@ -35,7 +35,7 @@ pub enum InodeKind {
 
 /// What the guest user wants to do with an inode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
+pub(crate) enum Access {
     Read,
     Write,
     /// Look up names in a directory.
@@ -44,7 +44,7 @@ pub enum Access {
 
 /// One inode of a saved workspace disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Inode {
+pub(crate) struct Inode {
     pub kind: InodeKind,
     /// The permission bits, setuid, setgid and sticky included.
     pub mode: u32,
@@ -59,7 +59,7 @@ pub struct Inode {
 impl Inode {
     /// Whether the guest user may `access` the inode, as its mode says: `None` when that turns
     /// on whether the user is in the inode's group, which only the guest knows.
-    pub fn allows(&self, access: Access) -> Option<bool> {
+    pub(crate) fn allows(&self, access: Access) -> Option<bool> {
         let bit = match access {
             Access::Read => 4,
             Access::Write => 2,
@@ -128,7 +128,7 @@ impl Inode {
 
 /// What a disk has left for the guest user, outside the blocks reserved for root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FreeSpace {
+pub(crate) struct FreeSpace {
     pub bytes: u64,
     pub inodes: u64,
 }
@@ -160,7 +160,7 @@ impl FreeSpace {
 ///
 /// # Assumptions
 /// - Nothing writes the disk while it is read.
-pub struct OfflineDisk {
+pub(crate) struct OfflineDisk {
     raw: PathBuf,
 }
 
@@ -178,7 +178,7 @@ impl OfflineDisk {
     ///
     /// # Errors
     /// - `debugfs` is missing, fails or times out, or the disk can't be opened.
-    pub async fn walk(&self, path: &[String]) -> Result<Vec<Inode>> {
+    pub(crate) async fn walk(&self, path: &[String]) -> Result<Vec<Inode>> {
         let mut script = Vec::new();
         for end in 0..=path.len() {
             let prefix = format!("/{}", path[..end].join("/"));
@@ -214,7 +214,7 @@ impl OfflineDisk {
     ///
     /// # Errors
     /// - `debugfs` is missing, fails or times out, or the disk can't be opened.
-    pub async fn free_space(&self) -> Result<FreeSpace> {
+    pub(crate) async fn free_space(&self) -> Result<FreeSpace> {
         let output = self.run(&["-R", "stats -h"], None).await?;
 
         FreeSpace::parse(&String::from_utf8_lossy(&output.stdout)).with_context(|| {
@@ -232,7 +232,12 @@ impl OfflineDisk {
     ///
     /// # Errors
     /// - `debugfs` is missing, fails or times out, or doesn't copy `size` bytes.
-    pub async fn copy_out(&self, path: &[String], size: u64, destination: &Path) -> Result<()> {
+    pub(crate) async fn copy_out(
+        &self,
+        path: &[String],
+        size: u64,
+        destination: &Path,
+    ) -> Result<()> {
         let mut request = OsString::from("dump ");
         request.push(debugfs::quote_path(Path::new(&format!(
             "/{}",

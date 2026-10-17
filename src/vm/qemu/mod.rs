@@ -69,7 +69,7 @@ pub use config::Accelerator;
 pub(crate) use config::Nic;
 pub use control::Guest;
 pub(crate) use control::Qmp;
-pub use disk::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
+pub(crate) use disk::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
 pub use image::{Base, Image, ImageMetadata, Images, Recipe};
 
 use self::{

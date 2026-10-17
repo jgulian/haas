@@ -4,14 +4,12 @@ is answered. Start at Api; answers go through Responder."""
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Self, TypeVar
+from typing import Any, Self
 
 import httpx
 from websockets.asyncio.client import ClientConnection, connect
-
-T = TypeVar("T")
 
 # How long `finish_turn` waits before reading the log again when nothing new arrived.
 POLL_INTERVAL = 0.1
@@ -128,7 +126,7 @@ class Api:
 
 class Responder:
     """One responder websocket, subscribed to some workspaces' requests. Use it as an async
-    context manager. Nothing is answered until the test calls answer() or serve().
+    context manager. Nothing is answered until the test calls answer().
 
     Assumptions: no newer responder takes the workspaces, and the connection stays up.
     """
@@ -183,27 +181,6 @@ class Responder:
         }
         await self._socket.send(json.dumps(message))
         return await reply
-
-    async def serve(
-        self, handle: Callable[[Request], Awaitable[Any]], until: Awaitable[T]
-    ) -> T:
-        """Answers every request with `handle`'s answer, in arrival order, until `until`
-        finishes, and returns its result. Raises if answering fails first."""
-
-        async def answer_all() -> None:
-            while True:
-                request = await self.next()
-                reply = await self.answer(request, await handle(request))
-                assert reply["type"] == "accepted", reply
-
-        answering = asyncio.create_task(answer_all())
-        waiting = asyncio.ensure_future(until)
-        await asyncio.wait({answering, waiting}, return_when=asyncio.FIRST_COMPLETED)
-        if not waiting.done():
-            waiting.cancel()
-            answering.result()
-        answering.cancel()
-        return waiting.result()
 
     async def _read(self, socket: ClientConnection) -> None:
         async for text in socket:

@@ -4,6 +4,7 @@ import tarfile
 
 import pytest
 from haas import Git, Haas, HaasError
+from support.common import archive_files
 
 
 def create(server, source):
@@ -17,9 +18,7 @@ def create(server, source):
 def uploaded(server):
     """The files of the one archive the server stored, and the archive."""
     [archive] = (server.store / "archives").iterdir()
-    with tarfile.open(archive) as tarball:
-        names = sorted(m.name for m in tarball.getmembers() if m.isfile())
-    return names, archive
+    return archive_files(archive), archive
 
 
 def git(directory, *arguments):

@@ -1,6 +1,9 @@
 //! A JSON-RPC client for `codex app-server` over stdio. Notifications and server requests are
 //! routed to the thread they name.
 
+#[cfg(test)]
+mod tests;
+
 use std::{
     collections::HashMap,
     ffi::OsString,

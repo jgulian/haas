@@ -5,7 +5,6 @@ checking against a diagram. Start at Scenario."""
 
 import asyncio
 import json
-import re
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
@@ -16,10 +15,7 @@ from typing import Any
 
 from .api import Api, Request
 from .diagram import Mark, Recorded, read_trace
-from .process import Process
-
-# Escape sequences the log's colors are written with.
-COLOR = re.compile(r"\x1b\[[0-9;]*m")
+from .process import Process, stop_every
 
 
 @dataclass(frozen=True)
@@ -45,23 +41,6 @@ class Answer:
 
 
 @dataclass(frozen=True)
-class Span:
-    """The `nth` time a tracing span logs a line in the process named `process`, counting
-    every start of it. The span is named by module and function, like
-    `thread_lease::commit`, and logs a line when something inside it does, such as `ret`'s
-    record of its return."""
-
-    name: str
-    process: str
-    nth: int = 1
-
-    def logged(self, line: str) -> bool:
-        module, function = self.name.split("::")
-        pattern = rf"[\s:]{function}(\{{[^}}]*\}})?: haas::(\w+::)*{module}: "
-        return re.search(pattern, COLOR.sub("", line)) is not None
-
-
-@dataclass(frozen=True)
 class Finish:
     """Waits until the turn the last Send started has finished, so the next Send starts a new
     turn instead of joining it."""
@@ -75,14 +54,6 @@ class Kill:
 
 
 @dataclass(frozen=True)
-class Pause:
-    """Freezes the named process and everything it started for `seconds`."""
-
-    process: str
-    seconds: float
-
-
-@dataclass(frozen=True)
 class Start:
     """Starts the process `name` running `service`: "all", "api", "harness" or "workspace".
     A name started again after a Kill runs the same service on the same port and log."""
@@ -92,28 +63,19 @@ class Start:
 
 
 @dataclass(frozen=True)
-class At:
-    """Waits until the span has logged, then runs `action`. Without an action it only waits,
-    so the steps after it happen after the span.
-
-    Spans are read from the process's log, so the action lands shortly after the span, not
-    exactly at it."""
-
-    span: Span
-    action: Kill | Pause | None = None
-
-
-@dataclass(frozen=True)
 class Ended:
-    """Waits until the span `name`, like `qemu::kill`, has ended `nth` times in the trace of the
-    process named `process`. Unlike At, it sees spans that log no lines of their own."""
+    """Waits until the span `name`, like `thread_lease::commit`, has ended `nth` times in the
+    trace of the process named `process`, counting every start of it, then runs `action`.
+    Without an action it only waits, so the steps after it happen after the span. The trace
+    is polled, so the action lands shortly after the span ends, not exactly at it."""
 
     name: str
     process: str
     nth: int = 1
+    action: Kill | None = None
 
 
-Step = Send | Answer | Finish | At | Ended | Kill | Pause | Start
+Step = Send | Answer | Finish | Ended | Kill | Start
 
 
 @dataclass(frozen=True)
@@ -152,9 +114,10 @@ class Scenario:
         marks: list[Recorded] = []
         try:
             await asyncio.wait_for(self._run(directory, processes, marks), self.timeout)
-        finally:
-            for process in processes.values():
-                process.stop()
+        except BaseException as failure:
+            stop_every(processes.values(), failure)
+            raise
+        stop_every(processes.values(), None)
         panics = [line for process in processes.values() for line in process.panicked()]
         assert not panics, "\n".join(panics)
 
@@ -217,14 +180,12 @@ class Scenario:
                         assert api is not None
                         await api.finish_turn(thread, sent)
                         mark("turn_finished")
-                    case Ended(name, process, nth):
+                    case Ended(name, process, nth, action):
                         await _wait_for_end(processes[process], name, nth)
-                    case At(span, action):
-                        await _wait_for_span(processes[span.process], span)
                         if action is not None:
-                            await _act(processes, action)
-                    case Kill() | Pause():
-                        await _act(processes, step)
+                            processes[action.process].kill()
+                    case Kill(name):
+                        processes[name].kill()
             assert api is not None
             await api.finish_turn(thread, sent)
             mark("turn_finished")
@@ -260,16 +221,6 @@ def _matches(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
-async def _wait_for_span(process: Process, span: Span) -> None:
-    """Waits until the log holds `span.nth` complete lines from the span."""
-    while True:
-        lines = process.log.read_bytes().split(b"\n")[:-1]
-        logged = sum(span.logged(line.decode(errors="replace")) for line in lines)
-        if logged >= span.nth:
-            return
-        await asyncio.sleep(0.05)
-
-
 async def _wait_for_end(process: Process, name: str, nth: int) -> None:
     """Waits until the process's trace holds `nth` ends of the span `name`."""
     end = Mark("end", name)
@@ -278,14 +229,4 @@ async def _wait_for_end(process: Process, name: str, nth: int) -> None:
             ended = sum(entry.mark == end for entry in read_trace(process.trace))
             if ended >= nth:
                 return
-        await asyncio.sleep(0.2)
-
-
-async def _act(processes: dict[str, Process], action: Kill | Pause) -> None:
-    match action:
-        case Kill(name):
-            processes[name].kill()
-        case Pause(name, seconds):
-            processes[name].stall()
-            await asyncio.sleep(seconds)
-            processes[name].resume()
+        await asyncio.sleep(0.05)

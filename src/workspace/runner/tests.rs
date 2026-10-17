@@ -144,11 +144,21 @@ async fn a_yielded_command_keeps_running_and_takes_each_write_once() -> Result<(
     )
     .await?;
     assert_eq!(exited, json!(false));
-    let first = call(
-        sessions.path(),
-        json!({ "op": "read", "session": 1, "offset": 0 }),
-    )
-    .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let first = loop {
+        let read = call(
+            sessions.path(),
+            json!({ "op": "read", "session": 1, "offset": 0 }),
+        )
+        .await?;
+        if read["output"] != "" {
+            break read;
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "nothing was written"
+        );
+    };
     assert_eq!(first["output"], "ready\n");
     assert_eq!(first["exit_code"], Value::Null);
     assert_eq!(first["ended"], Value::Null);
@@ -236,8 +246,8 @@ fn running(pid: u32) -> bool {
 }
 
 /// Runs a shell that starts `sleep` in the background and exits with `code` under `rule`, and
-/// returns whether that `sleep` still runs a moment later.
-async fn background_survives(rule: &str, code: i32) -> Result<bool> {
+/// returns that `sleep`'s PID once the shell's exit is recorded, after the rule was applied.
+async fn background(rule: &str, code: i32) -> Result<u32> {
     let sessions = tempfile::tempdir()?;
     let reply = run_to_exit(
         sessions.path(),
@@ -250,30 +260,43 @@ async fn background_survives(rule: &str, code: i32) -> Result<bool> {
     )
     .await?;
     assert_eq!(reply["exit_code"], code);
-    let pid: u32 = reply["output"].as_str().unwrap().trim().parse()?;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let survives = running(pid);
-    if survives {
-        std::process::Command::new("kill")
-            .arg(pid.to_string())
-            .status()?;
-    }
 
-    Ok(survives)
+    Ok(reply["output"].as_str().unwrap().trim().parse()?)
+}
+
+/// Whether process `pid` stops running within a second of being signalled.
+async fn ends(pid: u32) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while running(pid) {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
 }
 
 #[tokio::test]
 async fn kill_group_ends_background_processes_however_the_command_exits() -> Result<()> {
-    assert!(!background_survives("kill_group", 0).await?);
-    assert!(!background_survives("kill_group", 1).await?);
+    for code in [0, 1] {
+        let pid = background("kill_group", code).await?;
+        assert!(ends(pid).await, "exit {code}");
+    }
 
     Ok(())
 }
 
 #[tokio::test]
 async fn kill_group_on_failure_ends_background_processes_only_after_a_failure() -> Result<()> {
-    assert!(background_survives("kill_group_on_failure", 0).await?);
-    assert!(!background_survives("kill_group_on_failure", 1).await?);
+    // The rule was applied before the exit was recorded, so a survivor is still running.
+    let survivor = background("kill_group_on_failure", 0).await?;
+    let survived = running(survivor);
+    std::process::Command::new("kill")
+        .arg(survivor.to_string())
+        .status()?;
+    assert!(survived);
+    let pid = background("kill_group_on_failure", 1).await?;
+    assert!(ends(pid).await);
 
     Ok(())
 }

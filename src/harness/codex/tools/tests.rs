@@ -346,10 +346,11 @@ fn a_child_notifies_its_parent_once_per_spawn_or_resume() {
         message: None,
     };
     agents.record("resume_agent", &json!({ "thread": 12 }), &resumed);
-    assert!(
-        agents
-            .notice(&state(AgentStatus::Errored("boom".into())))
-            .is_some()
+    assert_eq!(
+        agents.notice(&state(AgentStatus::Errored("boom".into()))),
+        Some(user_message(
+            "<subagent_notification>\n{\"agent_path\":\"12\",\"status\":{\"errored\":\"boom\"}}\n</subagent_notification>"
+        ))
     );
 }
 
@@ -616,16 +617,18 @@ fn apply_patch_reports_parents_it_cannot_create_as_codex_does() {
         "*** Begin Patch\n*** Add File: locked/sub/new.txt\n+hello\n*** End Patch",
     );
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
-    // Permissions don't bind root.
-    if !dir.path().join("locked/sub").exists() {
-        assert!(
-            output.ends_with(&format!(
-                "Failed to create parent directories for {}\n",
-                locked.join("sub/new.txt").display()
-            )),
-            "{output}"
-        );
-    }
+    // Permissions don't bind root, so the tests must run as another user.
+    assert!(
+        !dir.path().join("locked/sub").exists(),
+        "the tests run as root"
+    );
+    assert!(
+        output.ends_with(&format!(
+            "Failed to create parent directories for {}\n",
+            locked.join("sub/new.txt").display()
+        )),
+        "{output}"
+    );
 }
 
 #[test]

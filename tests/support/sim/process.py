@@ -1,4 +1,5 @@
-"""One HaaS binary running as a real process, which a test can stop, kill or stall."""
+"""One HaaS binary running as a real process, which a test can stop or kill. Start at Process;
+`stop_every` stops several as one cleanup."""
 
 import json
 import os
@@ -6,6 +7,7 @@ import signal
 import socket
 import subprocess
 import time
+from collections.abc import Iterable
 from functools import cache
 from pathlib import Path
 
@@ -55,8 +57,8 @@ class Process:
     own port, and start() waits until it listens.
 
     stop() and start() restart it on the same port. It runs in its own process group with the
-    Codex, OpenCode and QEMU processes it starts, and kill() and stall() act on the whole group,
-    as when the machine or container running it dies or freezes. Its output goes to `log`, which
+    Codex, OpenCode and QEMU processes it starts, and kill() acts on the whole group, as when
+    the machine or container running it dies. Its output goes to `log`, which
     panicked() reads, so a panic is seen even after the process is gone, and its span trace to
     `trace`, across restarts.
     """
@@ -131,6 +133,10 @@ class Process:
         )
 
     def start(self) -> None:
+        """Starts the process and, if it serves the API, waits until it listens.
+
+        Errors: RuntimeError if it exits or doesn't listen in time; its group is killed
+        first."""
         with self.log.open("ab") as output:
             self._process = subprocess.Popen(
                 [binary(self.name)],
@@ -148,7 +154,15 @@ class Process:
             )
         if not self._serves_api:
             return
-        deadline = time.monotonic() + 30
+        try:
+            self._wait_until_listening()
+        except BaseException:
+            self.kill()
+            raise
+
+    def _wait_until_listening(self) -> None:
+        assert self._process is not None
+        deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if self._process.poll() is not None:
                 raise RuntimeError(
@@ -162,11 +176,18 @@ class Process:
         raise RuntimeError(f"{self.name} didn't start listening; see {self.log}")
 
     def stop(self) -> None:
-        """Shut down gracefully, then kill whatever the process left running."""
-        if self._process is not None:
+        """Shuts down gracefully, then kills whatever the group left running, also when the
+        process doesn't exit in time.
+
+        Errors: subprocess.TimeoutExpired if it didn't exit within 10s of SIGTERM."""
+        if self._process is None:
+            return
+        try:
             self._process.terminate()
-            self._process.wait(timeout=30)
+            self._process.wait(timeout=10)
+        finally:
             self._signal(signal.SIGKILL)
+            self._process.wait()
             self._process = None
 
     def kill(self) -> None:
@@ -175,13 +196,6 @@ class Process:
             self._signal(signal.SIGKILL)
             self._process.wait()
             self._process = None
-
-    def stall(self) -> None:
-        """Freeze the process and its children until resume()."""
-        self._signal(signal.SIGSTOP)
-
-    def resume(self) -> None:
-        self._signal(signal.SIGCONT)
 
     def _signal(self, number: signal.Signals) -> None:
         assert self._process is not None
@@ -196,3 +210,24 @@ class Process:
             return []
         lines = self.log.read_text(errors="replace").splitlines()
         return [line for line in lines if PANIC in line]
+
+
+def stop_every(processes: Iterable[Process], failure: BaseException | None) -> None:
+    """Stops every process, even after one fails to stop. With `failure`, the error that ended
+    the run, each stop's error is attached to it as a note for the caller to re-raise.
+
+    Errors: without `failure`, the first stop's error, with any later ones attached."""
+    errors: list[BaseException] = []
+    for process in processes:
+        try:
+            process.stop()
+        except (subprocess.TimeoutExpired, OSError) as error:
+            errors.append(error)
+    first = failure
+    if first is None and errors:
+        first = errors.pop(0)
+    for error in errors:
+        assert first is not None
+        first.add_note(f"Stopping a process also failed: {error!r}")
+    if failure is None and first is not None:
+        raise first

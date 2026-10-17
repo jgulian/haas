@@ -372,7 +372,14 @@ fn exec_rejects_what_codex_rejects() {
         cells.start(EXEC, "{}", false, 0, &mut out),
         Err("exec expects raw JavaScript source text".to_owned())
     );
-    assert!(cells.start(EXEC, "  ", true, 0, &mut out).is_err());
+    assert_eq!(
+        cells.start(EXEC, "  ", true, 0, &mut out),
+        Err(
+            "exec expects raw JavaScript source text (non-empty). Provide JS only, optionally \
+             with first-line `// @exec: {\"yield_time_ms\": 10000, \"max_output_tokens\": 1000}`."
+                .to_owned()
+        )
+    );
     assert!(out.is_empty());
 }
 
@@ -495,10 +502,9 @@ async fn a_second_observer_is_refused_as_codex_refuses_it() {
         Err("exec cell 1 already has an active observer".to_owned())
     );
     cells.drop_observers();
-    assert!(
-        cells
-            .wait("call_wait", r#"{"cell_id":"1"}"#, 1, &mut out)
-            .is_ok()
+    assert_eq!(
+        cells.wait("call_wait", r#"{"cell_id":"1"}"#, 1, &mut out),
+        Ok(Vec::new())
     );
     assert_eq!(cells.wake_at(), Some(1 + 11_000));
 }
