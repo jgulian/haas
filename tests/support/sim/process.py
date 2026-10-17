@@ -4,7 +4,6 @@
 import json
 import os
 import signal
-import socket
 import subprocess
 import time
 from collections.abc import Iterable
@@ -46,15 +45,9 @@ def binary(name: str) -> Path:
     raise RuntimeError(f"cargo built no {name} executable")
 
 
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
 class Process:
-    """A HaaS binary on a SQLite file and file store. One that serves the API does so on its
-    own port, and start() waits until it listens.
+    """A HaaS binary on a SQLite file and file store. One that serves the API takes a free port
+    when it first starts, and start() waits until the trace reports it listening.
 
     stop() and start() restart it on the same port. It runs in its own process group with the
     Codex, OpenCode and QEMU processes it starts, and kill() acts on the whole group, as when
@@ -78,8 +71,8 @@ class Process:
         self.store = store
         self.log = log
         self.trace = log.with_suffix(".trace.jsonl")
-        self.port = free_port()
-        self.url = f"http://127.0.0.1:{self.port}"
+        # The API's port, once its first start has taken one.
+        self.port: int | None = None
         self._env = env or {}
         self._serves_api = serves_api
         self._process: subprocess.Popen[bytes] | None = None
@@ -132,11 +125,18 @@ class Process:
             serves_api=service in ("all", "api"),
         )
 
+    @property
+    def url(self) -> str:
+        """Where it serves the API. Assumptions: it serves the API and has started."""
+        assert self.port is not None
+        return f"http://127.0.0.1:{self.port}"
+
     def start(self) -> None:
         """Starts the process and, if it serves the API, waits until it listens.
 
         Errors: RuntimeError if it exits or doesn't listen in time; its group is killed
         first."""
+        traced = self.trace.stat().st_size if self.trace.exists() else 0
         with self.log.open("ab") as output:
             self._process = subprocess.Popen(
                 [binary(self.name)],
@@ -144,7 +144,7 @@ class Process:
                     **os.environ,
                     "HAAS_DATABASE_URL": f"sqlite:{self.database}?mode=rwc",
                     "HAAS_FILE_STORE": str(self.store),
-                    "HAAS_API_LISTEN": f"127.0.0.1:{self.port}",
+                    "HAAS_API_LISTEN": f"127.0.0.1:{self.port or 0}",
                     "HAAS_TRACE_FILE": str(self.trace),
                     **self._env,
                 },
@@ -155,12 +155,14 @@ class Process:
         if not self._serves_api:
             return
         try:
-            self._wait_until_listening()
+            self._wait_until_listening(traced)
         except BaseException:
             self.kill()
             raise
 
-    def _wait_until_listening(self) -> None:
+    def _wait_until_listening(self, traced: int) -> None:
+        """Waits for the API's `API listening` event in the trace past byte `traced`, where
+        this start's lines begin, and takes the port it reports."""
         assert self._process is not None
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
@@ -168,11 +170,17 @@ class Process:
                 raise RuntimeError(
                     f"{self.name} exited with {self._process.returncode}; see {self.log}"
                 )
-            try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
-                return
-            except OSError:
-                time.sleep(0.05)
+            lines = []
+            if self.trace.exists():
+                with self.trace.open("rb") as trace:
+                    trace.seek(traced)
+                    lines = trace.read().decode().split("\n")[:-1]
+            for line in lines:
+                fields = json.loads(line)["fields"]
+                if fields.get("message") == "API listening":
+                    self.port = int(fields["address"].rsplit(":", 1)[1])
+                    return
+            time.sleep(0.05)
         raise RuntimeError(f"{self.name} didn't start listening; see {self.log}")
 
     def stop(self) -> None:

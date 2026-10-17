@@ -26,6 +26,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use tokio::net::TcpListener;
+use tracing::info;
 use utoipa::{Modify, OpenApi, openapi};
 
 use crate::{database::Database, file_store::FileStore};
@@ -38,7 +39,7 @@ const SUPERSEDED: u16 = 4000;
 /// The API's flags. They carry an `api-` prefix so every unit's flags fit in one command.
 #[derive(Debug, clap::Args)]
 pub struct ApiArgs {
-    /// The address the API listens on.
+    /// The address the API listens on. Port 0 takes a free port, which the API logs.
     #[arg(long, env = "HAAS_API_LISTEN", default_value = "127.0.0.1:8787")]
     pub api_listen: SocketAddr,
 }
@@ -139,8 +140,9 @@ impl Modify for ApiDoc {
     }
 }
 
-/// Serves the API on `listen` until `shutdown` completes. Requests still running are
-/// dropped: each write is one transaction, and clients retry with idempotency keys.
+/// Serves the API on `listen` until `shutdown` completes, logging the address it bound once it
+/// listens. Requests still running are dropped: each write is one transaction, and clients
+/// retry with idempotency keys.
 ///
 /// # Errors
 /// - The address can't be bound, serving fails, or `shutdown` fails.
@@ -153,6 +155,10 @@ pub async fn run(
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("Listen on {listen}"))?;
+    let address = listener
+        .local_addr()
+        .context("Read the address the API listens on")?;
+    info!(%address, "API listening");
     tokio::select! {
         served = axum::serve(listener, router(database, file_store)) => served?,
         stopped = shutdown => stopped?,
