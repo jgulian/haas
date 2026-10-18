@@ -4,4 +4,6 @@
 mod app_server;
 mod exec_server;
 #[cfg(test)]
+mod host_workspace;
+#[cfg(test)]
 mod tests;

@@ -37,6 +37,7 @@ PYTHON_SOURCES = [
     "scripts",
     "src/harness/image/build.py",
     "src/harness/image/agent.py",
+    "src/harness/codex/exec_server/files.py",
     "src/workspace/claim/guest_tools/runner.py",
     "src/workspace/qemu/image/agent.py",
     "src/workspace/channel/channel.py",

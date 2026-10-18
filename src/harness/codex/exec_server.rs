@@ -1,14 +1,20 @@
-//! The exec-server protocol, served to Codex so that its commands run in the workspace. Codex
-//! connects over WebSocket to the environment `environment/add` names, as JSON-RPC without the
-//! `jsonrpc` field. Each process it starts becomes one `shell` request for the relay's owner,
-//! which runs the command to completion; its answer is pushed to Codex as `process/output`,
-//! `process/exited` and `process/closed`. Codex's `exec_command` waits on its own yield time, so a
-//! long command shows the model as still running until it exits. Processes that read input, with
-//! a terminal or piped standard input, are refused: feeding one would mean polling the workspace's
-//! `write_stdin`, which waits a fixed time instead of for output. File operations are not served
-//! yet. Start at [`start`].
+//! The exec-server protocol, served to Codex so that its commands and file operations run in the
+//! workspace. Codex connects over WebSocket to the environment `environment/add` names, as
+//! JSON-RPC without the `jsonrpc` field, and each request becomes workspace requests for the
+//! relay's owner to answer.
+//!
+//! Each process Codex starts becomes one `shell` request, which runs the command to completion;
+//! its answer is pushed to Codex as `process/output`, `process/exited` and `process/closed`.
+//! Codex's `exec_command` waits on its own yield time, so a long command shows the model as still
+//! running until it exits. Processes that read input, with a terminal or piped standard input,
+//! are refused: feeding one would mean polling the workspace's `write_stdin`, which waits a fixed
+//! time instead of for output. [`files`] answers file operations. Start at [`start`].
+mod files;
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -32,9 +38,19 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
+    file_store::FileStore,
     harness::relay::{Call, Relay, ask},
     tools::{AfterExit, ShellRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
 };
+
+/// The JSON-RPC error code Codex reads as a missing file.
+const NOT_FOUND: i64 = -32004;
+
+/// The JSON-RPC error code Codex reads as invalid input.
+const INVALID_REQUEST: i64 = -32600;
+
+/// The JSON-RPC error code for any other failure.
+const INTERNAL_ERROR: i64 = -32603;
 
 /// An exec-server whose URL `environment/add` takes, and whose calls are workspace requests.
 pub(super) type ExecServer = Relay<WorkspaceRequest, WorkspaceResult>;
@@ -48,6 +64,13 @@ struct Incoming {
     method: String,
     #[serde(default)]
     params: Value,
+}
+
+/// An error answer, whose code Codex turns into an I/O error's kind.
+#[derive(Debug, Deserialize)]
+struct ErrorAnswer {
+    code: i64,
+    message: String,
 }
 
 /// `process/start`'s parameters, as far as the workspace can follow them. Codex's `envPolicy`
@@ -75,33 +98,44 @@ struct ProcessParams {
 /// One connection's processes, by Codex's process ID, each finished once its command exited.
 type Processes = HashMap<String, AbortHandle>;
 
-/// Starts the exec-server.
+/// Starts the exec-server. File operations move file contents through `file_store`.
 ///
 /// # Errors
 /// No port can be bound.
-pub(super) async fn start() -> Result<ExecServer> {
+pub(super) async fn start(file_store: Arc<dyn FileStore>) -> Result<ExecServer> {
     Relay::start("ws", "", |calls| {
-        Router::new().route("/", any(upgrade)).with_state(calls)
+        Router::new()
+            .route("/", any(upgrade))
+            .with_state((calls, file_store))
     })
     .await
 }
 
-async fn upgrade(State(calls): State<WorkspaceCalls>, upgrade: WebSocketUpgrade) -> Response {
+async fn upgrade(
+    State((calls, file_store)): State<(WorkspaceCalls, Arc<dyn FileStore>)>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     upgrade.on_upgrade(|socket| async move {
-        if let Err(error) = serve(socket, calls).await {
+        if let Err(error) = serve(socket, calls, file_store).await {
             tracing::warn!(%error, "Codex's exec-server connection failed");
         }
     })
 }
 
-/// Answers one connection until Codex closes it, which stops waiting on its processes.
-async fn serve(socket: WebSocket, calls: WorkspaceCalls) -> Result<()> {
+/// Answers one connection until Codex closes it, which stops waiting on its processes and file
+/// operations.
+async fn serve(
+    socket: WebSocket,
+    calls: WorkspaceCalls,
+    file_store: Arc<dyn FileStore>,
+) -> Result<()> {
     let (mut sink, mut stream) = socket.split();
     let (outgoing, mut unsent) = mpsc::unbounded_channel::<Value>();
     let mut processes = Processes::new();
     let mut running = JoinSet::new();
     let reader = async {
         while let Some(message) = stream.next().await {
+            while running.try_join_next().is_some() {}
             let Message::Text(text) = message? else {
                 continue;
             };
@@ -110,23 +144,31 @@ async fn serve(socket: WebSocket, calls: WorkspaceCalls) -> Result<()> {
             let Some(id) = incoming.id else {
                 continue;
             };
-            let answer = match handle(
+            if incoming.method.starts_with("fs/") {
+                let calls = calls.clone();
+                let file_store = file_store.clone();
+                let outgoing = outgoing.clone();
+                running.spawn(async move {
+                    let answer =
+                        files::answer(&incoming.method, incoming.params, &calls, &*file_store)
+                            .await;
+                    // Fails only once Codex has disconnected, and then nobody waits for it.
+                    let _ = outgoing.send(response(id, answer));
+                });
+                continue;
+            }
+            let answer = handle(
                 &incoming.method,
                 incoming.params,
                 &calls,
                 &outgoing,
                 &mut processes,
                 &mut running,
-            ) {
-                Ok(result) => json!({"id": id, "result": result}),
-                Err(error) => {
-                    json!({"id": id, "error": {"code": -32600, "message": format!("{error:#}")}})
-                }
-            };
+            );
             // The process a `process/start` answer names may notify right after it, so the
             // answer goes first.
             outgoing
-                .send(answer)
+                .send(response(id, answer))
                 .expect("the writer runs while the reader does");
         }
         anyhow::Ok(())
@@ -143,7 +185,18 @@ async fn serve(socket: WebSocket, calls: WorkspaceCalls) -> Result<()> {
     }
 }
 
-/// Answers one request. A started process runs in `running`, notifying through `outgoing`.
+/// The response to request `id`.
+fn response(id: Value, answer: Result<Value, ErrorAnswer>) -> Value {
+    match answer {
+        Ok(result) => json!({"id": id, "result": result}),
+        Err(ErrorAnswer { code, message }) => {
+            json!({"id": id, "error": {"code": code, "message": message}})
+        }
+    }
+}
+
+/// Answers a request that isn't a file operation. A started process runs in `running`,
+/// notifying through `outgoing`.
 fn handle(
     method: &str,
     params: Value,
@@ -151,7 +204,7 @@ fn handle(
     outgoing: &mpsc::UnboundedSender<Value>,
     processes: &mut Processes,
     running: &mut JoinSet<()>,
-) -> Result<Value> {
+) -> Result<Value, ErrorAnswer> {
     match method {
         "initialize" => Ok(json!({"sessionId": Uuid::new_v4().to_string()})),
         "process/start" => {
@@ -178,22 +231,47 @@ fn handle(
         "process/terminate" => {
             let terminate: ProcessParams = serde_json::from_value(params)?;
             match processes.get(&terminate.process_id) {
-                Some(process) if !process.is_finished() => {
-                    bail!("the workspace can't stop a running command")
-                }
+                Some(process) if !process.is_finished() => Err(ErrorAnswer::invalid_request(
+                    "the workspace can't stop a running command",
+                )),
                 _ => {
                     processes.remove(&terminate.process_id);
                     Ok(json!({"running": false}))
                 }
             }
         }
-        _ => bail!("{method} is not supported"),
+        _ => Err(ErrorAnswer::invalid_request(format!(
+            "{method} is not supported"
+        ))),
+    }
+}
+
+impl ErrorAnswer {
+    fn invalid_request(message: impl Into<String>) -> Self {
+        Self {
+            code: INVALID_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn internal_error(message: impl Into<String>) -> Self {
+        Self {
+            code: INTERNAL_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+/// Anything Codex sent that can't be followed is an invalid request.
+impl<E: Into<anyhow::Error>> From<E> for ErrorAnswer {
+    fn from(error: E) -> Self {
+        Self::invalid_request(format!("{:#}", error.into()))
     }
 }
 
 impl ProcessStart {
-    /// The workspace request that runs the process to completion. Codex's environment variables
-    /// ride along through `env`, since a workspace command takes none of its own.
+    /// The workspace request that runs the process. Codex's environment variables ride along
+    /// through `env`, since a workspace command takes none of its own.
     ///
     /// # Errors
     /// The process reads input, or its `cwd` is not a UTF-8 file URI.
@@ -201,12 +279,6 @@ impl ProcessStart {
         if self.tty || self.pipe_stdin {
             bail!("the workspace only runs commands that read no input");
         }
-        let Ok(workdir) = Url::parse(&self.cwd)?.to_file_path() else {
-            bail!("{} is not a file URI", self.cwd);
-        };
-        let Some(workdir) = workdir.to_str() else {
-            bail!("{} is not UTF-8", workdir.display());
-        };
         let mut argv = Vec::new();
         if !self.env.is_empty() {
             argv.push("env".to_owned());
@@ -217,16 +289,44 @@ impl ProcessStart {
             );
         }
         argv.extend(self.argv.iter().cloned());
-        Ok(ShellRequest {
-            argv,
-            workdir: workdir.to_owned(),
-            stdin: None,
-            tty: false,
-            yield_time_ms: None,
-            timeout_ms: None,
-            after_exit: AfterExit::KillGroup,
-        })
+        Ok(shell(argv, workspace_path(&self.cwd)?))
     }
+}
+
+/// A workspace request that runs `argv` in `workdir` to completion, reading no input.
+fn shell(argv: Vec<String>, workdir: String) -> ShellRequest {
+    ShellRequest {
+        argv,
+        workdir,
+        stdin: None,
+        tty: false,
+        yield_time_ms: None,
+        timeout_ms: None,
+        after_exit: AfterExit::KillGroup,
+    }
+}
+
+/// The workspace path a `file://` URI names.
+///
+/// # Errors
+/// The URI is not a UTF-8 file URI.
+fn workspace_path(uri: &str) -> Result<String> {
+    let Ok(path) = Url::parse(uri)?.to_file_path() else {
+        bail!("{uri} is not a file URI");
+    };
+    let Ok(path) = path.into_os_string().into_string() else {
+        bail!("{uri} is not UTF-8");
+    };
+    Ok(path)
+}
+
+/// Asks the relay's owner to run `tool` in the workspace: `None` once the owner is gone.
+async fn ask_workspace(calls: &WorkspaceCalls, tool: WorkspaceTool) -> Option<WorkspaceResult> {
+    let request = WorkspaceRequest {
+        tool,
+        checkpoint: false,
+    };
+    ask(calls, request).await
 }
 
 /// Runs one process through the workspace, then pushes what it printed and how it exited to
@@ -246,11 +346,7 @@ async fn run_process(
         // Fails only once Codex has disconnected, and then nobody waits for the process.
         let _ = outgoing.send(json!({"method": method, "params": params}));
     };
-    let request = WorkspaceRequest {
-        tool: WorkspaceTool::Shell(shell),
-        checkpoint: false,
-    };
-    let Some(result) = ask(&calls, request).await else {
+    let Some(result) = ask_workspace(&calls, WorkspaceTool::Shell(shell)).await else {
         return;
     };
     let (stream, output, exit_code) = match result {
