@@ -4,17 +4,12 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
-use axum::http::{HeaderMap, StatusCode};
-use serde_json::json;
-#[path = "../../../tests/support/postgres.rs"]
-pub(super) mod postgres;
-
-use postgres::ScratchDatabase;
-
 use super::*;
 use crate::{
-    database::{Consistency, Keyed, ModelCaller, NewThread, ThreadMetadata, WorkspaceId},
+    database::{
+        Consistency, Keyed, ModelCaller, NewThread, Signal, Subscription, ThreadMetadata,
+        WorkspaceId, postgres::ScratchDatabase,
+    },
     file_store::ObjectKey,
     harness::{
         contract::{NativeCall, ToolResult},
@@ -26,6 +21,11 @@ use crate::{
     tools::{AfterExit, CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
     vm::{DeviceConfig, Usage},
 };
+use async_trait::async_trait;
+use axum::http::{HeaderMap, StatusCode};
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use tokio::time::sleep;
 
 /// How long a test without a real harness waits for the manager or database to act.
 const BOUND: Duration = Duration::from_secs(5);
@@ -214,8 +214,14 @@ async fn work_stops_once_its_lease_is_lost() {
     assert!(rival.is_finished());
 }
 
-/// The first unanswered request with `target`, polling until one appears.
+/// Whether `signal` is a change to `thread`.
+fn changes_thread(signal: Signal, thread: ThreadId) -> bool {
+    matches!(signal, Signal::Thread { thread: changed, .. } if changed == thread)
+}
+
+/// The first unanswered request with `target`, waiting until one appears.
 async fn requested(database: &Database, thread: ThreadId, target: Target) -> database::LogRow {
+    let mut changes = database.subscribe();
     loop {
         let rows = database.read_log(thread, EventId(0), 1000).await.unwrap();
         let open = rows.iter().find(|row| {
@@ -227,7 +233,10 @@ async fn requested(database: &Database, thread: ThreadId, target: Target) -> dat
         if let Some(row) = open {
             return row.clone();
         }
-        sleep(POLL_INTERVAL).await;
+        changes
+            .changed(|signal| changes_thread(signal, thread), None)
+            .await
+            .unwrap();
     }
 }
 
@@ -317,8 +326,9 @@ async fn real_opencode_runs_a_turn_through_the_database() {
 
 /// Claims the workspace and answers its open requests: the metadata and clock a turn waits for,
 /// which come in one batch, and checkpoints.
-/// Polls until a workspace has work, and claims it.
+/// Waits until a workspace has work, and claims it.
 async fn claim_workspace(database: &Database) -> database::WorkspaceLease {
+    let mut changes = database.subscribe();
     loop {
         if let Some(lease) = database
             .claim_workspace("test", THREAD_LEASE, |_| true)
@@ -327,14 +337,17 @@ async fn claim_workspace(database: &Database) -> database::WorkspaceLease {
         {
             return lease;
         }
-        sleep(POLL_INTERVAL).await;
+        changes
+            .changed(|signal| matches!(signal, Signal::Workspace(_)), None)
+            .await
+            .unwrap();
     }
 }
 
 async fn answer_turn(database: &Database, workspace: WorkspaceId) {
     let lease = claim_workspace(database).await;
     assert_eq!(lease.workspace().id, workspace);
-    let mut event = Some(next_event(&lease).await);
+    let mut event = Some(next_event(database, &lease).await);
     while let Some(next) = event {
         let (Request::Workspace(request), _) = Request::from_stored(next.data.clone()).unwrap()
         else {
@@ -487,13 +500,21 @@ async fn a_thread_is_released_only_after_its_session_is_frozen() {
     );
 }
 
-/// Polls `lease` until the workspace has a request without a response.
-async fn next_event(lease: &database::WorkspaceLease) -> database::WorkspaceEvent {
+/// Waits until `lease`'s workspace has a request without a response.
+async fn next_event(
+    database: &Database,
+    lease: &database::WorkspaceLease,
+) -> database::WorkspaceEvent {
+    let workspace = lease.workspace().id;
+    let mut changes = database.subscribe();
     loop {
         if let Some(event) = lease.next_event().await.unwrap() {
             return event;
         }
-        sleep(POLL_INTERVAL).await;
+        changes
+            .changed(|signal| signal == Signal::Workspace(workspace), None)
+            .await
+            .unwrap();
     }
 }
 
@@ -561,7 +582,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
     let workspace_lease = tokio::time::timeout(BOUND, claim_workspace(&database))
         .await
         .expect("the shell call reaches the workspace");
-    let event = tokio::time::timeout(BOUND, next_event(&workspace_lease))
+    let event = tokio::time::timeout(BOUND, next_event(&database, &workspace_lease))
         .await
         .expect("the shell call is queued");
     let ran = workspace_answer(WorkspaceResult::Command(CommandResult {
@@ -581,7 +602,7 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
         )
         .await
         .unwrap();
-    let checkpoint = tokio::time::timeout(BOUND, next_event(&workspace_lease))
+    let checkpoint = tokio::time::timeout(BOUND, next_event(&database, &workspace_lease))
         .await
         .expect("the checkpoint is queued");
     assert_eq!(
@@ -748,7 +769,13 @@ async fn a_model_request_whose_call_the_session_let_go_of_is_never_sent() {
     let model = tokio::time::timeout(BOUND, requested(&database, thread, Target::Model))
         .await
         .expect("the harness asks its model");
-    sleep(POLL_INTERVAL * 5).await;
+    let mut changes = database.subscribe();
+    let changed = tokio::time::timeout(
+        Duration::from_millis(500),
+        changes.changed(|signal| changes_thread(signal, thread), None),
+    )
+    .await;
+    assert!(changed.is_err(), "the thread changed");
     let rows = database
         .read_log(thread, model.event_id, 100)
         .await
@@ -857,12 +884,28 @@ async fn codex_harness() -> CodexHarness {
     .expect("Codex starts")
 }
 
+/// Waits, as the harness manager's claim loop does, until a thread changes or the first thread
+/// lease after `checked_at` expires.
+async fn wait_for_claimable(
+    database: &Database,
+    changes: &mut Subscription,
+    checked_at: DateTime<Utc>,
+) {
+    let expiry = database.next_thread_lease_expiry(checked_at).await.unwrap();
+    changes
+        .changed(|signal| matches!(signal, Signal::Thread { .. }), expiry)
+        .await
+        .unwrap();
+}
+
 /// Drive the thread as the harness manager's claim loop does: claim it whenever it has work
 /// and its last lease has expired, and drive it until it is released or its commit is stale.
 fn manage(harness: CodexHarness, database: &Database) -> tokio::task::JoinHandle<()> {
     let database = database.clone();
     tokio::spawn(async move {
+        let mut changes = database.subscribe();
         loop {
+            let checked_at = Utc::now();
             match database.claim_thread("test", THREAD_LEASE).await.unwrap() {
                 Some(lease) => drive(
                     &harness,
@@ -873,7 +916,7 @@ fn manage(harness: CodexHarness, database: &Database) -> tokio::task::JoinHandle
                 )
                 .await
                 .unwrap(),
-                None => sleep(POLL_INTERVAL).await,
+                None => wait_for_claimable(&database, &mut changes, checked_at).await,
             }
         }
     })
@@ -881,6 +924,7 @@ fn manage(harness: CodexHarness, database: &Database) -> tokio::task::JoinHandle
 
 /// Wait until the thread's turn has finished.
 async fn turn_finished(database: &Database, thread: ThreadId) {
+    let mut changes = database.subscribe();
     loop {
         let rows = database.read_log(thread, EventId(0), 1000).await.unwrap();
         if rows
@@ -889,7 +933,10 @@ async fn turn_finished(database: &Database, thread: ThreadId) {
         {
             return;
         }
-        sleep(POLL_INTERVAL).await;
+        changes
+            .changed(|signal| changes_thread(signal, thread), None)
+            .await
+            .unwrap();
     }
 }
 
@@ -1112,7 +1159,9 @@ async fn real_codex_forks_of_a_suspended_exec_cell_finish_identically() {
 fn manage_all(harness: Arc<CodexHarness>, database: &Database) -> tokio::task::JoinHandle<()> {
     let database = database.clone();
     tokio::spawn(async move {
+        let mut changes = database.subscribe();
         loop {
+            let checked_at = Utc::now();
             match database.claim_thread("test", THREAD_LEASE).await.unwrap() {
                 Some(lease) => {
                     let harness = Arc::clone(&harness);
@@ -1129,7 +1178,7 @@ fn manage_all(harness: Arc<CodexHarness>, database: &Database) -> tokio::task::J
                         .unwrap()
                     });
                 }
-                None => sleep(POLL_INTERVAL).await,
+                None => wait_for_claimable(&database, &mut changes, checked_at).await,
             }
         }
     })
@@ -1187,11 +1236,15 @@ async fn real_codex_v2_agents_spawn_wait_and_list_through_the_answerer() {
     );
     respond(&database, parent, &first, items_result("r1", vec![spawn])).await;
     let child = tokio::time::timeout(within, async {
+        let mut changes = database.subscribe();
         loop {
             if let Some(child) = database.children(Some(parent), false).await.unwrap().pop() {
                 return child;
             }
-            sleep(POLL_INTERVAL).await;
+            changes
+                .changed(|signal| matches!(signal, Signal::Thread { .. }), None)
+                .await
+                .unwrap();
         }
     })
     .await

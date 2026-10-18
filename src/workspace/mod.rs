@@ -144,7 +144,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use tokio::{task::JoinSet, time::sleep};
+use chrono::Utc;
+use tokio::{
+    task::{Id, JoinError, JoinSet},
+    time::sleep,
+};
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -156,10 +160,13 @@ use self::{
 };
 use crate::{
     capabilities::{CapabilityHandles, CapabilityProvider},
-    database::{Database, WorkspaceLease},
+    database::{Database, Signal, WorkspaceLease},
     file_store::FileStore,
-    timing::{POLL_INTERVAL, WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
-    vm::qemu::{Accelerator, Base},
+    timing::{WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
+    vm::{
+        Resources,
+        qemu::{Accelerator, Base},
+    },
 };
 
 /// The workspace service's flags. They carry a `workspace-` prefix so every unit's flags fit in
@@ -259,21 +266,23 @@ async fn claim(
     let mut free = Capacity::new(args.workspace_cpus, args.workspace_memory_mib);
     let mut holders = JoinSet::new();
     let mut reserved = HashMap::new();
+    let mut changes = database.subscribe();
     loop {
         while let Some(ended) = holders.try_join_next_with_id() {
-            let id = match ended {
-                Ok((id, ())) => id,
-                Err(error) => error.id(),
-            };
-            if let Some(resources) = reserved.remove(&id) {
-                free.release(resources);
-            }
+            release(ended, &mut reserved, &mut free);
         }
+        let checked_at = Utc::now();
         let claimed = database
             .claim_workspace(&owner, WORKSPACE_LEASE, |workspace| free.admits(workspace))
             .await?;
         let Some(lease) = claimed else {
-            sleep(POLL_INTERVAL).await;
+            let expiry = database.next_workspace_lease_expiry(checked_at).await?;
+            // A workspace changing or a lease expiring can give it one, and so can a holder
+            // ending, which frees what it reserved.
+            tokio::select! {
+                changed = changes.changed(|signal| matches!(signal, Signal::Workspace(_)), expiry) => changed?,
+                Some(ended) = holders.join_next_with_id() => release(ended, &mut reserved, &mut free),
+            }
             continue;
         };
         let resources = free.reserve(lease.workspace());
@@ -300,6 +309,21 @@ async fn claim(
         if let Some(resources) = resources {
             reserved.insert(holder.id(), resources);
         }
+    }
+}
+
+/// Gives `free` back what the holder that `ended` had reserved in `reserved`, if anything.
+fn release(
+    ended: Result<(Id, ()), JoinError>,
+    reserved: &mut HashMap<Id, Resources>,
+    free: &mut Capacity,
+) {
+    let id = match ended {
+        Ok((id, ())) => id,
+        Err(error) => error.id(),
+    };
+    if let Some(resources) = reserved.remove(&id) {
+        free.release(resources);
     }
 }
 

@@ -1,7 +1,7 @@
-//! Every timing the units choose for themselves: how often they poll the database, how long
-//! leases last, how long they wait on clients, harness processes and workspace VMs, and the
-//! wall clock the harnesses and their manager share. Timings that copy an upstream harness's own
-//! limits stay with that harness's tools. Imports nothing from the crate.
+//! Every timing the units choose for themselves: how long leases last, how long they wait on
+//! clients, harness processes and workspace VMs, and the wall clock the harnesses and their
+//! manager share. Timings that copy an upstream harness's own limits stay with that harness's
+//! tools. Imports nothing from the crate.
 
 // TODO: these are all very bad, and we should not be using timing a lot.
 // We should hope for more things to have triggers and events, so we don't
@@ -11,13 +11,9 @@
 // hibernating a workspace with no work for a while, is close to a timeout and
 // is fine too.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
-
-/// How often every unit re-reads the database: long polls, websockets, the harness manager and
-/// the agent answerer. Nothing notifies them, so this bounds how late they see a change.
-pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How long a harness manager's claim on a thread lasts without renewal. A manager that dies
 /// holding a thread releases it this long after its last renewal.
@@ -65,6 +61,12 @@ pub(crate) const OPENCODE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// what the harness manager compares wake times with.
 pub(crate) fn unix_millis() -> u64 {
     u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default()
+}
+
+/// The instant at `unix_millis`, a wall-clock time as [`unix_millis`] gives it, or now if that has
+/// passed.
+pub(crate) fn instant_at(unix_millis: u64) -> Instant {
+    Instant::now() + Duration::from_millis(unix_millis.saturating_sub(self::unix_millis()))
 }
 
 /// How long one Codex app-server call may take to answer.

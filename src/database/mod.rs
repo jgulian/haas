@@ -1,10 +1,10 @@
 //! The shared database the API, harness and workspace services coordinate through: workspaces,
 //! threads, each thread's log, and each workspace's ordered queue of work, on Postgres.
-//! Start at [`Database`]; writes that need a lease live on [`ThreadLease`] and [`WorkspaceLease`].
+//! Start at [`Database`]; writes that need a lease live on [`ThreadLease`] and [`WorkspaceLease`],
+//! and what each commit changed is announced through [`Subscription`]s.
 //!
-//! Known gap: services coordinate by polling these tables and by interactive transactions that
-//! hold row locks across several round trips while Rust runs
-//! between statements. Ordering a workspace's queue, for one, rests on every writer updating
+//! Known gap: services coordinate by interactive transactions that hold row locks across
+//! several round trips while Rust runs between statements. Ordering a workspace's queue, for one, rests on every writer updating
 //! the same `workspaces` row. This is a major limit on throughput and on how far the design
 //! scales; the intended direction is a message broker that owns delivery and ordering.
 //!
@@ -18,13 +18,21 @@
     )
 )]
 
+#[cfg(test)]
+#[path = "../../tests/support/postgres.rs"]
+pub(crate) mod postgres;
 mod records;
+mod signals;
 mod thread_lease;
 mod workspace_lease;
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -36,13 +44,22 @@ pub use records::{
     NewEntry, NewThread, PendingRequest, SequenceIndex, Target, ThreadId, ThreadMetadata,
     ThreadRecord, WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
 };
+use signals::Listener;
+pub use signals::{Signal, Subscription};
 pub use thread_lease::{Commit, ThreadLease};
 use thread_lease::{insert_row, queue_workspace_request, reserve_sequence};
 pub use workspace_lease::WorkspaceLease;
 
-use crate::vm::{DeviceConfig, Usage, qemu::Recipe};
+use crate::{
+    timing::instant_at,
+    vm::{DeviceConfig, Usage, qemu::Recipe},
+};
 
 const SCHEMA: &str = include_str!("schema.sql");
+
+/// The advisory lock a process holds while it applies the schema, since Postgres fails two
+/// sessions replacing the same function or trigger at once.
+const SCHEMA_LOCK: i64 = 0x6861_6173;
 
 const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, device_config, image, \
                                  checkpoint_pointer, model_consistency, \
@@ -92,27 +109,47 @@ fn claimable(now: &str) -> String {
 const THREAD_COLUMNS: &str = "id, parent_thread_id, workspace_id, harness, state, system_prompt, \
                               available_tools, metadata";
 
-/// A connection pool to the shared database. Cloning shares the pool.
+/// A connection pool to the shared database, and the connection listening for its changes.
+/// Cloning shares both.
 #[derive(Clone)]
 pub struct Database {
     pool: PgPool,
+    listener: Arc<Listener>,
 }
 
 impl Database {
-    /// Opens the Postgres database at `url` (`postgres://...`) and applies the schema.
+    /// Opens the Postgres database at `url` (`postgres://...`), applies the schema and starts
+    /// listening for changes.
     ///
     /// # Errors
-    /// - The connection or the schema fails.
+    /// - The connection, the schema or the listening fails.
     pub async fn open(url: &str) -> Result<Self> {
         let pool = PgPool::connect(url)
             .await
             .context("Connect to the database")?;
+        let mut transaction = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SCHEMA_LOCK)
+            .execute(&mut *transaction)
+            .await?;
         raw_sql(SCHEMA)
-            .execute(&pool)
+            .execute(&mut *transaction)
             .await
             .context("Apply the database schema")?;
+        transaction.commit().await?;
+        let listener = Listener::start(&pool)
+            .await
+            .context("Listen for database changes")?;
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            listener: Arc::new(listener),
+        })
+    }
+
+    /// A subscription to every change committed from now on.
+    pub fn subscribe(&self) -> Subscription {
+        self.listener.subscribe()
     }
 
     /// Creates a workspace to build. With an `idempotency_key` that an earlier call already
@@ -628,6 +665,22 @@ impl Database {
         )))
     }
 
+    /// When the first thread lease to expire at or after `after` does, or `None` while no
+    /// thread is leased. Until then only a commit can give [`Database::claim_thread`] a thread,
+    /// if it had none at `after`.
+    pub async fn next_thread_lease_expiry(&self, after: DateTime<Utc>) -> Result<Option<Instant>> {
+        let row = sqlx::query(
+            "SELECT MIN(lease_expiration) AS expiry FROM threads WHERE lease_expiration >= $1",
+        )
+        .bind(after.timestamp_millis())
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(row
+            .try_get::<Option<i64>, _>("expiry")?
+            .map(|expiry| instant_at(expiry as u64)))
+    }
+
     /// Leases the first workspace with work that `admits` accepts: one still to build, a ready
     /// one with requests without responses, a dead one still to clean up, or any workspace whose
     /// previous holder's lease expired without releasing it. A deleted workspace is never leased
@@ -682,6 +735,25 @@ impl Database {
             ))
         })
         .transpose()
+    }
+
+    /// When the first workspace lease to expire at or after `after` does, or `None` while no
+    /// workspace is leased. Until then only a commit can give [`Database::claim_workspace`] a
+    /// workspace, if it had none at `after`.
+    pub async fn next_workspace_lease_expiry(
+        &self,
+        after: DateTime<Utc>,
+    ) -> Result<Option<Instant>> {
+        let row = sqlx::query(
+            "SELECT MIN(lease_expiration) AS expiry FROM workspaces WHERE lease_expiration >= $1",
+        )
+        .bind(after.timestamp_millis())
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(row
+            .try_get::<Option<i64>, _>("expiry")?
+            .map(|expiry| instant_at(expiry as u64)))
     }
 }
 

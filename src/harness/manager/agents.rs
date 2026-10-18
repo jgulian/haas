@@ -1,18 +1,18 @@
 //! The agent answerer: answers subagent requests (`Target::Thread`) and tells a parent each time
 //! its child's turn ends. It runs beside the parent module's claim loop but never calls into
-//! the drive loop: it polls the database for unanswered requests and new child log rows. A child
-//! is a thread, and its status comes from its own log. Start at [`run`].
+//! the drive loop: whenever a commit changes a thread or workspace, it reads the database for
+//! unanswered requests and new child log rows. A child is a thread, and its status comes from
+//! its own log. Start at [`run`].
 
 #[cfg(test)]
 mod tests;
 
 use std::{
     collections::{HashMap, HashSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
-use tokio::time::sleep;
 
 use super::{harness_rows, log_row, read_stored};
 use crate::{
@@ -23,7 +23,6 @@ use crate::{
         contract::{Harness, LogEntry, LogRow, Request, Response},
         opencode::OpenCodeHarness,
     },
-    timing::POLL_INTERVAL,
     tools::{AgentInput, AgentRequest, AgentResponse, AgentSpawn, AgentState, AgentStatus, Fork},
 };
 
@@ -33,24 +32,31 @@ use crate::{
 /// - The database fails.
 pub(super) async fn run(database: Database) -> Result<()> {
     let mut answerer = Answerer::default();
+    let mut changes = database.subscribe();
     loop {
-        answerer.poll(&database).await?;
-        sleep(POLL_INTERVAL).await;
+        answerer.catch_up(&database).await?;
+        changes.changed(|_| true, answerer.next_timeout()).await?;
     }
 }
 
-/// What the answerer remembers between polls. Losing it costs nothing but time: a restarted
+/// What the answerer remembers between catch-ups. Losing it costs nothing but time: a restarted
 /// answerer restarts each wait's timeout and recounts each child's finished turns.
 #[derive(Default)]
 struct Answerer {
-    /// When each unanswered wait was first seen, which its timeout counts from.
-    waits: HashMap<(ThreadId, EventId), Instant>,
+    /// When each unanswered wait times out, counted from when it was first seen; `None` for a
+    /// wait without a timeout.
+    waits: HashMap<(ThreadId, EventId), Option<Instant>>,
     /// How far each alive child's log has been read for finished turns.
     children: HashMap<ThreadId, EventId>,
 }
 
 impl Answerer {
-    async fn poll(&mut self, database: &Database) -> Result<()> {
+    /// When the first unanswered wait times out, if any has a timeout.
+    fn next_timeout(&self) -> Option<Instant> {
+        self.waits.values().flatten().min().copied()
+    }
+
+    async fn catch_up(&mut self, database: &Database) -> Result<()> {
         let requests = database.pending_requests(None, &[Target::Thread]).await?;
         let open: HashSet<_> = requests
             .iter()
@@ -63,7 +69,7 @@ impl Answerer {
         self.notify(database).await
     }
 
-    /// Answers one request, or leaves a wait whose condition doesn't hold yet for a later poll.
+    /// Answers one request, or leaves a wait whose condition doesn't hold yet for a later catch-up.
     ///
     /// # Assumptions
     /// - Every `Target::Thread` request is an agent request: the harness manager writes that
@@ -112,7 +118,9 @@ impl Answerer {
                 threads,
                 timeout_ms,
             } => {
-                let first_seen = *self.waits.entry((caller, id)).or_insert_with(Instant::now);
+                let times_out = *self.waits.entry((caller, id)).or_insert_with(|| {
+                    timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms))
+                });
                 let closed = closed(database, caller).await?;
                 let mut updates = Vec::new();
                 for thread in threads {
@@ -121,8 +129,8 @@ impl Answerer {
                         updates.push(state);
                     }
                 }
-                let timed_out = updates.is_empty()
-                    && timeout_ms.is_some_and(|ms| first_seen.elapsed().as_millis() >= ms.into());
+                let timed_out =
+                    updates.is_empty() && times_out.is_some_and(|at| at <= Instant::now());
                 if updates.is_empty() && !timed_out {
                     return Ok(());
                 }
@@ -146,7 +154,7 @@ impl Answerer {
         }
     }
 
-    /// Tells each alive child's parent about every turn the child finished since the last poll.
+    /// Tells each alive child's parent about every turn the child finished since the last catch-up.
     /// A child seen for the first time is caught up by comparing its finished turns with the
     /// notices its parent already has.
     async fn notify(&mut self, database: &Database) -> Result<()> {

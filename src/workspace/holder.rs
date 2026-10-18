@@ -276,7 +276,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
-use tokio::time::sleep;
 use tracing::{Instrument, info_span, instrument};
 
 use super::{
@@ -288,10 +287,10 @@ use super::{
 };
 use crate::{
     capabilities::{CapabilityHandles, CapabilityProvider},
-    database::{Database, SequenceIndex, WorkspaceEvent, WorkspaceLease, WorkspaceState},
+    database::{Database, SequenceIndex, Signal, WorkspaceEvent, WorkspaceLease, WorkspaceState},
     file_store::{FileStore, ObjectKey},
     harness::contract::{Request, Response},
-    timing::{POLL_INTERVAL, WORKSPACE_SETUP_LIMIT},
+    timing::WORKSPACE_SETUP_LIMIT,
     tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
     vm::{
         GUEST_WORKSPACE, Usage,
@@ -440,6 +439,7 @@ impl<'a> Holder<'a> {
 
         let idle_timeout = Duration::from_secs(args.workspace_idle_timeout_secs);
         let mut idle_since = Instant::now();
+        let mut changes = database.subscribe();
         loop {
             let current = database
                 .workspace(workspace.id)
@@ -488,7 +488,13 @@ impl<'a> Holder<'a> {
                         }
                     }
                 }
-                sleep(POLL_INTERVAL).await;
+                // A request or a death changes the workspace's row or queue.
+                changes
+                    .changed(
+                        |signal| signal == Signal::Workspace(workspace.id),
+                        Some(idle_since + idle_timeout),
+                    )
+                    .await?;
                 continue;
             };
 

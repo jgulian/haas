@@ -84,3 +84,81 @@ CREATE TABLE IF NOT EXISTS workspace_events (
     UNIQUE (thread_id, request_event_id),
     FOREIGN KEY (thread_id, request_event_id) REFERENCES thread_log (thread_id, event_id) ON DELETE CASCADE
 );
+
+-- Each commit announces what it changed on the `changes` channel, so the units wait for the
+-- change they need instead of re-reading these tables (`database::signals`). A payload is
+-- `thread <workspace_id> <thread_id>` or `workspace <workspace_id>`, and Postgres delivers one
+-- of each distinct payload per transaction, after it commits.
+
+CREATE OR REPLACE FUNCTION notify_thread() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify('changes', 'thread ' || NEW.workspace_id || ' ' || NEW.id);
+    RETURN NULL;
+END
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER threads_inserted
+    AFTER INSERT ON threads
+    FOR EACH ROW EXECUTE FUNCTION notify_thread();
+
+-- A thread's state or lease changed, which can make it claimable.
+CREATE OR REPLACE TRIGGER threads_updated
+    AFTER UPDATE OF state, lease_owner, lease_token ON threads
+    FOR EACH ROW
+    WHEN (OLD.state IS DISTINCT FROM NEW.state
+        OR OLD.lease_owner IS DISTINCT FROM NEW.lease_owner
+        OR OLD.lease_token IS DISTINCT FROM NEW.lease_token)
+    EXECUTE FUNCTION notify_thread();
+
+CREATE OR REPLACE FUNCTION notify_thread_log() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify(
+        'changes',
+        'thread ' || (SELECT workspace_id FROM threads WHERE id = NEW.thread_id)
+            || ' ' || NEW.thread_id
+    );
+    RETURN NULL;
+END
+$$ LANGUAGE plpgsql;
+
+-- A row joined a thread's log: a request, a response, a harness log or a rollback marker.
+CREATE OR REPLACE TRIGGER thread_log_inserted
+    AFTER INSERT ON thread_log
+    FOR EACH ROW EXECUTE FUNCTION notify_thread_log();
+
+CREATE OR REPLACE FUNCTION notify_workspace() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify('changes', 'workspace ' || NEW.id);
+    RETURN NULL;
+END
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE TRIGGER workspaces_inserted
+    AFTER INSERT ON workspaces
+    FOR EACH ROW EXECUTE FUNCTION notify_workspace();
+
+-- What decides who holds a workspace, who answers it, where its tunnel is and what its
+-- requests wait for.
+CREATE OR REPLACE TRIGGER workspaces_updated
+    AFTER UPDATE OF state, checkpoint_through, responder, tunnel_address, lease_owner,
+        lease_token ON workspaces
+    FOR EACH ROW
+    WHEN (OLD.state IS DISTINCT FROM NEW.state
+        OR OLD.checkpoint_through IS DISTINCT FROM NEW.checkpoint_through
+        OR OLD.responder IS DISTINCT FROM NEW.responder
+        OR OLD.tunnel_address IS DISTINCT FROM NEW.tunnel_address
+        OR OLD.lease_owner IS DISTINCT FROM NEW.lease_owner
+        OR OLD.lease_token IS DISTINCT FROM NEW.lease_token)
+    EXECUTE FUNCTION notify_workspace();
+
+CREATE OR REPLACE FUNCTION notify_workspace_events() RETURNS trigger AS $$
+BEGIN
+    PERFORM pg_notify('changes', 'workspace ' || NEW.workspace_id);
+    RETURN NULL;
+END
+$$ LANGUAGE plpgsql;
+
+-- A request joined a workspace's queue.
+CREATE OR REPLACE TRIGGER workspace_events_inserted
+    AFTER INSERT ON workspace_events
+    FOR EACH ROW EXECUTE FUNCTION notify_workspace_events();

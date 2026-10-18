@@ -13,18 +13,19 @@ mod tests;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::{Instant as TokioInstant, interval_at, sleep};
+use tokio::time::{Instant as TokioInstant, interval_at};
 use tracing::instrument;
 
 use self::{calls::HarnessCall, images::LogImages};
 
 use crate::{
     database::{
-        self, Commit, Database, EntryType, EventId, ModelCaller, NewEntry, Target, ThreadId,
-        ThreadLease,
+        self, Commit, Database, EntryType, EventId, ModelCaller, NewEntry, Signal, Target,
+        ThreadId, ThreadLease,
     },
     file_store::FileStore,
     harness::{
@@ -36,7 +37,7 @@ use crate::{
         },
         opencode::{OpenCodeHarness, OpenCodeHarnessConfig},
     },
-    timing::{POLL_INTERVAL, THREAD_LEASE, THREAD_RENEW_INTERVAL, unix_millis},
+    timing::{THREAD_LEASE, THREAD_RENEW_INTERVAL, instant_at, unix_millis},
     tools::{WorkspaceRequest, WorkspaceTool},
 };
 
@@ -152,9 +153,14 @@ async fn claim(
     harnesses: &Harnesses,
     owner: &str,
 ) -> Result<()> {
+    let mut changes = database.subscribe();
     loop {
+        let checked_at = Utc::now();
         let Some(lease) = database.claim_thread(owner, THREAD_LEASE).await? else {
-            sleep(POLL_INTERVAL).await;
+            let expiry = database.next_thread_lease_expiry(checked_at).await?;
+            changes
+                .changed(|signal| matches!(signal, Signal::Thread { .. }), expiry)
+                .await?;
             continue;
         };
         let database = database.clone();
@@ -411,7 +417,8 @@ fn harness_call<'a, H: Harness>(
 }
 
 /// Waits for log rows after `after` in `lease`'s thread, as stored, or until `wake_at` (Unix
-/// milliseconds) passes with none, moving `calling` along meanwhile.
+/// milliseconds) passes with none, moving `calling` along meanwhile. A row joining the log or
+/// a checkpoint that lets `calling` start is a change to the thread or its workspace.
 #[instrument(skip_all)]
 async fn wait<'a>(
     database: &'a Database,
@@ -422,17 +429,27 @@ async fn wait<'a>(
     store: &'a dyn FileStore,
     client: &'a Client,
 ) -> Result<Vec<database::LogRow>> {
+    let thread = lease.thread();
+    let concerns = |signal| match signal {
+        Signal::Thread { thread: id, .. } => id == thread.id,
+        Signal::Workspace(workspace) => workspace == thread.workspace_id,
+    };
+    let deadline = wake_at.map(instant_at);
+    let mut changes = database.subscribe();
     loop {
-        let rows = read_stored(database, lease.thread().id, after).await?;
+        let rows = read_stored(database, thread.id, after).await?;
         if !rows.is_empty() || wake_at.is_some_and(|wake_at| wake_at <= unix_millis()) {
             return Ok(rows);
         }
         match calling.as_deref_mut() {
             Some(call) => {
-                call.progress(lease, database, store, client, POLL_INTERVAL)
-                    .await?
+                call.start(lease, database, store, client).await?;
+                tokio::select! {
+                    answered = call.answered() => answered?,
+                    changed = changes.changed(concerns, deadline) => changed?,
+                }
             }
-            None => sleep(POLL_INTERVAL).await,
+            None => changes.changed(concerns, deadline).await?,
         }
     }
 }

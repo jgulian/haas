@@ -1,20 +1,20 @@
+use std::time::Duration;
+
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
 
 use super::*;
 use crate::{
-    database::{Commit, Consistency, EntryType, ModelCaller, NewEntry},
+    database::{Commit, Consistency, EntryType, ModelCaller, NewEntry, postgres::ScratchDatabase},
     harness::{
         HarnessType,
-        manager::tests::{plain_thread, postgres::ScratchDatabase, thread_database},
+        manager::tests::{plain_thread, thread_database},
         test_support::{TestStore, endpoint},
     },
     timing::THREAD_LEASE,
     vm::Usage,
 };
-
-const INTERVAL: Duration = Duration::from_millis(20);
 
 fn committed(commit: Commit) -> (Vec<EventId>, EventId) {
     match commit {
@@ -108,10 +108,10 @@ async fn a_call_waits_for_the_checkpoint_its_consistency_asks_for_then_answers_i
     headers.insert("authorization", HeaderValue::from_static("Bearer secret"));
     let client = Client::new();
     let mut call = HarnessCall::new(model, NativeCall { url, headers }, body);
-    call.progress(&lease, &database, &*test.store, &client, INTERVAL)
+    call.start(&lease, &database, &*test.store, &client)
         .await
         .unwrap();
-    assert!(received.lock().unwrap().is_empty());
+    assert!(matches!(call.stage, Stage::Held { .. }));
 
     let event = workspace.next_event().await.unwrap().unwrap();
     assert_eq!(event.request, ids[0]);
@@ -126,19 +126,18 @@ async fn a_call_waits_for_the_checkpoint_its_consistency_asks_for_then_answers_i
         .await
         .unwrap()
         .unwrap();
-    let answer = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            call.progress(&lease, &database, &*test.store, &client, INTERVAL)
-                .await
-                .unwrap();
-            let rows = database.read_log(thread, model, 100).await.unwrap();
-            if let Some(row) = rows.into_iter().find(|row| row.responds_to == Some(model)) {
-                return row;
-            }
-        }
-    })
-    .await
-    .expect("the released call is sent and answered");
+    call.start(&lease, &database, &*test.store, &client)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), call.answered())
+        .await
+        .expect("the released call is sent and answered")
+        .unwrap();
+    let rows = database.read_log(thread, model, 100).await.unwrap();
+    let answer = rows
+        .into_iter()
+        .find(|row| row.responds_to == Some(model))
+        .expect("the answer is in the log");
 
     assert_eq!(answer.entry_type, EntryType::Response);
     assert_eq!(

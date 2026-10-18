@@ -1,7 +1,8 @@
 //! The websocket through which a client answers the model and client requests of its
 //! workspaces' threads. A connection subscribes once, becomes its workspaces' only responder,
-//! and then polls the database: it sends each open request once, withdraws requests that are
-//! no longer open, and writes the client's answers as responses. Start at [`connect`].
+//! and then, whenever a commit changes one of its workspaces or their threads, reads the
+//! database: it sends each open request once, withdraws requests that are no longer open, and
+//! writes the client's answers as responses. Start at [`connect`].
 
 use std::{collections::HashSet, ops::ControlFlow};
 
@@ -15,7 +16,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::time::{MissedTickBehavior, interval};
 use tracing::instrument;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -23,10 +23,9 @@ use uuid::Uuid;
 use super::SUPERSEDED;
 use crate::{
     database::{
-        Append, Database, EntryType, EventId, PendingRequest, Target, ThreadId, WorkspaceId,
+        Append, Database, EntryType, EventId, PendingRequest, Signal, Target, ThreadId, WorkspaceId,
     },
     harness::{Event, contract::Response},
-    timing::POLL_INTERVAL,
 };
 
 /// How many log rows to read at a time when looking for rows that close requests.
@@ -41,7 +40,7 @@ pub(super) struct Responder {
     id: String,
     workspaces: Vec<WorkspaceId>,
     targets: Vec<Target>,
-    /// Requests sent on this connection that were still open at the last poll.
+    /// Requests sent on this connection that were still open at the last catch-up.
     sent: HashSet<(ThreadId, EventId)>,
 }
 
@@ -139,12 +138,20 @@ pub(super) async fn connect(
 
 impl Responder {
     async fn serve(database: Database, socket: WebSocket) -> Result<()> {
+        let mut changes = database.subscribe();
         let Some(mut responder) = Self::subscribe(database, socket).await? else {
             return Ok(());
         };
-        let mut poll = interval(POLL_INTERVAL);
-        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        if responder.catch_up().await?.is_break() {
+            return Ok(());
+        }
         loop {
+            let workspaces = &responder.workspaces;
+            let concerns = |signal| match signal {
+                Signal::Thread { workspace, .. } | Signal::Workspace(workspace) => {
+                    workspaces.contains(&workspace)
+                }
+            };
             let flow = tokio::select! {
                 message = responder.socket.recv() => match message {
                     Some(Ok(Message::Text(text))) => responder.receive(&text).await?,
@@ -154,7 +161,10 @@ impl Responder {
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => ControlFlow::Continue(()),
                     Some(Ok(Message::Close(_)) | Err(_)) | None => ControlFlow::Break(()),
                 },
-                _ = poll.tick() => responder.poll().await?,
+                changed = changes.changed(concerns, None) => {
+                    changed?;
+                    responder.catch_up().await?
+                }
             };
             if flow.is_break() {
                 return Ok(());
@@ -218,8 +228,9 @@ impl Responder {
         }
     }
 
-    /// Sends newly open requests and withdraws those no longer open.
-    async fn poll(&mut self) -> Result<ControlFlow<()>> {
+    /// Sends newly open requests and withdraws those no longer open, or ends the connection
+    /// once a newer one took a workspace.
+    async fn catch_up(&mut self) -> Result<ControlFlow<()>> {
         if !self.owns_workspaces().await? {
             return self.supersede().await;
         }

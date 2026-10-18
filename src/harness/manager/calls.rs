@@ -9,13 +9,12 @@
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration;
+use std::future::pending;
 
 use anyhow::Result;
 use futures_util::future::BoxFuture;
 use reqwest::Client;
 use serde_json::Value;
-use tokio::time::sleep;
 
 use super::images::LogImages;
 use crate::{
@@ -55,19 +54,17 @@ impl<'a> HarnessCall<'a> {
         self.request
     }
 
-    /// Send the call once nothing before its request waits for a checkpoint, then let it run
-    /// for up to `interval`. A call that finishes appends its answer to the thread's log.
+    /// Starts sending the call if it is held and nothing before its request waits for a
+    /// checkpoint any more; [`HarnessCall::answered`] runs it.
     ///
     /// # Errors
-    /// - The database or file store fails. The call ends unanswered, and the session is
-    ///   reopened from the log.
-    pub(super) async fn progress(
+    /// - The database fails.
+    pub(super) async fn start(
         &mut self,
         lease: &ThreadLease,
         database: &'a Database,
         store: &'a dyn FileStore,
         client: &'a Client,
-        interval: Duration,
     ) -> Result<()> {
         if let Stage::Held { .. } = self.stage
             && !lease
@@ -92,16 +89,24 @@ impl<'a> HarnessCall<'a> {
                 Ok(())
             }));
         }
+
+        Ok(())
+    }
+
+    /// Runs a call [`HarnessCall::start`] started until its answer is in the thread's log, and
+    /// never returns for a call that isn't sending. Dropping it pauses the call, which the next
+    /// wait goes on with.
+    ///
+    /// # Errors
+    /// - The database or file store fails. The call ends unanswered, and the session is
+    ///   reopened from the log.
+    pub(super) async fn answered(&mut self) -> Result<()> {
         let Stage::Sending(sending) = &mut self.stage else {
-            sleep(interval).await;
-            return Ok(());
+            return pending().await;
         };
-        tokio::select! {
-            sent = sending => {
-                self.stage = Stage::Answered;
-                sent
-            }
-            () = sleep(interval) => Ok(()),
-        }
+        let sent = sending.await;
+        self.stage = Stage::Answered;
+
+        sent
     }
 }

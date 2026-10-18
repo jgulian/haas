@@ -4,12 +4,15 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    database::{Commit, Consistency, ModelCaller, NewEntry, ThreadLease, WorkspaceId},
+    database::{
+        Commit, Consistency, ModelCaller, NewEntry, ThreadLease, WorkspaceId,
+        postgres::ScratchDatabase,
+    },
     harness::{
         HarnessType,
         manager::{
             new_entry,
-            tests::{plain_thread, postgres::ScratchDatabase, thread_database},
+            tests::{plain_thread, thread_database},
         },
         test_support::row,
     },
@@ -224,7 +227,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
         reasoning_effort: None,
     });
     let id = ask(&database, &lease, &spawn).await;
-    answerer.poll(&database).await.unwrap();
+    answerer.catch_up(&database).await.unwrap();
     let Some(AgentResponse::Spawned { thread: child }) = answer_to(&database, parent, id).await
     else {
         panic!("a spawn is answered with its child");
@@ -267,7 +270,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
         },
     };
     let id = ask(&database, &lease, &message).await;
-    answerer.poll(&database).await.unwrap();
+    answerer.catch_up(&database).await.unwrap();
     let Some(AgentResponse::Interacted {
         previous,
         message: Some(written),
@@ -292,7 +295,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
         timeout_ms: Some(0),
     };
     let id = ask(&database, &lease, &wait).await;
-    answerer.poll(&database).await.unwrap();
+    answerer.catch_up(&database).await.unwrap();
     assert_eq!(
         answer_to(&database, parent, id).await,
         Some(AgentResponse::Waited {
@@ -307,7 +310,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
         timeout_ms: None,
     };
     let id = ask(&database, &lease, &wait).await;
-    answerer.poll(&database).await.unwrap();
+    answerer.catch_up(&database).await.unwrap();
     assert_eq!(answer_to(&database, parent, id).await, None);
     let child_lease = database
         .claim_thread("child", Duration::from_secs(30))
@@ -327,7 +330,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
         )
         .await
         .unwrap();
-    answerer.poll(&database).await.unwrap();
+    answerer.catch_up(&database).await.unwrap();
     let completed = AgentState {
         thread: child,
         name: Some("Ada".into()),
@@ -345,7 +348,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
 
     // A restarted answerer recounts the child's turns and tells the parent nothing twice.
     let mut restarted = Answerer::default();
-    restarted.poll(&database).await.unwrap();
+    restarted.catch_up(&database).await.unwrap();
     let parent_log = whole_log(&database, parent).await;
     assert_eq!(notices(&parent_log), [completed]);
 
@@ -355,7 +358,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
         input: AgentInput::Close,
     };
     let id = ask(&database, &lease, &close).await;
-    answerer.poll(&database).await.unwrap();
+    answerer.catch_up(&database).await.unwrap();
     assert_eq!(
         answer_to(&database, parent, id).await,
         Some(AgentResponse::Interacted {
@@ -364,7 +367,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
         })
     );
     let id = ask(&database, &lease, &AgentRequest::List).await;
-    answerer.poll(&database).await.unwrap();
+    answerer.catch_up(&database).await.unwrap();
     assert_eq!(
         answer_to(&database, parent, id).await,
         Some(AgentResponse::Listed {
@@ -405,7 +408,7 @@ async fn a_forked_child_starts_from_its_parent_s_finished_turns_without_notices_
         reasoning_effort: None,
     });
     let id = ask(&database, &lease, &spawn).await;
-    answerer.poll(&database).await.unwrap();
+    answerer.catch_up(&database).await.unwrap();
     let Some(AgentResponse::Spawned { thread: child }) = answer_to(&database, parent, id).await
     else {
         panic!("a fork is answered with its child");
@@ -429,8 +432,8 @@ async fn a_forked_child_starts_from_its_parent_s_finished_turns_without_notices_
     assert_eq!(record.metadata.forked_through, Some(parent_log[2].id));
 
     // The copied turn is the parent's, so the parent hears nothing about it.
-    answerer.poll(&database).await.unwrap();
-    Answerer::default().poll(&database).await.unwrap();
+    answerer.catch_up(&database).await.unwrap();
+    Answerer::default().catch_up(&database).await.unwrap();
     let parent_log = whole_log(&database, parent).await;
     assert!(notices(&parent_log).is_empty());
 }

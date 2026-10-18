@@ -13,7 +13,7 @@
 //! - [`workspace`]: the workspace service, which builds workspace VMs and runs their requests.
 //! - [`vm`]: the VMs behind workspaces, with QEMU as the backend.
 //! - [`tools`]: the workspace operations harnesses request.
-//! - [`timing`]: the poll intervals, lease durations and timeouts the units choose.
+//! - [`timing`]: the lease durations and timeouts the units choose.
 //! - [`capabilities`]: what a workspace VM is given beyond the secure core, such as relay
 //!   networking.
 //!
@@ -31,9 +31,10 @@
     )
 )]
 //!
-//! A turn, end to end. The units never call each other for a turn: each one polls the database every
-//! [`timing::POLL_INTERVAL`] for work and writes its answer back. `thread` requests, a subagent's
-//! spawn or wait, take the same path as model requests but are answered by the harness manager.
+//! A turn, end to end. The units never call each other for a turn: each one waits for the
+//! database to announce work (a [`database::Subscription`]) and writes its answer back.
+//! `thread` requests, a subagent's spawn or wait, take the same path as model requests but are
+//! answered by the harness manager.
 //!
 //! ```mermaid
 //! sequenceDiagram
@@ -51,7 +52,7 @@
 //!     %% client: read
 //!     SDK->>API: GET /threads/{id}/log, polled until the turn finishes
 //!     %% span: manager::drive
-//!     HM->>DB: claim the thread and take its lease [polled after {{threads::append -> manager::drive}}]
+//!     HM->>DB: claim the thread and take its lease [woken after {{threads::append -> manager::drive}}]
 //!     %% span: manager::drive > codex::open | manager::drive > opencode::open
 //!     %% span: manager::drive > codex::advance | manager::drive > opencode::advance
 //!     HM->>H: open the session from the log, then advance it with new rows [open takes {{codex::open | opencode::open}}]
@@ -62,7 +63,7 @@
 //!         HM->>DB: commit request rows, and a workspace_events row for each workspace request [takes {{thread_lease::commit}}]
 //!         alt workspace request
 //!             %% span: holder::answer
-//!             WS->>DB: take the next event in sequence order [polled after {{thread_lease::commit -> holder::answer}}]
+//!             WS->>DB: take the next event in sequence order [woken after {{thread_lease::commit -> holder::answer}}]
 //!             %% span end: holder::answer
 //!             WS->>VM: run the request [HaaS latency {{holder::answer}}]
 //!             opt the request or the workspace's consistency asks for a checkpoint
@@ -73,7 +74,7 @@
 //!             WS->>DB: write the response row, with the checkpoint if one was taken [takes {{workspace_lease::respond}}]
 //!         else model or client request
 //!             %% span: responder::offer
-//!             API->>DB: the responder finds the pending request [polled after {{thread_lease::commit -> responder::offer}}]
+//!             API->>DB: the responder finds the pending request [woken after {{thread_lease::commit -> responder::offer}}]
 //!             %% client: request
 //!             API->>SDK: send it over the /responder websocket
 //!             %% client: answer
@@ -82,7 +83,7 @@
 //!             API->>DB: write the response row [takes {{responder::answer}}]
 //!         end
 //!         %% span end: manager::drive > manager::wait
-//!         HM->>DB: see the response rows [polled after {{workspace_lease::respond | responder::answer -> end of manager::wait}}]
+//!         HM->>DB: see the response rows [woken after {{workspace_lease::respond | responder::answer -> end of manager::wait}}]
 //!         %% span: manager::drive > codex::advance | manager::drive > opencode::advance
 //!         HM->>H: advance the session with them
 //!     end

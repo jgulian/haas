@@ -19,16 +19,17 @@ SCHEMA = ROOT / "src/database/schema.sql"
 USES = re.compile(r'"haas::(\w+)[^"]*" -> "haas::(\w+)[^"]*" \[label="uses"')
 # A node line for a top-level module, so modules with no edges still show.
 MODULE = re.compile(r'^\s*"haas::(\w+)" \[label="[^"|]*mod\|', re.MULTILINE)
+# A table's statement in the schema, which ends with the first line that closes it.
+TABLE = re.compile(r"^CREATE TABLE .*?^\);", re.MULTILINE | re.DOTALL)
 
 
 def schema_diagram() -> str:
-    """An entity-relationship diagram of the database schema, read back from an in-memory
-    SQLite database, which parses the schema without a Postgres server."""
+    """An entity-relationship diagram of the database schema's tables, read back from an
+    in-memory SQLite database, which parses them without a Postgres server."""
     database = sqlite3.connect(":memory:")
     # SQLite has no identity columns; the diagram shows only that the column is the key.
-    database.executescript(
-        SCHEMA.read_text().replace(" GENERATED ALWAYS AS IDENTITY", "")
-    )
+    tables = "\n".join(TABLE.findall(SCHEMA.read_text()))
+    database.executescript(tables.replace(" GENERATED ALWAYS AS IDENTITY", ""))
     tables = [
         name
         for (name,) in database.execute(

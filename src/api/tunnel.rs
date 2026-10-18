@@ -24,7 +24,6 @@ use serde::Serialize;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
-    time::sleep,
 };
 use tracing::instrument;
 use utoipa::ToSchema;
@@ -34,8 +33,7 @@ use super::{
     error::{ApiError, ErrorBody},
 };
 use crate::{
-    database::{Database, WorkspaceId},
-    timing::POLL_INTERVAL,
+    database::{Database, Signal, WorkspaceId},
     workspace::tunnel::{ControlEvent, TunnelHeader, TunnelOpen},
 };
 
@@ -166,6 +164,8 @@ async fn carry(
 
 /// Follows the workspace's tunnel from one holder to the next, relaying each announced stream
 /// to the client, until the client closes `socket` or a newer control connection supersedes it.
+/// While no holder can be reached, it waits for the workspace to change, as a new holder's
+/// claim and tunnel address do.
 ///
 /// # Errors
 /// - The database or the websocket fails.
@@ -177,6 +177,7 @@ async fn hold(database: &Database, workspace: WorkspaceId, socket: WebSocket) ->
         open: TunnelOpen::Control,
     };
     let follow = async {
+        let mut changes = database.subscribe();
         loop {
             if let Some(address) = database.workspace_tunnel(workspace).await?
                 && let Ok(connection) = header.connect(address).await
@@ -212,7 +213,9 @@ async fn hold(database: &Database, workspace: WorkspaceId, socket: WebSocket) ->
                     }
                 }
             }
-            sleep(POLL_INTERVAL).await;
+            changes
+                .changed(|signal| signal == Signal::Workspace(workspace), None)
+                .await?;
         }
     };
     // The client sends nothing; the websocket's end is the client closing it.
