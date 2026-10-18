@@ -36,9 +36,7 @@ use tracing::instrument;
 
 pub use devices::{DeviceConfig, Gpu, Resources};
 pub use records::{
-    Append, ClientRequest, Consistency, EntryType, EventId, Issuer, Keyed, LogRow, ModelCaller,
-    NewEntry, NewThread, PendingRequest, SequenceIndex, Target, ThreadId, ThreadMetadata,
-    ThreadRecord, Usage, WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
+    Append, ClientRequest, Consistency, EntryType, EventId, HarnessEndpoint, Issuer, Keyed, LogRow, ModelCaller, NewEntry, NewThread, PendingRequest, SequenceIndex, Target, ThreadId, ThreadMetadata, ThreadRecord, Usage, WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
 };
 use signals::Listener;
 pub use signals::{Signal, Subscription};
@@ -67,8 +65,7 @@ const UNCHECKPOINTED: &str = "FROM workspaces uw, workspace_events ue, thread_lo
                                 AND ur.responds_to = ue.request_event_id";
 
 /// Selects the results in `thread` that a request with `target` waits for: those the checkpoint
-/// doesn't hold, when the workspace's consistency makes model or client requests wait, and
-/// always for a subagent request, whose effects on other threads a rollback can't undo. All
+/// doesn't hold, when the workspace's consistency makes model or client requests wait. All
 /// arguments are SQL expressions; `workspace` is `thread`'s workspace.
 ///
 /// # Assumptions
@@ -78,8 +75,7 @@ fn checkpoint_waits(workspace: &str, thread: &str, target: &str) -> String {
     format!(
         "SELECT 1 {UNCHECKPOINTED} AND uw.id = {workspace} AND ue.thread_id = {thread} \
          AND (({target} = 'model' AND uw.model_consistency) \
-           OR ({target} = 'client' AND uw.external_tool_consistency) \
-           OR {target} = 'thread')"
+           OR ({target} = 'client' AND uw.external_tool_consistency))"
     )
 }
 
@@ -380,86 +376,6 @@ impl Database {
         })
     }
 
-    /// Answers `parent`'s spawn `request` in one transaction: creates `child` with the `forked`
-    /// rows copied as they are, adds `prompt` as the next response, then appends `answer(child)`
-    /// as the request's response. Nothing is written unless the answer is appended, and the
-    /// returned [`Append`] is the answer's.
-    ///
-    /// # Assumptions
-    /// - `forked` is in log order, and the child's `metadata.forked_through` names its last row.
-    pub async fn spawn(
-        &self,
-        parent: ThreadId,
-        request: EventId,
-        child: &NewThread,
-        forked: &[LogRow],
-        prompt: &Value,
-        answer: impl FnOnce(ThreadId) -> Result<Value>,
-    ) -> Result<Append> {
-        let mut transaction = self.pool.begin().await?;
-        let prompt_id = forked.last().map_or(1, |row| row.event_id.0 + 1);
-        let created = child.insert(&mut *transaction, prompt_id + 1, None).await?;
-        for row in forked {
-            sqlx::query(
-                "INSERT INTO thread_log \
-                 (thread_id, event_id, type, target, responds_to, event_data, issuer) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(created.0)
-            .bind(row.event_id.0)
-            .bind(row.entry_type.as_sql())
-            .bind(row.target.map(Target::as_sql))
-            .bind(row.responds_to.map(|id| id.0))
-            .bind(row.data.to_string())
-            .bind(row.issuer.as_sql())
-            .execute(&mut *transaction)
-            .await?;
-        }
-        sqlx::query(
-            "INSERT INTO thread_log (thread_id, event_id, type, event_data) \
-             VALUES ($1, $2, 'response', $3)",
-        )
-        .bind(created.0)
-        .bind(prompt_id)
-        .bind(prompt.to_string())
-        .execute(&mut *transaction)
-        .await?;
-        let appended = append(&mut transaction, parent, Some(request), &answer(created)?).await?;
-        if matches!(appended, Append::Appended(_)) {
-            transaction.commit().await?;
-        }
-
-        Ok(appended)
-    }
-
-    /// Answers `caller`'s `request` in one transaction: appends `message`, if any, to
-    /// `target`, then appends `answer` as the request's response, given the message's event ID
-    /// when `target` was alive to take it. Nothing is written unless the answer is appended,
-    /// and the returned [`Append`] is the answer's.
-    pub async fn interact(
-        &self,
-        caller: ThreadId,
-        request: EventId,
-        target: ThreadId,
-        message: Option<&Value>,
-        answer: impl FnOnce(Option<EventId>) -> Result<Value>,
-    ) -> Result<Append> {
-        let mut transaction = self.pool.begin().await?;
-        let written = match message {
-            Some(message) => match append(&mut transaction, target, None, message).await? {
-                Append::Appended(id) => Some(id),
-                _ => None,
-            },
-            None => None,
-        };
-        let appended = append(&mut transaction, caller, Some(request), &answer(written)?).await?;
-        if matches!(appended, Append::Appended(_)) {
-            transaction.commit().await?;
-        }
-
-        Ok(appended)
-    }
-
     /// Log rows after `after`, in order.
     pub async fn read_log(
         &self,
@@ -468,7 +384,8 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<LogRow>> {
         sqlx::query(
-            "SELECT event_id, type, target, responds_to, event_data, issuer FROM thread_log \
+            "SELECT event_id, type, target, responds_to, event_data, harness_time, issuer \
+             FROM thread_log \
              WHERE thread_id = $1 AND event_id > $2 ORDER BY event_id LIMIT $3",
         )
         .bind(thread.0)
@@ -521,8 +438,7 @@ impl Database {
     /// Requests with one of `targets` and no response on alive threads, ordered by thread and
     /// event. With a `connection`, only threads of the workspaces it is the responder for. A
     /// request isn't pending while an earlier result in its thread is one it waits for under
-    /// the workspace's consistency, or, for a subagent request, always; it becomes pending once a
-    /// checkpoint holds that result.
+    /// the workspace's consistency; it becomes pending once a checkpoint holds that result.
     ///
     /// # Assumptions
     /// - `targets` is not empty.

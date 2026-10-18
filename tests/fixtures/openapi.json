@@ -155,7 +155,7 @@
             }
           },
           "409": {
-            "description": "The workspace is dead",
+            "description": "The workspace is dead, or its model consistency can't hold for the thread's model calls",
             "content": {
               "application/json": {
                 "schema": {
@@ -835,7 +835,7 @@
       },
       "Consistency": {
         "type": "object",
-        "description": "Which kinds of results, once delivered to a harness, are never rolled back. It belongs to the\nworkspace because only a workspace result is speculative until a checkpoint contains it;\nevery other result is rolled back only because it followed one. Every thread on the workspace,\nsubagents included, follows it. A subagent request always waits, so it's never rolled back.\n\nThe workspace service enforces `workspace` by checkpointing every request. For `model`,\n`external_tool` and subagent requests, the harness manager puts a checkpoint request ahead of\na request that would wait, and the request isn't pending until that checkpoint is answered.",
+        "description": "Which kinds of results, once delivered to a harness, are never rolled back. It belongs to the\nworkspace because only a workspace result is speculative until a checkpoint contains it;\nevery other result is rolled back only because it followed one. Every thread on the workspace,\nsubagents included, follows it.\n\nThe workspace service enforces `workspace` by checkpointing every request. For `model` and\n`external_tool` requests, the harness manager puts a checkpoint request ahead of a request\nthat would wait, and the request isn't pending until that checkpoint is answered.",
         "properties": {
           "external_tool": {
             "type": "boolean",
@@ -844,7 +844,7 @@
           },
           "model": {
             "type": "boolean",
-            "description": "A model request waits until every earlier workspace result in its thread is durable.",
+            "description": "A model request waits until every earlier workspace result in its thread is durable.\nWithout `workspace`, it can't hold for a thread whose harness calls a `proprietary`\nendpoint, so such a thread is refused.",
             "default": false
           },
           "workspace": {
@@ -965,6 +965,14 @@
         },
         "additionalProperties": false
       },
+      "HarnessEndpoint": {
+        "type": "string",
+        "description": "Where a harness that makes its own model calls sends them.",
+        "enum": [
+          "standard",
+          "proprietary"
+        ]
+      },
       "HarnessType": {
         "type": "string",
         "enum": [
@@ -1016,6 +1024,14 @@
           "event_id": {
             "$ref": "#/components/schemas/EventId"
           },
+          "harness_time": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the harness did what a `log` row records, in Unix milliseconds on the harness's own\nclock, if the harness reported it."
+          },
           "responds_to": {
             "oneOf": [
               {
@@ -1044,12 +1060,37 @@
         }
       },
       "ModelCaller": {
-        "type": "string",
-        "description": "Who makes a thread's model calls. Either way each call is a `model` request in the log, sent\nonly once the workspace's consistency lets it be.",
-        "enum": [
-          "client",
-          "harness"
-        ]
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "The harness's calls come to HaaS, and the connected client's responder answers each one\nas a `model` request in the log, sent only once the workspace's consistency lets it be.",
+            "enum": [
+              "client"
+            ]
+          },
+          {
+            "type": "object",
+            "description": "The harness makes its own calls, through `endpoint`; no client needs to be connected.",
+            "required": [
+              "harness"
+            ],
+            "properties": {
+              "harness": {
+                "type": "object",
+                "description": "The harness makes its own calls, through `endpoint`; no client needs to be connected.",
+                "required": [
+                  "endpoint"
+                ],
+                "properties": {
+                  "endpoint": {
+                    "$ref": "#/components/schemas/HarnessEndpoint"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "description": "Who makes a thread's model calls."
       },
       "NetworkConfig": {
         "type": "object",
@@ -1379,8 +1420,7 @@
         "enum": [
           "model",
           "workspace",
-          "client",
-          "thread"
+          "client"
         ]
       },
       "ThreadCreated": {
@@ -1415,19 +1455,8 @@
           "depth": {
             "type": "integer",
             "format": "int32",
-            "description": "How many ancestors the thread has, 0 for a root. Only a spawn sets it; the API rejects it.",
+            "description": "How many ancestors the thread has, 0 for a root. Only the harness manager sets it, for a\nchild the harness started; the API rejects it.",
             "minimum": 0
-          },
-          "forked_through": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/EventId",
-                "description": "A forked child's last row copied from its parent: its own log starts after it. Only a\nspawn sets it; the API rejects it."
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "model": {
             "type": "string",

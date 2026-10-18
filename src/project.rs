@@ -26,7 +26,9 @@
 //!   - [`external_tool`](Consistency::external_tool): the same for client tool requests.
 //!   - [`workspace`](Consistency::workspace): a workspace result is delivered only once a
 //!     checkpoint contains it, so nothing is ever rolled back.
-//!   - Whatever the consistency, a subagent request waits, so it's never rolled back.
+//!   - A thread whose harness calls a [proprietary](crate::database::HarnessEndpoint::Proprietary)
+//!     endpoint can't have its model calls held back, so a workspace with `model` but not
+//!     `workspace` consistency refuses it.
 //!
 //! ## Non-guarantees
 //!

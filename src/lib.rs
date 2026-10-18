@@ -23,8 +23,6 @@
 //!
 //! A turn, end to end. The units never call each other for a turn: each one waits for the
 //! database to announce work (a [`database::Subscription`]) and writes its answer back.
-//! `thread` requests, a subagent's spawn or wait, take the same path as model requests but are
-//! answered by the harness manager.
 //!
 //! [`turn.mmd`](diagram:src/diagrams/turn.mmd)
 //!

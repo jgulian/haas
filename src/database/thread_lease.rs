@@ -78,7 +78,7 @@ impl ThreadLease {
 
     /// Whether a request with `target` waits for a checkpoint: a result in the thread before
     /// `before`, or any result when `before` is `None` (a request committed now), is one the
-    /// workspace's consistency, or for a subagent request always, makes it wait for. A committed
+    /// workspace's consistency makes it wait for. A committed
     /// request with no answer that doesn't wait is pending.
     pub async fn waits_for_checkpoint(
         &self,
@@ -112,18 +112,26 @@ impl ThreadLease {
     ) -> Result<Commit> {
         let committed = entries.len();
         if entries.is_empty() {
-            entries.push(NewEntry::Log(Value::Null));
+            entries.push(NewEntry::Log {
+                data: Value::Null,
+                harness_time: None,
+            });
         }
         let count = entries.len() as i64;
         let mut types = Vec::with_capacity(entries.len());
         let mut targets = Vec::with_capacity(entries.len());
         let mut data = Vec::with_capacity(entries.len());
+        let mut harness_times = Vec::with_capacity(entries.len());
         for entry in entries {
             match entry {
-                NewEntry::Log(logged) => {
+                NewEntry::Log {
+                    data: logged,
+                    harness_time,
+                } => {
                     types.push(EntryType::Log.as_sql());
                     targets.push(None);
                     data.push(logged.to_string());
+                    harness_times.push(harness_time);
                 }
                 NewEntry::Request {
                     target,
@@ -132,6 +140,7 @@ impl ThreadLease {
                     types.push(EntryType::Request.as_sql());
                     targets.push(Some(target.as_sql()));
                     data.push(requested.to_string());
+                    harness_times.push(None);
                 }
             }
         }
@@ -139,11 +148,11 @@ impl ThreadLease {
         // through each entry.
         let row = sqlx::query(
             "WITH entries AS ( \
-                 SELECT position, type, target, data, \
+                 SELECT position, type, target, data, harness_time, \
                      COUNT(*) FILTER (WHERE target = 'workspace') \
                          OVER (ORDER BY position) AS queued \
-                 FROM UNNEST($4::TEXT[], $5::TEXT[], $6::TEXT[]) \
-                     WITH ORDINALITY AS entry (type, target, data, position)), \
+                 FROM UNNEST($4::TEXT[], $5::TEXT[], $6::TEXT[], $9::BIGINT[]) \
+                     WITH ORDINALITY AS entry (type, target, data, harness_time, position)), \
              thread AS ( \
                  UPDATE threads SET next_event_id = next_event_id + $7, \
                      lease_owner = CASE WHEN $8 THEN NULL ELSE lease_owner END, \
@@ -157,9 +166,10 @@ impl ThreadLease {
                  WHERE id = (SELECT workspace_id FROM thread) AND requests.count > 0 \
                  RETURNING next_sequence_index - requests.count AS first), \
              logged AS ( \
-                 INSERT INTO thread_log (thread_id, event_id, type, target, event_data, issuer) \
+                 INSERT INTO thread_log \
+                     (thread_id, event_id, type, target, event_data, harness_time, issuer) \
                  SELECT $1, thread.first + entries.position - 1, entries.type, entries.target, \
-                     entries.data, 'harness' \
+                     entries.data, entries.harness_time, 'harness' \
                  FROM thread, entries), \
              queued AS ( \
                  INSERT INTO workspace_events \
@@ -177,6 +187,7 @@ impl ThreadLease {
         .bind(data)
         .bind(count)
         .bind(release)
+        .bind(harness_times)
         .fetch_optional(&self.database.pool)
         .await?;
         let Some(row) = row else {

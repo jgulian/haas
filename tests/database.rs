@@ -4,8 +4,8 @@ use anyhow::Result;
 use haas::{
     database::{
         Append, ClientRequest, Commit, Consistency, Database, DeviceConfig, EntryType, EventId,
-        Issuer, Keyed, LogRow, ModelCaller, NewEntry, Resources, SequenceIndex, Target, ThreadId,
-        Usage, WorkspaceId, WorkspaceRecord, WorkspaceState,
+        HarnessEndpoint, Issuer, Keyed, LogRow, ModelCaller, NewEntry, Resources, SequenceIndex,
+        Target, ThreadId, Usage, WorkspaceId, WorkspaceRecord, WorkspaceState,
     },
     harness::HarnessType,
 };
@@ -203,7 +203,10 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
             .commit(
                 message,
                 vec![
-                    NewEntry::Log(json!({ "step": 1 })),
+                    NewEntry::Log {
+                        data: json!({ "step": 1 }),
+                        harness_time: None,
+                    },
                     request(Target::Workspace, json!({ "tool": "echo" })),
                     request(Target::Client, json!({ "tool": "open" })),
                 ],
@@ -435,7 +438,14 @@ async fn a_taken_over_lease_can_no_longer_write() -> Result<()> {
     assert!(!crashed.renew(LEASE).await?);
     assert_eq!(
         crashed
-            .commit(message, vec![NewEntry::Log(json!("stale"))], false)
+            .commit(
+                message,
+                vec![NewEntry::Log {
+                    data: json!("stale"),
+                    harness_time: None,
+                }],
+                false
+            )
             .await?,
         Commit::LeaseLost
     );
@@ -446,7 +456,14 @@ async fn a_taken_over_lease_can_no_longer_write() -> Result<()> {
     );
     let ids = committed(
         current
-            .commit(message, vec![NewEntry::Log(json!("fresh"))], false)
+            .commit(
+                message,
+                vec![NewEntry::Log {
+                    data: json!("fresh"),
+                    harness_time: None,
+                }],
+                false,
+            )
             .await?,
     );
     assert_eq!(ids, [EventId(2)]);
@@ -521,7 +538,14 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
     assert_eq!(log[2].data, json!({ "from": 3 }));
     assert_eq!(
         lease
-            .commit(speculative, vec![NewEntry::Log(json!("stale"))], false)
+            .commit(
+                speculative,
+                vec![NewEntry::Log {
+                    data: json!("stale"),
+                    harness_time: None,
+                }],
+                false
+            )
             .await?,
         Commit::LeaseLost,
         "the harness's lease was taken away"
@@ -559,66 +583,6 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
 }
 
 #[tokio::test]
-async fn a_spawn_creates_its_forked_child_and_answers_the_request_in_one_transaction() -> Result<()>
-{
-    let (database, _scratch) = database().await?;
-    let (workspace, parent) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
-    let message = append(&database, parent, None, json!("hi")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    let ids = committed(
-        lease
-            .commit(
-                message,
-                vec![NewEntry::Request {
-                    target: Target::Thread,
-                    data: json!({ "task": "look around" }),
-                }],
-                false,
-            )
-            .await?,
-    );
-    // The child starts with a copy of the parent's message.
-    let forked = database.read_log(parent, EventId(0), 1).await?;
-    let mut child = new_thread(workspace, Some(parent));
-    child.metadata.forked_through = Some(message);
-    let prompt = json!({ "user": "Look around" });
-    let spawned = database
-        .spawn(parent, ids[0], &child, &forked, &prompt, |child| {
-            Ok(json!({ "child": child }))
-        })
-        .await?;
-    assert_eq!(spawned, Append::Appended(EventId(3)));
-
-    let children = database.children(Some(parent), false).await?;
-    assert_eq!(children.len(), 1);
-    assert_eq!(children[0].workspace_id, workspace);
-    assert_eq!(children[0].metadata.forked_through, Some(message));
-    let log = database.read_log(children[0].id, EventId(0), 100).await?;
-    assert_eq!(
-        kinds(&log),
-        [
-            (1, EntryType::Response, None),
-            (2, EntryType::Response, None),
-        ]
-    );
-    assert_eq!((&log[0].data, &log[1].data), (&json!("hi"), &prompt));
-    let parent_log = database.read_log(parent, ids[0], 100).await?;
-    assert_eq!(kinds(&parent_log), [(3, EntryType::Response, Some(2))]);
-    assert_eq!(parent_log[0].data, json!({ "child": children[0].id }));
-
-    // An answered spawn creates no second child.
-    let again = database
-        .spawn(parent, ids[0], &child, &[], &prompt, |child| {
-            Ok(json!({ "child": child }))
-        })
-        .await?;
-    assert_eq!(again, Append::NotAnswerable);
-    assert_eq!(database.children(Some(parent), false).await?.len(), 1);
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
     let (database, _scratch) = database().await?;
     let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
@@ -629,7 +593,14 @@ async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
     let second = append(&database, thread, None, json!("second")).await?;
     assert_eq!(
         lease
-            .commit(first, vec![NewEntry::Log(json!("answer"))], false)
+            .commit(
+                first,
+                vec![NewEntry::Log {
+                    data: json!("answer"),
+                    harness_time: None,
+                }],
+                false
+            )
             .await?,
         Commit::Stale
     );
@@ -638,7 +609,14 @@ async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
 
     let ids = committed(
         lease
-            .commit(second, vec![NewEntry::Log(json!("answer"))], false)
+            .commit(
+                second,
+                vec![NewEntry::Log {
+                    data: json!("answer"),
+                    harness_time: None,
+                }],
+                false,
+            )
             .await?,
     );
     assert_eq!(ids, [EventId(3)]);
@@ -967,7 +945,10 @@ async fn pending_requests_name_who_makes_their_threads_model_calls() -> Result<(
     let (database, _scratch) = database().await?;
     let (workspace, _) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
     let mut harness = new_thread(workspace, None);
-    harness.metadata.model_calls = ModelCaller::Harness;
+    let standard = ModelCaller::Harness {
+        endpoint: HarnessEndpoint::Standard,
+    };
+    harness.metadata.model_calls = standard;
     let Some(Keyed::Created(thread)) = database.create_thread(&harness, None).await? else {
         panic!("a thread on a live workspace is created");
     };
@@ -993,7 +974,7 @@ async fn pending_requests_name_who_makes_their_threads_model_calls() -> Result<(
             .iter()
             .map(|request| (request.model_calls, request.harness_calls_model()))
             .collect::<Vec<_>>(),
-        [(ModelCaller::Harness, true), (ModelCaller::Harness, false)]
+        [(standard, true), (standard, false)]
     );
 
     Ok(())
@@ -1246,112 +1227,6 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
         before,
         "nothing is past the checkpoint"
     );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_subagent_request_always_waits_for_a_checkpoint() -> Result<()> {
-    let (database, _scratch) = database().await?;
-    let Keyed::Created(workspace) = database
-        .create_workspace(
-            None,
-            None,
-            &DeviceConfig::default(),
-            None,
-            Consistency::default(),
-            None,
-        )
-        .await?
-    else {
-        panic!("a workspace without a key is always created");
-    };
-    let Some(Keyed::Created(thread)) = database
-        .create_thread(&new_thread(workspace, None), None)
-        .await?
-    else {
-        panic!("a thread on a live workspace is created");
-    };
-    let message = append(&database, thread, None, json!("hi")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    committed(
-        lease
-            .commit(
-                message,
-                vec![request(Target::Workspace, json!({ "tool": "first" }))],
-                true,
-            )
-            .await?,
-    );
-
-    // With no consistency asked for, a speculative result holds back only subagent requests.
-    let workspace = database
-        .claim_workspace("workspace", LEASE, |_| true)
-        .await?
-        .unwrap();
-    let event = workspace.next_event().await?.unwrap();
-    let speculative = workspace
-        .respond(&event, &json!("first"), None, None, &Usage::default())
-        .await?
-        .unwrap();
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert!(lease.waits_for_checkpoint(Target::Thread, None).await?);
-    assert!(!lease.waits_for_checkpoint(Target::Model, None).await?);
-    let asked = committed(
-        lease
-            .commit(
-                speculative,
-                vec![
-                    request(Target::Workspace, json!({ "tool": "checkpoint" })),
-                    request(Target::Thread, json!({ "agent": "list" })),
-                    request(Target::Model, json!({ "call": 1 })),
-                ],
-                false,
-            )
-            .await?,
-    );
-    let pending = |target| {
-        let database = database.clone();
-        async move {
-            Ok::<_, anyhow::Error>(
-                database
-                    .pending_requests(None, &[target])
-                    .await?
-                    .into_iter()
-                    .map(|pending| pending.request)
-                    .collect::<Vec<_>>(),
-            )
-        }
-    };
-    assert!(pending(Target::Thread).await?.is_empty());
-    assert_eq!(pending(Target::Model).await?, [asked[2]]);
-    // A request waits only for results before it.
-    assert!(
-        lease
-            .waits_for_checkpoint(Target::Thread, Some(asked[1]))
-            .await?
-    );
-    assert!(
-        !lease
-            .waits_for_checkpoint(Target::Thread, Some(speculative))
-            .await?
-    );
-
-    // The checkpoint releases it.
-    let event = workspace.next_event().await?.unwrap();
-    assert_eq!(event.request, asked[0]);
-    workspace
-        .respond(
-            &event,
-            &json!("checkpoint"),
-            None,
-            Some("saves/1"),
-            &Usage::default(),
-        )
-        .await?
-        .unwrap();
-    assert_eq!(pending(Target::Thread).await?, [asked[1]]);
-    assert!(!lease.waits_for_checkpoint(Target::Thread, None).await?);
 
     Ok(())
 }

@@ -546,12 +546,16 @@ class Workspace:
         tools: Iterable["Tool"] = (),
         harness_options: Mapping[str, str] | None = None,
         model_calls: Literal["client", "harness"] = "client",
+        harness_endpoint: Literal["standard", "proprietary"] = "standard",
         idempotency_key: str | None = None,
     ) -> "Thread":
         """A new thread on this workspace. `harness_options` holds the harness's settings for it:
         its agent profile as `agent`, its `reasoning_effort` and the `name` its parent shows. With
         `model_calls="harness"`, the harness makes the thread's model calls itself, so its turns
-        go on without a connected responder.
+        go on without a connected responder, and `harness_endpoint` says where it sends them: a
+        `"standard"` Responses API endpoint through HaaS, or its own `"proprietary"` vendor
+        endpoint, such as Codex with a ChatGPT login, which HaaS never sees. A workspace with
+        `model` but not `workspace` consistency refuses a proprietary thread.
 
         A Hermes thread that plans and a Codex thread that builds, on one workspace:
 
@@ -591,7 +595,11 @@ class Workspace:
                     "metadata": {
                         **(harness_options or {}),
                         "model": model,
-                        "model_calls": model_calls,
+                        "model_calls": (
+                            {"harness": {"endpoint": harness_endpoint}}
+                            if model_calls == "harness"
+                            else model_calls
+                        ),
                     },
                     "idempotency_key": idempotency_key or new_key(),
                 }

@@ -11,7 +11,7 @@
 // hibernating a workspace with no work for a while, is close to a timeout and
 // is fine too.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
@@ -45,3 +45,14 @@ pub(crate) const RUNNER_ATTEMPTS: u32 = 3;
 
 /// How long a workspace waits before retrying a failed runner call.
 pub(crate) const RUNNER_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// The current time in Unix milliseconds.
+pub(crate) fn unix_millis() -> u64 {
+    u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default()
+}
+
+/// The instant at `unix_millis`, a wall-clock time as [`unix_millis`] gives it, or now if that has
+/// passed.
+pub(crate) fn instant_at(unix_millis: u64) -> Instant {
+    Instant::now() + Duration::from_millis(unix_millis.saturating_sub(self::unix_millis()))
+}

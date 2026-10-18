@@ -19,8 +19,8 @@ use super::{
 };
 use crate::{
     database::{
-        Append, ClientRequest, Database, EventId, Keyed, LogRow, NewThread, ThreadId,
-        ThreadMetadata, WorkspaceId,
+        Append, ClientRequest, Database, EventId, HarnessEndpoint, Keyed, LogRow, ModelCaller,
+        NewThread, ThreadId, ThreadMetadata, WorkspaceId,
     },
     file_store::FileStore,
     harness::{
@@ -110,7 +110,7 @@ impl LogQuery {
         (status = 200, body = ThreadCreated, description = "Created earlier with the same idempotency key"),
         (status = 400, body = ErrorBody, description = "The body is malformed"),
         (status = 404, body = ErrorBody, description = "No such workspace"),
-        (status = 409, body = ErrorBody, description = "The workspace is dead"),
+        (status = 409, body = ErrorBody, description = "The workspace is dead, or its model consistency can't hold for the thread's model calls"),
     ),
 )]
 pub(super) async fn create(
@@ -118,13 +118,10 @@ pub(super) async fn create(
     body: Result<Json<CreateThread>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ThreadCreated>), ApiError> {
     let Json(body) = body?;
-    if body.metadata.forked_through.is_some() {
-        return Err(ApiError::bad_request(
-            "forked_through is set only by a spawn",
-        ));
-    }
     if body.metadata.depth != 0 {
-        return Err(ApiError::bad_request("depth is set only by a spawn"));
+        return Err(ApiError::bad_request(
+            "depth is set only for a child the harness started",
+        ));
     }
     let mut names = HashSet::new();
     for tool in &body.tools {
@@ -135,8 +132,18 @@ pub(super) async fn create(
             )));
         }
     }
-    if database.workspace(body.workspace_id).await?.is_none() {
+    let Some(workspace) = database.workspace(body.workspace_id).await? else {
         return Err(ApiError::not_found("No such workspace"));
+    };
+    let consistency = workspace.consistency;
+    let proprietary = ModelCaller::Harness {
+        endpoint: HarnessEndpoint::Proprietary,
+    };
+    if body.metadata.model_calls == proprietary && consistency.model && !consistency.workspace {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "The workspace's model consistency can't hold for proprietary model calls",
+        ));
     }
 
     let thread = NewThread {

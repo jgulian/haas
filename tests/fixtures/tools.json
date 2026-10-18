@@ -26,26 +26,5 @@
     {"metadata": {"directory": "/workspace", "git_root": null, "platform": "linux"}},
     {"file": {"key": "files/3f2a", "size": 48213}},
     "written"
-  ],
-  "agent_requests": [
-    {"agent": "spawn", "prompt": "Find the bug", "name": "t1", "agent_type": "explore", "fork": {"turns": 3}, "model": "gpt-6-luna"},
-    {"agent": "spawn", "prompt": "Say hi", "fork": "all"},
-    {"agent": "interact", "thread": 12, "input": {"message": {"text": "More", "start_turn": true}}},
-    {"agent": "interact", "thread": 1, "input": {"message": {"text": "Note", "start_turn": false}}},
-    {"agent": "interact", "thread": 12, "input": "interrupt"},
-    {"agent": "interact", "thread": 12, "input": "close"},
-    {"agent": "wait", "threads": [12, 13], "timeout_ms": 30000},
-    {"agent": "wait", "threads": [12]},
-    {"agent": "list"}
-  ],
-  "agent_responses": [
-    {"agent": "spawned", "thread": 12},
-    {"agent": "interacted", "previous": "running", "message": 40},
-    {"agent": "interacted", "previous": {"completed": "Done."}},
-    {"agent": "waited", "updates": [{"thread": 12, "name": "t1", "status": {"completed": "Done."}}], "timed_out": false},
-    {"agent": "waited", "updates": [], "timed_out": true},
-    {"agent": "listed", "agents": [{"thread": 12, "status": "running"}, {"thread": 13, "status": {"errored": "Overloaded"}}, {"thread": 14, "status": "closed"}]},
-    {"agent": "notify", "thread": 12, "status": {"completed": null}},
-    {"agent": "message", "from": 12, "text": "Halfway there", "start_turn": false}
   ]
 }

@@ -186,12 +186,7 @@ impl Responder {
         else {
             return Self::refuse_socket(socket, "Expected a subscribe message").await;
         };
-        if workspaces.is_empty()
-            || targets.is_empty()
-            || targets
-                .iter()
-                .any(|target| matches!(target, Target::Workspace | Target::Thread))
-        {
+        if workspaces.is_empty() || targets.is_empty() || targets.contains(&Target::Workspace) {
             return Self::refuse_socket(
                 socket,
                 "Subscribe to at least one workspace and to model or client requests",

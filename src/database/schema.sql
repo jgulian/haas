@@ -65,9 +65,11 @@ CREATE TABLE IF NOT EXISTS thread_log (
     thread_id BIGINT NOT NULL REFERENCES threads (id),
     event_id BIGINT NOT NULL,
     type TEXT NOT NULL CHECK (type IN ('request', 'response', 'log', 'rollback')),
-    target TEXT CHECK (target IN ('model', 'workspace', 'client', 'thread')),
+    target TEXT CHECK (target IN ('model', 'workspace', 'client')),
     responds_to BIGINT,
     event_data TEXT NOT NULL,
+    -- When the harness did what a `log` row records, on the harness's own clock, if it said.
+    harness_time BIGINT,
     issuer TEXT NOT NULL DEFAULT 'harness' CHECK (issuer IN ('harness', 'client')),
     PRIMARY KEY (thread_id, event_id),
     -- Named, as `database::append` reads either one failing as a request answered or

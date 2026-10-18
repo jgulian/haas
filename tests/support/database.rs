@@ -54,7 +54,6 @@ pub(super) fn new_thread(workspace: WorkspaceId, parent: Option<ThreadId>) -> Ne
             name: None,
             agent: None,
             reasoning_effort: None,
-            forked_through: None,
             depth: 0,
             model_calls: ModelCaller::Client,
         },

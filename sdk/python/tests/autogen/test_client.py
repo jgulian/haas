@@ -126,7 +126,15 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
         "capabilities": no_network,
     }
     assert threads == [
-        ("codex", [], {"model": "gpt-5", "depth": 0, "model_calls": "harness"}),
+        (
+            "codex",
+            [],
+            {
+                "model": "gpt-5",
+                "depth": 0,
+                "model_calls": {"harness": {"endpoint": "standard"}},
+            },
+        ),
         (
             "codex",
             [

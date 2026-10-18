@@ -18,8 +18,7 @@ use serde_json::{Value, json};
 
 use haas::{
     database::{
-        EntryType, EventId, Keyed, ModelCaller, NewEntry, NewThread, Target, ThreadId,
-        ThreadMetadata, Usage, WorkspaceId,
+        EntryType, EventId, HarnessEndpoint, Keyed, ModelCaller, NewEntry, NewThread, Target, ThreadId, ThreadMetadata, Usage, WorkspaceId,
     },
     file_store::ObjectKey,
     harness::HarnessType,
@@ -99,6 +98,38 @@ async fn a_client_answers_a_model_call_and_follows_the_thread() -> Result<()> {
     assert_eq!(stored[0].entry_type, EntryType::Response);
     assert_eq!(stored[0].responds_to, Some(ids[0]));
     socket.expect_silence().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_proprietary_thread_is_refused_on_a_workspace_that_holds_model_calls_back() -> Result<()>
+{
+    let server = Server::start().await?;
+    let workspace = server
+        .create_workspace(json!({ "consistency": { "model": true } }))
+        .await?;
+
+    let (status, body) = server
+        .post(
+            "/threads",
+            json!({
+                "workspace_id": workspace,
+                "harness": "codex",
+                "tools": [],
+                "metadata": {
+                    "model": "gpt-6",
+                    "model_calls": { "harness": { "endpoint": "proprietary" } },
+                },
+            }),
+        )
+        .await?;
+
+    assert_eq!(status, 409);
+    assert_eq!(
+        body["error"],
+        "The workspace's model consistency can't hold for proprietary model calls"
+    );
 
     Ok(())
 }
@@ -206,14 +237,10 @@ async fn a_thread_checks_its_tools_and_workspace_and_a_repeated_key_creates_noth
     no_model["metadata"] = json!({});
     let (status, _) = server.post("/threads", no_model).await?;
     assert_eq!(status, 400, "a thread needs a model");
-    let mut forked = body(json!([tool]), workspace);
-    forked["metadata"]["forked_through"] = json!(1);
-    let (status, _) = server.post("/threads", forked).await?;
-    assert_eq!(status, 400, "only a spawn forks");
     let mut nested = body(json!([tool]), workspace);
     nested["metadata"]["depth"] = json!(1);
     let (status, _) = server.post("/threads", nested).await?;
-    assert_eq!(status, 400, "only a spawn nests");
+    assert_eq!(status, 400, "only a child the harness started nests");
     let (status, _) = server.post("/threads", body(json!([tool]), 999)).await?;
     assert_eq!(status, 404);
 
@@ -435,7 +462,10 @@ async fn a_thread_whose_harness_calls_the_model_gets_only_its_client_requests_of
                 "workspace_id": workspace,
                 "harness": "codex",
                 "tools": [],
-                "metadata": { "model": "gpt-5", "model_calls": "harness" },
+                "metadata": {
+                    "model": "gpt-5",
+                    "model_calls": { "harness": { "endpoint": "standard" } },
+                },
             }),
         )
         .await?;
@@ -449,7 +479,9 @@ async fn a_thread_whose_harness_calls_the_model_gets_only_its_client_requests_of
             .unwrap()
             .metadata
             .model_calls,
-        ModelCaller::Harness
+        ModelCaller::Harness {
+            endpoint: HarnessEndpoint::Standard
+        }
     );
     server
         .post(
@@ -505,7 +537,6 @@ async fn a_subagent_thread_is_covered_by_its_workspace_subscription() -> Result<
             name: None,
             agent: None,
             reasoning_effort: None,
-            forked_through: None,
             depth: 0,
             model_calls: ModelCaller::Client,
         },
@@ -647,12 +678,15 @@ async fn rolled_back_interrupted_and_ended_requests_are_withdrawn() -> Result<()
         ThreadId(thread),
         vec![
             tool(),
-            NewEntry::Log(json!({
-                "event": {
-                    "type": "turn_finished",
-                    "outcome": { "type": "interrupted", "reason": null },
-                },
-            })),
+            NewEntry::Log {
+                data: json!({
+                    "event": {
+                        "type": "turn_finished",
+                        "outcome": { "type": "interrupted", "reason": null },
+                    },
+                }),
+                harness_time: None,
+            },
         ],
     )
     .await?;

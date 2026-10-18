@@ -8,9 +8,7 @@ use utoipa::ToSchema;
 use super::Event;
 use crate::{
     database::EventId,
-    tools::{
-        AgentRequest, AgentResponse, CommandTime, ToolCall, WorkspaceRequest, WorkspaceResult,
-    },
+    tools::{CommandTime, ToolCall, WorkspaceRequest, WorkspaceResult},
 };
 
 /// Work the harness needs from someone else. Each variant is one answerer, so the variant alone
@@ -22,8 +20,6 @@ pub enum Request {
     Model { body: Value },
     /// The workspace's metadata, or a native tool call translated to one workspace tool call.
     Workspace(WorkspaceRequest),
-    /// A native subagent tool call, answered by the harness manager (target `thread`).
-    Agent(AgentRequest),
     /// A native tool call the client answers: one of the thread's own tools, however the client
     /// runs it, or a question for the user.
     Client(ToolCall),
@@ -67,9 +63,6 @@ pub enum Response {
         result: WorkspaceResult,
         command_time: CommandTime,
     },
-    /// The answer to an agent request, or a notice from another thread, which has no
-    /// `responds_to`.
-    Agent(AgentResponse),
     Client(ToolResult),
 }
 

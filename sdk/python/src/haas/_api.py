@@ -17,11 +17,11 @@ class Consistency(BaseModel):
     Which kinds of results, once delivered to a harness, are never rolled back. It belongs to the
     workspace because only a workspace result is speculative until a checkpoint contains it;
     every other result is rolled back only because it followed one. Every thread on the workspace,
-    subagents included, follows it. A subagent request always waits, so it's never rolled back.
+    subagents included, follows it.
 
-    The workspace service enforces `workspace` by checkpointing every request. For `model`,
-    `external_tool` and subagent requests, the harness manager puts a checkpoint request ahead of
-    a request that would wait, and the request isn't pending until that checkpoint is answered.
+    The workspace service enforces `workspace` by checkpointing every request. For `model` and
+    `external_tool` requests, the harness manager puts a checkpoint request ahead of a request
+    that would wait, and the request isn't pending until that checkpoint is answered.
     """
 
     model_config = ConfigDict(
@@ -36,6 +36,8 @@ class Consistency(BaseModel):
     model: bool | None = False
     """
     A model request waits until every earlier workspace result in its thread is durable.
+    Without `workspace`, it can't hold for a thread whose harness calls a `proprietary`
+    endpoint, so such a thread is refused.
     """
     workspace: bool | None = False
     """
@@ -86,6 +88,34 @@ class Interrupt(BaseModel):
     """
     Stored with the interrupt so a client can find it in the log; the API doesn't
     deduplicate.
+    """
+
+
+class Harness(BaseModel):
+    """
+    The harness makes its own calls, through `endpoint`; no client needs to be connected.
+    """
+
+    model_config = ConfigDict(
+        frozen=True,
+    )
+    endpoint: Literal["standard", "proprietary"]
+    """
+    Where a harness that makes its own model calls sends them.
+    """
+
+
+class ModelCaller1(BaseModel):
+    """
+    The harness makes its own calls, through `endpoint`; no client needs to be connected.
+    """
+
+    model_config = ConfigDict(
+        frozen=True,
+    )
+    harness: Harness
+    """
+    The harness makes its own calls, through `endpoint`; no client needs to be connected.
     """
 
 
@@ -260,14 +290,14 @@ class ThreadMetadata(BaseModel):
     """
     depth: Annotated[int | None, Field(ge=0)] = None
     """
-    How many ancestors the thread has, 0 for a root. Only a spawn sets it; the API rejects it.
+    How many ancestors the thread has, 0 for a root. Only the harness manager sets it, for a
+    child the harness started; the API rejects it.
     """
-    forked_through: int | None = None
     model: str
     """
     The model that answers the thread's model requests.
     """
-    model_calls: Literal["client", "harness"] | None = None
+    model_calls: Literal["client"] | ModelCaller1 | None = None
     """
     Who makes the thread's model calls. A subagent's child takes its parent's.
     """
@@ -598,7 +628,7 @@ class Subscribe(BaseModel):
     model_config = ConfigDict(
         frozen=True,
     )
-    targets: list[Literal["model", "workspace", "client", "thread"]] | None = None
+    targets: list[Literal["model", "workspace", "client"]] | None = None
     type: Literal["subscribe"]
     workspaces: list[int]
 
@@ -670,8 +700,13 @@ class LogRow(BaseModel):
     """
     An event's position in its thread's log. IDs only increase, even across rollbacks.
     """
+    harness_time: int | None = None
+    """
+    When the harness did what a `log` row records, in Unix milliseconds on the harness's own
+    clock, if the harness reported it.
+    """
     responds_to: int | None = None
-    target: Literal["model", "workspace", "client", "thread"] | None = None
+    target: Literal["model", "workspace", "client"] | None = None
     type: Literal["request", "response", "log", "rollback"]
     """
     The kind of a log row, from the harness's point of view.
@@ -691,7 +726,7 @@ class Request(BaseModel):
     """
     An event's position in its thread's log. IDs only increase, even across rollbacks.
     """
-    target: Literal["model", "workspace", "client", "thread"]
+    target: Literal["model", "workspace", "client"]
     """
     Who answers a request.
     """

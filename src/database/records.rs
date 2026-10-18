@@ -123,13 +123,6 @@ pub enum Issuer {
 }
 
 impl Issuer {
-    pub(super) fn as_sql(self) -> &'static str {
-        match self {
-            Self::Harness => "harness",
-            Self::Client => "client",
-        }
-    }
-
     fn from_sql(value: &str) -> Result<Self> {
         match value {
             "harness" => Ok(Self::Harness),
@@ -147,8 +140,6 @@ pub enum Target {
     Workspace,
     /// A tool call the client answers, including the thread's MCP tools.
     Client,
-    /// A subagent request, answered by the harness manager's agent answerer.
-    Thread,
 }
 
 impl Target {
@@ -157,7 +148,6 @@ impl Target {
             Self::Model => "model",
             Self::Workspace => "workspace",
             Self::Client => "client",
-            Self::Thread => "thread",
         }
     }
 
@@ -166,7 +156,6 @@ impl Target {
             "model" => Ok(Self::Model),
             "workspace" => Ok(Self::Workspace),
             "client" => Ok(Self::Client),
-            "thread" => Ok(Self::Thread),
             other => bail!("Invalid request target: {other}"),
         }
     }
@@ -175,15 +164,17 @@ impl Target {
 /// Which kinds of results, once delivered to a harness, are never rolled back. It belongs to the
 /// workspace because only a workspace result is speculative until a checkpoint contains it;
 /// every other result is rolled back only because it followed one. Every thread on the workspace,
-/// subagents included, follows it. A subagent request always waits, so it's never rolled back.
+/// subagents included, follows it.
 ///
-/// The workspace service enforces `workspace` by checkpointing every request. For `model`,
-/// `external_tool` and subagent requests, the harness manager puts a checkpoint request ahead of
-/// a request that would wait, and the request isn't pending until that checkpoint is answered.
+/// The workspace service enforces `workspace` by checkpointing every request. For `model` and
+/// `external_tool` requests, the harness manager puts a checkpoint request ahead of a request
+/// that would wait, and the request isn't pending until that checkpoint is answered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Consistency {
     /// A model request waits until every earlier workspace result in its thread is durable.
+    /// Without `workspace`, it can't hold for a thread whose harness calls a `proprietary`
+    /// endpoint, so such a thread is refused.
     pub model: bool,
     /// A client tool request waits until every earlier workspace result in its thread
     /// is durable.
@@ -258,11 +249,8 @@ pub struct ThreadMetadata {
     /// The reasoning effort the thread's model calls ask for, such as `high`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    /// A forked child's last row copied from its parent: its own log starts after it. Only a
-    /// spawn sets it; the API rejects it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forked_through: Option<EventId>,
-    /// How many ancestors the thread has, 0 for a root. Only a spawn sets it; the API rejects it.
+    /// How many ancestors the thread has, 0 for a root. Only the harness manager sets it, for a
+    /// child the harness started; the API rejects it.
     #[serde(default)]
     pub depth: u32,
     /// Who makes the thread's model calls. A subagent's child takes its parent's.
@@ -270,17 +258,30 @@ pub struct ThreadMetadata {
     pub model_calls: ModelCaller,
 }
 
-/// Who makes a thread's model calls. Either way each call is a `model` request in the log, sent
-/// only once the workspace's consistency lets it be.
+/// Who makes a thread's model calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelCaller {
-    /// The connected client's responder answers each call.
+    /// The harness's calls come to HaaS, and the connected client's responder answers each one
+    /// as a `model` request in the log, sent only once the workspace's consistency lets it be.
     #[default]
     Client,
-    /// The harness sends each call upstream itself, as its runtime would, with the harness
-    /// manager's own credentials; no client needs to be connected.
-    Harness,
+    /// The harness makes its own calls, through `endpoint`; no client needs to be connected.
+    Harness { endpoint: HarnessEndpoint },
+}
+
+/// Where a harness that makes its own model calls sends them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessEndpoint {
+    /// A standard Responses API endpoint, reached through the harness manager, which signs each
+    /// call with its own credentials. Each call is a `model` request in the log, sent only once
+    /// the workspace's consistency lets it be.
+    Standard,
+    /// The harness's own vendor endpoint and login, such as Codex with a ChatGPT login. HaaS
+    /// never sees the calls, so none is a request in the log and nothing holds one back: what
+    /// the harness commits to the log is kept on a best-effort basis.
+    Proprietary,
 }
 
 impl ModelCaller {
@@ -362,6 +363,9 @@ pub struct LogRow {
     /// Set on responses that answer a request.
     pub responds_to: Option<EventId>,
     pub data: Value,
+    /// When the harness did what a `log` row records, in Unix milliseconds on the harness's own
+    /// clock, if the harness reported it.
+    pub harness_time: Option<i64>,
     /// A response's issuer is its request's.
     #[serde(skip_serializing)]
     pub issuer: Issuer,
@@ -379,6 +383,7 @@ impl LogRow {
             responds_to: row.try_get::<Option<i64>, _>("responds_to")?.map(EventId),
             data: serde_json::from_str(&row.try_get::<String, _>("event_data")?)
                 .context("Parse event data")?,
+            harness_time: row.try_get("harness_time")?,
             issuer: Issuer::from_sql(&row.try_get::<String, _>("issuer")?)?,
         })
     }
@@ -387,8 +392,16 @@ impl LogRow {
 /// One entry of a harness batch.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NewEntry {
-    Log(Value),
-    Request { target: Target, data: Value },
+    /// `harness_time` is when the harness did what `data` records, in Unix milliseconds on the
+    /// harness's own clock, if the harness reported it.
+    Log {
+        data: Value,
+        harness_time: Option<i64>,
+    },
+    Request {
+        target: Target,
+        data: Value,
+    },
 }
 
 /// A workspace request waiting for its response, in the workspace's order.
@@ -503,6 +516,6 @@ impl PendingRequest {
     /// A model request of a thread whose harness makes its own model calls, which no client
     /// answers.
     pub fn harness_calls_model(&self) -> bool {
-        self.target == Target::Model && self.model_calls == ModelCaller::Harness
+        self.target == Target::Model && matches!(self.model_calls, ModelCaller::Harness { .. })
     }
 }
