@@ -421,10 +421,12 @@ fn service_storage(
     Ok((scratch, database, store))
 }
 
-/// Runs the workspace service on `database` and `store` in a runtime of its own, with its
+/// Runs the workspace service on `scratch` and `store` in a runtime of its own, with its
 /// workspaces in `host` and, with `idle_timeout`, that many seconds before an idle one rests.
+/// It opens its own connections to `scratch`, as a separate process would, so shutting the
+/// runtime down takes them with it.
 fn workspace_service(
-    database: &Database,
+    scratch: &ScratchDatabase,
     store: &Arc<LocalFileStore>,
     host: &Path,
     idle_timeout: Option<u64>,
@@ -451,8 +453,9 @@ fn workspace_service(
         ]);
     }
     let runtime = Runtime::new()?;
+    let database = runtime.block_on(Database::open(&scratch.url()))?;
     runtime.spawn(workspace::run(
-        database.clone(),
+        database,
         store.clone(),
         capability_provider()?,
         Flags::try_parse_from(flags)?.workspace,
@@ -743,9 +746,9 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     let timeout = Duration::from_secs(175);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let (_scratch, database, store) = service_storage(root.path(), &control)?;
+    let (scratch, database, store) = service_storage(root.path(), &control)?;
     let database = &database;
-    let service = |host: &str| workspace_service(database, &store, &root.path().join(host), None);
+    let service = |host: &str| workspace_service(&scratch, &store, &root.path().join(host), None);
 
     let (workspace, thread) =
         control.block_on(workspace_thread(database, None, Consistency::default()))?;
@@ -880,9 +883,9 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
     let timeout = Duration::from_secs(55);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let (_scratch, database, store) = service_storage(root.path(), &control)?;
+    let (scratch, database, store) = service_storage(root.path(), &control)?;
     let database = &database;
-    let service = workspace_service(database, &store, &root.path().join("host"), None)?;
+    let service = workspace_service(&scratch, &store, &root.path().join("host"), None)?;
 
     let (_, thread) = control.block_on(workspace_thread(database, None, Consistency::default()))?;
     let message = control.block_on(database.append_response(thread, None, &json!("hi")))?;
@@ -982,9 +985,9 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
     let timeout = Duration::from_secs(95);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let (_scratch, database, store) = service_storage(root.path(), &control)?;
+    let (scratch, database, store) = service_storage(root.path(), &control)?;
     let database = &database;
-    let service = workspace_service(database, &store, &root.path().join("host"), Some(2))?;
+    let service = workspace_service(&scratch, &store, &root.path().join("host"), Some(2))?;
     let (workspace, thread) =
         control.block_on(workspace_thread(database, None, Consistency::default()))?;
     let shell = |script: &str, yield_time_ms| WorkspaceRequest {
@@ -1133,9 +1136,9 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
     let timeout = Duration::from_secs(70);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let (_scratch, database, store) = service_storage(root.path(), &control)?;
+    let (scratch, database, store) = service_storage(root.path(), &control)?;
     let database = &database;
-    let service = workspace_service(database, &store, &root.path().join("host"), Some(2))?;
+    let service = workspace_service(&scratch, &store, &root.path().join("host"), Some(2))?;
     let (workspace, thread) =
         control.block_on(workspace_thread(database, None, Consistency::default()))?;
     let host = root.path().join(format!("host/{}", workspace.0));

@@ -56,8 +56,8 @@ use crate::{
 
 const SCHEMA: &str = include_str!("schema.sql");
 
-/// The advisory lock a process holds while it applies the schema, since Postgres fails two
-/// sessions replacing the same function or trigger at once.
+/// The advisory lock a process holds while it checks for and applies the schema, so only the
+/// first process to open an empty database applies it.
 const SCHEMA_LOCK: i64 = 0x6861_6173;
 
 const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, device_config, image, \
@@ -131,10 +131,17 @@ impl Database {
             .bind(SCHEMA_LOCK)
             .execute(&mut *transaction)
             .await?;
-        raw_sql(SCHEMA)
-            .execute(&mut *transaction)
-            .await
-            .context("Apply the database schema")?;
+        // Applying the schema again would replace its triggers, which locks their tables and
+        // deadlocks with the writes of processes already running on it.
+        let applied: bool = sqlx::query_scalar("SELECT to_regclass('workspaces') IS NOT NULL")
+            .fetch_one(&mut *transaction)
+            .await?;
+        if !applied {
+            raw_sql(SCHEMA)
+                .execute(&mut *transaction)
+                .await
+                .context("Apply the database schema")?;
+        }
         transaction.commit().await?;
         let listener = Listener::start(&pool)
             .await
