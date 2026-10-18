@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
-use sqlx::{Any, AssertSqlSafe, Row, Transaction};
+use sqlx::{AssertSqlSafe, Postgres, Row, Transaction};
 use tracing::instrument;
 
 use super::{
@@ -235,7 +235,7 @@ impl ThreadLease {
     }
 
     /// Why a commit's guarded update matched nothing: the lease is gone, or the log moved on.
-    async fn rejection(&self, transaction: &mut Transaction<'_, Any>) -> Result<Commit> {
+    async fn rejection(&self, transaction: &mut Transaction<'_, Postgres>) -> Result<Commit> {
         let held = sqlx::query(
             "SELECT id FROM threads \
              WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL",
@@ -254,7 +254,7 @@ impl ThreadLease {
 
 /// Reserves `count` consecutive places in `workspace`'s queue, returning the first.
 pub(super) async fn reserve_sequence(
-    transaction: &mut Transaction<'_, Any>,
+    transaction: &mut Transaction<'_, Postgres>,
     workspace: WorkspaceId,
     count: i64,
 ) -> Result<SequenceIndex> {
@@ -274,7 +274,7 @@ pub(super) async fn reserve_sequence(
 
 /// Inserts one row into `thread`'s log.
 pub(super) async fn insert_row(
-    transaction: &mut Transaction<'_, Any>,
+    transaction: &mut Transaction<'_, Postgres>,
     thread: ThreadId,
     event_id: i64,
     entry_type: EntryType,
@@ -301,7 +301,7 @@ pub(super) async fn insert_row(
 /// Queues the workspace request at `event_id` in `thread`'s log as `sequence` in its
 /// workspace's queue.
 pub(super) async fn queue_workspace_request(
-    transaction: &mut Transaction<'_, Any>,
+    transaction: &mut Transaction<'_, Postgres>,
     workspace: WorkspaceId,
     sequence: SequenceIndex,
     thread: ThreadId,

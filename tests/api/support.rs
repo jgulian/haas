@@ -13,6 +13,8 @@ use haas::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, time::timeout};
+
+use super::postgres::ScratchDatabase;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 const LEASE: Duration = Duration::from_secs(30);
@@ -26,19 +28,17 @@ pub(super) struct Server {
     base: String,
     http: reqwest::Client,
     _directory: Arc<TempDir>,
+    _scratch: Arc<ScratchDatabase>,
 }
 
 impl Server {
     pub(super) async fn start() -> Result<Self> {
         let directory = tempfile::tempdir()?;
-        let url = format!(
-            "sqlite:{}?mode=rwc",
-            directory.path().join("haas.sqlite").display()
-        );
-        let database = Database::open(&url).await?;
+        let scratch = ScratchDatabase::create(None).await;
+        let database = Database::open(&scratch.url()).await?;
         let file_store = Arc::new(LocalFileStore::open(directory.path().join("store"))?);
 
-        Self::serve(database, file_store, Arc::new(directory)).await
+        Self::serve(database, file_store, Arc::new(directory), Arc::new(scratch)).await
     }
 
     /// Another router on the same database and store, standing in for a second API process.
@@ -47,6 +47,7 @@ impl Server {
             self.database.clone(),
             self.file_store.clone(),
             self._directory.clone(),
+            self._scratch.clone(),
         )
         .await
     }
@@ -55,6 +56,7 @@ impl Server {
         database: Database,
         file_store: Arc<dyn FileStore>,
         directory: Arc<TempDir>,
+        scratch: Arc<ScratchDatabase>,
     ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let listen = listener.local_addr()?;
@@ -67,6 +69,7 @@ impl Server {
             base: format!("http://{listen}"),
             http: reqwest::Client::new(),
             _directory: directory,
+            _scratch: scratch,
         })
     }
 

@@ -1,14 +1,13 @@
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
-use tempfile::TempDir;
 
 use super::*;
 use crate::{
     database::{Commit, Consistency, EntryType, ModelCaller, NewEntry},
     harness::{
         HarnessType,
-        manager::tests::{plain_thread, thread_database},
+        manager::tests::{plain_thread, postgres::ScratchDatabase, thread_database},
         test_support::{TestStore, endpoint},
     },
     timing::THREAD_LEASE,
@@ -26,13 +25,13 @@ fn committed(commit: Commit) -> (Vec<EventId>, EventId) {
 
 #[tokio::test]
 async fn a_call_waits_for_the_checkpoint_its_consistency_asks_for_then_answers_its_request() {
-    let directory = TempDir::new().unwrap();
+    let scratch = ScratchDatabase::create(None).await;
     let consistency = Consistency {
         model: true,
         ..Consistency::default()
     };
     let (database, _, thread) = thread_database(
-        directory.path(),
+        &scratch,
         consistency,
         |workspace| {
             let mut thread = plain_thread(workspace, HarnessType::Codex);

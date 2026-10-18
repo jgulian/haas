@@ -28,9 +28,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
+#[path = "support/postgres.rs"]
+mod postgres;
 #[path = "support/database.rs"]
 mod shared;
 
+use postgres::ScratchDatabase;
 use shared::workspace_thread;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -406,16 +409,16 @@ async fn qmp(vm: &Qemu, command: &str, arguments: Value) -> anyhow::Result<Value
     }
 }
 
-/// A SQLite database and a file store in `root`, the database opened on `control`.
+/// A fresh database, opened on `control`, and a file store in `root`.
 fn service_storage(
     root: &Path,
     control: &Runtime,
-) -> anyhow::Result<(Database, Arc<LocalFileStore>)> {
-    let url = format!("sqlite:{}?mode=rwc", root.join("haas.sqlite").display());
+) -> anyhow::Result<(ScratchDatabase, Database, Arc<LocalFileStore>)> {
+    let scratch = control.block_on(ScratchDatabase::create(None));
     let store = Arc::new(LocalFileStore::open(root.join("store"))?);
-    let database = control.block_on(Database::open(&url))?;
+    let database = control.block_on(Database::open(&scratch.url()))?;
 
-    Ok((database, store))
+    Ok((scratch, database, store))
 }
 
 /// Runs the workspace service on `database` and `store` in a runtime of its own, with its
@@ -740,7 +743,7 @@ fn real_workspace_saves_restores_and_hibernates_through_the_file_store() -> anyh
     let timeout = Duration::from_secs(175);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let (database, store) = service_storage(root.path(), &control)?;
+    let (_scratch, database, store) = service_storage(root.path(), &control)?;
     let database = &database;
     let service = |host: &str| workspace_service(database, &store, &root.path().join(host), None);
 
@@ -877,7 +880,7 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
     let timeout = Duration::from_secs(55);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let (database, store) = service_storage(root.path(), &control)?;
+    let (_scratch, database, store) = service_storage(root.path(), &control)?;
     let database = &database;
     let service = workspace_service(database, &store, &root.path().join("host"), None)?;
 
@@ -979,7 +982,7 @@ fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow
     let timeout = Duration::from_secs(95);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let (database, store) = service_storage(root.path(), &control)?;
+    let (_scratch, database, store) = service_storage(root.path(), &control)?;
     let database = &database;
     let service = workspace_service(database, &store, &root.path().join("host"), Some(2))?;
     let (workspace, thread) =
@@ -1130,7 +1133,7 @@ fn real_workspace_answers_files_offline_and_replays_writes_on_wake() -> anyhow::
     let timeout = Duration::from_secs(70);
     // Built before the service runs, so no request waits out a build.
     control.block_on(image())?;
-    let (database, store) = service_storage(root.path(), &control)?;
+    let (_scratch, database, store) = service_storage(root.path(), &control)?;
     let database = &database;
     let service = workspace_service(database, &store, &root.path().join("host"), Some(2))?;
     let (workspace, thread) =

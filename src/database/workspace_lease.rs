@@ -5,7 +5,7 @@ use std::{net::SocketAddr, time::Duration};
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use serde_json::{Value, json};
-use sqlx::{Any, AssertSqlSafe, Row, Transaction};
+use sqlx::{AssertSqlSafe, Postgres, Row, Transaction};
 use tracing::instrument;
 
 use super::{
@@ -361,7 +361,11 @@ impl WorkspaceLease {
         Ok(true)
     }
 
-    async fn set_usage(&self, transaction: &mut Transaction<'_, Any>, usage: &Usage) -> Result<()> {
+    async fn set_usage(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        usage: &Usage,
+    ) -> Result<()> {
         sqlx::query("UPDATE workspaces SET vm_usage = $1 WHERE id = $2")
             .bind(serde_json::to_string(usage)?)
             .bind(self.workspace.id.0)
@@ -372,7 +376,7 @@ impl WorkspaceLease {
     }
 
     /// Checks the lease inside `transaction` and locks the workspace row for its duration.
-    async fn fence(&self, transaction: &mut Transaction<'_, Any>) -> Result<bool> {
+    async fn fence(&self, transaction: &mut Transaction<'_, Postgres>) -> Result<bool> {
         let held = sqlx::query(
             "UPDATE workspaces SET lease_token = lease_token \
              WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL RETURNING id",

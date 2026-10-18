@@ -1,9 +1,9 @@
 import asyncio
 import json
-import sqlite3
 import time
 from pathlib import Path
 
+import psycopg
 import pytest
 from haas import (
     ApiUnavailable,
@@ -98,7 +98,7 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
 
     run(scenario)
     # The API exposes neither workspaces nor threads, so their rows are read directly.
-    with sqlite3.connect(server.database) as database:
+    with psycopg.connect(server.database) as database:
         workspaces = database.execute(
             "SELECT setup, device_config, model_consistency, external_tool_consistency, "
             "workspace_consistency, artifact_pointer FROM workspaces ORDER BY id"
@@ -298,7 +298,7 @@ def test_a_workspace_stores_the_image_it_asks_for(server):
             )
 
     run(scenario)
-    with sqlite3.connect(server.database) as database:
+    with psycopg.connect(server.database) as database:
         images = [
             row[0]
             for row in database.execute("SELECT image FROM workspaces ORDER BY id")

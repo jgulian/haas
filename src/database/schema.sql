@@ -1,9 +1,8 @@
--- One schema for SQLite and Postgres. `{identity}` is the dialect's auto-assigned
--- primary key column; everything else is portable. Times are milliseconds since the
--- Unix epoch, and JSON is stored as text.
+-- The Postgres schema. Times are milliseconds since the Unix epoch, and JSON is stored as
+-- text.
 
 CREATE TABLE IF NOT EXISTS workspaces (
-    id {identity},
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     state TEXT NOT NULL CHECK (state IN ('requested', 'ready', 'dead', 'deleted')),
     artifact_pointer TEXT,
     -- A shell script the workspace service runs once, after the archive is in place.
@@ -18,10 +17,9 @@ CREATE TABLE IF NOT EXISTS workspaces (
     -- with the file writes answered offline after its save, which its restore replays.
     -- Answers after it are speculative.
     checkpoint_through BIGINT NOT NULL DEFAULT 0,
-    -- because sqlx's Any driver can't read SQLite's BOOLEAN.
-    model_consistency BIGINT NOT NULL CHECK (model_consistency IN (0, 1)),
-    external_tool_consistency BIGINT NOT NULL CHECK (external_tool_consistency IN (0, 1)),
-    workspace_consistency BIGINT NOT NULL CHECK (workspace_consistency IN (0, 1)),
+    model_consistency BOOLEAN NOT NULL,
+    external_tool_consistency BOOLEAN NOT NULL,
+    workspace_consistency BOOLEAN NOT NULL,
     next_sequence_index BIGINT NOT NULL DEFAULT 1,
     -- What the workspace's VM has used on the host as of its newest answer or save, as JSON
     -- `vm::Usage`; zero until the VM first runs.
@@ -43,7 +41,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
 );
 
 CREATE TABLE IF NOT EXISTS threads (
-    id {identity},
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     parent_thread_id BIGINT REFERENCES threads (id),
     workspace_id BIGINT NOT NULL REFERENCES workspaces (id),
     harness TEXT NOT NULL CHECK (harness IN ('opencode', 'codex')),

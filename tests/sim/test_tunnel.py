@@ -66,9 +66,13 @@ async def read_to_end(stream: Any) -> bytes:
     return received
 
 
-def test_the_guest_and_the_sdk_connect_both_ways_through_the_tunnel(tmp_path: Path):
-    api = Process.service("api", "api", tmp_path)
-    workspace_service = Process.service("workspace", "workspace", tmp_path)
+def test_the_guest_and_the_sdk_connect_both_ways_through_the_tunnel(
+    tmp_path: Path, database_url: str
+):
+    api = Process.service("api", "api", tmp_path, database_url)
+    workspace_service = Process.service(
+        "workspace", "workspace", tmp_path, database_url
+    )
     api.start()
     workspace_service.start()
     database = Database(api.database)

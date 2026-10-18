@@ -23,7 +23,7 @@ use crate::{
 /// Flags every unit needs.
 #[derive(Debug, clap::Args)]
 pub struct SharedArgs {
-    /// `sqlite:<path>?mode=rwc` or `postgres://...`.
+    /// The Postgres database, as `postgres://...`.
     #[arg(long, env = "HAAS_DATABASE_URL")]
     pub database_url: String,
     /// The root directory of the local file store.

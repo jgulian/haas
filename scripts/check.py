@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Run formatting, type checks, and fast tests; opt into external runtimes explicitly."""
+"""Run formatting, type checks, and fast tests; opt into external runtimes explicitly. Every
+run needs HAAS_TEST_POSTGRES_URL, the Postgres server the tests make their databases on."""
 
 import argparse
 import fcntl
@@ -18,7 +19,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 from sim import scratch
 
 # The opt-in tiers, each its own flag, which --merge runs together.
-TIERS = ["postgres", "opencode", "codex", "qemu", "sim"]
+TIERS = ["opencode", "codex", "qemu", "sim"]
 PYTHON = ["uv", "run", "--frozen", "--all-packages", "--all-extras"]
 # Only a failed test keeps its tmp_path, for inspection.
 PYTEST = [
@@ -103,11 +104,6 @@ def main():
         help=f"Run every opt-in tier: {', '.join(f'--{tier}' for tier in TIERS)}",
     )
     parser.add_argument(
-        "--postgres",
-        action="store_true",
-        help="Also run the database tests against Postgres; requires HAAS_TEST_POSTGRES_URL",
-    )
-    parser.add_argument(
         "--opencode",
         action="store_true",
         help="Also run the real OpenCode harness tests (requires bun run setup)",
@@ -154,7 +150,7 @@ def main():
     for executable in ["cargo", "cargo-modules", "bun", "uv"]:
         if shutil.which(executable) is None:
             parser.error(f"{executable} must be installed and on PATH")
-    if args.postgres and not os.environ.get("HAAS_TEST_POSTGRES_URL"):
+    if not os.environ.get("HAAS_TEST_POSTGRES_URL"):
         parser.error(
             "Set HAAS_TEST_POSTGRES_URL to a Postgres server whose user can create databases"
         )
@@ -213,8 +209,6 @@ def main():
     run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 
-    if args.postgres:
-        run(["cargo", "test", "--locked", "--test", "database"])
     # A real harness test is ignored and named after its harness, real_<harness>_..., wherever
     # in the library it lives, so that prefix selects every one.
     for harness in ["opencode", "codex"]:

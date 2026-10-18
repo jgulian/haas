@@ -1,30 +1,29 @@
-"""Plays the harness manager by writing thread log rows straight into the SQLite file, in the
+"""Plays the harness manager by writing thread log rows straight into the database, in the
 shapes `tests/fixtures/event_data.json` pins. Start at FakeHarness."""
 
 import json
-import sqlite3
-from pathlib import Path
 from typing import Any
 
+import psycopg
 from haas import VmUsage
 
 
-def _allocate(connection: sqlite3.Connection, thread_id: int) -> int:
+def _allocate(connection: psycopg.Connection, thread_id: int) -> int:
     """Takes the thread's next event ID, as every write to its log does."""
-    (next_event_id,) = connection.execute(
-        "UPDATE threads SET next_event_id = next_event_id + 1 WHERE id = ? "
+    [(next_event_id,)] = connection.execute(
+        "UPDATE threads SET next_event_id = next_event_id + 1 WHERE id = %s "
         "RETURNING next_event_id",
         (thread_id,),
-    ).fetchone()
+    ).fetchall()
     return next_event_id - 1
 
 
 class FakeHarness:
-    def __init__(self, database: Path) -> None:
+    def __init__(self, database: str) -> None:
         self._database = database
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self._database, timeout=10)
+    def _connect(self) -> psycopg.Connection:
+        return psycopg.connect(self._database)
 
     def write(
         self, thread_id: int, kind: str, data: Any, target: str | None = None
@@ -34,7 +33,7 @@ class FakeHarness:
             event_id = _allocate(connection, thread_id)
             connection.execute(
                 "INSERT INTO thread_log (thread_id, event_id, type, target, event_data) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "VALUES (%s, %s, %s, %s, %s)",
                 (thread_id, event_id, kind, target, json.dumps(data)),
             )
         return event_id
@@ -61,7 +60,7 @@ class FakeHarness:
         """The data of the response answering a request, or None."""
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT event_data FROM thread_log WHERE thread_id = ? AND responds_to = ?",
+                "SELECT event_data FROM thread_log WHERE thread_id = %s AND responds_to = %s",
                 (thread_id, request_id),
             ).fetchone()
         return None if row is None else json.loads(row[0])
@@ -71,7 +70,7 @@ class FakeHarness:
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT q.event_id, q.event_data, q.issuer FROM thread_log q "
-                "WHERE q.thread_id = ? AND q.type = 'request' AND q.target = 'workspace' "
+                "WHERE q.thread_id = %s AND q.type = 'request' AND q.target = 'workspace' "
                 "AND NOT EXISTS (SELECT 1 FROM thread_log r "
                 "WHERE r.thread_id = q.thread_id AND r.responds_to = q.event_id) "
                 "ORDER BY q.event_id",
@@ -90,8 +89,8 @@ class FakeHarness:
             connection.execute(
                 "INSERT INTO thread_log "
                 "(thread_id, event_id, type, responds_to, event_data, issuer) "
-                "SELECT ?, ?, 'response', ?, ?, issuer FROM thread_log "
-                "WHERE thread_id = ? AND event_id = ?",
+                "SELECT %s, %s, 'response', %s, %s, issuer FROM thread_log "
+                "WHERE thread_id = %s AND event_id = %s",
                 (
                     thread_id,
                     event_id,
@@ -113,8 +112,8 @@ class FakeHarness:
         """Leases the thread as a harness running a step does."""
         with self._connect() as connection:
             connection.execute(
-                "UPDATE threads SET lease_owner = 'harness', lease_expiration = ? "
-                "WHERE id = ?",
+                "UPDATE threads SET lease_owner = 'harness', lease_expiration = %s "
+                "WHERE id = %s",
                 (2**62, thread_id),
             )
 
@@ -122,7 +121,7 @@ class FakeHarness:
         """Records the workspace VM's usage, as the workspace service does with each answer."""
         with self._connect() as connection:
             connection.execute(
-                "UPDATE workspaces SET vm_usage = ? WHERE id = ?",
+                "UPDATE workspaces SET vm_usage = %s WHERE id = %s",
                 (usage.model_dump_json(), workspace_id),
             )
 
@@ -131,13 +130,13 @@ class FakeHarness:
         WorkspaceLease::rollback does; returns the marker's event ID."""
         with self._connect() as connection:
             connection.execute(
-                "DELETE FROM thread_log WHERE thread_id = ? AND event_id >= ?",
+                "DELETE FROM thread_log WHERE thread_id = %s AND event_id >= %s",
                 (thread_id, first),
             )
             marker = _allocate(connection, thread_id)
             connection.execute(
                 "INSERT INTO thread_log (thread_id, event_id, type, event_data) "
-                "VALUES (?, ?, 'rollback', ?)",
+                "VALUES (%s, %s, 'rollback', %s)",
                 (thread_id, marker, json.dumps({"from": first})),
             )
         return marker

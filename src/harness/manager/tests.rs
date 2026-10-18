@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeSet, VecDeque},
-    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -8,7 +7,10 @@ use std::{
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
 use serde_json::json;
-use tempfile::TempDir;
+#[path = "../../../tests/support/postgres.rs"]
+pub(super) mod postgres;
+
+use postgres::ScratchDatabase;
 
 use super::*;
 use crate::{
@@ -144,8 +146,8 @@ fn a_request_stays_unanswered_until_its_response() {
 
 #[tokio::test]
 async fn slow_harness_work_keeps_its_lease() {
-    let directory = TempDir::new().unwrap();
-    let (database, _, thread) = codex_thread(directory.path()).await;
+    let scratch = ScratchDatabase::create(None).await;
+    let (database, _, thread) = codex_thread(&scratch).await;
     // Renewals come far more often than the lease lapses, so a busy test run cannot lose it.
     let lease_time = Duration::from_millis(500);
     let lease = database
@@ -185,8 +187,8 @@ async fn slow_harness_work_keeps_its_lease() {
 
 #[tokio::test]
 async fn work_stops_once_its_lease_is_lost() {
-    let directory = TempDir::new().unwrap();
-    let (database, _, _) = codex_thread(directory.path()).await;
+    let scratch = ScratchDatabase::create(None).await;
+    let (database, _, _) = codex_thread(&scratch).await;
     let lease_time = Duration::from_millis(200);
     let lease = database
         .claim_thread("test", lease_time)
@@ -232,9 +234,9 @@ async fn requested(database: &Database, thread: ThreadId, target: Target) -> dat
 #[tokio::test]
 #[ignore = "requires bun run setup: the patched OpenCode and the thread plugin it builds"]
 async fn real_opencode_runs_a_turn_through_the_database() {
-    let directory = TempDir::new().unwrap();
+    let scratch = ScratchDatabase::create(None).await;
     let (database, workspace, thread) = thread_database(
-        directory.path(),
+        &scratch,
         Consistency::default(),
         |workspace| plain_thread(workspace, HarnessType::OpenCode),
         "Say hi",
@@ -453,8 +455,8 @@ impl Harness for ClaimsWhileFreezing {
 
 #[tokio::test]
 async fn a_thread_is_released_only_after_its_session_is_frozen() {
-    let directory = TempDir::new().unwrap();
-    let (database, _, thread) = codex_thread(directory.path()).await;
+    let scratch = ScratchDatabase::create(None).await;
+    let (database, _, thread) = codex_thread(&scratch).await;
     let lease = database
         .claim_thread("test", THREAD_LEASE)
         .await
@@ -497,14 +499,14 @@ async fn next_event(lease: &database::WorkspaceLease) -> database::WorkspaceEven
 
 #[tokio::test]
 async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harness() {
-    let directory = TempDir::new().unwrap();
+    let scratch = ScratchDatabase::create(None).await;
     let consistency = Consistency {
         model: true,
         external_tool: false,
         workspace: false,
     };
     let (database, _, thread) = thread_database(
-        directory.path(),
+        &scratch,
         consistency,
         |workspace| plain_thread(workspace, HarnessType::OpenCode),
         "Run it",
@@ -638,11 +640,11 @@ async fn a_checkpoint_goes_ahead_of_a_waiting_model_request_unseen_by_the_harnes
     )));
 }
 
-/// A database in `directory` with one thread whose harness makes its own model calls, and a
+/// A database on `scratch` with one thread whose harness makes its own model calls, and a
 /// first user message.
-async fn harness_calling_thread(directory: &Path) -> (Database, ThreadId) {
+async fn harness_calling_thread(scratch: &ScratchDatabase) -> (Database, ThreadId) {
     let (database, _, thread) = thread_database(
-        directory,
+        scratch,
         Consistency::default(),
         |workspace| {
             let mut thread = plain_thread(workspace, HarnessType::Codex);
@@ -657,8 +659,8 @@ async fn harness_calling_thread(directory: &Path) -> (Database, ThreadId) {
 
 #[tokio::test]
 async fn the_manager_sends_the_live_call_of_a_harness_that_makes_its_own_model_calls() {
-    let directory = TempDir::new().unwrap();
-    let (database, _) = harness_calling_thread(directory.path()).await;
+    let scratch = ScratchDatabase::create(None).await;
+    let (database, _) = harness_calling_thread(&scratch).await;
     let reply = "data: {\"type\":\"response.completed\"}\n\n";
     let (url, received) = endpoint(StatusCode::OK, reply).await;
     let harness = Scripted {
@@ -712,8 +714,8 @@ async fn the_manager_sends_the_live_call_of_a_harness_that_makes_its_own_model_c
 
 #[tokio::test]
 async fn a_model_request_whose_call_the_session_let_go_of_is_never_sent() {
-    let directory = TempDir::new().unwrap();
-    let (database, thread) = harness_calling_thread(directory.path()).await;
+    let scratch = ScratchDatabase::create(None).await;
+    let (database, thread) = harness_calling_thread(&scratch).await;
     let harness = Arc::new(Scripted::default());
     harness
         .batches
@@ -755,9 +757,9 @@ async fn a_model_request_whose_call_the_session_let_go_of_is_never_sent() {
     driven.abort();
 }
 
-/// A database file in `directory` with one Codex thread, which may call the thread tool `echo`,
-/// and a first user message.
-async fn codex_thread(directory: &Path) -> (Database, WorkspaceId, ThreadId) {
+/// A database on `scratch` with one Codex thread, which may call the thread tool `echo`, and a
+/// first user message.
+async fn codex_thread(scratch: &ScratchDatabase) -> (Database, WorkspaceId, ThreadId) {
     let echo = ToolDefinition {
         name: "echo".into(),
         description: "Echo the given text.".into(),
@@ -768,7 +770,7 @@ async fn codex_thread(directory: &Path) -> (Database, WorkspaceId, ThreadId) {
         }),
     };
     thread_database(
-        directory,
+        scratch,
         Consistency::default(),
         |workspace| {
             let mut thread = plain_thread(workspace, HarnessType::Codex);
@@ -802,15 +804,15 @@ pub(super) fn plain_thread(workspace: WorkspaceId, harness: HarnessType) -> NewT
     }
 }
 
-/// A SQLite database in `directory` with one workspace of `consistency` and the thread `thread`
+/// A database on `scratch` with one workspace of `consistency` and the thread `thread`
 /// describes on it, which has the user message `message`.
 pub(super) async fn thread_database(
-    directory: &Path,
+    scratch: &ScratchDatabase,
     consistency: Consistency,
     thread: impl FnOnce(WorkspaceId) -> NewThread,
     message: &str,
 ) -> (Database, WorkspaceId, ThreadId) {
-    let database = Database::open(&sqlite_url(directory)).await.unwrap();
+    let database = Database::open(&scratch.url()).await.unwrap();
     let Keyed::Created(workspace) = database
         .create_workspace(
             None,
@@ -841,13 +843,6 @@ pub(super) async fn thread_database(
         .await
         .unwrap();
     (database, workspace, thread)
-}
-
-fn sqlite_url(directory: &Path) -> String {
-    format!(
-        "sqlite:{}?mode=rwc",
-        directory.join("haas.sqlite").display()
-    )
 }
 
 async fn codex_harness() -> CodexHarness {
@@ -1004,8 +999,8 @@ fn strip_wall_time(value: &mut Value) {
 
 /// Finish the turn from a forked database: answer the script's second call and the model's
 /// final request the same way every copy is answered, then return the thread's log.
-async fn finish_fork(directory: &Path, thread: ThreadId) -> Vec<Value> {
-    let database = Database::open(&sqlite_url(directory)).await.unwrap();
+async fn finish_fork(scratch: &ScratchDatabase, thread: ThreadId) -> Vec<Value> {
+    let database = Database::open(&scratch.url()).await.unwrap();
     let manager = manage(codex_harness().await, &database);
     let second = tokio::time::timeout(REAL, requested(&database, thread, Target::Client))
         .await
@@ -1040,8 +1035,8 @@ async fn finish_fork(directory: &Path, thread: ThreadId) -> Vec<Value> {
 #[tokio::test]
 #[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_forks_of_a_suspended_exec_cell_finish_identically() {
-    let original = TempDir::new().unwrap();
-    let (database, workspace, thread) = codex_thread(original.path()).await;
+    let original = ScratchDatabase::create(None).await;
+    let (database, workspace, thread) = codex_thread(&original).await;
     let manager = manage(codex_harness().await, &database);
     tokio::time::timeout(REAL, answer_turn(&database, workspace))
         .await
@@ -1085,20 +1080,15 @@ async fn real_codex_forks_of_a_suspended_exec_cell_finish_identically() {
     manager.abort();
     let _ = manager.await;
     drop(database);
-    let forks = [TempDir::new().unwrap(), TempDir::new().unwrap()];
-    for fork in &forks {
-        for name in ["haas.sqlite", "haas.sqlite-wal"] {
-            let from = original.path().join(name);
-            if from.exists() {
-                std::fs::copy(&from, fork.path().join(name)).unwrap();
-            }
-        }
-    }
+    let forks = [
+        ScratchDatabase::create(Some(&original)).await,
+        ScratchDatabase::create(Some(&original)).await,
+    ];
 
     // Two independent managers, each with its own copy and its own Codex, finish the turn.
     let (left, right) = tokio::join!(
-        finish_fork(forks[0].path(), thread),
-        finish_fork(forks[1].path(), thread)
+        finish_fork(&forks[0], thread),
+        finish_fork(&forks[1], thread)
     );
     let (mut left, mut right) = (left, right);
     let combined = left.iter().any(|row| {
@@ -1167,8 +1157,8 @@ fn call_output<'a>(body: &'a Value, call_id: &str) -> &'a Value {
 #[tokio::test]
 #[ignore = "requires the pinned codex-cli that bun run setup fetches; HAAS_CODEX_BIN overrides it"]
 async fn real_codex_v2_agents_spawn_wait_and_list_through_the_answerer() {
-    let directory = TempDir::new().unwrap();
-    let (database, workspace, parent) = codex_thread(directory.path()).await;
+    let scratch = ScratchDatabase::create(None).await;
+    let (database, workspace, parent) = codex_thread(&scratch).await;
     let manager = manage_all(Arc::new(codex_harness().await), &database);
     let answerer = tokio::spawn(super::agents::run(database.clone()));
     let workspace_service = {
@@ -1265,8 +1255,8 @@ async fn real_codex_v2_agents_spawn_wait_and_list_through_the_answerer() {
 
 #[tokio::test]
 async fn images_are_committed_and_reopen_as_references() {
-    let directory = TempDir::new().unwrap();
-    let (database, _, thread) = codex_thread(directory.path()).await;
+    let scratch = ScratchDatabase::create(None).await;
+    let (database, _, thread) = codex_thread(&scratch).await;
     let test = TestStore::new();
     let url = "data:image/png;base64,cG5n";
     let body = json!({ "input": [{ "type": "input_image", "image_url": url }] });

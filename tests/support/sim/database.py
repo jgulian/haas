@@ -1,41 +1,32 @@
-"""A stand-in for the harness manager, played directly on the SQLite file the real services
-share. Each method does what the manager's own queries do, in one transaction, so a test can
+"""A stand-in for the harness manager, played directly on the Postgres database the real
+services share. Each method does what the manager's own queries do, in one transaction, so a test can
 run the real API and workspace service without a harness. Start at Database.
 
 These restate how the services use the database, so they change when that does."""
 
 import json
-import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any
+
+import psycopg
 
 from .api import Row
 
 
 class Database:
-    """The SQLite file of a HaaS deployment.
+    """The Postgres database of a HaaS deployment, at the URL `url`.
 
-    Assumptions: a real service has opened the file, which applies the schema.
+    Assumptions: a real service has opened the database, which applies the schema.
     """
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    def __init__(self, url: str) -> None:
+        self.url = url
 
     @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Cursor]:
-        connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        try:
-            cursor = connection.cursor()
-            cursor.execute("BEGIN IMMEDIATE")
+    def _transaction(self) -> Iterator[psycopg.Cursor]:
+        with psycopg.connect(self.url) as connection, connection.cursor() as cursor:
             yield cursor
-            cursor.execute("COMMIT")
-        except BaseException:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
 
     # The API's part.
 
@@ -50,7 +41,7 @@ class Database:
         with self._transaction() as cursor:
             cursor.execute(
                 "INSERT INTO threads (workspace_id, harness, state, available_tools, "
-                "metadata, next_event_id) VALUES (?, ?, 'alive', ?, ?, 1) RETURNING id",
+                "metadata, next_event_id) VALUES (%s, %s, 'alive', %s, %s, 1) RETURNING id",
                 (
                     workspace,
                     harness,
@@ -58,7 +49,8 @@ class Database:
                     json.dumps({"model": model}),
                 ),
             )
-            return cursor.fetchone()[0]
+            [(thread,)] = cursor.fetchall()
+            return thread
 
     # The harness manager's part.
 
@@ -71,30 +63,31 @@ class Database:
         entries = list(entries)
         with self._transaction() as cursor:
             cursor.execute(
-                "UPDATE threads SET next_event_id = next_event_id + ? WHERE id = ? "
+                "UPDATE threads SET next_event_id = next_event_id + %s WHERE id = %s "
                 "RETURNING next_event_id, workspace_id",
                 (len(entries), thread),
             )
-            end, workspace = cursor.fetchone()
+            [(end, workspace)] = cursor.fetchall()
             ids = []
             for event, (target, data) in enumerate(entries, end - len(entries)):
                 kind = "log" if target is None else "request"
                 cursor.execute(
                     "INSERT INTO thread_log (thread_id, event_id, type, target, event_data) "
-                    "VALUES (?, ?, ?, ?, ?)",
+                    "VALUES (%s, %s, %s, %s, %s)",
                     (thread, event, kind, target, json.dumps(data)),
                 )
                 if target == "workspace":
                     cursor.execute(
                         "UPDATE workspaces SET next_sequence_index = next_sequence_index + 1 "
-                        "WHERE id = ? RETURNING next_sequence_index",
+                        "WHERE id = %s RETURNING next_sequence_index",
                         (workspace,),
                     )
-                    sequence = cursor.fetchone()[0] - 1
+                    [(next_sequence,)] = cursor.fetchall()
+                    sequence = next_sequence - 1
                     cursor.execute(
                         "INSERT INTO workspace_events "
                         "(workspace_id, sequence_index, thread_id, request_event_id) "
-                        "VALUES (?, ?, ?, ?)",
+                        "VALUES (%s, %s, %s, %s)",
                         (workspace, sequence, thread, event),
                     )
                 ids.append(event)
@@ -106,7 +99,7 @@ class Database:
         with self._transaction() as cursor:
             cursor.execute(
                 "SELECT event_id, type, target, responds_to, event_data FROM thread_log "
-                "WHERE thread_id = ? ORDER BY event_id",
+                "WHERE thread_id = %s ORDER BY event_id",
                 (thread,),
             )
             return [

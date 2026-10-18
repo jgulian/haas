@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 use super::*;
 use crate::{
@@ -10,7 +9,7 @@ use crate::{
         HarnessType,
         manager::{
             new_entry,
-            tests::{plain_thread, thread_database},
+            tests::{plain_thread, postgres::ScratchDatabase, thread_database},
         },
         test_support::row,
     },
@@ -127,10 +126,10 @@ fn a_status_comes_from_the_thread_s_own_log() {
 }
 
 /// A database with one workspace and a claimed parent thread that has a message.
-async fn parent() -> (TempDir, Database, WorkspaceId, ThreadLease) {
-    let directory = TempDir::new().unwrap();
+async fn parent() -> (ScratchDatabase, Database, WorkspaceId, ThreadLease) {
+    let scratch = ScratchDatabase::create(None).await;
     let (database, workspace, _) = thread_database(
-        directory.path(),
+        &scratch,
         Consistency::default(),
         |workspace| {
             let mut thread = plain_thread(workspace, HarnessType::Codex);
@@ -148,7 +147,7 @@ async fn parent() -> (TempDir, Database, WorkspaceId, ThreadLease) {
         .await
         .unwrap()
         .unwrap();
-    (directory, database, workspace, lease)
+    (scratch, database, workspace, lease)
 }
 
 /// Commits `request` for the lease's thread after everything in its log, and returns its event
@@ -211,7 +210,7 @@ fn notices(log: &[LogRow]) -> Vec<AgentState> {
 
 #[tokio::test]
 async fn subagent_requests_reach_the_child_and_answer_the_parent() {
-    let (_directory, database, workspace, lease) = parent().await;
+    let (_scratch, database, workspace, lease) = parent().await;
     let parent = lease.thread().id;
     let mut answerer = Answerer::default();
 
@@ -380,7 +379,7 @@ async fn subagent_requests_reach_the_child_and_answer_the_parent() {
 
 #[tokio::test]
 async fn a_forked_child_starts_from_its_parent_s_finished_turns_without_notices_for_them() {
-    let (_directory, database, _workspace, lease) = parent().await;
+    let (_scratch, database, _workspace, lease) = parent().await;
     let parent = lease.thread().id;
     let log = whole_log(&database, parent).await;
     let turn = |event: Event| NewEntry::Log(json!({ "event": event, "native": null }));

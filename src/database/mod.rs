@@ -1,10 +1,9 @@
 //! The shared database the API, harness and workspace services coordinate through: workspaces,
-//! threads, each thread's log, and each workspace's ordered queue of work. It runs on a SQLite
-//! file or Postgres through sqlx's `Any` driver, so every query is written once.
+//! threads, each thread's log, and each workspace's ordered queue of work, on Postgres.
 //! Start at [`Database`]; writes that need a lease live on [`ThreadLease`] and [`WorkspaceLease`].
 //!
 //! Known gap: services coordinate by polling these tables and by interactive transactions that
-//! hold row locks (on SQLite, the whole database) across several round trips while Rust runs
+//! hold row locks across several round trips while Rust runs
 //! between statements. Ordering a workspace's queue, for one, rests on every writer updating
 //! the same `workspaces` row. This is a major limit on throughput and on how far the design
 //! scales; the intended direction is a message broker that owns delivery and ordering.
@@ -27,13 +26,9 @@ use std::{net::SocketAddr, time::Duration};
 
 use chrono::Utc;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use serde_json::Value;
-use sqlx::{
-    Any, AnyPool, AssertSqlSafe, Row, Transaction,
-    any::{AnyPoolOptions, install_default_drivers},
-    raw_sql,
-};
+use sqlx::{AssertSqlSafe, PgPool, Postgres, Row, Transaction, raw_sql};
 use tracing::instrument;
 
 pub use records::{
@@ -55,11 +50,8 @@ const WORKSPACE_COLUMNS: &str = "id, state, artifact_pointer, setup, device_conf
 
 /// The workspace results the checkpoint doesn't hold, as `uw` (the workspace), `ue` (its
 /// workspace event) and `ur` (the result row). Callers append `AND` conditions, including one
-/// that fixes `uw`. `CROSS JOIN` pins this join order on SQLite, so the workspace's
-/// uncheckpointed queue tail drives the lookup instead of every earlier event of a thread.
-const UNCHECKPOINTED: &str = "FROM workspaces uw \
-                              CROSS JOIN workspace_events ue \
-                              CROSS JOIN thread_log ur \
+/// that fixes `uw`.
+const UNCHECKPOINTED: &str = "FROM workspaces uw, workspace_events ue, thread_log ur \
                               WHERE ue.workspace_id = uw.id \
                                 AND ue.sequence_index > uw.checkpoint_through \
                                 AND ur.thread_id = ue.thread_id \
@@ -76,8 +68,8 @@ const UNCHECKPOINTED: &str = "FROM workspaces uw \
 fn checkpoint_waits(workspace: &str, thread: &str, target: &str) -> String {
     format!(
         "SELECT 1 {UNCHECKPOINTED} AND uw.id = {workspace} AND ue.thread_id = {thread} \
-         AND (({target} = 'model' AND uw.model_consistency = 1) \
-           OR ({target} = 'client' AND uw.external_tool_consistency = 1) \
+         AND (({target} = 'model' AND uw.model_consistency) \
+           OR ({target} = 'client' AND uw.external_tool_consistency) \
            OR {target} = 'thread')"
     )
 }
@@ -103,40 +95,19 @@ const THREAD_COLUMNS: &str = "id, parent_thread_id, workspace_id, harness, state
 /// A connection pool to the shared database. Cloning shares the pool.
 #[derive(Clone)]
 pub struct Database {
-    pool: AnyPool,
+    pool: PgPool,
 }
 
 impl Database {
-    /// Opens a SQLite file (`sqlite:<path>`, add `?mode=rwc` to create it) or a Postgres
-    /// database (`postgres://...`), and applies the schema.
+    /// Opens the Postgres database at `url` (`postgres://...`) and applies the schema.
     ///
     /// # Errors
-    /// - The URL names another database or an in-memory SQLite database.
     /// - The connection or the schema fails.
     pub async fn open(url: &str) -> Result<Self> {
-        let sqlite = url.starts_with("sqlite:");
-        let identity = if sqlite {
-            ensure!(
-                !url.contains(":memory:") && !url.contains("mode=memory"),
-                "Use a SQLite file, not an in-memory database"
-            );
-            "INTEGER PRIMARY KEY AUTOINCREMENT"
-        } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
-            "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
-        } else {
-            bail!("Unsupported database URL; use sqlite: or postgres:");
-        };
-
-        install_default_drivers();
-        let pool = AnyPoolOptions::new()
-            .connect(url)
+        let pool = PgPool::connect(url)
             .await
             .context("Connect to the database")?;
-        if sqlite {
-            // Worker processes share the file; WAL lets readers run beside a writer.
-            raw_sql("PRAGMA journal_mode = WAL").execute(&pool).await?;
-        }
-        raw_sql(AssertSqlSafe(SCHEMA.replace("{identity}", identity)))
+        raw_sql(SCHEMA)
             .execute(&pool)
             .await
             .context("Apply the database schema")?;
@@ -166,9 +137,9 @@ impl Database {
         .bind(setup)
         .bind(serde_json::to_string(device_config)?)
         .bind(image.map(serde_json::to_string).transpose()?)
-        .bind(i64::from(consistency.model))
-        .bind(i64::from(consistency.external_tool))
-        .bind(i64::from(consistency.workspace))
+        .bind(consistency.model)
+        .bind(consistency.external_tool)
+        .bind(consistency.workspace)
         .bind(idempotency_key)
         .bind(serde_json::to_string(&Usage::default())?)
         .fetch_optional(&self.pool)
@@ -716,7 +687,7 @@ impl Database {
 
 /// Appends a response to `thread`'s log inside `transaction`, which the caller commits.
 async fn append(
-    transaction: &mut Transaction<'_, Any>,
+    transaction: &mut Transaction<'_, Postgres>,
     thread: ThreadId,
     responds_to: Option<EventId>,
     data: &Value,

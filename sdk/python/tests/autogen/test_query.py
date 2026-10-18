@@ -1,6 +1,6 @@
 import asyncio
-import sqlite3
 
+import psycopg
 from haas import Haas, ModelCall, TurnResult
 from haas.events import Completed
 from support.common import archive_files, content, finished, started
@@ -18,7 +18,7 @@ async def only_thread(server):
     """Waits for the one thread the query creates and returns its ID."""
 
     async def threads():
-        with sqlite3.connect(server.database) as connection:
+        with psycopg.connect(server.database) as connection:
             return connection.execute("SELECT id FROM threads").fetchall() or None
 
     [(thread_id,)] = await eventually(threads, "the query's thread")
@@ -67,7 +67,7 @@ def test_query_runs_one_turn_on_a_workspace_of_the_directory_then_deletes_it(
                 "text": "What is here?",
                 "idempotency_key": message["idempotency_key"],
             }
-            with sqlite3.connect(server.database) as connection:
+            with psycopg.connect(server.database) as connection:
                 [(prompt,)] = connection.execute(
                     "SELECT system_prompt FROM threads"
                 ).fetchall()
@@ -86,7 +86,7 @@ def test_query_runs_one_turn_on_a_workspace_of_the_directory_then_deletes_it(
                 text="Two files.", outcome=Completed(type="completed")
             )
 
-        with sqlite3.connect(server.database) as connection:
+        with psycopg.connect(server.database) as connection:
             [(state,)] = connection.execute("SELECT state FROM workspaces").fetchall()
         assert state == "dead"
 

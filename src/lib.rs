@@ -7,7 +7,7 @@
 //! - [`api`]: the HTTP API and websocket clients use, backed by the database and file store, which
 //!   carries a workspace's tunnel to the workspace service holding it.
 //! - [`service`]: what every unit's binary shares: flags, handles and the shutdown signal.
-//! - [`database`]: the shared tables the services coordinate through, on SQLite or Postgres.
+//! - [`database`]: the shared tables the services coordinate through, on Postgres.
 //! - [`file_store`]: durable storage of immutable files, kept in a local directory.
 //! - [`harness`]: the harness contract, its OpenCode and Codex implementations, and their events.
 //! - [`workspace`]: the workspace service, which builds workspace VMs and runs their requests.

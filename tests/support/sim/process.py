@@ -12,6 +12,7 @@ from functools import cache
 from pathlib import Path
 
 from .diagram import Recorded
+from .postgres import ScratchDatabase
 
 ROOT = Path(__file__).resolve().parents[3]
 # Where `bun run setup` builds OpenCode and its thread plugin, as source.json places them.
@@ -49,8 +50,8 @@ def binary(name: str) -> Path:
 
 
 class Process:
-    """A HaaS binary on a SQLite file and file store. One that serves the API takes a free port
-    when it first starts, and start() waits until the trace reports it listening.
+    """A HaaS binary on a Postgres database and file store. One that serves the API takes a
+    free port when it first starts, and start() waits until the trace reports it listening.
 
     stop() and start() restart it on the same port. It runs in its own process group with the
     Codex, OpenCode and QEMU processes it starts, and kill() acts on the whole group, as when
@@ -63,7 +64,7 @@ class Process:
         self,
         name: str,
         *,
-        database: Path,
+        database: str,
         store: Path,
         log: Path,
         env: dict[str, str] | None = None,
@@ -87,12 +88,13 @@ class Process:
         service: str,
         name: str,
         directory: Path,
+        database: str,
         env: dict[str, str] | None = None,
     ) -> "Process":
         """`service`, one of BINARIES, as the process `name`, with `env` added to its
-        environment. It shares the database and file store in `directory` with every other
-        process there; its log is `<name>.log` and its workspaces are under
-        `<name>-workspaces`.
+        environment. It shares the Postgres database at the URL `database` and the file store
+        in `directory` with every other process given them; its log is `<name>.log` and its
+        workspaces are under `<name>-workspaces`.
 
         Assumptions: `bun run setup` ran and QEMU is on PATH. Guest images are kept in
         HAAS_QEMU_IMAGE_ROOT, or without it in the `directory` images.json names in this
@@ -122,7 +124,7 @@ class Process:
                 defaults["HAAS_WORKSPACE_DEFAULT_IMAGE"] = os.environ["HAAS_QEMU_IMAGE"]
         return cls(
             BINARIES[service],
-            database=directory / "haas.sqlite",
+            database=database,
             store=directory / "store",
             log=directory / f"{name}.log",
             env=defaults | (env or {}),
@@ -146,7 +148,7 @@ class Process:
                 [binary(self.name)],
                 env={
                     **os.environ,
-                    "HAAS_DATABASE_URL": f"sqlite:{self.database}?mode=rwc",
+                    "HAAS_DATABASE_URL": self.database,
                     "HAAS_FILE_STORE": str(self.store),
                     "HAAS_API_LISTEN": f"127.0.0.1:{self.port or 0}",
                     "HAAS_TRACE_FILE": str(self.trace),
@@ -252,26 +254,27 @@ async def run_services(
     workload: Callable[[dict[str, Process]], Awaitable[list[Recorded]]],
 ) -> list[Recorded]:
     """Starts a process for each of `services`, a BINARIES key by process name, all sharing
-    the database and file store in `directory` and with `env` added, awaits `workload` with
-    them, stops them, checks that none panicked, and returns what the workload recorded and
-    every process's span trace.
+    a fresh database, dropped afterwards, and the file store in `directory`, with `env`
+    added, awaits `workload` with them, stops them, checks that none panicked, and returns
+    what the workload recorded and every process's span trace.
 
     Errors: what Process.start and stop_every raise, after stopping every process.
 
-    Assumptions: what Process.service assumes.
+    Assumptions: what Process.service and ScratchDatabase assume.
     """
-    processes = {
-        name: Process.service(service, name, directory, env)
-        for name, service in services.items()
-    }
-    try:
-        for process in processes.values():
-            process.start()
-        recorded = await workload(processes)
-    except BaseException as failure:
-        stop_every(processes.values(), failure)
-        raise
-    stop_every(processes.values(), None)
+    with ScratchDatabase() as database:
+        processes = {
+            name: Process.service(service, name, directory, database, env)
+            for name, service in services.items()
+        }
+        try:
+            for process in processes.values():
+                process.start()
+            recorded = await workload(processes)
+        except BaseException as failure:
+            stop_every(processes.values(), failure)
+            raise
+        stop_every(processes.values(), None)
     panics = [line for process in processes.values() for line in process.panicked()]
     assert not panics, "\n".join(panics)
 

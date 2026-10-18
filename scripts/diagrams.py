@@ -22,12 +22,12 @@ MODULE = re.compile(r'^\s*"haas::(\w+)" \[label="[^"|]*mod\|', re.MULTILINE)
 
 
 def schema_diagram() -> str:
-    """An entity-relationship diagram of the database schema, read back from SQLite."""
+    """An entity-relationship diagram of the database schema, read back from an in-memory
+    SQLite database, which parses the schema without a Postgres server."""
     database = sqlite3.connect(":memory:")
-    # Any primary key stands in for the dialect's identity column; the diagram shows only that
-    # it is the key.
+    # SQLite has no identity columns; the diagram shows only that the column is the key.
     database.executescript(
-        SCHEMA.read_text().replace("{identity}", "BIGINT PRIMARY KEY")
+        SCHEMA.read_text().replace(" GENERATED ALWAYS AS IDENTITY", "")
     )
     tables = [
         name

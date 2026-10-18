@@ -6,7 +6,7 @@ mod tests;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Any, Executor, Row, any::AnyRow};
+use sqlx::{Executor, Postgres, Row, postgres::PgRow};
 use utoipa::ToSchema;
 
 use crate::{
@@ -214,7 +214,7 @@ pub struct WorkspaceRecord {
 }
 
 impl WorkspaceRecord {
-    pub(super) fn from_row(row: &AnyRow) -> Result<Self> {
+    pub(super) fn from_row(row: &PgRow) -> Result<Self> {
         Ok(Self {
             id: WorkspaceId(row.try_get("id")?),
             state: WorkspaceState::from_sql(&row.try_get::<String, _>("state")?)?,
@@ -227,9 +227,9 @@ impl WorkspaceRecord {
             }),
             checkpoint_pointer: row.try_get("checkpoint_pointer")?,
             consistency: Consistency {
-                model: row.try_get::<i64, _>("model_consistency")? == 1,
-                external_tool: row.try_get::<i64, _>("external_tool_consistency")? == 1,
-                workspace: row.try_get::<i64, _>("workspace_consistency")? == 1,
+                model: row.try_get("model_consistency")?,
+                external_tool: row.try_get("external_tool_consistency")?,
+                workspace: row.try_get("workspace_consistency")?,
             },
         })
     }
@@ -299,7 +299,7 @@ impl NewThread {
     /// Inserts the thread, whose first log event will get `next_event_id`.
     pub(super) async fn insert<'e>(
         &self,
-        executor: impl Executor<'e, Database = Any>,
+        executor: impl Executor<'e, Database = Postgres>,
         next_event_id: i64,
         idempotency_key: Option<&str>,
     ) -> Result<ThreadId> {
@@ -336,7 +336,7 @@ pub struct ThreadRecord {
 }
 
 impl ThreadRecord {
-    pub(super) fn from_row(row: &AnyRow) -> Result<Self> {
+    pub(super) fn from_row(row: &PgRow) -> Result<Self> {
         Ok(Self {
             id: ThreadId(row.try_get("id")?),
             parent_thread_id: row
@@ -370,7 +370,7 @@ pub struct LogRow {
 }
 
 impl LogRow {
-    pub(super) fn from_row(row: &AnyRow) -> Result<Self> {
+    pub(super) fn from_row(row: &PgRow) -> Result<Self> {
         Ok(Self {
             event_id: EventId(row.try_get("event_id")?),
             entry_type: EntryType::from_sql(&row.try_get::<String, _>("type")?)?,
@@ -403,7 +403,7 @@ pub struct WorkspaceEvent {
 }
 
 impl WorkspaceEvent {
-    pub(super) fn from_row(row: &AnyRow) -> Result<Self> {
+    pub(super) fn from_row(row: &PgRow) -> Result<Self> {
         Ok(Self {
             sequence_index: SequenceIndex::from_sql(row.try_get("sequence_index")?),
             thread_id: ThreadId(row.try_get("thread_id")?),
@@ -456,7 +456,7 @@ pub struct PendingRequest {
 }
 
 impl PendingRequest {
-    pub(super) fn from_row(row: &AnyRow) -> Result<Self> {
+    pub(super) fn from_row(row: &PgRow) -> Result<Self> {
         let metadata: ThreadMetadata = serde_json::from_str(&row.try_get::<String, _>("metadata")?)
             .context("Parse thread metadata")?;
         Ok(Self {

@@ -1,6 +1,8 @@
-//! The API against a real SQLite file and file store, driven over HTTP and the websocket. The
-//! harness manager is played through the public database API.
+//! The API against a real Postgres database and file store, driven over HTTP and the websocket.
+//! The harness manager is played through the public database API.
 
+#[path = "../support/postgres.rs"]
+mod postgres;
 #[path = "../support/database.rs"]
 #[allow(
     dead_code,
