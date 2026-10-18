@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS threads (
     system_prompt TEXT,
     available_tools JSONB NOT NULL,
     -- `ThreadMetadata` as JSON: the model, name, agent and reasoning effort it was created with,
-    -- and where a forked child's copy of its parent's log ends.
+    -- its depth and who makes its model calls.
     metadata JSONB NOT NULL,
     next_event_id BIGINT NOT NULL DEFAULT 1,
     idempotency_key TEXT,

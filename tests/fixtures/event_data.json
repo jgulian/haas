@@ -18,6 +18,7 @@
     {"event": {"type": "tool_started", "call_id": "call_1", "tool": "apply_patch", "arguments": "*** Begin Patch"}, "native": null},
     {"event": {"type": "tool_finished", "call_id": "call_1", "output": "Done!", "is_error": false}, "native": null},
     {"event": {"type": "content", "message_id": "msg_1", "part_id": "part_1", "kind": "text", "text": "Fixed."}, "native": null},
+    {"event": {"type": "model_called", "response_id": "resp_1", "model": "gpt-6", "usage": {"input_tokens": 100, "output_tokens": 10}}, "native": {"type": "token_usage_record"}},
     {"event": {"type": "turn_finished", "outcome": {"type": "failed", "message": "The model stopped responding"}}, "native": null}
   ]
 }

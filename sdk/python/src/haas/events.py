@@ -56,6 +56,27 @@ class ToolFinished(BaseModel):
     type: Literal["tool_finished"]
 
 
+class ModelCalled(BaseModel):
+    """
+    The harness made one model call itself, which HaaS never saw: only what the harness
+    recorded of it.
+    """
+
+    model_config = ConfigDict(
+        frozen=True,
+    )
+    model: str
+    response_id: str
+    """
+    The model endpoint's ID for its response.
+    """
+    type: Literal["model_called"]
+    usage: Any
+    """
+    The call's token usage, as the harness reported it.
+    """
+
+
 class Completed(BaseModel):
     """
     The model finished its answer.
@@ -134,7 +155,7 @@ class Content(BaseModel):
 Event = TypeAliasType(
     "Event",
     Annotated[
-        TurnStarted | TurnFinished | Content | ToolStarted | ToolFinished,
+        TurnStarted | TurnFinished | Content | ToolStarted | ToolFinished | ModelCalled,
         Field(title="Event"),
     ],
 )

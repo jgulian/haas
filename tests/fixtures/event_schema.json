@@ -117,6 +117,33 @@
         "output",
         "is_error"
       ]
+    },
+    {
+      "title": "ModelCalled",
+      "description": "The harness made one model call itself, which HaaS never saw: only what the harness\nrecorded of it.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "response_id": {
+          "description": "The model endpoint's ID for its response.",
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "const": "model_called"
+        },
+        "usage": {
+          "description": "The call's token usage, as the harness reported it."
+        }
+      },
+      "required": [
+        "type",
+        "response_id",
+        "model",
+        "usage"
+      ]
     }
   ],
   "$defs": {
