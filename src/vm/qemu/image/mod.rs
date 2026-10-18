@@ -1,7 +1,7 @@
 //! Guest images: what a VM first boots from. Each is built on demand from a [`Recipe`] into an
-//! [`Images`] root, in a directory named by the recipe's ID, so a change to a recipe or to how
+//! [`VmImageCache`] root, in a directory named by the recipe's ID, so a change to a recipe or to how
 //! it builds always builds a new image instead of reusing a stale one. `recipe` holds the
-//! values and what they render; this module runs the build. Start at [`Images::ensure`].
+//! values and what they render; this module runs the build. Start at [`VmImageCache::ensure`].
 //!
 //! ```text
 //! <root>/
@@ -64,7 +64,7 @@ const BAKE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// The files of a built image.
 #[derive(Debug)]
-pub struct Image {
+pub struct VmImage {
     pub disk: PathBuf,
     pub seed: PathBuf,
     pub identity_file: PathBuf,
@@ -89,11 +89,11 @@ pub struct ImageMetadata {
 ///
 /// # Assumptions
 /// - Only this type writes under the root.
-pub struct Images {
+pub struct VmImageCache {
     root: PathBuf,
 }
 
-impl Image {
+impl VmImage {
     fn in_directory(directory: &Path) -> Self {
         Self {
             disk: directory.join(IMAGE_DISK),
@@ -121,7 +121,7 @@ impl ImageMetadata {
     }
 }
 
-impl Images {
+impl VmImageCache {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
@@ -144,11 +144,11 @@ impl Images {
         recipe: &Recipe,
         capability_provider: &CapabilityProvider,
         accelerator: Accelerator,
-    ) -> Result<Image> {
+    ) -> Result<VmImage> {
         let id = recipe.id();
         let directory = self.root.join(&id);
         if tokio::fs::try_exists(&directory).await? {
-            return Ok(Image::in_directory(&directory));
+            return Ok(VmImage::in_directory(&directory));
         }
 
         let parent = match recipe.parent() {
@@ -162,7 +162,7 @@ impl Images {
             .context("Create the image root")?;
         let _lock = self.lock().await?;
         if tokio::fs::try_exists(&directory).await? {
-            return Ok(Image::in_directory(&directory));
+            return Ok(VmImage::in_directory(&directory));
         }
 
         self.remove_staging().await?;
@@ -182,7 +182,7 @@ impl Images {
         publish(&staging.keep(), &directory)?;
         sync_file(&self.root).await?;
 
-        Ok(Image::in_directory(&directory))
+        Ok(VmImage::in_directory(&directory))
     }
 
     /// Removes every image no longer current for its own recipe, every download no base uses,
@@ -203,7 +203,7 @@ impl Images {
                 continue;
             }
 
-            let metadata = ImageMetadata::read(&Image::in_directory(&entry.path()).disk).await?;
+            let metadata = ImageMetadata::read(&VmImage::in_directory(&entry.path()).disk).await?;
             if metadata.recipe.id() != name {
                 tokio::fs::remove_dir_all(entry.path()).await?;
                 removed.push(entry.path());
@@ -277,12 +277,12 @@ impl Images {
         &self,
         recipe: &Recipe,
         id: &str,
-        parent: Option<&Image>,
+        parent: Option<&VmImage>,
         staging: &Path,
         capability_provider: &CapabilityProvider,
         accelerator: Accelerator,
     ) -> Result<()> {
-        let image = Image::in_directory(staging);
+        let image = VmImage::in_directory(staging);
         checked(
             Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-N", "", "-f"])

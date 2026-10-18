@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use haas::{
     capabilities::{CapabilityProvider, NetworkManager},
-    vm::qemu::{Accelerator, Base, Images, Recipe},
+    vm::qemu::{Accelerator, Base, Recipe, VmImageCache},
 };
 
 #[derive(Parser)]
@@ -39,7 +39,7 @@ enum Operation {
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
-    let images = Images::new(&options.root);
+    let images = VmImageCache::new(&options.root);
     match options.command {
         Operation::Build { base, accelerator } => {
             let image = images

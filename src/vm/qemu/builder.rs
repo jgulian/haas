@@ -7,7 +7,7 @@ use std::{
 use tracing::instrument;
 
 use crate::{
-    capabilities::{Capabilities, CapabilityHandles, CapabilityProvider},
+    capabilities::{Capabilities, CapabilityHandles, CapabilityProvider, CapabilityStates},
     vm::{
         Resources,
         fs::{copy_sync, sync_file},
@@ -116,6 +116,7 @@ impl QemuBuilder {
             .await
             .context("VM directory must exist")?;
         let (chains, platform) = self.prepare(archive, &directory, token).await?;
+        let capability_states = CapabilityStates::default();
 
         Qemu::new(
             Machine::launch(
@@ -127,6 +128,7 @@ impl QemuBuilder {
                 platform,
                 capability_provider,
                 capability_handles,
+                capability_states,
             )
             .await?,
         )

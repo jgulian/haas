@@ -28,7 +28,7 @@ async fn an_image_the_root_has_is_used_without_building() {
     let recipe = Recipe::from(Base::Ubuntu2604);
     image(root.path(), &recipe.id(), recipe.clone());
 
-    let image = Images::new(root.path())
+    let image = VmImageCache::new(root.path())
         .ensure(
             &recipe,
             &CapabilityProvider {
@@ -62,7 +62,7 @@ async fn prune_keeps_only_current_images_and_downloads() {
     std::fs::write(downloads.join(Base::Alpine324.sha256()), "").unwrap();
     std::fs::write(downloads.join("retired"), "").unwrap();
 
-    let removed: BTreeSet<_> = Images::new(root.path())
+    let removed: BTreeSet<_> = VmImageCache::new(root.path())
         .prune()
         .await
         .unwrap()

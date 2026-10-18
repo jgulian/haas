@@ -19,7 +19,7 @@
 //!         %% span: workspace::serve > workspace_lease::advertise_tunnel
 //!         WS->>DB: register the workspace as held with its relay handle, and advertise the listener's address on its lease
 //!         opt the workspace's VM starts
-//!             %% span: holder::build | holder::wake
+//!             %% span: claim::build | claim::wake
 //!             WS->>R: start the VM, whose network capability starts a relay with the routes, bound to the workspace's relay handle
 //!         end
 //!     end
@@ -110,7 +110,7 @@
 //!     end
 //! ```
 //!
-//! A save pauses the guest's CPUs, but unplugging the network capability leaves the relay
+//! A save pauses the guest's CPUs, but preparing the network capability for it leaves the relay
 //! running, so the tunnel's connections stall and then carry on:
 //!
 //! ```mermaid
@@ -234,11 +234,11 @@ pub(crate) enum ControlEvent {
 pub(super) struct Tunnels {
     /// The address the listener bound, which holders advertise on their leases.
     address: SocketAddr,
-    held: Arc<Mutex<HashMap<WorkspaceId, Held>>>,
+    held: Arc<Mutex<HashMap<WorkspaceId, TunnelEntry>>>,
 }
 
 /// One held workspace's side of its tunnel.
-struct Held {
+struct TunnelEntry {
     /// The workspace's relay handle, which the relay of each VM its holder starts binds.
     relay: Relay,
     /// The control connection the guest's routed connections go to: its number, and how to tell
@@ -251,8 +251,8 @@ struct Held {
 
 /// One holder's registration of its workspace with the tunnel listener. Dropping it closes the
 /// workspace's tunnel connections.
-pub(super) struct Holding {
-    held: Arc<Mutex<HashMap<WorkspaceId, Held>>>,
+pub(super) struct TunnelRegistration {
+    held: Arc<Mutex<HashMap<WorkspaceId, TunnelEntry>>>,
     workspace: WorkspaceId,
 }
 
@@ -321,13 +321,13 @@ impl Tunnels {
 
     /// Registers `workspace` as held by this service, with its holder's `relay` handle, until
     /// the returned registration drops.
-    pub(super) fn hold(&self, workspace: WorkspaceId, relay: Relay) -> Holding {
+    pub(super) fn hold(&self, workspace: WorkspaceId, relay: Relay) -> TunnelRegistration {
         self.held
             .lock()
             .expect("No tunnel task panics while holding the registry")
             .insert(
                 workspace,
-                Held {
+                TunnelEntry {
                     relay,
                     control: None,
                     waiting: HashMap::new(),
@@ -335,7 +335,7 @@ impl Tunnels {
                 },
             );
 
-        Holding {
+        TunnelRegistration {
             held: self.held.clone(),
             workspace,
         }
@@ -499,7 +499,11 @@ impl Tunnels {
 
     /// Runs `f` on `workspace`'s registration, or returns `None` when this service doesn't
     /// hold it.
-    fn with_held<T>(&self, workspace: WorkspaceId, f: impl FnOnce(&mut Held) -> T) -> Option<T> {
+    fn with_held<T>(
+        &self,
+        workspace: WorkspaceId,
+        f: impl FnOnce(&mut TunnelEntry) -> T,
+    ) -> Option<T> {
         self.held
             .lock()
             .expect("No tunnel task panics while holding the registry")
@@ -508,7 +512,7 @@ impl Tunnels {
     }
 }
 
-impl Drop for Holding {
+impl Drop for TunnelRegistration {
     fn drop(&mut self) {
         let held = self
             .held

@@ -4,6 +4,8 @@
 //! A save is the files its [`Manifest`] lists. Each file is complete and synced before persist
 //! or hibernate returns the manifest, and is never modified again. Start at [`persist`].
 mod migration;
+#[cfg(test)]
+mod tests;
 
 use std::{
     fs::Permissions,
@@ -27,22 +29,25 @@ use super::{
     layout::{self, DiskChains, DiskFiles, ImageFiles, Runtime},
     machine::Machine,
 };
-use crate::capabilities::{CapabilityHandles, CapabilityProvider};
+use crate::capabilities::{CapabilityHandles, CapabilityProvider, CapabilityStates, ResumeFrom};
 
-/// How a save was taken: `Persist` keeps the VM running and its disks crash-consistent;
-/// `Hibernate` stops it with flat disks and frozen filesystems, which a restore thaws.
+/// What a snapshot of a VM is for, which its capabilities' `before_snapshot` is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CheckpointKind {
-    Persist,
+pub enum SnapshotPurpose {
+    /// A quick save that keeps the VM running and its disks crash-consistent.
+    Checkpoint,
+    /// A save that stops the VM with flat disks and frozen filesystems, which a restore thaws,
+    /// swapping it out until then.
     Hibernate,
 }
 
 /// Everything needed to restart a VM from a save: both disk chains, the image files, the
-/// memory image, the QEMU configuration and version, and the guest platform.
+/// memory image, the QEMU configuration and version, the guest platform, and what its
+/// capabilities kept.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
-    pub(super) kind: CheckpointKind,
+    pub(super) purpose: SnapshotPurpose,
     pub(super) disks: DiskChains,
     /// Image files as paths relative to the VM directory.
     pub(super) image: Vec<String>,
@@ -51,6 +56,9 @@ pub struct Manifest {
     pub(super) config: Config,
     pub(super) qemu_version: Value,
     pub(super) platform: String,
+    /// What each capability's `before_snapshot` kept for the save, which a restore gives back to
+    /// its `after_resume`.
+    pub(super) capabilities: CapabilityStates,
 }
 
 impl Manifest {
@@ -62,8 +70,8 @@ impl Manifest {
             .chain([self.memory.clone()])
     }
 
-    pub fn kind(&self) -> CheckpointKind {
-        self.kind
+    pub fn purpose(&self) -> SnapshotPurpose {
+        self.purpose
     }
 
     /// The memory image, as a path relative to the VM directory.
@@ -104,25 +112,27 @@ impl Manifest {
 }
 
 impl Manifest {
-    /// The manifest of a save of `machine` with `disks`, taken as `kind`, whose memory image is
-    /// `memory`, relative to the VM directory.
+    /// The manifest of a save of `machine` with `disks`, taken for `purpose`, whose memory image is
+    /// `memory`, relative to the VM directory, and whose capabilities kept `capabilities`.
     ///
     /// # Errors
     /// - The VM's image files can't be listed.
     async fn new(
         machine: &Machine,
-        kind: CheckpointKind,
+        purpose: SnapshotPurpose,
         disks: DiskChains,
         memory: String,
+        capabilities: CapabilityStates,
     ) -> Result<Self> {
         Ok(Self {
-            kind,
+            purpose,
             disks,
             image: ImageFiles::of(&machine.directory).relative().await?,
             memory,
             config: machine.config.clone(),
             qemu_version: machine.version.clone(),
             platform: machine.platform.clone(),
+            capabilities,
         })
     }
 }
@@ -130,58 +140,68 @@ impl Manifest {
 /// Takes a crash-consistent save of `machine`, pausing only while disks and RAM are captured,
 /// and keeps it running on new overlays. The save's own files go in `save`, a path relative to
 /// the VM directory, which it creates. `guest` is the machine's guest, which its capabilities
-/// unplug from and plug into again from `capability_provider`.
+/// prepare for the snapshot and resume in again from `capability_provider`.
 ///
 /// # Assumptions
 /// - No earlier save used `save`.
 ///
-/// # Errors
-/// - A capability fails to unplug or plug, or QMP, migration, `qemu-img` or file system
-///   failures. The guest is always resumed and its capabilities plugged again; a failure to
-///   resume or plug is attached. `save` may hold a partial memory image.
+/// # Panics
+/// - A capability fails before the snapshot or after the resume, or QMP, migration, `qemu-img`
+///   or file system failures. A VM that can't be snapshotted can't be recovered.
 ///
 /// # Steps
-/// 1. Unplug the capabilities, remove unreferenced disk files and prepare new overlays on the
-///    current chains.
+/// 1. Prepare the capabilities for a checkpoint, keeping their state, remove unreferenced disk
+///    files and prepare new overlays on the current chains.
 /// 2. Stop CPUs, switch both drives to the overlays, stream RAM into the memory image, resume
 ///    and set the guest's clock.
-/// 3. Plug the capabilities again, then sync the frozen chains and memory.
+/// 3. Resume the capabilities, then sync the frozen chains and memory.
 #[instrument(name = "persist", skip_all)]
 pub(super) async fn persist(
     machine: &mut Machine,
     guest: &Guest,
     capability_provider: &CapabilityProvider,
     save: &str,
-) -> Result<Manifest> {
-    let captured = async {
-        machine.process.lives.unplug(&machine.qmp, guest).await?;
+) -> Manifest {
+    async {
+        let capabilities = machine
+            .process
+            .lives
+            .before_snapshot(SnapshotPurpose::Checkpoint, &machine.qmp, guest)
+            .await?;
         let (relative, memory) = begin(machine, save).await?;
         let disks = DiskFiles::of(&machine.directory);
         let frozen = machine.process.disks.clone();
         let overlays = overlays(&disks, &frozen, machine.token, disks.next_number().await?).await?;
 
-        let (saved, resumed) = async {
-            let saved = capture(machine, &disks, overlays, &memory).await;
-            let resumed = machine.resume(false).await;
-
-            (saved, resumed)
+        async {
+            capture(machine, &disks, overlays, &memory).await?;
+            machine.resume().await
         }
         .instrument(info_span!("pause"))
-        .await;
-        finish(saved, resumed, "resume source")?;
+        .await?;
+        machine
+            .process
+            .lives
+            .after_resume(
+                capability_provider,
+                ResumeFrom::Checkpoint,
+                &machine.qmp,
+                guest,
+            )
+            .await?;
 
-        anyhow::Ok((relative, memory, frozen))
+        sync(&machine.directory, &frozen, &memory).await?;
+        Manifest::new(
+            machine,
+            SnapshotPurpose::Checkpoint,
+            frozen,
+            relative,
+            capabilities,
+        )
+        .await
     }
-    .await;
-    let plugged = machine
-        .process
-        .lives
-        .plug(capability_provider, &machine.qmp, guest)
-        .await;
-    let (relative, memory, frozen) = finish(captured, plugged, "plug capabilities")?;
-
-    sync(&machine.directory, &frozen, &memory).await?;
-    Manifest::new(machine, CheckpointKind::Persist, frozen, relative).await
+    .await
+    .unwrap_or_else(|error| panic!("Checkpointing a VM never fails: {error:#}"))
 }
 
 /// Stops `machine`'s CPUs, switches both drives to `overlays` and streams RAM into `memory`.
@@ -200,32 +220,30 @@ async fn capture(
 }
 
 /// Takes a flat-disk save of `machine` and leaves its guest stopped and frozen, with its
-/// capabilities unplugged, for `kill`. The save's own files go in `save`, as for [`persist`].
-/// `guest` is synced first.
+/// capabilities prepared for the snapshot, for `kill`. The save's own files go in `save`, as
+/// for [`persist`]. `guest` is synced first.
 ///
 /// # Assumptions
 /// - No earlier save used `save`.
 /// - The guest agent is running; the image starts it before SSH becomes ready.
 ///
-/// # Errors
-/// - A capability fails to unplug, or guest `sync`, guest agent, QMP, migration, `qemu-img`
-///   or file system failures. The guest is resumed and thawed, and its capabilities plugged
-///   again from `capability_provider`; a failure to resume or plug is attached. `save` may hold a partial
-///   memory image.
+/// # Panics
+/// - A capability fails before the snapshot, or guest `sync`, guest agent, QMP, migration,
+///   `qemu-img` or file system failures. A VM that can't be snapshotted can't be recovered.
 ///
 /// # Steps
-/// 1. Unplug the capabilities, sync the guest, freeze its filesystems and stop CPUs.
+/// 1. Prepare the capabilities for a hibernation, keeping their state, sync the guest, freeze
+///    its filesystems and stop CPUs.
 /// 2. Stream RAM into the memory image and flatten both disk chains.
 /// 3. Sync the flat disks and memory.
 #[instrument(name = "hibernate", skip_all)]
-pub(super) async fn hibernate(
-    machine: &mut Machine,
-    guest: &Guest,
-    capability_provider: &CapabilityProvider,
-    save: &str,
-) -> Result<Manifest> {
-    let saved = async {
-        machine.process.lives.unplug(&machine.qmp, guest).await?;
+pub(super) async fn hibernate(machine: &mut Machine, guest: &Guest, save: &str) -> Manifest {
+    async {
+        let capabilities = machine
+            .process
+            .lives
+            .before_snapshot(SnapshotPurpose::Hibernate, &machine.qmp, guest)
+            .await?;
         let (relative, memory) = begin(machine, save).await?;
         let synced = guest
             .exec_with_input("sync", &[], None)
@@ -233,50 +251,40 @@ pub(super) async fn hibernate(
             .await?;
         ensure!(synced.success(), "guest sync failed: {}", synced.stderr);
 
-        let frozen = async {
-            machine
-                .guest_agent
-                .freeze()
-                .instrument(info_span!("fsfreeze"))
-                .await?;
-            machine.stop().await?;
-            save_memory(&machine.qmp, &memory).await?;
-            let disks = DiskFiles::of(&machine.directory);
-            let flat = disk::flatten(
-                &disks,
-                &machine.process.disks,
-                machine.token,
-                disks.next_number().await?,
-            )
+        machine
+            .guest_agent
+            .freeze()
+            .instrument(info_span!("fsfreeze"))
             .await?;
-            sync(&machine.directory, &flat, &memory).await?;
+        machine.stop().await?;
+        save_memory(&machine.qmp, &memory).await?;
+        let disks = DiskFiles::of(&machine.directory);
+        let flat = disk::flatten(
+            &disks,
+            &machine.process.disks,
+            machine.token,
+            disks.next_number().await?,
+        )
+        .await?;
+        sync(&machine.directory, &flat, &memory).await?;
 
-            Manifest::new(machine, CheckpointKind::Hibernate, flat, relative).await
-        }
-        .await;
-        if frozen.is_err() {
-            let resumed = machine.resume(true).await;
-            return finish(frozen, resumed, "resume source");
-        }
-
-        frozen
+        Manifest::new(
+            machine,
+            SnapshotPurpose::Hibernate,
+            flat,
+            relative,
+            capabilities,
+        )
+        .await
     }
-    .await;
-    if saved.is_err() {
-        let plugged = machine
-            .process
-            .lives
-            .plug(capability_provider, &machine.qmp, guest)
-            .await;
-        return finish(saved, plugged, "plug capabilities");
-    }
-
-    saved
+    .await
+    .unwrap_or_else(|error| panic!("Hibernating a VM never fails: {error:#}"))
 }
 
 /// Starts a new runtime from a save, resuming the guest where it was captured, with the
-/// capabilities its configuration selects launched from `capability_provider`. They are plugged once the
-/// guest answers, by [`super::Qemu::wait_until_ready`].
+/// capabilities its configuration selects launched from `capability_provider`. They resume,
+/// given the state the save kept for them, once the guest answers, by
+/// [`super::Qemu::wait_until_ready`].
 ///
 /// # Assumptions
 /// - `directory` holds every file `manifest` lists, and no VM runs in `directory`.
@@ -313,11 +321,12 @@ pub(super) async fn restore(
         manifest.platform,
         capability_provider,
         capability_handles,
+        manifest.capabilities,
     )
     .await?;
     load(&machine.qmp, &memory).await?;
 
-    if manifest.kind == CheckpointKind::Hibernate {
+    if manifest.purpose == SnapshotPurpose::Hibernate {
         machine
             .guest_agent
             .thaw()
@@ -351,21 +360,6 @@ async fn begin(machine: &Machine, save: &str) -> Result<(String, PathBuf)> {
     let memory = machine.directory.join(&relative);
 
     Ok((relative, memory))
-}
-
-/// Returns the capture's error, or else the error of `cleanup`, the step that follows it
-/// either way, such as resuming the source, which `step` names; a cleanup failure is attached
-/// to a capture one.
-fn finish<T>(saved: Result<T>, cleanup: Result<()>, step: &str) -> Result<T> {
-    match (saved, cleanup) {
-        (Err(error), Err(failed)) => Err(error.context(format!(
-            "failed to {step} after checkpoint attempt: {failed:#}"
-        ))),
-        (Err(error), Ok(())) => Err(error),
-        (Ok(saved), cleanup) => cleanup
-            .with_context(|| format!("failed to {step} after checkpoint"))
-            .map(|()| saved),
-    }
 }
 
 /// Makes a save's disk chains and memory image durable.

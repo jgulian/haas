@@ -50,6 +50,6 @@ def vm_crash(harness: str) -> Scenario:
             Finish(),
             Kill("haas"),
             Start("haas"),
-            Ended("holder::wake", "haas"),
+            Ended("claim::wake", "haas"),
         ],
     )

@@ -25,8 +25,8 @@ fn path(path: &str) -> Names {
     names(path).unwrap()
 }
 
-fn pending(paths: &[&str]) -> Pending {
-    let mut pending = Pending::default();
+fn pending(paths: &[&str]) -> PendingWrites {
+    let mut pending = PendingWrites::default();
     for path in paths {
         pending.insert(path, format!("files/{path}"), 3);
     }
@@ -54,7 +54,7 @@ fn only_plain_paths_below_the_workspace_have_names() {
 
 #[test]
 fn reads_follow_the_saved_disk() {
-    let none = Pending::default();
+    let none = PendingWrites::default();
     let walk = [directory_inode(), directory_inode(), file_inode()];
     assert_eq!(none.read(&path("a/b"), &walk), Some(Read::Disk(7)));
     assert_eq!(
@@ -82,7 +82,7 @@ fn reads_follow_the_saved_disk() {
 
 #[test]
 fn reads_refuse_as_the_permissions_say() {
-    let none = Pending::default();
+    let none = PendingWrites::default();
     let closed = [inode(InodeKind::Directory, 0o700, 0), file_inode()];
     assert_eq!(
         none.read(&path("a"), &closed[..1]),
@@ -104,7 +104,7 @@ fn reads_refuse_as_the_permissions_say() {
 
 #[test]
 fn reads_leave_to_the_guest_what_only_it_knows() {
-    let none = Pending::default();
+    let none = PendingWrites::default();
     let link = [directory_inode(), inode(InodeKind::Symlink, 0o777, GUEST)];
     assert_eq!(none.read(&path("l"), &link), None);
     assert_eq!(none.read(&path("l/x"), &link), None);
@@ -155,7 +155,7 @@ fn reads_find_pending_writes_first() {
 
 #[test]
 fn writes_create_missing_directories_and_replace_files() {
-    let none = Pending::default();
+    let none = PendingWrites::default();
     let root = [directory_inode()];
     assert_eq!(none.write(&path("a/b/c"), &root), Some(Ok(())));
     let walk = [directory_inode(), directory_inode(), file_inode()];
@@ -186,7 +186,7 @@ fn writes_create_missing_directories_and_replace_files() {
 
 #[test]
 fn writes_need_a_writable_directory() {
-    let none = Pending::default();
+    let none = PendingWrites::default();
     let locked = [directory_inode(), inode(InodeKind::Directory, 0o755, 0)];
     assert_eq!(
         none.write(&path("a/new"), &locked),
@@ -208,7 +208,7 @@ fn writes_need_a_writable_directory() {
 
 #[test]
 fn writes_leave_to_the_guest_what_only_it_knows() {
-    let none = Pending::default();
+    let none = PendingWrites::default();
     let link = [directory_inode(), inode(InodeKind::Symlink, 0o777, GUEST)];
     assert_eq!(none.write(&path("l"), &link), None);
     assert_eq!(none.write(&path("l/x"), &link), None);

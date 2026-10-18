@@ -1,8 +1,8 @@
 //! One claimed workspace: building or restoring its VM, answering its requests in order, from
 //! the running VM or from a hibernation's disk, and the saves in between. Start at
-//! [`Holder::lifecycle`]; [`Residency`] says where the VM is.
+//! [`WorkspaceClaim::lifecycle`]; [`Residency`] says where the VM is.
 //!
-//! The diagrams below follow a workspace's VM through each kind of claim, from the holder down
+//! The diagrams below follow a workspace's VM through each kind of claim, from the claim down
 //! to the guest. How disks are stacked into layers, and what `memory.bin` is, is explained in
 //! [`crate::vm::qemu`]. Every arrow carries a hidden `%% span:` comment naming the span that
 //! marks it. `test_a_vm_is_built_saved_hibernated_and_woken` in `tests/sim/test_vm.py` checks a
@@ -24,26 +24,26 @@
 //!     participant D as Host disk files
 //!     participant Q as QEMU
 //!     participant G as Guest
-//!     %% span: holder::lifecycle > holder::build
-//!     WS->>FS: download the workspace's archive, or make an empty one when it has none [takes {{holder::archive}}]
+//!     %% span: claim::lifecycle > claim::build
+//!     WS->>FS: download the workspace's archive, or make an empty one when it has none [takes {{claim::archive}}]
 //!     %% span: builder::spawn > builder::prepare
 //!     WS->>D: copy the image's OS disk, build the workspace disk from the archive, copy the image's seed and SSH key [takes {{builder::prepare}}]
 //!     %% span: builder::spawn > machine::launch
 //!     WS->>Q: start QEMU on the new disks and wait until it answers commands [takes {{machine::launch}}]
 //!     %% span: machine::launch > capabilities::launch
 //!     WS->>Q: first adding each selected capability's devices to its command line [takes {{capabilities::launch}}]
-//!     %% span: holder::build > qemu::wait_until_ready
+//!     %% span: claim::build > qemu::wait_until_ready
 //!     WS->>G: wait until the guest answers over SSH [takes {{qemu::wait_until_ready}}]
-//!     %% span: qemu::wait_until_ready > capabilities::plug
-//!     WS->>G: plug each selected capability [takes {{capabilities::plug}}]
+//!     %% span: qemu::wait_until_ready > capabilities::after_resume
+//!     WS->>G: resume each selected capability [takes {{capabilities::after_resume}}]
 //!     opt the workspace has a setup script
-//!         %% span: holder::build > holder::setup
-//!         WS->>G: run the setup script as root in /workspace [takes {{holder::setup}}]
+//!         %% span: claim::build > claim::setup
+//!         WS->>G: run the setup script as root in /workspace [takes {{claim::setup}}]
 //!     end
-//!     %% span: holder::lifecycle > holder::save
-//!     WS->>WS: take the workspace's first save, which holds no request yet [takes {{holder::save}}]
-//!     %% span: checkpoint::persist > capabilities::unplug
-//!     WS->>G: unplug each selected capability while the guest still runs [takes {{capabilities::unplug}}]
+//!     %% span: claim::lifecycle > claim::save
+//!     WS->>WS: take the workspace's first save, which holds no request yet [takes {{claim::save}}]
+//!     %% span: checkpoint::persist > capabilities::before_snapshot
+//!     WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
 //!     %% span: checkpoint::persist > checkpoint::begin
 //!     WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
 //!     %% span: checkpoint::persist > chain::overlays
@@ -58,13 +58,13 @@
 //!     WS->>Q: start the CPUs again [takes {{machine::cont}}]
 //!     %% span: checkpoint::pause > machine::set_clock
 //!     WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
-//!     %% span: checkpoint::persist > capabilities::plug
-//!     WS->>G: plug each selected capability again [takes {{capabilities::plug}}]
+//!     %% span: checkpoint::persist > capabilities::after_resume
+//!     WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
 //!     %% span: checkpoint::persist > checkpoint::publish
 //!     WS->>D: flush the saved layers and memory.bin to disk [takes {{checkpoint::publish}}]
-//!     %% span end: holder::lifecycle > holder::save
-//!     WS->>FS: upload the save's files, then its manifest [takes {{checkpoint::publish -> end of holder::save}}]
-//!     %% span: holder::lifecycle > workspace_lease::mark_ready
+//!     %% span end: claim::lifecycle > claim::save
+//!     WS->>FS: upload the save's files, then its manifest [takes {{checkpoint::publish -> end of claim::save}}]
+//!     %% span: claim::lifecycle > workspace_lease::mark_ready
 //!     WS->>DB: mark the workspace ready, pointing it at the save [takes {{workspace_lease::mark_ready}}]
 //! ```
 //!
@@ -80,15 +80,15 @@
 //!     participant Q as QEMU
 //!     participant G as Guest
 //!     loop each request the running VM answers
-//!         %% span: holder::lifecycle > holder::answer_running
-//!         WS->>WS: take the next request [the whole request takes {{holder::answer_running}}]
-//!         %% span: holder::answer_running > holder::answer
-//!         WS->>G: run the request in the guest [takes {{holder::answer}}]
+//!         %% span: claim::lifecycle > claim::answer_running
+//!         WS->>WS: take the next request [the whole request takes {{claim::answer_running}}]
+//!         %% span: claim::answer_running > claim::answer
+//!         WS->>G: run the request in the guest [takes {{claim::answer}}]
 //!         opt the request, or the workspace's consistency, asks for a save
-//!             %% span: holder::answer_running > holder::save
-//!             WS->>WS: save the VM, holding this request and every earlier one [takes {{holder::save}}]
-//!             %% span: checkpoint::persist > capabilities::unplug
-//!             WS->>G: unplug each selected capability while the guest still runs [takes {{capabilities::unplug}}]
+//!             %% span: claim::answer_running > claim::save
+//!             WS->>WS: save the VM, holding this request and every earlier one [takes {{claim::save}}]
+//!             %% span: checkpoint::persist > capabilities::before_snapshot
+//!             WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
 //!             %% span: checkpoint::persist > checkpoint::begin
 //!             WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
 //!             %% span: checkpoint::persist > chain::overlays
@@ -103,20 +103,20 @@
 //!             WS->>Q: start the CPUs again [takes {{machine::cont}}]
 //!             %% span: checkpoint::pause > machine::set_clock
 //!             WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
-//!             %% span: checkpoint::persist > capabilities::plug
-//!             WS->>G: plug each selected capability again [takes {{capabilities::plug}}]
+//!             %% span: checkpoint::persist > capabilities::after_resume
+//!             WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
 //!             %% span: checkpoint::persist > checkpoint::publish
 //!             WS->>D: flush the saved layers and memory.bin to disk [takes {{checkpoint::publish}}]
-//!             %% span end: holder::answer_running > holder::save
-//!             WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{checkpoint::publish -> end of holder::save}}]
+//!             %% span end: claim::answer_running > claim::save
+//!             WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{checkpoint::publish -> end of claim::save}}]
 //!         end
-//!         %% span: holder::answer_running > workspace_lease::respond
+//!         %% span: claim::answer_running > workspace_lease::respond
 //!         WS->>DB: record the answer, and point the workspace at the new save if there is one [takes {{workspace_lease::respond}}]
 //!         opt a save was taken
-//!             %% span: holder::answer_running > save::delete_replaced
+//!             %% span: claim::answer_running > save::delete_replaced
 //!             WS->>FS: delete the objects only the replaced save used, and its memory.bin on this host [takes {{save::delete_replaced}}]
 //!         end
-//!         %% span end: holder::lifecycle > holder::answer_running
+//!         %% span end: claim::lifecycle > claim::answer_running
 //!         WS->>WS: done with the request
 //!     end
 //! ```
@@ -132,13 +132,13 @@
 //!     participant D as Host disk files
 //!     participant Q as QEMU
 //!     participant G as Guest
-//!     %% span: holder::lifecycle > save::fetch
+//!     %% span: claim::lifecycle > save::fetch
 //!     WS->>FS: fetch the manifest of the save the workspace points at [takes {{save::fetch}}]
-//!     %% span: holder::lifecycle > workspace_lease::rollback
+//!     %% span: claim::lifecycle > workspace_lease::rollback
 //!     WS->>DB: roll back every answer the save doesn't hold, so those requests run again [takes {{workspace_lease::rollback}}]
-//!     %% span: holder::lifecycle > holder::wake
-//!     WS->>WS: restore the VM from the save [takes {{holder::wake}}]
-//!     %% span: holder::wake > save::download
+//!     %% span: claim::lifecycle > claim::wake
+//!     WS->>WS: restore the VM from the save [takes {{claim::wake}}]
+//!     %% span: claim::wake > save::download
 //!     WS->>FS: download the save's files this host doesn't have [takes {{save::download}}]
 //!     %% span: qemu::restore > checkpoint::unpack
 //!     WS->>D: add a new, empty layer on top of each saved disk, so the save's files stay unchanged [takes {{checkpoint::unpack}}]
@@ -150,13 +150,13 @@
 //!     WS->>Q: load memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
 //!     %% span: qemu::restore > machine::set_clock
 //!     WS->>G: set the clock, which is still at the time of the save [takes {{machine::set_clock}}]
-//!     %% span: holder::wake > qemu::wait_until_ready
+//!     %% span: claim::wake > qemu::wait_until_ready
 //!     WS->>G: wait until the guest answers over SSH [takes {{qemu::wait_until_ready}}]
-//!     %% span: qemu::wait_until_ready > capabilities::plug
-//!     WS->>G: plug each selected capability [takes {{capabilities::plug}}]
-//!     %% span: holder::wake > workspace_lease::answered_after
+//!     %% span: qemu::wait_until_ready > capabilities::after_resume
+//!     WS->>G: resume each selected capability [takes {{capabilities::after_resume}}]
+//!     %% span: claim::wake > workspace_lease::answered_after
 //!     WS->>DB: read the requests answered after the save, of which the rollback left none [takes {{workspace_lease::answered_after}}]
-//!     %% span end: holder::lifecycle > holder::wake
+//!     %% span end: claim::lifecycle > claim::wake
 //!     WS->>WS: the VM runs again from the save, and the rolled-back requests are answered next
 //! ```
 //!
@@ -173,14 +173,14 @@
 //!     participant Q as QEMU
 //!     participant G as Guest
 //!     loop each time the workspace goes idle
-//!         %% span: holder::lifecycle > holder::rest
+//!         %% span: claim::lifecycle > claim::rest
 //!         WS->>WS: no request came and no command ran for the idle timeout
-//!         %% span: holder::rest > holder::hibernate
-//!         WS->>WS: hibernate the VM [takes {{holder::hibernate}}]
-//!         %% span: holder::hibernate > holder::save
-//!         WS->>WS: take the save, holding every answered request [takes {{holder::save}}]
-//!         %% span: checkpoint::hibernate > capabilities::unplug
-//!         WS->>G: unplug each selected capability while the guest still runs [takes {{capabilities::unplug}}]
+//!         %% span: claim::rest > claim::hibernate
+//!         WS->>WS: hibernate the VM [takes {{claim::hibernate}}]
+//!         %% span: claim::hibernate > claim::save
+//!         WS->>WS: take the save, holding every answered request [takes {{claim::save}}]
+//!         %% span: checkpoint::hibernate > capabilities::before_snapshot
+//!         WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
 //!         %% span: checkpoint::hibernate > checkpoint::begin
 //!         WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
 //!         %% span: checkpoint::hibernate > checkpoint::guest_sync
@@ -195,15 +195,15 @@
 //!         WS->>D: merge each disk's layers into one file [takes {{chain::flatten}}]
 //!         %% span: checkpoint::hibernate > checkpoint::publish
 //!         WS->>D: flush the merged disks and memory.bin to disk [takes {{checkpoint::publish}}]
-//!         %% span: holder::save > qemu::kill
+//!         %% span: claim::save > qemu::kill
 //!         WS->>Q: stop the QEMU process [takes {{qemu::kill}}]
 //!         %% span: qemu::kill > capabilities::close
 //!         WS->>Q: first closing each selected capability [takes {{capabilities::close}}]
-//!         %% span end: holder::hibernate > holder::save
-//!         WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{qemu::kill -> end of holder::save}}]
-//!         %% span: holder::hibernate > workspace_lease::set_checkpoint
+//!         %% span end: claim::hibernate > claim::save
+//!         WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{qemu::kill -> end of claim::save}}]
+//!         %% span: claim::hibernate > workspace_lease::set_checkpoint
 //!         WS->>DB: point the workspace at the hibernation [takes {{workspace_lease::set_checkpoint}}]
-//!         %% span: holder::rest > save::delete_replaced
+//!         %% span: claim::rest > save::delete_replaced
 //!         WS->>FS: delete the objects only the replaced save used, and its memory.bin on this host [takes {{save::delete_replaced}}]
 //!         %% span: workspace::serve > checkpoint::remove_unused_disks
 //!         WS->>D: delete the disk files the hibernation doesn't use, keeping the rest for a quick wake on this host [takes {{checkpoint::remove_unused_disks}}]
@@ -224,27 +224,27 @@
 //!     participant D as Host disk files
 //!     participant Q as QEMU
 //!     participant G as Guest
-//!     %% span: holder::lifecycle > save::fetch
+//!     %% span: claim::lifecycle > save::fetch
 //!     WS->>FS: fetch the manifest of the save the workspace points at [takes {{save::fetch}}]
-//!     %% span: holder::lifecycle > workspace_lease::rollback
+//!     %% span: claim::lifecycle > workspace_lease::rollback
 //!     WS->>DB: roll back every answer the save doesn't hold, so those requests run again [takes {{workspace_lease::rollback}}]
-//!     %% span: holder::lifecycle > holder::hibernated
-//!     WS->>WS: take up the hibernation without starting the VM [takes {{holder::hibernated}}]
-//!     %% span: holder::hibernated > save::download
+//!     %% span: claim::lifecycle > claim::hibernated
+//!     WS->>WS: take up the hibernation without starting the VM [takes {{claim::hibernated}}]
+//!     %% span: claim::hibernated > save::download
 //!     WS->>FS: download the hibernation's files this host doesn't have
-//!     %% span: holder::hibernated > workspace_lease::answered_after
+//!     %% span: claim::hibernated > workspace_lease::answered_after
 //!     WS->>DB: read the writes answered from the hibernation's disk since the save, as pending
 //!     loop each request, until one needs the VM
-//!         %% span: holder::lifecycle > holder::answer_offline
-//!         WS->>D: look the request's path up on the hibernation's workspace disk with debugfs [takes {{holder::answer_offline}}]
+//!         %% span: claim::lifecycle > claim::answer_offline
+//!         WS->>D: look the request's path up on the hibernation's workspace disk with debugfs [takes {{claim::answer_offline}}]
 //!         opt only a file read or write the guest is certain to answer the same way
-//!             %% span: holder::answer_offline > workspace_lease::respond
+//!             %% span: claim::answer_offline > workspace_lease::respond
 //!             WS->>DB: record the answer, moving checkpoint_through past it without a new save [takes {{workspace_lease::respond}}]
 //!         end
 //!     end
-//!     %% span: holder::lifecycle > holder::wake
-//!     WS->>WS: the request needs the VM: restore it from the hibernation [takes {{holder::wake}}]
-//!     %% span: holder::wake > save::download
+//!     %% span: claim::lifecycle > claim::wake
+//!     WS->>WS: the request needs the VM: restore it from the hibernation [takes {{claim::wake}}]
+//!     %% span: claim::wake > save::download
 //!     WS->>FS: download the save's files this host doesn't have, which by now is none
 //!     %% span: qemu::restore > checkpoint::unpack
 //!     WS->>D: add a new, empty layer on top of each saved disk, so the save's files stay unchanged [takes {{checkpoint::unpack}}]
@@ -258,17 +258,17 @@
 //!     WS->>G: unfreeze the filesystems the hibernation froze [takes {{checkpoint::thaw}}]
 //!     %% span: qemu::restore > machine::set_clock
 //!     WS->>G: set the clock, which is still at the time of the save [takes {{machine::set_clock}}]
-//!     %% span: holder::wake > qemu::wait_until_ready
+//!     %% span: claim::wake > qemu::wait_until_ready
 //!     WS->>G: wait until the guest answers over SSH [takes {{qemu::wait_until_ready}}]
-//!     %% span: qemu::wait_until_ready > capabilities::plug
-//!     WS->>G: plug each selected capability [takes {{capabilities::plug}}]
-//!     %% span: holder::wake > workspace_lease::answered_after
+//!     %% span: qemu::wait_until_ready > capabilities::after_resume
+//!     WS->>G: resume each selected capability [takes {{capabilities::after_resume}}]
+//!     %% span: claim::wake > workspace_lease::answered_after
 //!     WS->>DB: read the requests answered from the hibernation's disk since the save
 //!     loop each write answered from the hibernation's disk, in order
-//!         %% span: holder::wake > files::write_file
+//!         %% span: claim::wake > files::write_file
 //!         WS->>G: write the file again through the guest, panicking if the answer differs from the one given [takes {{files::write_file}}]
 //!     end
-//!     %% span end: holder::lifecycle > holder::wake
+//!     %% span end: claim::lifecycle > claim::wake
 //!     WS->>WS: the VM runs again, holding every answered request, and answers the request that woke it
 //! ```
 
@@ -280,7 +280,7 @@ use tracing::{Instrument, info_span, instrument};
 
 use super::{
     WorkspaceArgs, files,
-    offline::{self, Pending},
+    offline::{self, PendingWrites},
     remove_directory,
     runner::Runner,
     save::{Save, Saves},
@@ -294,16 +294,16 @@ use crate::{
     tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
     vm::{
         GUEST_WORKSPACE, Usage,
-        qemu::{CheckpointKind, ImageMetadata, Images, Manifest, Qemu, Recipe},
+        qemu::{ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImageCache},
         quote,
     },
 };
 
-/// Why a running workspace's VM is in its holder's slot.
-const RUNNING: &str = "A running workspace's VM is in its holder's slot";
+/// Why a running workspace's VM is in its claim's slot.
+const RUNNING: &str = "A running workspace's VM is in its claim's slot";
 
 /// How a held workspace's lifecycle ended, when nothing failed.
-pub(super) enum End {
+pub(super) enum ClaimEnd {
     /// The workspace was deleted and its final save committed: stop it, remove its host
     /// directory and mark it deleted.
     Dead,
@@ -316,7 +316,7 @@ pub(super) enum End {
 
 /// Where a held workspace's VM is.
 enum Residency {
-    /// The VM runs, in the holder's slot.
+    /// The VM runs, in the claim's slot.
     Running {
         /// The guest's command sessions and each thread's command time.
         runner: Runner,
@@ -327,13 +327,13 @@ enum Residency {
     },
     /// The VM is hibernated in `save`. Requests are answered from its disk, and the writes
     /// answered that way are `pending` until a restore replays them.
-    Hibernated { save: Save, pending: Pending },
+    Hibernated { save: Save, pending: PendingWrites },
 }
 
 /// One claimed workspace: the lease, where its saves live, how many saves this claim has
 /// taken, the last request its VM holds the effects of, and the VM while it runs, for whoever
 /// ends the claim to kill.
-pub(super) struct Holder<'a> {
+pub(super) struct WorkspaceClaim<'a> {
     lease: &'a WorkspaceLease,
     pub(super) saves: Saves,
     generation: u64,
@@ -341,7 +341,7 @@ pub(super) struct Holder<'a> {
     pub(super) vm: Option<Qemu>,
 }
 
-impl<'a> Holder<'a> {
+impl<'a> WorkspaceClaim<'a> {
     pub(super) fn new(lease: &'a WorkspaceLease, saves: Saves) -> Self {
         Self {
             lease,
@@ -356,7 +356,7 @@ impl<'a> Holder<'a> {
     /// until it dies, or until it stays idle: past the idle timeout with no command running
     /// when it runs, or as soon as nothing is left to answer when it is hibernated. A restore
     /// first rolls back every answer the checkpoint doesn't hold, since the VM no longer has
-    /// its effects. A VM it starts stays in [`Holder::vm`] for the caller to kill.
+    /// its effects. A VM it starts stays in [`WorkspaceClaim::vm`] for the caller to kill.
     ///
     /// # Assumptions
     /// - A ready workspace has a `checkpoint_pointer`: `mark_ready` sets both together, and
@@ -374,7 +374,7 @@ impl<'a> Holder<'a> {
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
         args: &WorkspaceArgs,
-    ) -> Result<End> {
+    ) -> Result<ClaimEnd> {
         let workspace = self.lease.workspace();
         let mut residency = match workspace.state {
             WorkspaceState::Dead => {
@@ -386,7 +386,7 @@ impl<'a> Holder<'a> {
                     .delete_unreferenced(file_store, latest.as_ref())
                     .await?;
 
-                return Ok(End::Dead);
+                return Ok(ClaimEnd::Dead);
             }
             WorkspaceState::Deleted => unreachable!("A deleted workspace is never claimed"),
             WorkspaceState::Requested => {
@@ -401,7 +401,7 @@ impl<'a> Holder<'a> {
                         &runner,
                         before,
                         None,
-                        CheckpointKind::Persist,
+                        SnapshotPurpose::Checkpoint,
                     )
                     .await?;
                 if !self
@@ -409,7 +409,7 @@ impl<'a> Holder<'a> {
                     .mark_ready(self.saves.key(&save.manifest())?.as_str(), &save.usage)
                     .await?
                 {
-                    return Ok(End::LeaseLost);
+                    return Ok(ClaimEnd::LeaseLost);
                 }
 
                 Residency::Running {
@@ -425,11 +425,11 @@ impl<'a> Holder<'a> {
                     .expect("A ready workspace has a save");
                 let save = self.saves.fetch(file_store, pointer).await?;
                 if !self.lease.rollback(&save.usage).await? {
-                    return Ok(End::LeaseLost);
+                    return Ok(ClaimEnd::LeaseLost);
                 }
-                match save.vm.kind() {
-                    CheckpointKind::Hibernate => self.hibernated(file_store, save).await?,
-                    CheckpointKind::Persist => {
+                match save.vm.purpose() {
+                    SnapshotPurpose::Hibernate => self.hibernated(file_store, save).await?,
+                    SnapshotPurpose::Checkpoint => {
                         self.wake(file_store, capability_provider, capability_handles, save)
                             .await?
                     }
@@ -469,7 +469,7 @@ impl<'a> Holder<'a> {
             let Some(event) = self.lease.next_event().await? else {
                 match &mut residency {
                     Residency::Hibernated { save, .. } => {
-                        return Ok(End::Hibernated(Box::new(save.vm.clone())));
+                        return Ok(ClaimEnd::Hibernated(Box::new(save.vm.clone())));
                     }
                     Residency::Running {
                         runner,
@@ -532,7 +532,7 @@ impl<'a> Holder<'a> {
                 }
             };
             if !responded {
-                return Ok(End::LeaseLost);
+                return Ok(ClaimEnd::LeaseLost);
             }
             idle_since = Instant::now();
         }
@@ -541,7 +541,7 @@ impl<'a> Holder<'a> {
     /// Builds the workspace's image if this host lacks it, downloads the workspace's archive
     /// into a fresh host directory and starts its VM with the capabilities the workspace
     /// selected, bound to `capability_handles`, waiting until
-    /// the runner can use it and its capabilities are plugged, then runs the workspace's setup
+    /// the runner can use it and its capabilities have resumed, then runs the workspace's setup
     /// script as root in the workspace directory, which by then holds the archive's files.
     ///
     /// # Errors
@@ -562,7 +562,7 @@ impl<'a> Holder<'a> {
             .image
             .clone()
             .unwrap_or_else(|| Recipe::from(args.workspace_default_image));
-        let image = Images::new(&args.workspace_image_root)
+        let image = VmImageCache::new(&args.workspace_image_root)
             .ensure(&recipe, capability_provider, args.workspace_accelerator)
             .await?;
         let root = ImageMetadata::read(&image.disk).await?.root;
@@ -635,7 +635,7 @@ impl<'a> Holder<'a> {
     #[instrument(skip_all)]
     async fn hibernated(&self, file_store: &dyn FileStore, save: Save) -> Result<Residency> {
         self.saves.download(file_store, &save).await?;
-        let mut pending = Pending::default();
+        let mut pending = PendingWrites::default();
         for (event, response) in self.lease.answered_after(save.through).await? {
             if let (WorkspaceTool::WriteFile { path, key }, WorkspaceResult::Written) =
                 (parse(&event)?.tool, recorded(response))
@@ -720,7 +720,7 @@ impl<'a> Holder<'a> {
         file_store: &dyn FileStore,
         event: &WorkspaceEvent,
         save: &Save,
-        pending: &mut Pending,
+        pending: &mut PendingWrites,
     ) -> Result<Option<bool>> {
         let disk = save.vm.offline_disk(self.saves.directory());
         let tool = parse(event)?.tool;
@@ -782,7 +782,7 @@ impl<'a> Holder<'a> {
                     runner,
                     before,
                     Some(latest),
-                    CheckpointKind::Persist,
+                    SnapshotPurpose::Checkpoint,
                 )
                 .await?,
             )
@@ -834,18 +834,18 @@ impl<'a> Holder<'a> {
         runner: &Runner,
         before: Usage,
         latest: &Save,
-    ) -> Result<End> {
+    ) -> Result<ClaimEnd> {
         let Some(save) = self
             .hibernate(file_store, capability_provider, runner, before, latest)
             .await?
         else {
-            return Ok(End::LeaseLost);
+            return Ok(ClaimEnd::LeaseLost);
         };
         self.saves
             .delete_unreferenced(file_store, Some(&save))
             .await?;
 
-        Ok(End::Dead)
+        Ok(ClaimEnd::Dead)
     }
 
     /// Hibernates an idle workspace, points it at the save and deletes the objects the save
@@ -861,21 +861,21 @@ impl<'a> Holder<'a> {
         runner: &Runner,
         before: Usage,
         latest: &Save,
-    ) -> Result<End> {
+    ) -> Result<ClaimEnd> {
         let Some(save) = self
             .hibernate(file_store, capability_provider, runner, before, latest)
             .await?
         else {
-            return Ok(End::LeaseLost);
+            return Ok(ClaimEnd::LeaseLost);
         };
         self.saves
             .delete_replaced(file_store, latest, &save)
             .await?;
 
-        Ok(End::Hibernated(Box::new(save.vm)))
+        Ok(ClaimEnd::Hibernated(Box::new(save.vm)))
     }
 
-    /// Hibernates the VM, which stops it and empties [`Holder::vm`], and commits the save as
+    /// Hibernates the VM, which stops it and empties [`WorkspaceClaim::vm`], and commits the save as
     /// the workspace's checkpoint, returning it, or `None` when the lease is lost first.
     ///
     /// # Errors
@@ -896,7 +896,7 @@ impl<'a> Holder<'a> {
                 runner,
                 before,
                 Some(latest),
-                CheckpointKind::Hibernate,
+                SnapshotPurpose::Hibernate,
             )
             .await?;
         let committed = self
@@ -907,19 +907,19 @@ impl<'a> Holder<'a> {
         Ok(committed.then_some(save))
     }
 
-    /// Saves the VM, holding every request through [`Holder::through`], with the runner's
+    /// Saves the VM, holding every request through [`WorkspaceClaim::through`], with the runner's
     /// sessions and its usage, `before` plus what the running QEMU process used, and uploads
-    /// what `previous` didn't already store. A `Persist` save leaves the VM running; a
-    /// `Hibernate` one kills it and empties [`Holder::vm`], or puts it back resumed if
-    /// hibernating fails. The save isn't committed until the database points at it.
+    /// what `previous` didn't already store. A `Checkpoint` save leaves the VM running; a
+    /// `Hibernate` one kills it and empties [`WorkspaceClaim::vm`]. The save isn't committed
+    /// until the database points at it.
     ///
     /// # Assumptions
     /// - Killing a VM a hibernation stopped never fails: its QEMU process and cgroup are this
     ///   process's own.
     ///
     /// # Errors
-    /// - The VM's usage can't be read, the VM fails to save, or the file store fails;
-    ///   uploaded objects are then garbage.
+    /// - The VM's usage can't be read, or the file store fails; uploaded objects are then
+    ///   garbage.
     #[instrument(skip_all)]
     async fn save(
         &mut self,
@@ -928,29 +928,22 @@ impl<'a> Holder<'a> {
         runner: &Runner,
         before: Usage,
         previous: Option<&Save>,
-        kind: CheckpointKind,
+        purpose: SnapshotPurpose,
     ) -> Result<Save> {
         let vm = self.vm.as_mut().expect(RUNNING);
         let usage = before.then(vm.usage()?);
         self.generation += 1;
         let directory = Save::directory(self.lease.token(), self.generation);
-        let manifest = match kind {
-            CheckpointKind::Persist => vm.persist(&directory, capability_provider).await?,
-            CheckpointKind::Hibernate => {
+        let manifest = match purpose {
+            SnapshotPurpose::Checkpoint => vm.persist(&directory, capability_provider).await,
+            SnapshotPurpose::Hibernate => {
                 let vm = self.vm.take().expect(RUNNING);
-                match vm.hibernate(&directory, capability_provider).await {
-                    Ok((manifest, stopped)) => {
-                        stopped
-                            .kill()
-                            .await
-                            .expect("A VM a hibernation stopped can always be killed");
-                        manifest
-                    }
-                    Err(failed) => {
-                        self.vm = Some(*failed.vm);
-                        return Err(failed.error);
-                    }
-                }
+                let (manifest, stopped) = vm.hibernate(&directory).await;
+                stopped
+                    .kill()
+                    .await
+                    .expect("A VM a hibernation stopped can always be killed");
+                manifest
             }
         };
         let save = Save {

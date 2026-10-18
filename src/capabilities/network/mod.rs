@@ -25,8 +25,8 @@ use tokio::{process::Command, sync::mpsc};
 use tracing::instrument;
 
 use self::socket::SocketAdapter;
-use super::Capability;
-use crate::vm::qemu::{Guest, Nic, Qmp};
+use super::{Capability, ResumeFrom};
+use crate::vm::qemu::{Guest, Nic, Qmp, SnapshotPurpose};
 
 pub use self::policy::NetworkPolicy;
 pub(crate) use self::tunnel::{Relay, Routed, TunnelStream};
@@ -72,6 +72,12 @@ pub struct Network {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     routes: BTreeSet<SocketAddr>,
 }
+
+/// What the network capability keeps in a save: nothing yet, since its relay and adapter run on
+/// the host and a restore starts its own. An empty struct, not `()`, which a manifest would
+/// store as `null` and read back as no state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NetworkState {}
 
 /// This host's provider of the network capability, created once per process as part of its
 /// [`CapabilityProvider`](super::CapabilityProvider).
@@ -152,11 +158,17 @@ pub(crate) struct NetworkLive {
 }
 
 impl Capability for Network {
+    /// The network goes first before a snapshot and last after a resume, so the guest's other
+    /// capabilities always run with it attached.
+    const PRIORITY: i32 = 0;
+
     type Provider = NetworkManager;
 
     type Live = NetworkLive;
 
     type Handle = Relay;
+
+    type State = NetworkState;
 
     /// Starts a relay for this policy, and the adapter carrying its frames, then adds the data
     /// card on the adapter's socket.
@@ -195,47 +207,56 @@ impl Capability for Network {
         Ok(NetworkLive { adapter })
     }
 
-    /// Attaches nothing: the data card's state saves with the guest's memory, and its relay and
-    /// adapter run on the host.
+    /// Attaches nothing, however the guest resumed: the data card's state saves with the guest's
+    /// memory, and its relay and adapter run on the host.
     ///
-    /// Plugging the network capability, each time the guest becomes runnable:
+    /// Resuming the network capability, each time the guest becomes runnable:
     ///
     /// ```mermaid
     /// sequenceDiagram
-    ///     %% title: Plugging the network capability
+    ///     %% title: Resuming the network capability
     ///     participant WS as Workspace service
     ///     loop each time a guest with the network capability becomes runnable
-    ///         %% span: capabilities::plug > network::plug
-    ///         WS->>WS: attach nothing [takes {{network::plug}}]
+    ///         %% span: capabilities::after_resume > network::after_resume
+    ///         WS->>WS: attach nothing [takes {{network::after_resume}}]
     ///     end
     /// ```
     #[instrument(skip_all)]
-    async fn plug(
+    async fn after_resume(
         &self,
         _provider: &NetworkManager,
         _live: &mut NetworkLive,
+        _from: ResumeFrom,
+        _state: NetworkState,
         _qmp: &Qmp,
         _guest: &Guest,
     ) -> Result<()> {
         Ok(())
     }
 
-    /// Detaches nothing, as for `plug`.
+    /// Detaches nothing, as for `after_resume`, whatever the snapshot is for, and keeps nothing
+    /// for the save.
     ///
-    /// Unplugging the network capability, before each save:
+    /// Preparing the network capability, before each snapshot:
     ///
     /// ```mermaid
     /// sequenceDiagram
-    ///     %% title: Unplugging the network capability
+    ///     %% title: Preparing the network capability for a snapshot
     ///     participant WS as Workspace service
-    ///     loop each save of a guest with the network capability
-    ///         %% span: capabilities::unplug > network::unplug
-    ///         WS->>WS: detach nothing [takes {{network::unplug}}]
+    ///     loop each snapshot of a guest with the network capability
+    ///         %% span: capabilities::before_snapshot > network::before_snapshot
+    ///         WS->>WS: detach nothing [takes {{network::before_snapshot}}]
     ///     end
     /// ```
     #[instrument(skip_all)]
-    async fn unplug(&self, _live: &mut NetworkLive, _qmp: &Qmp, _guest: &Guest) -> Result<()> {
-        Ok(())
+    async fn before_snapshot(
+        &self,
+        _live: &mut NetworkLive,
+        _purpose: SnapshotPurpose,
+        _qmp: &Qmp,
+        _guest: &Guest,
+    ) -> Result<NetworkState> {
+        Ok(NetworkState {})
     }
 
     /// Closes the adapter, which ends the relay.

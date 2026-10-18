@@ -1,7 +1,7 @@
 //! Where QEMU's files live inside a VM directory, and in the guest image directory.
 //!
 //! ```text
-//! <image dir>/                      built by `Images`, shared by every VM
+//! <image dir>/                      built by `VmImageCache`, shared by every VM
 //!   base.qcow2                      IMAGE_DISK: OS disk the first OS chain position is copied from
 //!   seed.img                        IMAGE_SEED: cloud-init seed
 //!   id_ed25519                      IMAGE_IDENTITY: SSH private key

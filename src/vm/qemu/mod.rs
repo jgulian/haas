@@ -7,7 +7,7 @@
 //! [`Qemu::restore`]. Callers name the directory a save's own files go in, and the manifest
 //! lists every file; the workspace service uploads them to the file store. Every VM runs the
 //! secure core plus the [capabilities](crate::capabilities) its configuration selects, which
-//! these operations launch, plug, unplug and close at the points
+//! these operations launch, run before each snapshot and after each resume, and close at the points
 //! [`Capability`](crate::capabilities) describes.
 //!
 //! Start with [`Qemu`], which ties a running [`machine::Machine`] to its guest channel:
@@ -31,7 +31,7 @@
 //! `memory.bin` file. QEMU calls writing and reading that file "migration", but nothing moves
 //! between machines.
 //!
-//! The workspace service's `holder` module draws each kind of claim end to end, from the
+//! The workspace service's `claim` module draws each kind of claim end to end, from the
 //! database and file store down to the guest.
 //!
 //! # Assumptions
@@ -55,7 +55,7 @@ mod machine;
 mod process;
 
 use anyhow::Result;
-use std::{fmt, path::Path, time::SystemTime};
+use std::{path::Path, time::SystemTime};
 use tracing::instrument;
 
 use crate::{
@@ -64,13 +64,13 @@ use crate::{
 };
 
 pub use builder::QemuBuilder;
-pub use checkpoint::{CheckpointKind, Manifest};
+pub use checkpoint::{Manifest, SnapshotPurpose};
 pub use config::Accelerator;
 pub(crate) use config::Nic;
 pub use control::Guest;
 pub(crate) use control::Qmp;
 pub(crate) use disk::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
-pub use image::{Base, Image, ImageMetadata, Images, Recipe};
+pub use image::{Base, ImageMetadata, Recipe, VmImage, VmImageCache};
 
 use self::{
     layout::{ImageFiles, Runtime},
@@ -90,13 +90,6 @@ pub struct Qemu {
 /// A VM a hibernation stopped, with its guest frozen: all that is left is to kill it.
 pub struct Hibernated {
     machine: Machine,
-}
-
-/// A hibernation that failed, and the VM it was taken from, resumed and thawed unless `error`
-/// says resuming failed too.
-pub struct Unhibernated {
-    pub vm: Box<Qemu>,
-    pub error: anyhow::Error,
 }
 
 impl Qemu {
@@ -124,45 +117,26 @@ impl Qemu {
     /// Takes a crash-consistent save and keeps running. Writes the save's own files, such as
     /// its memory image, into `save`, a new `/`-separated path relative to the VM directory,
     /// and returns the manifest naming every file of the save. The guest resumes, with its
-    /// capabilities plugged from `capability_provider` again, even if the save fails.
-    ///
-    /// # Errors
-    /// - A capability fails to unplug or plug, or QMP, migration, `qemu-img` or file system
-    ///   failures; `save` may hold a partial memory image. A guest that fails to resume stays
-    ///   stopped, and its error is attached.
+    /// capabilities resumed from `capability_provider`.
     pub async fn persist(
         &mut self,
         save: &str,
         capability_provider: &CapabilityProvider,
-    ) -> Result<Manifest> {
+    ) -> Manifest {
         checkpoint::persist(&mut self.machine, &self.guest, capability_provider, save).await
     }
 
     /// Takes a flat-disk save as `persist` does, leaving the guest stopped and frozen with its
-    /// capabilities unplugged, so the VM can only be killed.
-    ///
-    /// # Errors
-    /// - A capability fails to unplug, or guest, QMP, migration, `qemu-img` or file system
-    ///   failures, with the VM handed back, resumed, thawed and plugged from `capability_provider`;
-    ///   `save` may hold a partial memory image.
-    pub async fn hibernate(
-        mut self,
-        save: &str,
-        capability_provider: &CapabilityProvider,
-    ) -> Result<(Manifest, Hibernated), Unhibernated> {
-        match checkpoint::hibernate(&mut self.machine, &self.guest, capability_provider, save).await
-        {
-            Ok(manifest) => Ok((
-                manifest,
-                Hibernated {
-                    machine: self.machine,
-                },
-            )),
-            Err(error) => Err(Unhibernated {
-                vm: Box::new(self),
-                error,
-            }),
-        }
+    /// capabilities prepared for the snapshot, so the VM can only be killed.
+    pub async fn hibernate(mut self, save: &str) -> (Manifest, Hibernated) {
+        let manifest = checkpoint::hibernate(&mut self.machine, &self.guest, save).await;
+
+        (
+            manifest,
+            Hibernated {
+                machine: self.machine,
+            },
+        )
     }
 
     /// Starts a new runtime from a save, writing to new overlays on its disks, with the
@@ -203,11 +177,12 @@ impl Qemu {
         &self.guest
     }
 
-    /// Waits for guest SSH and the guest agent, then plugs the VM's capabilities from
-    /// `capability_provider`, as each must be once its guest first answers after a spawn or a restore.
+    /// Waits for guest SSH and the guest agent, then resumes the VM's capabilities from
+    /// `capability_provider`, as each must be once its guest first answers after a spawn or a
+    /// restore.
     ///
     /// # Errors
-    /// - QEMU exits, or a capability fails to plug.
+    /// - QEMU exits, or a capability fails to resume.
     #[instrument(skip_all)]
     pub async fn wait_until_ready(
         &mut self,
@@ -215,10 +190,11 @@ impl Qemu {
     ) -> Result<()> {
         self.machine.wait_until_ready(&self.guest).await?;
 
+        let from = self.machine.process.lives.first_resume();
         self.machine
             .process
             .lives
-            .plug(capability_provider, &self.machine.qmp, &self.guest)
+            .after_resume(capability_provider, from, &self.machine.qmp, &self.guest)
             .await
     }
 
@@ -241,24 +217,6 @@ impl Qemu {
 
     pub async fn kill(mut self) -> Result<()> {
         self.machine.kill().await
-    }
-}
-
-impl fmt::Debug for Unhibernated {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.error, formatter)
-    }
-}
-
-impl fmt::Display for Unhibernated {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.error, formatter)
-    }
-}
-
-impl std::error::Error for Unhibernated {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.error.source()
     }
 }
 

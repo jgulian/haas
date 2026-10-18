@@ -4,7 +4,7 @@ use super::*;
 
 fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
     let vm = json!({
-        "kind": "persist",
+        "purpose": "checkpoint",
         "disks": { "os": os, "workspace": workspace },
         "image": ["image/id_ed25519", "image/seed.img"],
         "config": {
@@ -18,6 +18,7 @@ fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
         "qemu_version": {},
         "platform": "alpine",
         "memory": format!("{}/memory.bin", Save::directory(token, generation)),
+        "capabilities": { "network": {} },
     });
 
     Save {

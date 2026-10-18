@@ -44,7 +44,7 @@ type Names = Vec<String>;
 /// # Assumptions
 /// - The file store never deletes a written object, so a restore can replay its write.
 #[derive(Default)]
-pub(super) struct Pending {
+pub(super) struct PendingWrites {
     files: BTreeMap<Names, PendingFile>,
 }
 
@@ -74,7 +74,7 @@ enum Read {
     Disk(u64),
 }
 
-impl Pending {
+impl PendingWrites {
     /// Records the write answered offline that puts the object `key`, `size` bytes long, at
     /// `path`, the guest path the request named.
     ///
@@ -259,7 +259,7 @@ fn names(path: &str) -> Option<Names> {
 pub(super) async fn answer(
     disk: &OfflineDisk,
     store: &dyn FileStore,
-    pending: &mut Pending,
+    pending: &mut PendingWrites,
     tool: &WorkspaceTool,
 ) -> Result<Option<WorkspaceResult>> {
     Ok(match tool {

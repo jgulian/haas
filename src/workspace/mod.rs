@@ -4,7 +4,7 @@
 //! writes it can while hibernated, and takes a final save once it's deleted. It meets the other
 //! units through the database and the file store, except that the API connects to its tunnel
 //! listener to carry the tunnels of the workspaces it holds, and drives the QEMU backend
-//! directly. Start at [`run`]; [`capacity`] tracks what this host has left to give, [`holder`]
+//! directly. Start at [`run`]; [`capacity`] tracks what this host has left to give, [`mod@claim`]
 //! serves one claim of a workspace, [`save`] names a save's objects and moves them, [`runner`]
 //! runs commands inside the guest, [`files`] copies files in and out of it, [`offline`] answers
 //! file requests from a hibernation's disk, and [`tunnel`] is the tunnel listener.
@@ -128,8 +128,8 @@
 //! ```
 
 mod capacity;
+mod claim;
 mod files;
-mod holder;
 mod offline;
 mod runner;
 mod save;
@@ -154,7 +154,7 @@ use uuid::Uuid;
 
 use self::{
     capacity::Capacity,
-    holder::{End, Holder},
+    claim::{ClaimEnd, WorkspaceClaim},
     save::Saves,
     tunnel::Tunnels,
 };
@@ -264,11 +264,11 @@ async fn claim(
     let args = Arc::new(args);
     let owner = format!("workspace-service-{}", Uuid::new_v4());
     let mut free = Capacity::new(args.workspace_cpus, args.workspace_memory_mib);
-    let mut holders = JoinSet::new();
+    let mut claims = JoinSet::new();
     let mut reserved = HashMap::new();
     let mut changes = database.subscribe();
     loop {
-        while let Some(ended) = holders.try_join_next_with_id() {
+        while let Some(ended) = claims.try_join_next_with_id() {
             release(ended, &mut reserved, &mut free);
         }
         let checked_at = Utc::now();
@@ -281,7 +281,7 @@ async fn claim(
             // ending, which frees what it reserved.
             tokio::select! {
                 changed = changes.changed(|signal| matches!(signal, Signal::Workspace(_)), expiry) => changed?,
-                Some(ended) = holders.join_next_with_id() => release(ended, &mut reserved, &mut free),
+                Some(ended) = claims.join_next_with_id() => release(ended, &mut reserved, &mut free),
             }
             continue;
         };
@@ -291,7 +291,7 @@ async fn claim(
         let capability_provider = capability_provider.clone();
         let tunnels = tunnels.clone();
         let args = args.clone();
-        let holder = holders.spawn(async move {
+        let claim = claims.spawn(async move {
             let workspace = lease.workspace().id;
             if let Err(error) = serve(
                 &database,
@@ -307,7 +307,7 @@ async fn claim(
             }
         });
         if let Some(resources) = resources {
-            reserved.insert(holder.id(), resources);
+            reserved.insert(claim.id(), resources);
         }
     }
 }
@@ -345,7 +345,7 @@ async fn serve(
     let capability_handles = CapabilityHandles::default();
     let _holding = tunnels.hold(lease.workspace().id, capability_handles.network.clone());
     lease.advertise_tunnel(tunnels.address()).await?;
-    let mut holder = Holder::new(
+    let mut claim = WorkspaceClaim::new(
         &lease,
         Saves::new(
             lease.workspace().id,
@@ -353,28 +353,28 @@ async fn serve(
         ),
     );
     let ended = tokio::select! {
-        ended = holder.lifecycle(database, file_store, capability_provider, &capability_handles, args) => ended,
+        ended = claim.lifecycle(database, file_store, capability_provider, &capability_handles, args) => ended,
         lost = keep_renewed(&lease) => lost,
     };
-    if let Some(vm) = holder.vm.take()
+    if let Some(vm) = claim.vm.take()
         && let Err(error) = vm.kill().await
     {
         tracing::error!("Workspace {}: {error:#}", lease.workspace().id.0);
     }
 
     match ended? {
-        End::Dead => {
-            remove_directory(holder.saves.directory()).await?;
+        ClaimEnd::Dead => {
+            remove_directory(claim.saves.directory()).await?;
 
             lease.mark_deleted().await
         }
-        End::Hibernated(manifest) => {
-            let removed = manifest.remove_unused_disks(holder.saves.directory()).await;
+        ClaimEnd::Hibernated(manifest) => {
+            let removed = manifest.remove_unused_disks(claim.saves.directory()).await;
             lease.release().await?;
 
             removed
         }
-        End::LeaseLost => Ok(()),
+        ClaimEnd::LeaseLost => Ok(()),
     }
 }
 
@@ -382,11 +382,11 @@ async fn serve(
 ///
 /// # Errors
 /// - The database fails.
-async fn keep_renewed(lease: &WorkspaceLease) -> Result<End> {
+async fn keep_renewed(lease: &WorkspaceLease) -> Result<ClaimEnd> {
     loop {
         sleep(WORKSPACE_RENEW_INTERVAL).await;
         if !lease.renew(WORKSPACE_LEASE).await? {
-            return Ok(End::LeaseLost);
+            return Ok(ClaimEnd::LeaseLost);
         }
     }
 }

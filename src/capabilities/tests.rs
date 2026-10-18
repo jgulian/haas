@@ -23,6 +23,8 @@ async fn a_vm_without_capabilities_gets_no_devices_beyond_the_core() {
         .launch(
             &capability_provider(),
             &CapabilityHandles::default(),
+            CapabilityStates::default(),
+            ResumeFrom::Boot,
             &mut command,
         )
         .unwrap();
@@ -39,6 +41,8 @@ async fn the_network_capability_attaches_the_data_card_to_its_relay() {
         .launch(
             &capability_provider(),
             &CapabilityHandles::default(),
+            CapabilityStates::default(),
+            ResumeFrom::Boot,
             &mut command,
         )
         .unwrap();

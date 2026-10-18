@@ -10,7 +10,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{Instrument, info_span, instrument};
 
 use crate::{
-    capabilities::{CapabilityHandles, CapabilityProvider},
+    capabilities::{CapabilityHandles, CapabilityProvider, CapabilityStates},
     vm::Usage,
 };
 
@@ -64,6 +64,7 @@ impl Machine {
         platform: String,
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
+        capability_states: CapabilityStates,
     ) -> Result<Self> {
         let mut process = Process::spawn(
             &config,
@@ -73,6 +74,7 @@ impl Machine {
             restore_version.is_some(),
             capability_provider,
             capability_handles,
+            capability_states,
         )?;
 
         let version = wait_for_qmp(&mut process, &Runtime::of(&directory).qemu_log()).await?;
@@ -147,22 +149,15 @@ impl Machine {
         Ok(())
     }
 
-    /// Restarts the guest's CPUs, first thawing its filesystems when they are `frozen`, and
-    /// sets its clock.
+    /// Restarts the guest's CPUs and sets its clock.
     ///
     /// # Errors
     /// - QMP or the guest agent fails.
-    pub(super) async fn resume(&self, frozen: bool) -> Result<()> {
-        async {
-            self.qmp.execute("cont", json!({})).await?;
-            if frozen {
-                self.guest_agent.thaw().await?;
-            }
-
-            anyhow::Ok(())
-        }
-        .instrument(info_span!("cont"))
-        .await?;
+    pub(super) async fn resume(&self) -> Result<()> {
+        self.qmp
+            .execute("cont", json!({}))
+            .instrument(info_span!("cont"))
+            .await?;
 
         self.set_clock().await
     }

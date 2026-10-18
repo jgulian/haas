@@ -6,7 +6,9 @@ use anyhow::{Context, Result};
 use std::{fs::File, path::Path, process::Stdio};
 use tokio::process::Command;
 
-use crate::capabilities::{CapabilityHandles, CapabilityProvider, Lives};
+use crate::capabilities::{
+    CapabilityHandles, CapabilityProvider, CapabilityStates, Lives, ResumeFrom,
+};
 
 use super::{
     super::{
@@ -20,7 +22,9 @@ use super::{
 
 /// Builds the command that starts QEMU on the tops of `disks`, with its QMP and guest agent
 /// sockets in `sockets`, the guest channel's network from `channel`, and the devices of the
-/// capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`. Their devices come after
+/// capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`
+/// and given `capability_states`, which a restore's first resume gives back to them. With
+/// `incoming`, QEMU waits paused for incoming migration. Their devices come after
 /// the channel's card and before the disks, so their fixed slots stay free.
 ///
 /// # Errors
@@ -37,6 +41,7 @@ pub(super) fn build(
     channel: &[String],
     capability_provider: &CapabilityProvider,
     capability_handles: &CapabilityHandles,
+    capability_states: CapabilityStates,
     incoming: bool,
 ) -> Result<(Command, Lives)> {
     let logs = Runtime::of(directory);
@@ -93,9 +98,17 @@ pub(super) fn build(
             "virtserialport,bus=serial0.0,chardev=qga0,name=org.qemu.guest_agent.0",
         ]);
     cmd.args(channel);
-    let lives = config
-        .capabilities
-        .launch(capability_provider, capability_handles, &mut cmd)?;
+    let first_resume = match incoming {
+        true => ResumeFrom::Restore,
+        false => ResumeFrom::Boot,
+    };
+    let lives = config.capabilities.launch(
+        capability_provider,
+        capability_handles,
+        capability_states,
+        first_resume,
+        &mut cmd,
+    )?;
 
     cmd.args(["-drive", &drive_of(WORKSPACE_DISK, &disks.workspace)?]);
 

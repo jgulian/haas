@@ -17,7 +17,7 @@ use tempfile::TempDir;
 use tokio::process::Child;
 
 use crate::{
-    capabilities::{CapabilityHandles, CapabilityProvider, Lives},
+    capabilities::{CapabilityHandles, CapabilityProvider, CapabilityStates, Lives},
     vm::Usage,
 };
 
@@ -77,14 +77,19 @@ pub(super) struct Process {
 
 impl Process {
     /// Starts QEMU on the tops of `disks`, with the guest channel's network from `channel` and
-    /// the capabilities `config` selects launched from `capability_provider` and bound to `capability_handles`; with `incoming`, it waits
-    /// paused for migration.
+    /// the capabilities `config` selects launched from `capability_provider` and bound to
+    /// `capability_handles`, given `capability_states`; with `incoming`, it waits paused for
+    /// migration.
     ///
     /// # Errors
     /// - The socket directory cannot be created, or its paths exceed the Unix socket limit.
     /// - Paths are not UTF-8, the log file cannot be created, a capability fails to launch, or
     ///   QEMU cannot be spawned.
     /// - QEMU's cgroup can't be created; QEMU is killed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each service is passed on its own"
+    )]
     pub(super) fn spawn(
         config: &Config,
         directory: &Path,
@@ -93,6 +98,7 @@ impl Process {
         incoming: bool,
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
+        capability_states: CapabilityStates,
     ) -> Result<Self> {
         let sockets = Sockets::create()?;
         let (mut cmd, lives) = command::build(
@@ -103,6 +109,7 @@ impl Process {
             channel,
             capability_provider,
             capability_handles,
+            capability_states,
             incoming,
         )?;
 
