@@ -1,4 +1,5 @@
-//! QMP steps that move a VM's disks and memory into and out of a save.
+//! QMP steps that move a VM's disks and device state into and out of a save. Migration leaves
+//! out the guest's RAM, which QEMU maps shared and saves keep as layers.
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -44,8 +45,8 @@ pub(crate) async fn snapshot(qmp: &Qmp, disks: &DiskFiles, overlays: &DiskChains
     Ok(())
 }
 
-/// Streams the stopped guest's RAM and device state into the new file `memory`; failure
-/// cancels the migration.
+/// Streams the stopped guest's device state, and the RAM QEMU keeps outside the guest's, into
+/// the new file `memory`; failure cancels the migration.
 ///
 /// # Errors
 /// - QMP or migration failures, or the migration or its writer exceeding the timeout.
@@ -66,6 +67,7 @@ pub(crate) async fn save_memory(qmp: &Qmp, memory: &Path) -> Result<()> {
 #[instrument(skip_all)]
 pub(crate) async fn load(qmp: &Qmp, memory: &Path) -> Result<()> {
     let uri = format!("exec:cat {}", shell_path(memory)?);
+    ignore_shared_ram(qmp).await?;
     qmp.execute("migrate-incoming", json!({ "uri": uri }))
         .await?;
 
@@ -94,6 +96,7 @@ async fn migrate(qmp: &Qmp, memory: &Path) -> Result<()> {
         shell_path(memory)?,
         shell_path(&done)?
     );
+    ignore_shared_ram(qmp).await?;
     qmp.execute("migrate", json!({ "uri": uri })).await?;
 
     poll(OP_TIMEOUT, "checkpoint migration timeout", || async {
@@ -116,6 +119,21 @@ async fn migrate(qmp: &Qmp, memory: &Path) -> Result<()> {
     .context("migration writer did not finish")?;
 
     Ok(tokio::fs::remove_file(&done).await?)
+}
+
+/// Leaves the RAM QEMU maps shared, the guest's, out of migrations both ways.
+///
+/// # Errors
+/// - QMP fails.
+async fn ignore_shared_ram(qmp: &Qmp) -> Result<()> {
+    let capability = json!({ "capability": "x-ignore-shared", "state": true });
+    qmp.execute(
+        "migrate-set-capabilities",
+        json!({ "capabilities": [capability] }),
+    )
+    .await?;
+
+    Ok(())
 }
 
 /// Cancellation is asynchronous: do not restart CPUs while the old

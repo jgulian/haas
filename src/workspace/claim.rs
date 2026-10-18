@@ -3,9 +3,9 @@
 //! [`WorkspaceClaim::lifecycle`]; [`Residency`] says where the VM is.
 //!
 //! The diagrams below follow a workspace's VM through each kind of claim, from the claim down
-//! to the guest. How disks are stacked into layers, and what `memory.bin` is, is explained in
-//! [`crate::vm::qemu`]. Every arrow carries a hidden `%% span:` comment naming the span that
-//! marks it. `test_a_vm_is_built_saved_hibernated_and_woken` in `tests/sim/test_vm.py` checks a
+//! to the guest. How disks and RAM are stacked into layers, and what `memory.bin` is, is
+//! explained in [`crate::vm::qemu`]. Every arrow carries a hidden `%% span:` comment naming the
+//! span that marks it. `test_a_vm_is_built_saved_hibernated_and_woken` in `tests/sim/test_vm.py` checks a
 //! real run against creating, saving, hibernating and waking, and
 //! `test_a_vm_is_restored_from_a_save_after_a_crash` against creating, saving and restoring. A
 //! bracketed `{{span}}` in a label is that span's mean length, and `{{a -> end of b}}` the mean
@@ -53,15 +53,21 @@
 //!     %% span: checkpoint::pause > migration::snapshot
 //!     WS->>Q: send new writes to the new layers, which leaves the old top layers unchanged [takes {{migration::snapshot}}]
 //!     %% span: checkpoint::pause > migration::migrate
-//!     Q->>D: write the guest's memory to memory.bin [takes {{migration::migrate}}]
+//!     Q->>D: write the device state to memory.bin [takes {{migration::migrate}}]
+//!     %% span: checkpoint::pause > memory::save
+//!     WS->>D: write the RAM pages that changed since the last save into a new layer [takes {{memory::save}}]
 //!     %% span: checkpoint::pause > machine::cont
 //!     WS->>Q: start the CPUs again [takes {{machine::cont}}]
 //!     %% span: checkpoint::pause > machine::set_clock
 //!     WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
 //!     %% span: checkpoint::snapshot > capabilities::after_resume
 //!     WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
+//!     opt the RAM layers after the first hold more than it
+//!         %% span: checkpoint::snapshot > memory::merge
+//!         WS->>D: merge the RAM's layers into one [takes {{memory::merge}}]
+//!     end
 //!     %% span: checkpoint::snapshot > checkpoint::publish
-//!     WS->>D: flush the saved layers and memory.bin to disk [takes {{checkpoint::publish}}]
+//!     WS->>D: flush the saved disk layers, the RAM layers and memory.bin to disk [takes {{checkpoint::publish}}]
 //!     %% span end: claim::lifecycle > claim::save
 //!     WS->>FS: upload the save's files, then its manifest [takes {{checkpoint::publish -> end of claim::save}}]
 //!     %% span: claim::lifecycle > workspace_lease::mark_ready
@@ -98,15 +104,21 @@
 //!             %% span: checkpoint::pause > migration::snapshot
 //!             WS->>Q: send new writes to the new layers, which leaves the old top layers unchanged [takes {{migration::snapshot}}]
 //!             %% span: checkpoint::pause > migration::migrate
-//!             Q->>D: write the guest's memory to memory.bin [takes {{migration::migrate}}]
+//!             Q->>D: write the device state to memory.bin [takes {{migration::migrate}}]
+//!             %% span: checkpoint::pause > memory::save
+//!             WS->>D: write the RAM pages that changed since the last save into a new layer [takes {{memory::save}}]
 //!             %% span: checkpoint::pause > machine::cont
 //!             WS->>Q: start the CPUs again [takes {{machine::cont}}]
 //!             %% span: checkpoint::pause > machine::set_clock
 //!             WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
 //!             %% span: checkpoint::snapshot > capabilities::after_resume
 //!             WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
+//!             opt the RAM layers after the first hold more than it
+//!                 %% span: checkpoint::snapshot > memory::merge
+//!                 WS->>D: merge the RAM's layers into one [takes {{memory::merge}}]
+//!             end
 //!             %% span: checkpoint::snapshot > checkpoint::publish
-//!             WS->>D: flush the saved layers and memory.bin to disk [takes {{checkpoint::publish}}]
+//!             WS->>D: flush the saved disk layers, the RAM layers and memory.bin to disk [takes {{checkpoint::publish}}]
 //!             %% span end: claim::answer_running > claim::save
 //!             WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{checkpoint::publish -> end of claim::save}}]
 //!         end
@@ -142,12 +154,14 @@
 //!     WS->>FS: download the save's files this host doesn't have [takes {{save::download}}]
 //!     %% span: qemu::restore > checkpoint::unpack
 //!     WS->>D: add a new, empty layer on top of each saved disk, so the save's files stay unchanged [takes {{checkpoint::unpack}}]
+//!     %% span: qemu::restore > memory::load
+//!     WS->>D: write the save's RAM layers, in order, into fresh RAM for the guest [takes {{memory::load}}]
 //!     %% span: qemu::restore > machine::launch
 //!     WS->>Q: start QEMU paused, waiting to load the saved memory [takes {{machine::launch}}]
 //!     %% span: machine::launch > capabilities::launch
 //!     WS->>Q: first adding the devices of each capability the save selects to its command line [takes {{capabilities::launch}}]
 //!     %% span: qemu::restore > migration::load
-//!     WS->>Q: load memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
+//!     WS->>Q: load the device state in memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
 //!     %% span: qemu::restore > capabilities::after_resume
 //!     WS->>G: resume each selected capability with what it kept in the save [takes {{capabilities::after_resume}}]
 //!     %% span: qemu::restore > machine::set_clock
@@ -194,9 +208,15 @@
 //!         %% span: checkpoint::pause > migration::snapshot
 //!         WS->>Q: send new writes to the new layers, which leaves the old top layers unchanged [takes {{migration::snapshot}}]
 //!         %% span: checkpoint::pause > migration::migrate
-//!         Q->>D: write the guest's memory to memory.bin [takes {{migration::migrate}}]
+//!         Q->>D: write the device state to memory.bin [takes {{migration::migrate}}]
+//!         %% span: checkpoint::pause > memory::save
+//!         WS->>D: write the RAM pages that changed since the last save into a new layer [takes {{memory::save}}]
+//!         opt the RAM layers after the first hold more than it
+//!             %% span: checkpoint::snapshot > memory::merge
+//!             WS->>D: merge the RAM's layers into one [takes {{memory::merge}}]
+//!         end
 //!         %% span: checkpoint::snapshot > checkpoint::publish
-//!         WS->>D: flush the saved layers and memory.bin to disk [takes {{checkpoint::publish}}]
+//!         WS->>D: flush the saved disk layers, the RAM layers and memory.bin to disk [takes {{checkpoint::publish}}]
 //!         %% span: claim::save > qemu::kill
 //!         WS->>Q: stop the QEMU process [takes {{qemu::kill}}]
 //!         %% span: qemu::kill > capabilities::close
@@ -254,12 +274,14 @@
 //!     WS->>FS: download the save's files this host doesn't have, which by now is none
 //!     %% span: qemu::restore > checkpoint::unpack
 //!     WS->>D: add a new, empty layer on top of each saved disk, so the save's files stay unchanged [takes {{checkpoint::unpack}}]
+//!     %% span: qemu::restore > memory::load
+//!     WS->>D: write the save's RAM layers, in order, into fresh RAM for the guest [takes {{memory::load}}]
 //!     %% span: qemu::restore > machine::launch
 //!     WS->>Q: start QEMU paused, waiting to load the saved memory [takes {{machine::launch}}]
 //!     %% span: machine::launch > capabilities::launch
 //!     WS->>Q: first adding the devices of each capability the save selects to its command line [takes {{capabilities::launch}}]
 //!     %% span: qemu::restore > migration::load
-//!     WS->>Q: load memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
+//!     WS->>Q: load the device state in memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
 //!     %% span: qemu::restore > capabilities::after_resume
 //!     WS->>G: resume each selected capability with what it kept in the save [takes {{capabilities::after_resume}}]
 //!     %% span: hibernation::after_resume > hibernation::thaw

@@ -16,20 +16,23 @@
 //! - [`process`]: the child process and its command line.
 //! - [`control`]: QMP and guest agent clients for a running VM, and the SSH guest channel.
 //! - [`disk`]: host disk files, from `qemu-img` chains to the ext4 workspace disk.
+//! - [`memory`]: the guest's RAM, shared with QEMU, and the layers saves keep of it.
 //! - [`layout`]: where QEMU's files live inside a VM directory.
 //! - [`image`]: guest images, built on demand from recipes and named by their content.
 //! - [`host`] and [`config`]: shared helpers, timeouts and configuration.
 //!
-//! `process`, `control` and `disk` never import each other. `machine` uses `process` and
-//! `control`; `checkpoint` drives a `machine` with `control`, `disk` and `layout`. A helper
+//! `process`, `control`, `disk` and `memory` never import each other, except that `process`
+//! maps the guest's RAM from `memory`. `machine` uses `process` and `control`; `checkpoint`
+//! drives a `machine` with `control`, `disk`, `memory` and `layout`. A helper
 //! needed by two of them belongs in `host`.
 //!
 //! Each of the VM's two disks, the OS disk and the workspace disk, is a stack of files: a base
 //! file and layers on top of it, each holding only what changed since the layer below. QEMU
 //! writes only to the top layer. A save keeps the current files unchanged by putting a new,
-//! empty layer on top for later writes. A save also includes the guest's memory, written to a
-//! `memory.bin` file. QEMU calls writing and reading that file "migration", but nothing moves
-//! between machines.
+//! empty layer on top for later writes. A save also includes the guest's memory: its RAM as a
+//! chain of layers that each hold the pages changed since the one before, as [`memory`]
+//! explains, and its device state, written to a `memory.bin` file. QEMU calls writing and
+//! reading that file "migration", but nothing moves between machines.
 //!
 //! The workspace service's `claim` module draws each kind of claim end to end, from the
 //! database and file store down to the guest.
@@ -52,6 +55,7 @@ mod host;
 mod image;
 mod layout;
 mod machine;
+mod memory;
 mod process;
 
 use anyhow::Result;

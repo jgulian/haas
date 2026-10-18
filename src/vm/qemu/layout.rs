@@ -22,9 +22,14 @@
 //!     workspace-<token>-<n>.raw     flat sparse ext4 workspace disk, labelled WORKSPACE_LABEL
 //!     workspace-<token>-<n>.qcow2   workspace overlay on the previous position
 //!
+//!   memory/                         MemoryFiles: layers of the guest's RAM; a snapshot removes
+//!                                   every file the live RAM chain doesn't name
+//!     ram-<token>-<n>.layer         the RAM pages that changed since the layer before it
+//!
 //!   <save>/                         chosen by the caller of a snapshot, one per save
-//!     memory.bin                    MEMORY: saved RAM and device state, beside a `.done`
-//!                                   marker while it is written
+//!     memory.bin                    MEMORY: device state and the small RAM regions outside
+//!                                   the guest's RAM, beside a `.done` marker while it is
+//!                                   written
 //!
 //! /tmp/haas-qmp-XXXXXX/             per QEMU process, removed with it
 //!   qmp.sock
@@ -34,8 +39,8 @@
 //!   GUEST_WORKSPACE (/workspace)    the workspace disk, mounted by label
 //! ```
 //!
-//! A save is the files its manifest lists: the chain positions, the image files and the memory
-//! image, named by their paths relative to the VM directory.
+//! A save is the files its manifest lists: the chain positions, the RAM layers, the image files
+//! and the memory image, named by their paths relative to the VM directory.
 #[cfg(test)]
 mod tests;
 
@@ -68,6 +73,8 @@ const IMAGE_DIRECTORY: &str = "image";
 const DISK_DIRECTORY: &str = "disks";
 
 const LOG_DIRECTORY: &str = "logs";
+
+const MEMORY_DIRECTORY: &str = "memory";
 
 /// Each disk's chain of file names in `disks/`, base first; the last one is the top.
 ///
@@ -240,20 +247,63 @@ impl DiskFiles {
 
     /// A number above every existing position's, so new files never collide with old ones.
     pub(super) async fn next_number(&self) -> Result<u64> {
-        let mut entries = tokio::fs::read_dir(&self.path).await?;
-        let mut highest = 0;
-        while let Some(entry) = entries.next_entry().await? {
-            let number = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.rsplit_once('.'))
-                .and_then(|(stem, _)| stem.rsplit_once('-'))
-                .and_then(|(_, number)| number.parse().ok());
-            highest = highest.max(number.unwrap_or(0));
-        }
-
-        Ok(highest + 1)
+        next_number(&self.path).await
     }
+}
+
+/// The guest RAM's layers inside `memory/`, named `ram-<token>-<number>.layer`.
+#[derive(Clone, Debug)]
+pub(super) struct MemoryFiles {
+    path: PathBuf,
+}
+
+impl MemoryFiles {
+    pub(super) fn of(directory: &Path) -> Self {
+        Self {
+            path: directory.join(MEMORY_DIRECTORY),
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn file(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    pub(super) fn layer(token: i64, number: u64) -> String {
+        format!("ram-{token}-{number}.layer")
+    }
+
+    /// Each of `layers`' paths relative to the VM directory.
+    pub(super) fn relative(layers: &[String]) -> impl Iterator<Item = String> {
+        layers
+            .iter()
+            .map(|name| format!("{MEMORY_DIRECTORY}/{name}"))
+    }
+
+    /// A number above every existing layer's, so a new layer never collides with an old one.
+    pub(super) async fn next_number(&self) -> Result<u64> {
+        next_number(&self.path).await
+    }
+}
+
+/// A number above that of every file in `path` named `<stem>-<number>.<extension>`.
+async fn next_number(path: &Path) -> Result<u64> {
+    let mut entries = tokio::fs::read_dir(path).await?;
+    let mut highest = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        let number = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.rsplit_once('.'))
+            .and_then(|(stem, _)| stem.rsplit_once('-'))
+            .and_then(|(_, number)| number.parse().ok());
+        highest = highest.max(number.unwrap_or(0));
+    }
+
+    Ok(highest + 1)
 }
 
 /// QEMU's format name for a disk file in `disks/`.
@@ -270,9 +320,25 @@ pub(super) fn disk_format(name: &str) -> &'static str {
 /// # Errors
 /// - File system errors while listing or removing files.
 pub(super) async fn remove_unreferenced_disks(directory: &Path, live: &DiskChains) -> Result<()> {
-    let referenced: HashSet<&str> = live.files().map(String::as_str).collect();
-    let disks = DiskFiles::of(directory);
-    let mut entries = match tokio::fs::read_dir(disks.path()).await {
+    remove_unreferenced(DiskFiles::of(directory).path(), live.files()).await
+}
+
+/// Deletes every RAM layer the `live` chain doesn't name.
+///
+/// # Errors
+/// - File system errors while listing or removing files.
+pub(super) async fn remove_unreferenced_layers(directory: &Path, live: &[String]) -> Result<()> {
+    remove_unreferenced(MemoryFiles::of(directory).path(), live.iter()).await
+}
+
+/// Deletes every file directly in `path` that `referenced` doesn't name; a missing `path` holds
+/// none.
+async fn remove_unreferenced<'a>(
+    path: &Path,
+    referenced: impl Iterator<Item = &'a String>,
+) -> Result<()> {
+    let referenced: HashSet<&str> = referenced.map(String::as_str).collect();
+    let mut entries = match tokio::fs::read_dir(path).await {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         entries => entries?,
     };
@@ -282,7 +348,7 @@ pub(super) async fn remove_unreferenced_disks(directory: &Path, live: &DiskChain
         if !referenced && entry.file_type().await?.is_file() {
             tokio::fs::remove_file(entry.path())
                 .await
-                .with_context(|| format!("Remove disk file {}", entry.path().display()))?;
+                .with_context(|| format!("Remove {}", entry.path().display()))?;
         }
     }
 

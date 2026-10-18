@@ -7,6 +7,7 @@ fn a_manifest_keeps_what_its_capabilities_kept() {
     let stored = json!({
         "purpose": "hibernate",
         "disks": { "os": ["os-1-1.qcow2"], "workspace": ["workspace-1-2.raw"] },
+        "ram": ["ram-1-1.layer"],
         "image": ["image/seed.img"],
         "memory": "saves/1/memory",
         "config": {

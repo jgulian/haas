@@ -76,3 +76,10 @@ pub(super) struct Config {
     /// What the VM is given beyond the secure core, which a restore launches again.
     pub(super) capabilities: Capabilities,
 }
+
+impl Config {
+    /// The guest's RAM, in bytes.
+    pub(super) fn ram_bytes(&self) -> u64 {
+        u64::from(self.resources.memory_mib.get()) << 20
+    }
+}

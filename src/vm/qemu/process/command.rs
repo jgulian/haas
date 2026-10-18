@@ -14,19 +14,21 @@ use super::{
         layout::{
             DiskChains, DiskFiles, ImageFiles, Logs, OS_DISK, Runtime, WORKSPACE_DISK, disk_format,
         },
+        memory::GuestRam,
     },
     Sockets,
 };
 
-/// Builds the command that starts QEMU on the tops of `disks`, with its QMP and guest agent
-/// sockets in `sockets`, the guest channel's network from `channel`, and the devices of the
-/// capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`.
+/// Builds the command that starts QEMU on the tops of `disks` with `ram` as the guest's RAM,
+/// with its QMP and guest agent sockets in `sockets`, the guest channel's network from
+/// `channel`, and the devices of the capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`.
 /// With `incoming`, QEMU waits paused for incoming migration. Their devices come after
 /// the channel's card and before the disks, so their fixed slots stay free. QEMU writes its
 /// stderr and the guest's serial console to the logs numbered `log`.
 ///
 /// # Errors
-/// - Paths are not UTF-8, the QEMU log cannot be created, or a capability fails to launch.
+/// - Paths are not UTF-8, the QEMU log cannot be created, the RAM's file descriptor can't be
+///   copied, or a capability fails to launch.
 #[expect(
     clippy::too_many_arguments,
     reason = "Each service is passed on its own"
@@ -35,6 +37,7 @@ pub(super) fn build(
     config: &Config,
     directory: &Path,
     disks: &DiskChains,
+    ram: &GuestRam,
     sockets: &Sockets,
     channel: &[String],
     capability_provider: &CapabilityProvider,
@@ -72,8 +75,9 @@ pub(super) fn build(
             &config.resources.memory_mib.to_string(),
             "-smp",
             &config.resources.cpus.to_string(),
-        ])
-        .args(["-drive", &drive_of(OS_DISK, &disks.os)?])
+        ]);
+    ram.add_to(&mut cmd)?;
+    cmd.args(["-drive", &drive_of(OS_DISK, &disks.os)?])
         .args([
             "-display",
             "none",

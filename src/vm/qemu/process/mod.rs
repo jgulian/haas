@@ -25,6 +25,7 @@ use self::cgroup::Cgroup;
 use super::{
     config::Config,
     layout::{DiskChains, Logs},
+    memory::GuestRam,
 };
 
 /// Longest byte length (including the NUL terminator) `sockaddr_un.sun_path` holds on Linux.
@@ -61,17 +62,18 @@ impl Sockets {
     }
 }
 
-/// A running QEMU child, the disk chains whose tops it writes, and what its capabilities'
-/// launch started.
+/// A running QEMU child, the disk chains whose tops it writes, the guest RAM it maps, and what
+/// its capabilities' launch started.
 ///
-/// Owns the child (killed on drop), the cgroup it runs in, its control sockets, and its
-/// capabilities' live state.
+/// Owns the child (killed on drop), the cgroup it runs in, its control sockets, the guest's
+/// RAM, and its capabilities' live state.
 ///
 /// # Assumptions
 /// - `disks` always names the chains QEMU is currently writing to.
 pub(super) struct Process {
     pub(super) child: Child,
     pub(super) disks: DiskChains,
+    pub(super) ram: GuestRam,
     /// Empty once closed.
     pub(super) lives: Lives,
     cgroup: Cgroup,
@@ -81,20 +83,27 @@ pub(super) struct Process {
 }
 
 impl Process {
-    /// Starts QEMU on the tops of `disks`, with the guest channel's network from `channel` and
-    /// the capabilities `config` selects launched from `capability_provider` and bound to
-    /// `capability_handles`; with `incoming`, it waits paused for migration. Its logs take the
+    /// Starts QEMU on the tops of `disks` with `ram` as the guest's RAM, with the guest
+    /// channel's network from `channel` and the capabilities `config` selects launched from
+    /// `capability_provider` and bound to `capability_handles`; with `incoming`, it waits
+    /// paused for migration. Its logs take the
     /// next number in the VM directory's logs.
     ///
     /// # Errors
     /// - The socket directory cannot be created, or its paths exceed the Unix socket limit.
     /// - The logs can't be listed, paths are not UTF-8, the log file cannot be created, a
-    ///   capability fails to launch, or QEMU cannot be spawned.
+    ///   capability fails to launch, the RAM's file descriptor can't be copied, or QEMU cannot
+    ///   be spawned.
     /// - QEMU's cgroup can't be created; QEMU is killed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each service is passed on its own"
+    )]
     pub(super) fn spawn(
         config: &Config,
         directory: &Path,
         disks: DiskChains,
+        ram: GuestRam,
         channel: &[String],
         incoming: bool,
         capability_provider: &CapabilityProvider,
@@ -107,6 +116,7 @@ impl Process {
             config,
             directory,
             &disks,
+            &ram,
             &sockets,
             channel,
             capability_provider,
@@ -125,6 +135,7 @@ impl Process {
         Ok(Self {
             child,
             disks,
+            ram,
             lives,
             cgroup,
             sockets,

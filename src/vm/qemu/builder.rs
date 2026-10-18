@@ -20,6 +20,7 @@ use super::{
     disk,
     layout::{DiskChains, DiskFiles, ImageFiles, Runtime},
     machine::Machine,
+    memory::GuestRam,
 };
 
 /// Configuration for a first spawn from a base image.
@@ -102,6 +103,7 @@ impl QemuBuilder {
     ///
     /// # Errors
     /// - As for [`Self::prepare`].
+    /// - The guest's RAM can't be created.
     /// - Launch errors, as for `restore`.
     #[instrument(skip_all)]
     pub async fn spawn(
@@ -116,12 +118,14 @@ impl QemuBuilder {
             .await
             .context("VM directory must exist")?;
         let (chains, platform) = self.prepare(archive, &directory, token).await?;
+        let ram = GuestRam::create(self.config.ram_bytes())?;
 
         Qemu::new(
             Machine::launch(
                 self.config,
                 directory,
                 chains,
+                ram,
                 None,
                 token,
                 platform,

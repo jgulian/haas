@@ -6,6 +6,7 @@ fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
     let vm = json!({
         "purpose": "checkpoint",
         "disks": { "os": os, "workspace": workspace },
+        "ram": [],
         "image": ["image/id_ed25519", "image/seed.img"],
         "config": {
             "memory_mib": 512,
