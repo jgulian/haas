@@ -42,7 +42,6 @@
 //!
 //! ```mermaid
 //! sequenceDiagram
-//!     %% profile: turn
 //!     participant SDK
 //!     participant API
 //!     participant DB as Database
@@ -104,11 +103,9 @@
 //! for what the SDK side records. `test_a_turn_with_a_client_tool_completes` in
 //! `tests/sim/test_turn.py` runs a turn and checks its trace against them. A bracketed `{{span}}`
 //! in a label is that span's mean length and `{{a -> b}}` the mean time from the end of `a` to the
-//! start (or `end of`) `b`, over the samples of the profile `%% profile:` names, which
-//! `scripts/profile.py diagrams` last wrote; the docs fill them in, or leave the brackets out
-//! without a profile. Each is HaaS's own latency: the profiled turns' workspace requests are the
-//! harness's metadata and clock, which run no command of the client's, and the model and client
-//! answers are scripted.
+//! start (or `end of`) `b`, over the profiles `scripts/profile.py diagrams` last gathered; the
+//! docs fill them in, or leave the brackets out without a measurement. Each mean covers whatever
+//! those profiles ran, such as a replay's real commands beside scripted turns.
 pub mod api;
 pub mod capabilities;
 pub mod database;

@@ -1,8 +1,8 @@
 <!-- Renders the ```mermaid blocks in doc comments, which rustdoc emits as plain code. In a
-     diagram that names a profile with `%% profile: <name>`, a part in brackets or parentheses,
-     in a label or the `%% title:`, holding `{{span}}` or `{{a -> b}}` templates is filled with
-     means from profiles/<name>.json, which scripts/docs.py publishes from the last profiles
-     scripts/profile.py wrote, and left out when there is none or it lacks a span. Each diagram
+     diagram, a part in brackets or parentheses, in a label or the `%% title:`, holding
+     `{{span}}` or `{{a -> b}}` templates is filled with means from profiles/diagrams.json,
+     which scripts/docs.py publishes from what scripts/profile.py last wrote, and left out when
+     there is none or it lacks a span. Each diagram
      is anchored as #diagram-<n>, in page order. Clicking a diagram opens it on its own page,
      diagram.html, full size with a Back button. -->
 <style>
@@ -22,29 +22,19 @@
     location.href,
   );
   const { backLabels } = await import(new URL("diagram.js", root).href);
-  // Each profile's samples, by name, fetched once.
-  const profiles = new Map();
-  const samplesOf = (name) => {
-    if (!profiles.has(name)) {
-      profiles.set(
-        name,
-        fetch(new URL(`profiles/${name}.json`, root)).then(
-          (response) => (response.ok ? response.json() : { samples: [] }),
-          () => ({ samples: [] }),
-        ).then((profile) => profile.samples),
-      );
-    }
-    return profiles.get(name);
-  };
+  // The samples every diagram's timings average over.
+  const samples = await fetch(new URL("profiles/diagrams.json", root)).then(
+    (response) => (response.ok ? response.json() : { samples: [] }),
+    () => ({ samples: [] }),
+  ).then((profile) => profile.samples);
 
   const dark = ["dark", "ayu"].includes(document.documentElement.dataset.theme);
   mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default" });
-  const nodes = await Promise.all([...document.querySelectorAll("pre.language-mermaid")].map(async (pre, index) => {
+  const nodes = [...document.querySelectorAll("pre.language-mermaid")].map((pre, index) => {
     const node = document.createElement("div");
     node.className = "mermaid";
     node.id = `diagram-${index + 1}`;
-    const name = pre.textContent.match(/^\s*%% profile: (\S+)/m)?.[1];
-    node.textContent = fill(pre.textContent, name ? await samplesOf(name) : []);
+    node.textContent = fill(pre.textContent, samples);
     node.addEventListener("click", () => {
       // The page reads the diagram, and where Back returns to, from this tab's storage.
       sessionStorage.setItem(
@@ -56,7 +46,7 @@
     node.dataset.source = node.textContent;
     pre.replaceWith(node);
     return node;
-  }));
+  });
   // Each diagram is drawn with its own id: mermaid otherwise takes ids from the clock, and
   // diagrams drawn within the same millisecond would draw into one another.
   for (const node of nodes) {

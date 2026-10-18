@@ -9,17 +9,15 @@
 //! real run against creating, saving, hibernating and waking, and
 //! `test_a_vm_is_restored_from_a_save_after_a_crash` against creating, saving and restoring. A
 //! bracketed `{{span}}` in a label is that span's mean length, and `{{a -> end of b}}` the mean
-//! time from the end of `a` to the end of `b`, over the samples of the profile the diagram's
-//! `%% profile:` names, which `scripts/profile.py diagrams` last wrote; the docs fill them in, or
-//! leave the brackets out without a profile. A diagram's `%% title:` heads it when it's opened
-//! on its own page, with `{{e2e}}`, the mean length of the whole flow each sample covers.
+//! time from the end of `a` to the end of `b`, over the profiles `scripts/profile.py diagrams`
+//! last gathered; the docs fill them in, or leave the brackets out without a measurement. A
+//! diagram's `%% title:` heads it when it's opened on its own page.
 //!
 //! Creating a VM for a new workspace, then taking its first save.
 //!
 //! ```mermaid
 //! sequenceDiagram
-//!     %% title: Creating a VM (E2E: {{e2e}})
-//!     %% profile: vm-create
+//!     %% title: Creating a VM
 //!     participant WS as Workspace service
 //!     participant DB as Database
 //!     participant FS as File store
@@ -74,8 +72,7 @@
 //!
 //! ```mermaid
 //! sequenceDiagram
-//!     %% title: Saving a running VM (E2E: {{e2e}})
-//!     %% profile: vm-save
+//!     %% title: Saving a running VM
 //!     participant WS as Workspace service
 //!     participant DB as Database
 //!     participant FS as File store
@@ -128,8 +125,7 @@
 //!
 //! ```mermaid
 //! sequenceDiagram
-//!     %% title: Restoring from a save (E2E: {{e2e}})
-//!     %% profile: vm-restore
+//!     %% title: Restoring from a save
 //!     participant WS as Workspace service
 //!     participant DB as Database
 //!     participant FS as File store
@@ -169,8 +165,7 @@
 //!
 //! ```mermaid
 //! sequenceDiagram
-//!     %% title: Hibernating an idle VM (E2E: {{e2e}})
-//!     %% profile: vm-hibernate
+//!     %% title: Hibernating an idle VM
 //!     participant WS as Workspace service
 //!     participant DB as Database
 //!     participant FS as File store
@@ -222,8 +217,7 @@
 //!
 //! ```mermaid
 //! sequenceDiagram
-//!     %% title: Waking a hibernated VM (E2E: {{e2e}})
-//!     %% profile: vm-wake
+//!     %% title: Waking a hibernated VM
 //!     participant WS as Workspace service
 //!     participant DB as Database
 //!     participant FS as File store

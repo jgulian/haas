@@ -166,7 +166,6 @@ impl Capability for Network {
     /// ```mermaid
     /// sequenceDiagram
     ///     %% title: Launching the network capability
-    ///     %% profile: vm-create
     ///     participant WS as Workspace service
     ///     participant R as Relay
     ///     participant A as Socket adapter
@@ -204,7 +203,6 @@ impl Capability for Network {
     /// ```mermaid
     /// sequenceDiagram
     ///     %% title: Plugging the network capability
-    ///     %% profile: vm-save
     ///     participant WS as Workspace service
     ///     loop each time a guest with the network capability becomes runnable
     ///         %% span: capabilities::plug > network::plug
@@ -229,7 +227,6 @@ impl Capability for Network {
     /// ```mermaid
     /// sequenceDiagram
     ///     %% title: Unplugging the network capability
-    ///     %% profile: vm-save
     ///     participant WS as Workspace service
     ///     loop each save of a guest with the network capability
     ///         %% span: capabilities::unplug > network::unplug
@@ -248,7 +245,6 @@ impl Capability for Network {
     /// ```mermaid
     /// sequenceDiagram
     ///     %% title: Closing the network capability
-    ///     %% profile: vm-hibernate
     ///     participant WS as Workspace service
     ///     participant A as Socket adapter
     ///     participant R as Relay

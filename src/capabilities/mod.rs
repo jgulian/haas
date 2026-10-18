@@ -51,7 +51,6 @@ trait Capability {
     /// ```mermaid
     /// sequenceDiagram
     ///     %% title: Launching a VM's capabilities
-    ///     %% profile: vm-create
     ///     participant WS as Workspace service
     ///     participant N as Network capability
     ///     participant Q as QEMU
@@ -85,7 +84,6 @@ trait Capability {
     /// ```mermaid
     /// sequenceDiagram
     ///     %% title: Plugging a VM's capabilities
-    ///     %% profile: vm-save
     ///     participant WS as Workspace service
     ///     loop each time the guest becomes runnable
     ///         alt the guest first answers, after a build or a restore
@@ -122,7 +120,6 @@ trait Capability {
     /// ```mermaid
     /// sequenceDiagram
     ///     %% title: Unplugging a VM's capabilities
-    ///     %% profile: vm-save
     ///     participant WS as Workspace service
     ///     loop each save
     ///         alt a persist, which keeps the VM running
@@ -150,7 +147,6 @@ trait Capability {
     /// ```mermaid
     /// sequenceDiagram
     ///     %% title: Closing a VM's capabilities
-    ///     %% profile: vm-hibernate
     ///     participant WS as Workspace service
     ///     participant N as Network capability
     ///     participant Q as QEMU

@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Profile HaaS: run it with every span it traces recorded, and cut what it recorded into the
+"""Profile HaaS: run it with every span it traces recorded, and gather what it recorded into the
 timings its diagrams show. A profile is a Chrome trace event file, which Perfetto opens as it
-is; `tests/support/sim/profile.py` owns the format and the cutting.
+is; `tests/support/sim/profile.py` owns the format.
 
 - `serve`: runs HaaS, as one process running every service or with `--split` as the API, the
   harness manager and the workspace service, prints the API's URL and serves until Ctrl-C or
   SIGTERM, then stops HaaS and writes its profile, to `target/profiles/runs/serve-<time>.json`
   unless `--out` names another path. Each process's raw span trace is kept beside it, as
   `<profile>.<process>.trace.jsonl`.
-- `diagrams`: cuts profiles into the samples each diagram profile averages over, and writes them
-  to `target/profiles/<profile>.json`, where a diagram's `%% profile:` names its profile and
-  `scripts/docs.py` fills its `{{span}}` templates with means over the samples. `turn` holds the
-  profiles' turns and `vm-<flow>` their VM flows, as Span.turns and Span.vm_flows cut them.
-  `--run` first profiles the scripted workloads into `target/profiles/runs/` and cuts those too:
+- `diagrams`: writes the profiles it's given to `target/profiles/diagrams.json`, each as one
+  sample of its spans, where `scripts/docs.py` fills every diagram's `{{span}}` templates with
+  means over all of them. `--run` first profiles the scripted workloads into
+  `target/profiles/runs/` and takes those too:
   the client-tool turn, several turns in a row against HaaS served as `serve` serves it, with
   runs alternating between the harnesses; and the two scenarios `tests/sim/test_vm.py` checks,
   which start and kill their own processes.
@@ -50,6 +49,8 @@ from sim.turns import client_tool_turn
 from sim.vms import vm_crash, vm_life
 
 OUTPUT = ROOT / "target/profiles"
+# The samples every diagram's timings average over.
+DIAGRAMS = OUTPUT / "diagrams.json"
 # Profiled runs, apart from the diagram profiles, which scripts/docs.py publishes.
 RUNS = OUTPUT / "runs"
 HARNESSES = ("codex", "opencode")
@@ -107,12 +108,11 @@ def serve(args: argparse.Namespace) -> None:
 
 
 def run_workloads(args: argparse.Namespace) -> list[Path]:
-    """Profiles the scripted workloads into RUNS and returns the profiles written. Each turn
-    run's first turn waits for its VM to be built, so it runs one turn more than it keeps."""
+    """Profiles the scripted workloads into RUNS and returns the profiles written."""
     written = []
     runs = math.ceil(args.turns / args.per_run)
     for run in range(runs):
-        turns = client_tool_turn(HARNESSES[run % len(HARNESSES)], args.per_run + 1)
+        turns = client_tool_turn(HARNESSES[run % len(HARNESSES)], args.per_run)
         written.append(RUNS / f"turn-{run + 1}.json")
         profile(turns.run, written[-1])
         print(f"{run + 1} of {runs} turn runs profiled", file=sys.stderr)
@@ -128,16 +128,10 @@ def diagrams(args: argparse.Namespace) -> None:
     profiles = list(args.profiles)
     if args.run:
         profiles += run_workloads(args)
-    samples: dict[str, list[list[dict]]] = {"turn": []}
-    for path in profiles:
-        spans = Span.load(path)
-        samples["turn"] += Span.turns(spans)
-        for name, taken in Span.vm_flows(spans).items():
-            samples.setdefault(name, []).extend(taken)
+    samples = [[span.sample() for span in Span.load(path)] for path in profiles]
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    for name, taken in samples.items():
-        (OUTPUT / f"{name}.json").write_text(json.dumps({"samples": taken}) + "\n")
-        print(f"{name}: {len(taken)} samples", file=sys.stderr)
+    DIAGRAMS.write_text(json.dumps({"samples": samples}) + "\n")
+    print(f"Wrote {DIAGRAMS} from {len(samples)} profiles", file=sys.stderr)
 
 
 def main():
@@ -153,27 +147,29 @@ def main():
     )
     served.add_argument("--out", type=Path, help="Where to write the profile")
     served.set_defaults(handle=serve)
-    cut = commands.add_parser("diagrams", help="Cut profiles into diagram timings")
-    cut.add_argument("profiles", nargs="*", type=Path, help="Profiles to cut")
-    cut.add_argument(
+    gather = commands.add_parser(
+        "diagrams", help="Gather profiles into diagram timings"
+    )
+    gather.add_argument("profiles", nargs="*", type=Path, help="Profiles to gather")
+    gather.add_argument(
         "--run", action="store_true", help="First profile the scripted workloads"
     )
-    cut.add_argument(
+    gather.add_argument(
         "--turns", type=int, default=40, help="With --run, turns to profile at least"
     )
-    cut.add_argument(
-        "--per-run", type=int, default=4, help="With --run, turns kept from each run"
+    gather.add_argument(
+        "--per-run", type=int, default=4, help="With --run, turns in each run"
     )
-    cut.add_argument(
+    gather.add_argument(
         "--runs", type=int, default=3, help="With --run, runs of each VM scenario"
     )
-    cut.add_argument(
+    gather.add_argument(
         "--harness", default="codex", help="With --run, the VM scenarios' harness"
     )
-    cut.set_defaults(handle=diagrams)
+    gather.set_defaults(handle=diagrams)
     args = parser.parse_args()
     if args.handle is diagrams and not (args.profiles or args.run):
-        parser.error("diagrams needs profiles to cut, or --run")
+        parser.error("diagrams needs profiles to gather, or --run")
     scratch.use()
 
     args.handle(args)
