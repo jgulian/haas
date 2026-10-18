@@ -4,22 +4,29 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 
-use super::{app_server::AppServer, exec_server, host_workspace::answer_on_host};
+use super::{
+    app_server::{AppServer, CodexMessage},
+    exec_server,
+    host_workspace::answer_on_host,
+};
 use crate::{
     file_store::{FileStore, LocalFileStore},
     harness::{
         Assets,
+        contract::{ToolDefinition, ToolResult},
         relay::model::{self, ModelRelay},
     },
-    tools::{AfterExit, ShellRequest, WorkspaceRequest, WorkspaceTool},
+    tools::{AfterExit, ShellRequest, ToolCall, WorkspaceRequest, WorkspaceTool},
 };
 
-/// Codex on a thread working in `workspace`, whose model calls the test answers. This machine
+/// Codex on a thread working in `workspace` with its own `tools`, whose model calls the test
+/// answers. This machine
 /// stands in for the workspace's VM, answering Codex's workspace requests as they come, from the
 /// thread's start on, and sending each one it answered. The temporary directory holds Codex's home
 /// and the file store.
 async fn start_codex(
     workspace: &Path,
+    tools: &[ToolDefinition],
 ) -> (
     TempDir,
     AppServer,
@@ -46,7 +53,13 @@ async fn start_codex(
         .unwrap();
     // A model Codex knows, which gets its `apply_patch` tool.
     let thread = codex
-        .start_thread("gpt-5.5", workspace.to_str().unwrap(), model.url(), &url)
+        .start_thread(
+            "gpt-5.5",
+            workspace.to_str().unwrap(),
+            tools,
+            model.url(),
+            &url,
+        )
         .await
         .unwrap();
     (scratch, codex, model, thread, requests)
@@ -65,7 +78,7 @@ fn model_answer(item: Value) -> Vec<Value> {
 async fn real_codex_runs_a_turn_whose_model_call_haas_answers() {
     let workspace = tempfile::tempdir().unwrap();
     let (_scratch, mut codex, mut model, thread, _workspace_requests) =
-        start_codex(workspace.path()).await;
+        start_codex(workspace.path(), &[]).await;
     codex.start_turn(&thread, "Say hi.").await.unwrap();
 
     let mut user_inputs = Vec::new();
@@ -84,8 +97,10 @@ async fn real_codex_runs_a_turn_whose_model_call_haas_answers() {
                     "content": [{"type": "output_text", "text": "hi"}],
                 })));
             }
-            notification = codex.next_notification() => {
-                let notification = notification.unwrap();
+            message = codex.next_message() => {
+                let CodexMessage::Notification(notification) = message.unwrap() else {
+                    panic!("the thread has no tools to call");
+                };
                 if notification.method.starts_with("turn/") {
                     turn_statuses.push((notification.method.clone(), notification.params["turn"]["status"].clone()));
                 }
@@ -118,7 +133,7 @@ async fn real_codex_runs_a_turn_whose_model_call_haas_answers() {
 async fn real_codex_runs_a_command_in_the_workspace_to_completion() {
     let workspace = tempfile::tempdir().unwrap();
     let (_scratch, mut codex, mut model, thread, mut workspace_requests) =
-        start_codex(workspace.path()).await;
+        start_codex(workspace.path(), &[]).await;
     codex.start_turn(&thread, "Run echo hi.").await.unwrap();
 
     let mut command_output = None;
@@ -143,8 +158,8 @@ async fn real_codex_runs_a_command_in_the_workspace_to_completion() {
                     })));
                 }
             }
-            notification = codex.next_notification() => {
-                if notification.unwrap().method == "turn/completed" {
+            message = codex.next_message() => {
+                if matches!(message.unwrap(), CodexMessage::Notification(notification) if notification.method == "turn/completed") {
                     break;
                 }
             }
@@ -192,7 +207,7 @@ async fn real_codex_applies_a_patch_to_the_workspace_files() {
     let workspace = tempfile::tempdir().unwrap();
     std::fs::write(workspace.path().join("README.md"), "old\n").unwrap();
     let (_scratch, mut codex, mut model, thread, _workspace_requests) =
-        start_codex(workspace.path()).await;
+        start_codex(workspace.path(), &[]).await;
     codex.start_turn(&thread, "Edit the files.").await.unwrap();
 
     let mut patch_output = None;
@@ -218,8 +233,8 @@ async fn real_codex_applies_a_patch_to_the_workspace_files() {
                     })));
                 }
             }
-            notification = codex.next_notification() => {
-                if notification.unwrap().method == "turn/completed" {
+            message = codex.next_message() => {
+                if matches!(message.unwrap(), CodexMessage::Notification(notification) if notification.method == "turn/completed") {
                     break;
                 }
             }
@@ -240,4 +255,89 @@ async fn real_codex_applies_a_patch_to_the_workspace_files() {
             .ends_with("Success. Updated the following files:\nA notes/hello.txt\nM README.md\n"),
         "{patch_output}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires src/harness/image/build.py"]
+async fn real_codex_hands_a_call_to_one_of_the_threads_tools_to_haas() {
+    let workspace = tempfile::tempdir().unwrap();
+    let lookup = ToolDefinition {
+        name: "lookup".to_owned(),
+        description: "Read a ticket.".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": {"ticket": {"type": "integer"}},
+            "required": ["ticket"],
+        }),
+    };
+    let (_scratch, mut codex, mut model, thread, _workspace_requests) =
+        start_codex(workspace.path(), &[lookup]).await;
+    codex.start_turn(&thread, "Read ticket 7.").await.unwrap();
+
+    let mut offered_tools = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut tool_output = None;
+    loop {
+        tokio::select! {
+            call = model.next_call() => {
+                let call = call.unwrap();
+                let last_input = call.request["input"].as_array().unwrap().last().unwrap();
+                if last_input["type"] == "function_call_output" {
+                    tool_output = Some(last_input["output"].clone());
+                    call.answer(model_answer(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Done."}],
+                    })));
+                } else {
+                    offered_tools = call.request["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|tool| tool["name"].as_str().unwrap_or_default().to_owned())
+                        .collect();
+                    call.answer(model_answer(json!({
+                        "type": "function_call",
+                        "call_id": "call",
+                        "name": "lookup",
+                        "arguments": json!({"ticket": 7}).to_string(),
+                    })));
+                }
+            }
+            message = codex.next_message() => match message.unwrap() {
+                CodexMessage::ToolCall(call) => {
+                    tool_calls.push((call.thread.clone(), call.call_id.clone(), call.call.clone()));
+                    codex
+                        .answer_tool_call(call, ToolResult::Output("Ticket 7 is open.".to_owned()))
+                        .await
+                        .unwrap();
+                }
+                CodexMessage::Notification(notification) => {
+                    if notification.method == "turn/completed" {
+                        break;
+                    }
+                }
+            },
+        }
+    }
+
+    assert!(
+        offered_tools.iter().any(|tool| tool == "lookup")
+            && !offered_tools
+                .iter()
+                .any(|tool| tool == "request_user_input"),
+        "{offered_tools:?}"
+    );
+    assert_eq!(
+        tool_calls,
+        [(
+            thread,
+            "call".to_owned(),
+            ToolCall {
+                name: "lookup".to_owned(),
+                arguments: json!({"ticket": 7}),
+            },
+        )]
+    );
+    assert_eq!(tool_output, Some(json!("Ticket 7 is open.")));
 }

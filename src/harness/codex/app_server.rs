@@ -11,6 +11,11 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
+use crate::{
+    harness::contract::{ToolDefinition, ToolResult},
+    tools::ToolCall,
+};
+
 /// The name threads' model provider has in Codex's configuration.
 const MODEL_PROVIDER: &str = "haas";
 
@@ -24,8 +29,17 @@ pub(super) struct AppServer {
     stdout: Lines<BufReader<ChildStdout>>,
     /// The ID of the next request.
     next_id: u64,
-    /// Notifications read while waiting for a response, oldest first.
-    unread: VecDeque<Notification>,
+    /// Messages read while waiting for a response, oldest first.
+    unread: VecDeque<CodexMessage>,
+}
+
+/// What Codex sends that isn't the answer to one of our requests.
+#[derive(Debug)]
+pub(super) enum CodexMessage {
+    Notification(Notification),
+    /// A call to one of the thread's own tools, which Codex waits on until
+    /// [`AppServer::answer_tool_call`] answers it.
+    ToolCall(DynamicToolCall),
 }
 
 /// A notification from Codex, such as `turn/started`.
@@ -47,11 +61,32 @@ struct RawMessage {
     error: Option<Value>,
 }
 
-/// A message from Codex. Codex sends requests of its own only for approvals and dynamic tools,
-/// and threads use neither.
+/// A call to one of a thread's own tools, from `item/tool/call`.
+#[derive(Debug)]
+pub(super) struct DynamicToolCall {
+    /// Codex's ID for its request, which the answer names.
+    request_id: Value,
+    pub(super) thread: String,
+    /// The model's ID for the call.
+    pub(super) call_id: String,
+    pub(super) call: ToolCall,
+}
+
+/// `item/tool/call`'s parameters, as far as they are followed.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolCallParams {
+    thread_id: String,
+    call_id: String,
+    tool: String,
+    arguments: Value,
+}
+
+/// A message from Codex. Codex sends requests of its own for approvals, which threads ask for
+/// none of, and for dynamic tools.
 enum Message {
     Response { id: Value, result: Result<Value> },
-    Notification(Notification),
+    FromCodex(CodexMessage),
 }
 
 impl AppServer {
@@ -89,9 +124,11 @@ impl AppServer {
     }
 
     /// Starts a thread on `model`, working in the workspace's `workdir`, and returns its ID. Its
-    /// model calls go to the Responses API at `model_provider_url`, and its commands and file
-    /// operations to the exec-server at `exec_server_url`. It asks for no approvals, since nothing
-    /// would give them, and runs commands without Codex's sandbox: the microVM is the boundary.
+    /// model calls go to the Responses API at `model_provider_url`, its commands and file
+    /// operations to the exec-server at `exec_server_url`, and calls to its own `tools` come back
+    /// as [`CodexMessage::ToolCall`]. It asks for no approvals, since nothing would give them, runs
+    /// commands without Codex's sandbox, since the microVM is the boundary, and has no
+    /// `request_user_input` tool.
     ///
     /// # Errors
     /// Codex refuses the environment or the thread, or its answer has no thread ID.
@@ -99,6 +136,7 @@ impl AppServer {
         &mut self,
         model: &str,
         workdir: &str,
+        tools: &[ToolDefinition],
         model_provider_url: &str,
         exec_server_url: &str,
     ) -> Result<String> {
@@ -110,7 +148,19 @@ impl AppServer {
             format!("model_providers.{MODEL_PROVIDER}.name"): MODEL_PROVIDER,
             format!("model_providers.{MODEL_PROVIDER}.base_url"): model_provider_url,
             format!("model_providers.{MODEL_PROVIDER}.wire_api"): "responses",
+            "tools.experimental_request_user_input.enabled": false,
         });
+        let tools: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.parameters,
+                })
+            })
+            .collect();
         let params = json!({
             "model": model,
             "modelProvider": MODEL_PROVIDER,
@@ -119,6 +169,7 @@ impl AppServer {
             "approvalPolicy": "never",
             "sandbox": "danger-full-access",
             "config": config,
+            "dynamicTools": tools,
         });
         let started = self.request("thread/start", params).await?;
         let Some(thread) = started["thread"]["id"].as_str() else {
@@ -140,21 +191,42 @@ impl AppServer {
         Ok(turn.to_owned())
     }
 
-    /// The next notification from Codex. Cancel safe.
+    /// The next message from Codex. Cancel safe.
     ///
     /// # Errors
     /// Codex exited, or sent something this connection doesn't expect.
-    pub(super) async fn next_notification(&mut self) -> Result<Notification> {
-        if let Some(notification) = self.unread.pop_front() {
-            return Ok(notification);
+    pub(super) async fn next_message(&mut self) -> Result<CodexMessage> {
+        if let Some(message) = self.unread.pop_front() {
+            return Ok(message);
         }
         match self.read().await? {
-            Message::Notification(notification) => Ok(notification),
+            Message::FromCodex(message) => Ok(message),
             Message::Response { id, .. } => bail!("Codex answered request {id}, which is not open"),
         }
     }
 
-    /// Sends a request and waits for its answer, keeping the notifications that come first.
+    /// Gives the model `result` as `call`'s output.
+    ///
+    /// # Errors
+    /// Codex can't be written to.
+    pub(super) async fn answer_tool_call(
+        &mut self,
+        call: DynamicToolCall,
+        result: ToolResult,
+    ) -> Result<()> {
+        let (text, success) = match result {
+            ToolResult::Output(text) => (text, true),
+            ToolResult::Error(text) => (text, false),
+        };
+        let answer = json!({
+            "contentItems": [{"type": "inputText", "text": text}],
+            "success": success,
+        });
+        self.send(&json!({"id": call.request_id, "result": answer}))
+            .await
+    }
+
+    /// Sends a request and waits for its answer, keeping the messages that come first.
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
@@ -162,7 +234,7 @@ impl AppServer {
             .await?;
         loop {
             match self.read().await? {
-                Message::Notification(notification) => self.unread.push_back(notification),
+                Message::FromCodex(message) => self.unread.push_back(message),
                 Message::Response {
                     id: answered,
                     result,
@@ -200,10 +272,27 @@ impl AppServer {
                 };
                 Ok(Message::Response { id, result })
             }
-            (None, Some(method)) => Ok(Message::Notification(Notification {
-                method,
-                params: raw.params,
-            })),
+            (None, Some(method)) => Ok(Message::FromCodex(CodexMessage::Notification(
+                Notification {
+                    method,
+                    params: raw.params,
+                },
+            ))),
+            (Some(request_id), Some(method)) if method == "item/tool/call" => {
+                let params: ToolCallParams =
+                    serde_json::from_value(raw.params).context("parse Codex's item/tool/call")?;
+                Ok(Message::FromCodex(CodexMessage::ToolCall(
+                    DynamicToolCall {
+                        request_id,
+                        thread: params.thread_id,
+                        call_id: params.call_id,
+                        call: ToolCall {
+                            name: params.tool,
+                            arguments: params.arguments,
+                        },
+                    },
+                )))
+            }
             (Some(_), Some(method)) => {
                 bail!("Codex sent a request this connection doesn't answer: {method}")
             }
