@@ -9,7 +9,7 @@ from typing import Any
 from haas import Haas, NetworkConfig, Stream
 from sim.api import Row
 from sim.database import Database
-from sim.diagram import Diagram, read_trace
+from sim.diagram import Diagram, Recorded
 from sim.process import Process
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -138,7 +138,9 @@ def test_the_guest_and_the_sdk_connect_both_ways_through_the_tunnel(tmp_path: Pa
     assert unanswered["output"] == ""
     assert received == b"hello\n"
     assert got["output"] == "hi\n"
-    recorded = read_trace(api.trace) + read_trace(workspace_service.trace)
+    recorded = Recorded.in_trace(api.trace, "api") + Recorded.in_trace(
+        workspace_service.trace, "workspace"
+    )
     for title in [
         "Advertising this listener on each workspace",
         "Holding a workspace's tunnel",

@@ -29,14 +29,12 @@ def test_a_turn_resumes_after_a_crash_once_its_client_request_is_committed(
         timeout=165,
         tools=[ECHO],
         consistency={"workspace": True},
+        services={"api": "api", "harness": "harness", "workspace": "workspace"},
         steps=[
-            Start("api", "api"),
-            Start("harness", "harness"),
-            Start("workspace", "workspace"),
             Send("Echo hello"),
             Answer("model", answers.calls("r1", ("call_1", "echo", {"text": "hello"}))),
             Ended("thread_lease::commit", "harness", nth=3, action=Kill("harness")),
-            Start("harness", "harness"),
+            Start("harness"),
             Answer(
                 "client",
                 answers.output("hello"),

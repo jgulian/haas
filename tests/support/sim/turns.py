@@ -2,7 +2,7 @@
 client_tool_turn."""
 
 from . import answers
-from .scenario import Answer, Ended, Finish, Scenario, Send, Start, Step
+from .scenario import Answer, Ended, Finish, Scenario, Send, Step
 
 # A client tool that echoes its argument.
 ECHO = {
@@ -22,7 +22,7 @@ def client_tool_turn(harness: str, turns: int = 1) -> Scenario:
     of the turn diagram's branches: workspace requests (the harness's metadata and clock) and
     model and client requests. The first turn waits for the workspace's VM to be built; later
     ones find it running."""
-    steps: list[Step] = [Start("haas")]
+    steps: list[Step] = []
     for turn in range(turns):
         call = f"call_{turn + 1}"
         if turn:

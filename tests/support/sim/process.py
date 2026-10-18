@@ -1,14 +1,17 @@
 """One HaaS binary running as a real process, which a test can stop or kill. Start at Process;
-`stop_every` stops several as one cleanup."""
+`stop_every` stops several as one cleanup, and `run_services` runs several around a workload.
+It imports `diagram` for the traces it returns."""
 
 import json
 import os
 import signal
 import subprocess
 import time
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from functools import cache
 from pathlib import Path
+
+from .diagram import Recorded
 
 ROOT = Path(__file__).resolve().parents[3]
 # Where `bun run setup` builds OpenCode and its thread plugin, as source.json places them.
@@ -74,7 +77,8 @@ class Process:
         # The API's port, once its first start has taken one.
         self.port: int | None = None
         self._env = env or {}
-        self._serves_api = serves_api
+        # Whether it serves the API, so start() waits for it to listen.
+        self.serves_api = serves_api
         self._process: subprocess.Popen[bytes] | None = None
 
     @classmethod
@@ -152,7 +156,7 @@ class Process:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        if not self._serves_api:
+        if not self.serves_api:
             return
         try:
             self._wait_until_listening(traced)
@@ -239,3 +243,40 @@ def stop_every(processes: Iterable[Process], failure: BaseException | None) -> N
         first.add_note(f"Stopping a process also failed: {error!r}")
     if failure is None and first is not None:
         raise first
+
+
+async def run_services(
+    services: dict[str, str],
+    directory: Path,
+    env: dict[str, str],
+    workload: Callable[[dict[str, Process]], Awaitable[list[Recorded]]],
+) -> list[Recorded]:
+    """Starts a process for each of `services`, a BINARIES key by process name, all sharing
+    the database and file store in `directory` and with `env` added, awaits `workload` with
+    them, stops them, checks that none panicked, and returns what the workload recorded and
+    every process's span trace.
+
+    Errors: what Process.start and stop_every raise, after stopping every process.
+
+    Assumptions: what Process.service assumes.
+    """
+    processes = {
+        name: Process.service(service, name, directory, env)
+        for name, service in services.items()
+    }
+    try:
+        for process in processes.values():
+            process.start()
+        recorded = await workload(processes)
+    except BaseException as failure:
+        stop_every(processes.values(), failure)
+        raise
+    stop_every(processes.values(), None)
+    panics = [line for process in processes.values() for line in process.panicked()]
+    assert not panics, "\n".join(panics)
+
+    return recorded + [
+        entry
+        for name, process in processes.items()
+        for entry in Recorded.in_trace(process.trace, name)
+    ]

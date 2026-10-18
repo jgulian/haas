@@ -17,9 +17,10 @@ diagrams."""
 import json
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 # Tracing's abbreviations for the units of the durations in a span's close event.
 UNITS = {"ns": 1e-9, "µs": 1e-6, "ms": 1e-3, "s": 1.0}
@@ -27,6 +28,8 @@ UNITS = {"ns": 1e-9, "µs": 1e-6, "ms": 1e-3, "s": 1.0}
 # The lifeline each participant's arrows belong to.
 LIFELINES = {"SDK": "sdk", "API": "api", "HM": "harness", "H": "harness"}
 WORKSPACE = "workspace"
+# The process a scenario's client marks are recorded as, beside HaaS's own.
+CLIENT = "client"
 ARROW = re.compile(r"^(\w+)\s*-{1,2}>>?\s*(\w+)\s*:")
 MARK = re.compile(r"^%%\s*(span end|span|client):\s*(.+)$")
 
@@ -59,13 +62,49 @@ class Block:
 
 @dataclass(frozen=True)
 class Recorded:
-    """A mark at `time`. A span's end also carries how long the span spent running (`busy`)
-    and awaiting (`idle`), which add up to its length."""
+    """A mark the process `process` recorded at `time`, where the client's marks are CLIENT's.
+    A span's end also carries how long the span spent running (`busy`) and awaiting (`idle`),
+    which add up to its length. A span's start and end carry its fields and its parent's
+    function, as the trace records them."""
 
     time: datetime
+    process: str
     mark: Mark
     busy: timedelta = timedelta()
     idle: timedelta = timedelta()
+    fields: dict[str, Any] = field(default_factory=dict, hash=False)
+    parent: str | None = None
+
+    @classmethod
+    def in_trace(cls, path: Path, process: str) -> list["Recorded"]:
+        """The span starts and ends in the trace file `HAAS_TRACE_FILE` had `process` write.
+        Only complete lines count, since a running process may be partway through writing its
+        last. A nested span is recorded twice, the second time under its parent's function,
+        as a diagram marks it."""
+        recorded = []
+        for line in path.read_text().split("\n")[:-1]:
+            event = json.loads(line)
+            kind = {"new": "span", "close": "end"}.get(event["fields"].get("message"))
+            if kind is None or "span" not in event:
+                continue
+            fields = dict(event["span"])
+            module = event["target"].rsplit("::", 1)[-1]
+            name = f"{module}::{fields.pop('name')}"
+            parents = event.get("spans", [])
+            entry = cls(
+                datetime.fromisoformat(event["timestamp"]),
+                process,
+                Mark(kind, name),
+                _duration(event["fields"].get("time.busy")),
+                _duration(event["fields"].get("time.idle")),
+                fields,
+                parents[-1]["name"] if parents else None,
+            )
+            recorded.append(entry)
+            if entry.parent is not None:
+                nested = Mark(kind, f"{entry.parent} > {name}")
+                recorded.append(replace(entry, mark=nested))
+        return recorded
 
 
 @dataclass(frozen=True)
@@ -252,28 +291,6 @@ def _loop(
             for end, more in _loop(body, lifeline, seen, middle):
                 yield end, taken + more
     yield index, []
-
-
-def read_trace(path: Path) -> list[Recorded]:
-    """The span starts and ends in a process's trace file, as `HAAS_TRACE_FILE` writes it. Only
-    complete lines count, since a running process may be partway through writing its last."""
-    recorded = []
-    for line in path.read_text().split("\n")[:-1]:
-        event = json.loads(line)
-        kind = {"new": "span", "close": "end"}.get(event["fields"].get("message"))
-        if kind is None or "span" not in event:
-            continue
-        module = event["target"].rsplit("::", 1)[-1]
-        name = f"{module}::{event['span']['name']}"
-        parents = event.get("spans", [])
-        time = datetime.fromisoformat(event["timestamp"])
-        busy = _duration(event["fields"].get("time.busy"))
-        idle = _duration(event["fields"].get("time.idle"))
-        recorded.append(Recorded(time, Mark(kind, name), busy, idle))
-        if parents:
-            nested = f"{parents[-1]['name']} > {name}"
-            recorded.append(Recorded(time, Mark(kind, nested), busy, idle))
-    return recorded
 
 
 def _duration(text: str | None) -> timedelta:

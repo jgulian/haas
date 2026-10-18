@@ -10,7 +10,7 @@
 //! `test_a_vm_is_restored_from_a_save_after_a_crash` against creating, saving and restoring. A
 //! bracketed `{{span}}` in a label is that span's mean length, and `{{a -> end of b}}` the mean
 //! time from the end of `a` to the end of `b`, over the samples of the profile the diagram's
-//! `%% profile:` names, which `scripts/profile.py vm` last wrote; the docs fill them in, or
+//! `%% profile:` names, which `scripts/profile.py diagrams` last wrote; the docs fill them in, or
 //! leave the brackets out without a profile. A diagram's `%% title:` heads it when it's opened
 //! on its own page, with `{{e2e}}`, the mean length of the whole flow each sample covers.
 //!

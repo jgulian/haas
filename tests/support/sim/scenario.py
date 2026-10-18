@@ -1,7 +1,9 @@
-"""Scenarios: everything a test does to HaaS's processes and one thread, as a list of steps run
-in order. The scenario passes when every step completes, the thread's last turn finishes,
-nothing panicked and every request has exactly one answer, and returns what it recorded for
-checking against a diagram. Start at Scenario."""
+"""Scenarios: everything a test does to HaaS's processes and one thread, as the processes it
+starts and a list of steps run in order. The scenario passes when every step completes, the
+thread's last turn finishes, nothing panicked and every request has exactly one answer, and
+returns what it recorded for checking against a diagram. Start at Scenario: run starts its
+processes with run_services, the way a profile's serve does, and drive runs the steps against
+them."""
 
 import asyncio
 import json
@@ -14,8 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from .api import Api, Request
-from .diagram import Mark, Recorded, read_trace
-from .process import Process, stop_every
+from .diagram import CLIENT, Mark, Recorded
+from .process import Process, run_services
 
 
 @dataclass(frozen=True)
@@ -55,11 +57,10 @@ class Kill:
 
 @dataclass(frozen=True)
 class Start:
-    """Starts the process `name` running `service`: "all", "api", "harness" or "workspace".
-    A name started again after a Kill runs the same service on the same port and log."""
+    """Starts the process `name` again after a Kill: the same service, on the same port and
+    log."""
 
     name: str
-    service: str = "all"
 
 
 @dataclass(frozen=True)
@@ -80,96 +81,79 @@ Step = Send | Answer | Finish | Ended | Kill | Start
 
 @dataclass(frozen=True)
 class Scenario:
-    """A thread's configuration, its workspace's consistency settings, the environment every
-    process gets beyond its own, and the steps run against it."""
+    """A thread's configuration, its workspace's consistency settings, the processes it starts
+    with, the environment every process gets beyond its own, and the steps run against it."""
 
     steps: Sequence[Step]
     harness: str
     model: str
-    # How long run() lets the steps take, in seconds: about three times what they take on an
+    # How long drive() lets the steps take, in seconds: about three times what they take on an
     # idle machine, and at least 30.
     timeout: float
     tools: Sequence[dict[str, Any]] = ()
     consistency: dict[str, bool] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)
+    # The processes started before the steps, by name, each running "all", "api", "harness"
+    # or "workspace".
+    services: dict[str, str] = field(default_factory=lambda: {"haas": "all"})
 
     async def run(self, directory: Path) -> list[Recorded]:
-        """Runs the steps with processes that share the database and file store in
-        `directory`, checks the result, and returns what the run recorded: every process's span
-        trace and the client's marks: `send` as it sends a message and `read` for its first read
-        of the log after, `request` and `answer` for each answered request, and
-        `turn_finished` for each turn.
+        """Runs the scenario's processes, sharing the database and file store in `directory`,
+        around drive(), and returns what the run recorded: the client's marks and every
+        process's span trace. See run_services."""
+        return await run_services(self.services, directory, self.env, self.drive)
+
+    async def drive(self, processes: dict[str, Process]) -> list[Recorded]:
+        """Runs the steps against `processes`, by name, within the timeout, and returns the
+        client's marks: `send` as it sends a message and `read` for its first read of the log
+        after, `request` and `answer` for each answered request, and `turn_finished` for each
+        turn.
 
         Steps:
-        1. Run each step in order. The first Start of a process that serves the API also
-           creates the workspace and the thread, and the scenario talks to that process from
-           then on. Each Start of it connects a responder, which gets every open request.
-           Answer takes the thread's requests in the order they arrive.
-        2. Wait for the thread's last turn to finish, then check for panics in every process
-           and that every request has exactly one answer.
+        1. Create the workspace and the thread through the first process that serves the API,
+           which the scenario talks to from then on, and connect a responder, which gets every
+           open request.
+        2. Run each step in order. Each Start of the process the scenario talks to connects a
+           new responder. Answer takes the thread's requests in the order they arrive.
+        3. Wait for the thread's last turn to finish, and check that every request has exactly
+           one answer.
 
-        Assumptions: a process that serves the API starts before any Send or Answer.
+        Assumptions: `processes` are running, and one serves the API.
         """
-        processes: dict[str, Process] = {}
         marks: list[Recorded] = []
-        try:
-            await asyncio.wait_for(self._run(directory, processes, marks), self.timeout)
-        except BaseException as failure:
-            stop_every(processes.values(), failure)
-            raise
-        stop_every(processes.values(), None)
-        panics = [line for process in processes.values() for line in process.panicked()]
-        assert not panics, "\n".join(panics)
+        await asyncio.wait_for(self._steps(processes, marks), self.timeout)
+        return marks
 
-        return marks + [
-            entry
-            for process in processes.values()
-            for entry in read_trace(process.trace)
-        ]
-
-    async def _run(
-        self, directory: Path, processes: dict[str, Process], marks: list[Recorded]
+    async def _steps(
+        self, processes: dict[str, Process], marks: list[Recorded]
     ) -> None:
         def mark(name: str) -> None:
-            marks.append(Recorded(datetime.now(UTC), Mark("client", name)))
+            marks.append(Recorded(datetime.now(UTC), CLIENT, Mark("client", name)))
 
+        served = next(process for process in processes.values() if process.serves_api)
         async with AsyncExitStack() as stack:
-            api: Api | None = None
-            responder = None
-            workspace = thread = sent = 0
+            api = await stack.enter_async_context(Api(served.url))
+            workspace = await api.create_workspace(self.consistency)
+            thread = await api.create_thread(
+                workspace, harness=self.harness, model=self.model, tools=self.tools
+            )
+            responder = await stack.enter_async_context(api.responder([workspace]))
+            sent = 0
             for index, step in enumerate(self.steps, 1):
                 match step:
-                    case Start(name, service):
-                        if name not in processes:
-                            processes[name] = Process.service(
-                                service, name, directory, self.env
-                            )
-                        process = processes[name]
-                        process.start()
-                        if service not in ("all", "api"):
-                            continue
-                        if api is None:
-                            api = await stack.enter_async_context(Api(process.url))
-                            workspace = await api.create_workspace(self.consistency)
-                            thread = await api.create_thread(
-                                workspace,
-                                harness=self.harness,
-                                model=self.model,
-                                tools=self.tools,
-                            )
-                        if api.url == process.url:
+                    case Start(name):
+                        processes[name].start()
+                        if processes[name] is served:
                             responder = await stack.enter_async_context(
                                 api.responder([workspace])
                             )
                     case Send(text):
-                        assert api is not None
                         mark("send")
                         sent = await api.send(thread, text)
                         # A client follows the log from its message, as the SDK does.
                         await api.read(thread, sent)
                         mark("read")
                     case Answer():
-                        assert responder is not None
                         request = await responder.next()
                         mark("request")
                         _check(index, step, request)
@@ -177,16 +161,14 @@ class Scenario:
                         reply = await responder.answer(request, step.answer)
                         assert reply["type"] == "accepted", reply
                     case Finish():
-                        assert api is not None
                         await api.finish_turn(thread, sent)
                         mark("turn_finished")
                     case Ended(name, process, nth, action):
-                        await _wait_for_end(processes[process], name, nth)
+                        await _wait_for_end(processes[process], process, name, nth)
                         if action is not None:
                             processes[action.process].kill()
                     case Kill(name):
                         processes[name].kill()
-            assert api is not None
             await api.finish_turn(thread, sent)
             mark("turn_finished")
             rows = await api.log(thread)
@@ -221,12 +203,14 @@ def _matches(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
-async def _wait_for_end(process: Process, name: str, nth: int) -> None:
-    """Waits until the process's trace holds `nth` ends of the span `name`."""
+async def _wait_for_end(process: Process, called: str, name: str, nth: int) -> None:
+    """Waits until the trace of `process`, the one named `called`, holds `nth` ends of the
+    span `name`."""
     end = Mark("end", name)
     while True:
         if process.trace.exists():
-            ended = sum(entry.mark == end for entry in read_trace(process.trace))
+            recorded = Recorded.in_trace(process.trace, called)
+            ended = sum(entry.mark == end for entry in recorded)
             if ended >= nth:
                 return
         await asyncio.sleep(0.05)

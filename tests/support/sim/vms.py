@@ -15,7 +15,7 @@ def vm_life(harness: str) -> Scenario:
     model's reply. The first turn creates the VM and saves it after each request; then the
     workspace goes idle and hibernates. The second turn's clock request can't be answered from
     the hibernation's disk, so it wakes the VM, which hibernates again once idle."""
-    steps: list[Step] = [Start("haas")]
+    steps: list[Step] = []
     for turn in range(1, 3):
         steps += [
             Send(f"Say hello {turn}"),
@@ -45,7 +45,6 @@ def vm_crash(harness: str) -> Scenario:
         timeout=150,
         consistency={"workspace": True},
         steps=[
-            Start("haas"),
             Send("Say hello"),
             Answer("model", answers.text("r1", "Hello.")),
             Finish(),
