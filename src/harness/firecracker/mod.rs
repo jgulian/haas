@@ -5,12 +5,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::{collections::BTreeMap, fs::File, process::Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -21,6 +16,8 @@ use tokio::{
     net::{UnixListener, UnixStream},
     process::{Child, Command},
 };
+
+use super::Assets;
 
 /// The vsock port the agent listens on. It reads it from the kernel command line.
 const AGENT_PORT: u32 = 1024;
@@ -40,40 +37,6 @@ fn boot_args() -> String {
         "console=ttyS0 reboot=k panic=1 pci=off ro init=/haas/init \
          haas.agent_port={AGENT_PORT} haas.ready_port={READY_PORT}"
     )
-}
-
-/// Where Firecracker, the guest kernel and a harness root filesystem are, as `build.py` names
-/// them in its `harness.json`.
-#[derive(Clone, Debug, Deserialize)]
-struct Assets {
-    firecracker: PathBuf,
-    kernel: PathBuf,
-    rootfs: PathBuf,
-}
-
-impl Assets {
-    /// Reads `manifest`, whose names are relative to its own directory.
-    ///
-    /// # Errors
-    /// The manifest can't be read, or it isn't the JSON `build.py` writes.
-    fn load(manifest: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(manifest).with_context(|| {
-            format!(
-                "read {}; run src/harness/image/build.py",
-                manifest.display()
-            )
-        })?;
-        let names: Self =
-            serde_json::from_str(&text).with_context(|| format!("parse {}", manifest.display()))?;
-        let directory = manifest
-            .parent()
-            .expect("a manifest path names a file in a directory");
-        Ok(Self {
-            firecracker: directory.join(names.firecracker),
-            kernel: directory.join(names.kernel),
-            rootfs: directory.join(names.rootfs),
-        })
-    }
 }
 
 /// How big a microVM is.

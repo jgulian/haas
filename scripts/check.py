@@ -95,8 +95,8 @@ def main():
         "--firecracker",
         action="store_true",
         help=(
-            "Also build the harness microVM image and run the real Firecracker tests; "
-            "requires KVM and docker"
+            "Also build the harness microVM image and run the tests against real Firecracker "
+            "and Codex; requires KVM and docker"
         ),
     )
     parser.add_argument(
@@ -190,7 +190,7 @@ def main():
                 "test",
                 "--locked",
                 "--lib",
-                "real_firecracker_",
+                "real_",
                 "--",
                 "--ignored",
             ]

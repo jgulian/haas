@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Fetch Firecracker and the guest kernel, and build the harness microVM's root filesystem, all as
-release.json pins them, into its `directory`. Every download is checked against its pinned
+"""Fetch Firecracker, the guest kernel and Codex, and build the harness microVM's root filesystem,
+all as release.json pins them, into its `directory`. Every download is checked against its pinned
 SHA-256. The root filesystem is named by a hash of its inputs, so a change to any of them builds
 a new one and an unchanged one is not built again; a build removes the ones it replaces.
 `--check` only validates release.json.
@@ -8,8 +8,9 @@ a new one and an unchanged one is not built again; a build removes the ones it r
 <directory>/
   firecracker              the Firecracker binary
   vmlinux                  the guest kernel
+  codex                    the Codex binary, to run it on the host
   rootfs-<id>.ext4         a built root filesystem
-  harness.json             the names of the three above, relative to <directory>
+  harness.json             the names of the four above, relative to <directory>
   .downloads/<sha256>      downloads, by checksum
 
 Requires curl, git and docker.
@@ -28,6 +29,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 RELEASE = json.loads((HERE / "release.json").read_text())
+# The Codex binary's name in its release archive.
+CODEX_BINARY = "codex-x86_64-unknown-linux-musl"
 # What the root filesystem is built from, beside release.json.
 INPUTS = ["Dockerfile", "init", "agent.py"]
 
@@ -89,7 +92,7 @@ def build_rootfs(directory: Path, codex_archive: Path) -> Path:
         context = Path(context)
         for name in INPUTS:
             shutil.copy(HERE / name, context / name)
-        extract(codex_archive, "codex-x86_64-unknown-linux-musl", context / "codex")
+        extract(codex_archive, CODEX_BINARY, context / "codex")
         hermes = RELEASE["hermes"]
         subprocess.run(["git", "init", "-q", context / "hermes"], check=True)
         git = ["git", "-C", context / "hermes"]
@@ -135,6 +138,8 @@ def main() -> None:
     directory = ROOT / RELEASE["directory"]
     directory.mkdir(parents=True, exist_ok=True)
     firecracker = directory / "firecracker"
+    codex = directory / "codex"
+    codex_archive = download(directory, RELEASE["codex"])
     with tempfile.TemporaryDirectory(dir=directory) as scratch:
         unpacked = Path(scratch) / "firecracker"
         extract(
@@ -143,9 +148,12 @@ def main() -> None:
             unpacked,
         )
         install(unpacked, firecracker)
+        unpacked = Path(scratch) / "codex"
+        extract(codex_archive, CODEX_BINARY, unpacked)
+        install(unpacked, codex)
     kernel = directory / "vmlinux"
     install(download(directory, RELEASE["kernel"]), kernel)
-    rootfs = build_rootfs(directory, download(directory, RELEASE["codex"]))
+    rootfs = build_rootfs(directory, codex_archive)
     for replaced in directory.glob("rootfs-*.ext4"):
         if replaced != rootfs:
             replaced.unlink()
@@ -153,6 +161,7 @@ def main() -> None:
         "firecracker": firecracker.name,
         "kernel": kernel.name,
         "rootfs": rootfs.name,
+        "codex": codex.name,
     }
     (directory / "harness.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps(manifest, indent=2))

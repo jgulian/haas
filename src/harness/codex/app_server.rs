@@ -1,0 +1,208 @@
+//! The app-server protocol, as the harness manager speaks it to `codex app-server` over its stdio:
+//! JSON-RPC without the `jsonrpc` field, one message per line. Start at [`AppServer::start`].
+
+use std::{collections::VecDeque, path::Path, process::Stdio};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+};
+
+/// The name threads' model provider has in Codex's configuration.
+const MODEL_PROVIDER: &str = "haas";
+
+/// A running `codex app-server`. Owns the process, killed on drop.
+pub(super) struct AppServer {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    /// The ID of the next request.
+    next_id: u64,
+    /// Notifications read while waiting for a response, oldest first.
+    unread: VecDeque<Notification>,
+}
+
+/// A notification from Codex, such as `turn/started`.
+#[derive(Debug, Deserialize)]
+pub(super) struct Notification {
+    pub(super) method: String,
+    #[serde(default)]
+    pub(super) params: Value,
+}
+
+/// A line from Codex, before it is told apart: a response has an `id`, a notification a `method`.
+#[derive(Deserialize)]
+struct RawMessage {
+    id: Option<Value>,
+    method: Option<String>,
+    #[serde(default)]
+    params: Value,
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+/// A message from Codex. Codex sends requests of its own only for approvals and dynamic tools,
+/// and threads use neither.
+enum Message {
+    Response { id: Value, result: Result<Value> },
+    Notification(Notification),
+}
+
+impl AppServer {
+    /// Starts `codex app-server` with `codex_home` as its home, and opens the connection.
+    ///
+    /// # Errors
+    /// Codex can't start, or doesn't answer `initialize`.
+    pub(super) async fn start(codex: &Path, codex_home: &Path) -> Result<Self> {
+        let mut child = Command::new(codex)
+            .arg("app-server")
+            .env("CODEX_HOME", codex_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("start {}", codex.display()))?;
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+        let mut server = Self {
+            child,
+            stdin,
+            stdout,
+            next_id: 0,
+            unread: VecDeque::new(),
+        };
+
+        let client_info = json!({"name": "haas", "version": env!("CARGO_PKG_VERSION")});
+        server
+            .request("initialize", json!({"clientInfo": client_info}))
+            .await?;
+        server.send(&json!({"method": "initialized"})).await?;
+        Ok(server)
+    }
+
+    /// Starts a thread on `model`, working in `cwd`, and returns its ID. Its model calls go to the
+    /// Responses API at `model_provider_url`. It asks for no approvals, since nothing would give
+    /// them, and runs commands without Codex's sandbox: the microVM is the boundary.
+    ///
+    /// # Errors
+    /// Codex refuses the thread, or its answer has no thread ID.
+    pub(super) async fn start_thread(
+        &mut self,
+        model: &str,
+        cwd: &Path,
+        model_provider_url: &str,
+    ) -> Result<String> {
+        let config = json!({
+            format!("model_providers.{MODEL_PROVIDER}.name"): MODEL_PROVIDER,
+            format!("model_providers.{MODEL_PROVIDER}.base_url"): model_provider_url,
+            format!("model_providers.{MODEL_PROVIDER}.wire_api"): "responses",
+        });
+        let params = json!({
+            "model": model,
+            "modelProvider": MODEL_PROVIDER,
+            "cwd": cwd,
+            "approvalPolicy": "never",
+            "sandbox": "danger-full-access",
+            "config": config,
+        });
+        let started = self.request("thread/start", params).await?;
+        let Some(thread) = started["thread"]["id"].as_str() else {
+            bail!("Codex started a thread without an ID: {started}");
+        };
+        Ok(thread.to_owned())
+    }
+
+    /// Starts a turn on the idle `thread` with the user's `text`, and returns the turn's ID.
+    ///
+    /// # Errors
+    /// Codex refuses the turn, or its answer has no turn ID.
+    pub(super) async fn start_turn(&mut self, thread: &str, text: &str) -> Result<String> {
+        let params = json!({"threadId": thread, "input": text_input(text)});
+        let started = self.request("turn/start", params).await?;
+        let Some(turn) = started["turn"]["id"].as_str() else {
+            bail!("Codex started a turn without an ID: {started}");
+        };
+        Ok(turn.to_owned())
+    }
+
+    /// The next notification from Codex. Cancel safe.
+    ///
+    /// # Errors
+    /// Codex exited, or sent something this connection doesn't expect.
+    pub(super) async fn next_notification(&mut self) -> Result<Notification> {
+        if let Some(notification) = self.unread.pop_front() {
+            return Ok(notification);
+        }
+        match self.read().await? {
+            Message::Notification(notification) => Ok(notification),
+            Message::Response { id, .. } => bail!("Codex answered request {id}, which is not open"),
+        }
+    }
+
+    /// Sends a request and waits for its answer, keeping the notifications that come first.
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(&json!({"id": id, "method": method, "params": params}))
+            .await?;
+        loop {
+            match self.read().await? {
+                Message::Notification(notification) => self.unread.push_back(notification),
+                Message::Response {
+                    id: answered,
+                    result,
+                } if answered == id => return result.context(method.to_owned()),
+                Message::Response { id: answered, .. } => {
+                    bail!("Codex answered request {answered} while {id} was open")
+                }
+            }
+        }
+    }
+
+    async fn send(&mut self, message: &Value) -> Result<()> {
+        let mut line = serde_json::to_vec(message)?;
+        line.push(b'\n');
+        self.stdin
+            .write_all(&line)
+            .await
+            .context("write to Codex")?;
+        Ok(())
+    }
+
+    /// Reads the next message. Cancel safe: a line is read whole or not at all.
+    async fn read(&mut self) -> Result<Message> {
+        let Some(line) = self.stdout.next_line().await.context("read from Codex")? else {
+            let status = self.child.wait().await.context("wait for Codex")?;
+            bail!("Codex exited ({status})");
+        };
+        let raw: RawMessage = serde_json::from_str(&line)
+            .with_context(|| format!("parse Codex's message {line:?}"))?;
+        match (raw.id, raw.method) {
+            (Some(id), None) => {
+                let result = match raw.error {
+                    Some(error) => Err(anyhow::anyhow!("Codex refused it: {error}")),
+                    None => Ok(raw.result.unwrap_or(Value::Null)),
+                };
+                Ok(Message::Response { id, result })
+            }
+            (None, Some(method)) => Ok(Message::Notification(Notification {
+                method,
+                params: raw.params,
+            })),
+            (Some(_), Some(method)) => {
+                bail!("Codex sent a request this connection doesn't answer: {method}")
+            }
+            (None, None) => {
+                bail!("Codex sent a message that is neither a response nor a notification: {line}")
+            }
+        }
+    }
+}
+
+/// A turn's input of one text item.
+fn text_input(text: &str) -> Value {
+    json!([{"type": "text", "text": text}])
+}
