@@ -14,6 +14,9 @@ use tokio::{
 /// The name threads' model provider has in Codex's configuration.
 const MODEL_PROVIDER: &str = "haas";
 
+/// The ID of the environment threads' commands and file operations run in.
+const WORKSPACE_ENVIRONMENT: &str = "workspace";
+
 /// A running `codex app-server`. Owns the process, killed on drop.
 pub(super) struct AppServer {
     child: Child,
@@ -75,26 +78,34 @@ impl AppServer {
             unread: VecDeque::new(),
         };
 
-        let client_info = json!({"name": "haas", "version": env!("CARGO_PKG_VERSION")});
-        server
-            .request("initialize", json!({"clientInfo": client_info}))
-            .await?;
+        // `environment/add` and a thread's `environments` are experimental.
+        let params = json!({
+            "clientInfo": {"name": "haas", "version": env!("CARGO_PKG_VERSION")},
+            "capabilities": {"experimentalApi": true},
+        });
+        server.request("initialize", params).await?;
         server.send(&json!({"method": "initialized"})).await?;
         Ok(server)
     }
 
-    /// Starts a thread on `model`, working in `cwd`, and returns its ID. Its model calls go to the
-    /// Responses API at `model_provider_url`. It asks for no approvals, since nothing would give
-    /// them, and runs commands without Codex's sandbox: the microVM is the boundary.
+    /// Starts a thread on `model`, working in the workspace's `workdir`, and returns its ID. Its
+    /// model calls go to the Responses API at `model_provider_url`, and its commands and file
+    /// operations to the exec-server at `exec_server_url`. It asks for no approvals, since nothing
+    /// would give them, and runs commands without Codex's sandbox: the microVM is the boundary.
     ///
     /// # Errors
-    /// Codex refuses the thread, or its answer has no thread ID.
+    /// Codex refuses the environment or the thread, or its answer has no thread ID.
     pub(super) async fn start_thread(
         &mut self,
         model: &str,
-        cwd: &Path,
+        workdir: &str,
         model_provider_url: &str,
+        exec_server_url: &str,
     ) -> Result<String> {
+        let environment =
+            json!({"environmentId": WORKSPACE_ENVIRONMENT, "execServerUrl": exec_server_url});
+        self.request("environment/add", environment).await?;
+
         let config = json!({
             format!("model_providers.{MODEL_PROVIDER}.name"): MODEL_PROVIDER,
             format!("model_providers.{MODEL_PROVIDER}.base_url"): model_provider_url,
@@ -103,7 +114,8 @@ impl AppServer {
         let params = json!({
             "model": model,
             "modelProvider": MODEL_PROVIDER,
-            "cwd": cwd,
+            "cwd": workdir,
+            "environments": [{"environmentId": WORKSPACE_ENVIRONMENT, "cwd": workdir}],
             "approvalPolicy": "never",
             "sandbox": "danger-full-access",
             "config": config,
