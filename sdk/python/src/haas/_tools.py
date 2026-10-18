@@ -42,7 +42,30 @@ def tool(function: Callable[..., Awaitable[str]]) -> Tool:
     """Make an async function a tool. Its name is the tool's name, its docstring the
     description, and its parameters' type hints the argument schema, with descriptions from
     `Annotated[..., Field(description=...)]`. The first parameter is the call's `ToolContext`,
-    which the schema leaves out.
+    which the schema leaves out. What the function raises goes back to the model as a tool
+    error.
+
+    ```python
+    TICKETS = {"ENG-12": "Login fails when the password contains a space."}
+
+
+    @haas.tool
+    async def lookup_ticket(
+        ctx: haas.ToolContext,
+        ticket_id: Annotated[str, Field(description="Tracker ID, such as ENG-12")],
+    ) -> str:
+        "Return the text of a bug ticket."
+        return TICKETS[ticket_id]
+
+
+    result = await client.query(
+        "Fix ENG-12.",
+        source="./my-repo",
+        model=MODEL,
+        system_prompt="Look tickets up with lookup_ticket before changing code.",
+        tools=[lookup_ticket],
+    )
+    ```
 
     Errors:
     - TypeError: the function isn't async, has no docstring, doesn't take a `ToolContext` first,

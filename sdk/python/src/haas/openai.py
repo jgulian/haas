@@ -44,6 +44,17 @@ class OpenAIModel:
     an endpoint's limit each need their share of it. The client's own retries of a refused
     request, such as a rate-limited one, are not paced.
 
+    Any endpoint serving the Responses API works with a `base_url`, even one that stores no
+    responses, such as OpenRouter: the harness resends the history it needs on every call.
+
+    ```python
+    model = OpenAIModel(
+        "thinkingmachines/inkling",
+        base_url="https://openrouter.ai/api/v1",
+        api_key=os.environ["OPENROUTER_API_KEY"],
+    )
+    ```
+
     Errors:
     - ValueError: both `api_key` and `sign_in_with_chatgpt` were given.
     - openai.OpenAIError: neither was given and `OPENAI_API_KEY` is unset.

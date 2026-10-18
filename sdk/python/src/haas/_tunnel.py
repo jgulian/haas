@@ -152,6 +152,32 @@ class Tunnel:
     `async with` holds the tunnel until the block ends, and `hold` until it's cancelled. Either
     reconnects whenever the connection drops, until a newer tunnel takes the workspace's.
     `connect` works with or without them.
+
+    The guest's connections to `10.0.0.5:8000` come out on this machine's port 8000, and
+    `localhost:8080` here reaches the guest's port 3000:
+
+    ```python
+    workspace = await client.create_workspace(
+        network=haas.NetworkConfig(routes=["10.0.0.5:8000"])
+    )
+    async with (
+        workspace.tunnel(
+            routes={"10.0.0.5:8000": "127.0.0.1:8000"}, forwards={8080: 3000}
+        ) as tunnel,
+        client.responder([workspace], model=MODEL),
+    ):
+        thread = await workspace.create_thread(model=MODEL.name)
+        await thread.run(
+            "Report what `curl -s http://10.0.0.5:8000/` returns. Then run "
+            "`python3 -m http.server 3000 &`."
+        )
+        stream = await tunnel.connect(3000)
+        await stream.write(b"GET / HTTP/1.0\\r\\n\\r\\n")
+        await stream.finish()
+        while data := await stream.read():
+            print(data.decode(), end="")
+        await stream.close()
+    ```
     """
 
     def __init__(

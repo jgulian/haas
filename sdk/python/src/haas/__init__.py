@@ -5,6 +5,33 @@ each `Thread` on it runs an OpenCode or Codex harness. A `Responder` answers the
 calls, through a `Model` such as `haas.openai.OpenAIModel`, and their client `Tool`s. A thread's
 log is a list of `LogRow`s whose events are in `haas.events`. A workspace's `Tunnel` carries
 `Stream`s between this machine and its guest. Start at `Haas`.
+
+Ask one question about a local repository and print the answer. It needs `HAAS_URL` and
+`OPENAI_API_KEY`:
+
+```python
+import asyncio
+
+import haas
+from haas.openai import OpenAIModel
+
+
+async def main() -> None:
+    async with haas.Haas() as client:
+        result = await client.query(
+            "Why does `make test` fail on a clean checkout?",
+            source=".",
+            model=OpenAIModel("gpt-5", base_url="https://api.openai.com/v1"),
+            harness="codex",
+        )
+    print(result.text)
+
+
+asyncio.run(main())
+```
+
+The other examples in these docs run inside such an `async with`, with
+`MODEL = OpenAIModel("gpt-5", base_url="https://api.openai.com/v1")`.
 """
 
 from ._api import Consistency, Gpu, NetworkConfig, Recipe, ResourcesConfig, VmUsage

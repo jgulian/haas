@@ -70,6 +70,23 @@ class Haas:
     answers not yet accepted, so a restarted program picks up where it left off. While the API
     is unreachable or failing, every call retries with backoff, forever or until
     `give_up_after` seconds of failure, and then raises ApiUnavailable.
+
+    A rerun of this, after a restart in the middle of the turn, reuses the workspace and thread
+    its keys name, answers the thread's model calls again, and waits on the turn the first run
+    started instead of sending the message twice:
+
+    ```python
+    async with haas.Haas(state="nightly.state") as client:
+        workspace = await client.create_workspace(
+            "./my-repo", idempotency_key="nightly-2026-10-02"
+        )
+        thread = await workspace.create_thread(model=MODEL.name, idempotency_key="upgrade")
+        async with client.responder([workspace], model=MODEL):
+            result = await thread.run(
+                "Upgrade every dependency and fix what breaks.",
+                idempotency_key="upgrade-request",
+            )
+    ```
     """
 
     def __init__(
@@ -125,6 +142,20 @@ class Haas:
         `image` is what the workspace's VM boots, such as `Recipe(base="ubuntu-26.04")`, with
         any packages and script it adds built once into an image every workspace with the same
         recipe shares; without it, the deployment's default image.
+
+        A workspace whose every turn finds Java and uv installed, that reaches only GitHub's
+        API and the Python and Alpine package indexes, on a VM with 4 CPUs and 8 GiB:
+
+        ```python
+        workspace = await client.create_workspace(
+            "./my-repo",
+            setup="apk add --no-cache python3 py3-pip openjdk21 uv",
+            network=haas.NetworkConfig(
+                allow=["api.github.com", *haas.PYTHON_NETWORK_ALLOW, *haas.ALPINE_NETWORK_ALLOW]
+            ),
+            resources=haas.ResourcesConfig(cpus=4, memory_mib=8192),
+        )
+        ```
 
         Errors:
         - HaasError: the API refused, or cloning the repository failed.
@@ -333,7 +364,34 @@ class Workspace:
     """A workspace. A workspace reached through a thread, such as `Thread.workspace` or a tool's
     `ctx.workspace`, is bound to that thread, and its file operations are queued in the
     thread's log, so they run in order with the thread's own work, are checkpointed as its
-    consistency asks, and are rolled back with it."""
+    consistency asks, and are rolled back with it.
+
+    Tools move files between this program and the workspace while the agent works, so the
+    model only names a path and the bytes skip its tokens:
+
+    ```python
+    @haas.tool
+    async def get_template(ctx: haas.ToolContext, path: str) -> str:
+        "Put the report template at a path relative to the working directory."
+        await ctx.workspace.write(path, Path("report_template.md").read_bytes())
+        return f"Wrote the template to {path}."
+
+
+    @haas.tool
+    async def deliver(ctx: haas.ToolContext, path: str) -> str:
+        "Hand the user a finished file. The path is relative to the working directory."
+        await ctx.workspace.read(path, save_to=Path("deliveries") / Path(path).name)
+        return f"Delivered {path}."
+
+
+    result = await client.query(
+        "Get the report template, fill it in for this project as report.md, then deliver it.",
+        source=".",
+        model=MODEL,
+        tools=[get_template, deliver],
+    )
+    ```
+    """
 
     def __init__(
         self, client: Haas, workspace_id: int, *, thread_id: int | None = None
@@ -406,6 +464,18 @@ class Workspace:
         segment, `**` crosses them, a leading slash anchors at the working directory, a trailing
         slash matches only directories, and a matched directory covers everything inside it.
 
+        Snapshotting what a turn produced, once it's over:
+
+        ```python
+        workspace = await client.create_workspace("my-repo.tar.gz")
+        thread = await workspace.create_thread(model=MODEL.name, harness="codex")
+        async with client.responder([workspace], model=MODEL):
+            await thread.run("Upgrade the project to Python 3.13 and fix what breaks.")
+        await thread.workspace.snapshot(
+            exclude=[".venv/", "__pycache__/", "*.log"], save_to="my-repo-upgraded.tar.gz"
+        )
+        ```
+
         Errors:
         - HaasError: the workspace isn't bound to a thread, or a rollback undid the request.
         - Conflict: the thread's harness is running a step and isn't waiting on a tool call.
@@ -417,7 +487,16 @@ class Workspace:
 
     async def clock(self) -> datetime:
         """The workspace's clock, in UTC: the time the thread's harness gives the model, which
-        can differ from this machine's.
+        can differ from this machine's. Dates the agent writes, such as "today" in a changelog,
+        follow it, so a tool stamps its records on the same timeline by reading it:
+
+        ```python
+        @haas.tool
+        async def log_progress(ctx: haas.ToolContext, note: str) -> str:
+            "Record a step of progress for the user, in one line."
+            PROGRESS.append(f"{await ctx.workspace.clock():%Y-%m-%d %H:%M:%S} {note}")
+            return "Logged."
+        ```
 
         Errors:
         - HaasError: the workspace isn't bound to a thread, the clock can't be read, or a
@@ -471,8 +550,27 @@ class Workspace:
     ) -> "Thread":
         """A new thread on this workspace. `harness_options` holds the settings only one harness
         reads: OpenCode's agent profile as `agent`, and Codex's `reasoning_effort` and `name`.
-        The other harness ignores them. With `model_calls="harness"`, the harness makes the
-        thread's model calls itself, so its turns go on without a connected responder."""
+        The other harness ignores them. OpenCode's `plan` profile only reads and proposes, while
+        `build`, its default, also edits and runs commands. With `model_calls="harness"`, the
+        harness makes the thread's model calls itself, so its turns go on without a connected
+        responder.
+
+        An OpenCode thread that plans and a Codex thread that builds, on one workspace:
+
+        ```python
+        planner = await workspace.create_thread(
+            model=MODEL.name, harness="opencode", harness_options={"agent": "plan"}
+        )
+        builder = await workspace.create_thread(
+            model=MODEL.name,
+            harness="codex",
+            harness_options={"reasoning_effort": "high", "name": "builder"},
+        )
+        async with client.responder([workspace], model=MODEL):
+            plan = await planner.run("How would you add retries with backoff to `Session.send`?")
+            done = await builder.run(f"Implement this plan, then run the tests:\\n{plan.text}")
+        ```
+        """
         client = self._client
         saved_as = None if idempotency_key is None else f"{self.id}/{idempotency_key}"
         saved = client._saved("threads", saved_as)
@@ -524,7 +622,20 @@ class Workspace:
 
     async def vm_usage(self) -> VmUsage:
         """What the workspace's VM has used on the host, as of its newest answer or save; zero
-        before the VM first runs."""
+        before the VM first runs. It covers every thread on the workspace and everything the
+        guest did, idle time included, where `Thread.command_time` counts one thread's commands.
+        Both survive the workspace hibernating, neither counts time it spent saved, and a
+        rollback rewinds both:
+
+        ```python
+        async with client.responder([workspace], model=MODEL):
+            await thread.run("Run the test suite and fix the first failing test.")
+        usage = await workspace.vm_usage()
+        print(f"Commands ran for {await thread.command_time() / 1000:.1f} s")
+        print(f"The VM used {usage.cpu_ms / 1000:.1f} s of host CPU")
+        print(f"Its memory peaked at {usage.memory_peak_bytes / 2**20:.0f} MiB")
+        ```
+        """
         body = await self._client._request("GET", f"/workspaces/{self.id}/usage")
         return VmUsage.model_validate(body)
 
@@ -535,7 +646,22 @@ class Workspace:
 
 class Thread:
     """A thread: one harness session on a workspace, whose log records everything it does.
-    `Workspace.create_thread` makes one, and `Haas.thread` reaches an existing one by ID."""
+    `Workspace.create_thread` makes one, and `Haas.thread` reaches an existing one by ID.
+
+    A conversation over several turns, each finding every file the turns before it wrote:
+
+    ```python
+    workspace = await client.create_workspace(
+        haas.Git("https://github.com/psf/requests", ref="main")
+    )
+    thread = await workspace.create_thread(
+        model=MODEL.name, system_prompt="You maintain this repository. Keep changes small."
+    )
+    async with client.responder([workspace], model=MODEL):
+        plan = await thread.run("Read the README and list three quick improvements.")
+        done = await thread.run("Do the first one, then run the tests.")
+    ```
+    """
 
     def __init__(
         self, client: Haas, thread_id: int, *, workspace_id: int | None = None
@@ -711,7 +837,10 @@ class Thread:
 
     async def command_time(self) -> int:
         """How long the thread's commands have run in its workspace, in milliseconds: the
-        `total_ms` of the newest workspace response that no rollback deleted, or 0 before any."""
+        `total_ms` of the newest workspace response that no rollback deleted, or 0 before any.
+        It's measured inside the guest, from when each command started until it exited,
+        counting commands that overlap once, so a command left running in the background counts
+        the whole time it runs."""
         totals: dict[int, int] = {}
         after = 0
         while True:
