@@ -1,7 +1,7 @@
 """The OpenHaaS Python SDK: an asyncio client for persistent harness threads on workspace VMs.
 
 `Haas` connects to the API and creates a `Workspace` from a directory, archive or Git source;
-each `Thread` on it runs an OpenCode or Codex harness. A `Responder` answers the threads' model
+each `Thread` on it runs a Codex or Hermes harness. A `Responder` answers the threads' model
 calls, through a `Model` such as `haas.openai.OpenAIModel`, and their client `Tool`s. A thread's
 log is a list of `LogRow`s whose events are in `haas.events`. A workspace's `Tunnel` carries
 `Stream`s between this machine and its guest. Start at `Haas`.

@@ -193,7 +193,7 @@ class Haas:
         *,
         source: str | Path | Git,
         model: Model,
-        harness: str = "opencode",
+        harness: str = "codex",
         system_prompt: str | None = None,
         tools: Iterable["Tool"] = (),
     ) -> TurnResult:
@@ -541,26 +541,22 @@ class Workspace:
         self,
         *,
         model: str,
-        harness: str = "opencode",
+        harness: str = "codex",
         system_prompt: str | None = None,
         tools: Iterable["Tool"] = (),
         harness_options: Mapping[str, str] | None = None,
         model_calls: Literal["client", "harness"] = "client",
         idempotency_key: str | None = None,
     ) -> "Thread":
-        """A new thread on this workspace. `harness_options` holds the settings only one harness
-        reads: OpenCode's agent profile as `agent`, and Codex's `reasoning_effort` and `name`.
-        The other harness ignores them. OpenCode's `plan` profile only reads and proposes, while
-        `build`, its default, also edits and runs commands. With `model_calls="harness"`, the
-        harness makes the thread's model calls itself, so its turns go on without a connected
-        responder.
+        """A new thread on this workspace. `harness_options` holds the harness's settings for it:
+        its agent profile as `agent`, its `reasoning_effort` and the `name` its parent shows. With
+        `model_calls="harness"`, the harness makes the thread's model calls itself, so its turns
+        go on without a connected responder.
 
-        An OpenCode thread that plans and a Codex thread that builds, on one workspace:
+        A Hermes thread that plans and a Codex thread that builds, on one workspace:
 
         ```python
-        planner = await workspace.create_thread(
-            model=MODEL.name, harness="opencode", harness_options={"agent": "plan"}
-        )
+        planner = await workspace.create_thread(model=MODEL.name, harness="hermes")
         builder = await workspace.create_thread(
             model=MODEL.name,
             harness="codex",
