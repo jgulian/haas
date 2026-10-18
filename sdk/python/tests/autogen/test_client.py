@@ -108,7 +108,7 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
         ).fetchall()
     no_network = {"network": {"allow": None, "deny": []}}
     [(setup, device, model, tool_, work, pointer), second] = workspaces
-    assert (setup, json.loads(device), model, tool_, work) == (
+    assert (setup, device, model, tool_, work) == (
         "true",
         {
             "resources": {"cpus": 4, "memory_mib": 4096},
@@ -120,12 +120,12 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
         0,
     )
     assert (server.store / pointer).read_bytes() == b"archive"
-    assert json.loads(second[1]) == {
+    assert second[1] == {
         "resources": {"cpus": 1, "memory_mib": 4096},
         "gpu": {"kind": "nvidia-l4", "count": 1},
         "capabilities": no_network,
     }
-    assert [(h, json.loads(t), json.loads(m)) for h, t, m in threads] == [
+    assert threads == [
         ("opencode", [], {"model": "gpt-5", "depth": 0, "model_calls": "harness"}),
         (
             "codex",
@@ -304,7 +304,7 @@ def test_a_workspace_stores_the_image_it_asks_for(server):
             for row in database.execute("SELECT image FROM workspaces ORDER BY id")
         ]
     assert images[0] is None
-    assert json.loads(images[1]) == {
+    assert images[1] == {
         "base": "ubuntu-26.04",
         "packages": ["jq"],
         "script": "true",

@@ -6,7 +6,7 @@ mod tests;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Executor, Postgres, Row, postgres::PgRow};
+use sqlx::{Executor, Postgres, Row, postgres::PgRow, types::Json};
 use utoipa::ToSchema;
 
 use crate::{
@@ -40,11 +40,6 @@ pub struct EventId(pub i64);
 pub struct SequenceIndex(pub u64);
 
 impl SequenceIndex {
-    /// The place after this one.
-    pub(super) fn next(self) -> Self {
-        Self(self.0 + 1)
-    }
-
     /// Reads a place from a `BIGINT` column, which holds only places this crate wrote.
     pub(super) fn from_sql(value: i64) -> Self {
         Self(u64::try_from(value).expect("A stored sequence index is never negative"))
@@ -220,11 +215,14 @@ impl WorkspaceRecord {
             state: WorkspaceState::from_sql(&row.try_get::<String, _>("state")?)?,
             artifact_pointer: row.try_get("artifact_pointer")?,
             setup: row.try_get("setup")?,
-            device_config: serde_json::from_str(&row.try_get::<String, _>("device_config")?)
-                .expect("device_config holds the DeviceConfig haas wrote"),
-            image: row.try_get::<Option<String>, _>("image")?.map(|image| {
-                serde_json::from_str(&image).expect("image holds the Recipe haas wrote")
-            }),
+            device_config: row
+                .try_get::<Json<DeviceConfig>, _>("device_config")
+                .expect("device_config holds the DeviceConfig haas wrote")
+                .0,
+            image: row
+                .try_get::<Option<Json<Recipe>>, _>("image")
+                .expect("image holds the Recipe haas wrote")
+                .map(|image| image.0),
             checkpoint_pointer: row.try_get("checkpoint_pointer")?,
             consistency: Consistency {
                 model: row.try_get("model_consistency")?,
@@ -312,8 +310,8 @@ impl NewThread {
         .bind(self.workspace_id.0)
         .bind(self.harness.as_sql())
         .bind(self.system_prompt.as_deref())
-        .bind(self.available_tools.to_string())
-        .bind(serde_json::to_string(&self.metadata)?)
+        .bind(Json(&self.available_tools))
+        .bind(Json(&self.metadata))
         .bind(next_event_id)
         .bind(idempotency_key)
         .fetch_one(executor)
@@ -346,10 +344,14 @@ impl ThreadRecord {
             harness: HarnessType::from_sql(&row.try_get::<String, _>("harness")?)?,
             alive: row.try_get::<String, _>("state")? == "alive",
             system_prompt: row.try_get("system_prompt")?,
-            available_tools: serde_json::from_str(&row.try_get::<String, _>("available_tools")?)
-                .context("Parse available tools")?,
-            metadata: serde_json::from_str(&row.try_get::<String, _>("metadata")?)
-                .context("Parse thread metadata")?,
+            available_tools: row
+                .try_get::<Json<Value>, _>("available_tools")
+                .context("Parse available tools")?
+                .0,
+            metadata: row
+                .try_get::<Json<ThreadMetadata>, _>("metadata")
+                .context("Parse thread metadata")?
+                .0,
         })
     }
 }
@@ -457,7 +459,8 @@ pub struct PendingRequest {
 
 impl PendingRequest {
     pub(super) fn from_row(row: &PgRow) -> Result<Self> {
-        let metadata: ThreadMetadata = serde_json::from_str(&row.try_get::<String, _>("metadata")?)
+        let Json(metadata) = row
+            .try_get::<Json<ThreadMetadata>, _>("metadata")
             .context("Parse thread metadata")?;
         Ok(Self {
             workspace_id: WorkspaceId(row.try_get("workspace_id")?),

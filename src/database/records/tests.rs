@@ -5,7 +5,6 @@ fn a_sequence_index_round_trips_through_its_column() {
     for value in [0, 1, i64::MAX] {
         assert_eq!(SequenceIndex::from_sql(value).to_sql(), value);
     }
-    assert_eq!(SequenceIndex(4).next(), SequenceIndex(5));
 }
 
 #[test]

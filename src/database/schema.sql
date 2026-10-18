@@ -1,5 +1,6 @@
--- The Postgres schema. Times are milliseconds since the Unix epoch, and JSON is stored as
--- text.
+-- The Postgres schema. Times are milliseconds since the Unix epoch. JSON that haas builds from
+-- configuration is JSONB; log rows' data and workspace events' metadata are text, since they
+-- carry guest and model output, and JSONB can't hold the `\u0000` such output may.
 
 CREATE TABLE IF NOT EXISTS workspaces (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -8,10 +9,10 @@ CREATE TABLE IF NOT EXISTS workspaces (
     -- A shell script the workspace service runs once, after the archive is in place.
     setup TEXT,
     -- The VM's size and the names its guest may connect to, as JSON `vm::DeviceConfig`.
-    device_config TEXT NOT NULL,
+    device_config JSONB NOT NULL,
     -- What the VM is built from, as JSON `vm::qemu::Recipe`; NULL for the workspace service's
     -- default. The service builds the image this recipe names under the current code.
-    image TEXT,
+    image JSONB,
     checkpoint_pointer TEXT,
     -- The last sequence index whose request the checkpoint holds the effects of, together
     -- with the file writes answered offline after its save, which its restore replays.
@@ -23,7 +24,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     next_sequence_index BIGINT NOT NULL DEFAULT 1,
     -- What the workspace's VM has used on the host as of its newest answer or save, as JSON
     -- `vm::Usage`; zero until the VM first runs.
-    vm_usage TEXT NOT NULL,
+    vm_usage JSONB NOT NULL,
     -- Identifies one create call, so a retry finds the workspace it already made.
     idempotency_key TEXT UNIQUE,
     -- The API connection that answers this workspace's model and client requests. Each
@@ -47,10 +48,10 @@ CREATE TABLE IF NOT EXISTS threads (
     harness TEXT NOT NULL CHECK (harness IN ('opencode', 'codex')),
     state TEXT NOT NULL CHECK (state IN ('alive', 'dead')),
     system_prompt TEXT,
-    available_tools TEXT NOT NULL,
+    available_tools JSONB NOT NULL,
     -- `ThreadMetadata` as JSON: the model, name, agent and reasoning effort it was created with,
     -- and where a forked child's copy of its parent's log ends.
-    metadata TEXT NOT NULL,
+    metadata JSONB NOT NULL,
     next_event_id BIGINT NOT NULL DEFAULT 1,
     idempotency_key TEXT,
     lease_expiration BIGINT,
@@ -68,8 +69,11 @@ CREATE TABLE IF NOT EXISTS thread_log (
     event_data TEXT NOT NULL,
     issuer TEXT NOT NULL DEFAULT 'harness' CHECK (issuer IN ('harness', 'client')),
     PRIMARY KEY (thread_id, event_id),
-    UNIQUE (thread_id, responds_to),
-    FOREIGN KEY (thread_id, responds_to) REFERENCES thread_log (thread_id, event_id) ON DELETE CASCADE,
+    -- Named, as `database::append` reads either one failing as a request answered or
+    -- rolled back by a commit it didn't see yet.
+    CONSTRAINT one_response_per_request UNIQUE (thread_id, responds_to),
+    CONSTRAINT responds_to_a_logged_event FOREIGN KEY (thread_id, responds_to)
+        REFERENCES thread_log (thread_id, event_id) ON DELETE CASCADE,
     CHECK ((type = 'request') = (target IS NOT NULL)),
     CHECK (responds_to IS NULL OR type = 'response')
 );

@@ -5,7 +5,7 @@ use std::{net::SocketAddr, time::Duration};
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use serde_json::{Value, json};
-use sqlx::{AssertSqlSafe, Postgres, Row, Transaction};
+use sqlx::{AssertSqlSafe, Postgres, Row, Transaction, types::Json};
 use tracing::instrument;
 
 use super::{
@@ -161,8 +161,8 @@ impl WorkspaceLease {
     /// Records an event's response in its thread's log, optional implementation details on
     /// the event, the VM's `usage` as of the answer and, with `checkpoint`, points the
     /// workspace at the save that, with the writes answered offline after it, holds the effects
-    /// of the event and every earlier one, all in one transaction. Returns the response's event ID, or `None`
-    /// when the lease is no longer held, in which case nothing is written.
+    /// of the event and every earlier one, all in one statement. Returns the response's event
+    /// ID, or `None` when the lease is no longer held, in which case nothing is written.
     ///
     /// # Errors
     /// - The event's request no longer exists (a rollback deleted it) or already has a
@@ -176,66 +176,60 @@ impl WorkspaceLease {
         checkpoint: Option<&str>,
         usage: &Usage,
     ) -> Result<Option<EventId>> {
-        let mut transaction = self.database.pool.begin().await?;
-        if !self.fence(&mut transaction).await? {
-            return Ok(None);
-        }
-
-        self.set_usage(&mut transaction, usage).await?;
-        if let Some(pointer) = checkpoint {
-            sqlx::query(
-                "UPDATE workspaces SET checkpoint_pointer = $1, checkpoint_through = $2 \
-                 WHERE id = $3",
-            )
-            .bind(pointer)
-            .bind(event.sequence_index.to_sql())
-            .bind(self.workspace.id.0)
-            .execute(&mut *transaction)
-            .await?;
-        }
-
-        let allocated = sqlx::query(
-            "UPDATE threads SET next_event_id = next_event_id + 1 \
-             WHERE id = $1 RETURNING next_event_id",
-        )
-        .bind(event.thread_id.0)
-        .fetch_one(&mut *transaction)
-        .await?;
-        let event_id = allocated.try_get::<i64, _>("next_event_id")? - 1;
         // The answer takes its request's issuer, so a client's answer stays hidden from the
         // harness too.
-        let recorded = sqlx::query(
-            "INSERT INTO thread_log \
-             (thread_id, event_id, type, responds_to, event_data, issuer) \
-             SELECT $1, $2, 'response', $3, $4, issuer FROM thread_log \
-             WHERE thread_id = $1 AND event_id = $3",
+        let row = sqlx::query(
+            "WITH request AS ( \
+                 SELECT issuer FROM thread_log WHERE thread_id = $6 AND event_id = $7), \
+             workspace AS ( \
+                 UPDATE workspaces SET vm_usage = $3, \
+                     checkpoint_pointer = COALESCE($4, checkpoint_pointer), \
+                     checkpoint_through = CASE WHEN $4::TEXT IS NULL THEN checkpoint_through \
+                         ELSE $5 END \
+                 WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL \
+                   AND EXISTS (SELECT 1 FROM request) \
+                 RETURNING id), \
+             thread AS ( \
+                 UPDATE threads SET next_event_id = next_event_id + 1 \
+                 WHERE id = $6 AND EXISTS (SELECT 1 FROM workspace) \
+                 RETURNING next_event_id - 1 AS event_id), \
+             answer AS ( \
+                 INSERT INTO thread_log \
+                     (thread_id, event_id, type, responds_to, event_data, issuer) \
+                 SELECT $6, thread.event_id, 'response', $7, $8, request.issuer \
+                 FROM thread, request \
+                 RETURNING event_id), \
+             described AS ( \
+                 UPDATE workspace_events SET metadata = $9 \
+                 WHERE workspace_id = $1 AND sequence_index = $5 AND $9::TEXT IS NOT NULL \
+                   AND EXISTS (SELECT 1 FROM workspace)) \
+             SELECT (SELECT event_id FROM answer) AS event_id, \
+                 EXISTS (SELECT 1 FROM workspaces \
+                     WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL) AS held, \
+                 EXISTS (SELECT 1 FROM request) AS requested",
         )
+        .bind(self.workspace.id.0)
+        .bind(self.token)
+        .bind(Json(usage))
+        .bind(checkpoint)
+        .bind(event.sequence_index.to_sql())
         .bind(event.thread_id.0)
-        .bind(event_id)
         .bind(event.request.0)
         .bind(data.to_string())
-        .execute(&mut *transaction)
+        .bind(metadata.map(Value::to_string))
+        .fetch_one(&self.database.pool)
         .await
         .context("Record the workspace response")?;
+        if let Some(event_id) = row.try_get::<Option<i64>, _>("event_id")? {
+            return Ok(Some(EventId(event_id)));
+        }
         ensure!(
-            recorded.rows_affected() == 1,
+            !row.try_get::<bool, _>("held")? || row.try_get::<bool, _>("requested")?,
             "Workspace request {} no longer exists",
             event.request.0
         );
-        if let Some(metadata) = metadata {
-            sqlx::query(
-                "UPDATE workspace_events SET metadata = $1 \
-                 WHERE workspace_id = $2 AND sequence_index = $3",
-            )
-            .bind(metadata.to_string())
-            .bind(self.workspace.id.0)
-            .bind(event.sequence_index.to_sql())
-            .execute(&mut *transaction)
-            .await?;
-        }
-        transaction.commit().await?;
 
-        Ok(Some(EventId(event_id)))
+        Ok(None)
     }
 
     /// Marks a requested workspace ready with its first save, which holds no request, and the
@@ -252,7 +246,7 @@ impl WorkspaceLease {
         .bind(checkpoint)
         .bind(self.workspace.id.0)
         .bind(self.token)
-        .bind(serde_json::to_string(usage)?)
+        .bind(Json(usage))
         .fetch_optional(&self.database.pool)
         .await?;
 
@@ -276,7 +270,7 @@ impl WorkspaceLease {
         .bind(pointer)
         .bind(self.workspace.id.0)
         .bind(self.token)
-        .bind(serde_json::to_string(usage)?)
+        .bind(Json(usage))
         .fetch_optional(&self.database.pool)
         .await?;
 
@@ -367,7 +361,7 @@ impl WorkspaceLease {
         usage: &Usage,
     ) -> Result<()> {
         sqlx::query("UPDATE workspaces SET vm_usage = $1 WHERE id = $2")
-            .bind(serde_json::to_string(usage)?)
+            .bind(Json(usage))
             .bind(self.workspace.id.0)
             .execute(&mut **transaction)
             .await?;

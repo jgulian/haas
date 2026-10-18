@@ -36,7 +36,7 @@ use chrono::{DateTime, Utc};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, PgPool, Postgres, Row, Transaction, raw_sql};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row, raw_sql, types::Json};
 use tracing::instrument;
 
 pub use records::{
@@ -47,7 +47,6 @@ pub use records::{
 use signals::Listener;
 pub use signals::{Signal, Subscription};
 pub use thread_lease::{Commit, ThreadLease};
-use thread_lease::{insert_row, queue_workspace_request, reserve_sequence};
 pub use workspace_lease::WorkspaceLease;
 
 use crate::{
@@ -172,13 +171,13 @@ impl Database {
         )
         .bind(artifact_pointer)
         .bind(setup)
-        .bind(serde_json::to_string(device_config)?)
-        .bind(image.map(serde_json::to_string).transpose()?)
+        .bind(Json(device_config))
+        .bind(image.map(Json))
         .bind(consistency.model)
         .bind(consistency.external_tool)
         .bind(consistency.workspace)
         .bind(idempotency_key)
-        .bind(serde_json::to_string(&Usage::default())?)
+        .bind(Json(Usage::default()))
         .fetch_optional(&self.pool)
         .await?;
         if let Some(row) = created {
@@ -203,10 +202,11 @@ impl Database {
         let Some(row) = row else {
             return Ok(None);
         };
-        let usage = row.try_get::<String, _>("vm_usage")?;
 
         Ok(Some(
-            serde_json::from_str(&usage).expect("vm_usage holds the Usage haas wrote"),
+            row.try_get::<Json<Usage>, _>("vm_usage")
+                .expect("vm_usage holds the Usage haas wrote")
+                .0,
         ))
     }
 
@@ -327,13 +327,9 @@ impl Database {
         responds_to: Option<EventId>,
         data: &Value,
     ) -> Result<Append> {
-        let mut transaction = self.pool.begin().await?;
-        let appended = append(&mut transaction, thread, responds_to, data).await?;
-        if matches!(appended, Append::Appended(_)) {
-            transaction.commit().await?;
-        }
+        let mut connection = self.pool.acquire().await?;
 
-        Ok(appended)
+        append(&mut connection, thread, responds_to, data).await
     }
 
     /// Appends a client's workspace request to `thread`'s log and queues it in the thread's
@@ -347,47 +343,41 @@ impl Database {
         thread: ThreadId,
         data: &Value,
     ) -> Result<ClientRequest> {
-        let mut transaction = self.pool.begin().await?;
-        let Some(allocated) = sqlx::query(
-            "UPDATE threads SET next_event_id = next_event_id + 1 \
-             WHERE id = $1 AND state = 'alive' AND (lease_owner IS NULL OR EXISTS ( \
-                 SELECT 1 FROM thread_log q \
-                 WHERE q.thread_id = $1 AND q.type = 'request' AND q.target = 'client' \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM thread_log r \
-                       WHERE r.thread_id = q.thread_id AND r.responds_to = q.event_id))) \
-             RETURNING next_event_id, workspace_id",
+        let row = sqlx::query(
+            "WITH thread AS ( \
+                 UPDATE threads SET next_event_id = next_event_id + 1 \
+                 WHERE id = $1 AND state = 'alive' AND (lease_owner IS NULL OR EXISTS ( \
+                     SELECT 1 FROM thread_log q \
+                     WHERE q.thread_id = $1 AND q.type = 'request' AND q.target = 'client' \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM thread_log r \
+                           WHERE r.thread_id = q.thread_id AND r.responds_to = q.event_id))) \
+                 RETURNING workspace_id, next_event_id - 1 AS event_id), \
+             queue AS ( \
+                 UPDATE workspaces SET next_sequence_index = next_sequence_index + 1 \
+                 WHERE id = (SELECT workspace_id FROM thread) \
+                 RETURNING next_sequence_index - 1 AS sequence_index), \
+             request AS ( \
+                 INSERT INTO thread_log (thread_id, event_id, type, target, event_data, issuer) \
+                 SELECT $1, event_id, 'request', 'workspace', $2, 'client' FROM thread), \
+             queued AS ( \
+                 INSERT INTO workspace_events \
+                     (workspace_id, sequence_index, thread_id, request_event_id) \
+                 SELECT thread.workspace_id, queue.sequence_index, $1, thread.event_id \
+                 FROM thread, queue) \
+             SELECT (SELECT event_id FROM thread) AS event_id, \
+                 EXISTS (SELECT 1 FROM threads WHERE id = $1 AND state = 'alive') AS alive",
         )
         .bind(thread.0)
-        .fetch_optional(&mut *transaction)
-        .await?
-        else {
-            let alive = sqlx::query("SELECT 1 FROM threads WHERE id = $1 AND state = 'alive'")
-                .bind(thread.0)
-                .fetch_optional(&mut *transaction)
-                .await?;
-            return Ok(match alive {
-                Some(_) => ClientRequest::Busy,
-                None => ClientRequest::ThreadNotAlive,
-            });
-        };
-        let event_id = allocated.try_get::<i64, _>("next_event_id")? - 1;
-        let workspace = WorkspaceId(allocated.try_get("workspace_id")?);
-        let sequence = reserve_sequence(&mut transaction, workspace, 1).await?;
-        insert_row(
-            &mut transaction,
-            thread,
-            event_id,
-            EntryType::Request,
-            Some(Target::Workspace),
-            data,
-            Issuer::Client,
-        )
+        .bind(data.to_string())
+        .fetch_one(&self.pool)
         .await?;
-        queue_workspace_request(&mut transaction, workspace, sequence, thread, event_id).await?;
-        transaction.commit().await?;
 
-        Ok(ClientRequest::Queued(EventId(event_id)))
+        Ok(match row.try_get::<Option<i64>, _>("event_id")? {
+            Some(event_id) => ClientRequest::Queued(EventId(event_id)),
+            None if row.try_get("alive")? => ClientRequest::Busy,
+            None => ClientRequest::ThreadNotAlive,
+        })
     }
 
     /// Answers `parent`'s spawn `request` in one transaction: creates `child` with the `forked`
@@ -635,7 +625,7 @@ impl Database {
                              SELECT COALESCE(MAX(h.event_id), 0) FROM thread_log h \
                              WHERE h.thread_id = t.id AND h.type IN ('request', 'log') \
                                AND h.issuer = 'harness'))) \
-                 ORDER BY t.id LIMIT 1) \
+                 ORDER BY t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED) \
                AND (lease_expiration IS NULL OR lease_expiration < $3) \
              RETURNING {THREAD_COLUMNS}, lease_token"
         )))
@@ -757,58 +747,56 @@ impl Database {
     }
 }
 
-/// Appends a response to `thread`'s log inside `transaction`, which the caller commits.
+/// Appends a response to `thread`'s log in one statement on `connection`, inside the caller's
+/// transaction when it has one. A request a concurrent commit answered or rolled back after
+/// this statement's snapshot breaks one of `thread_log`'s named constraints, which fails the
+/// statement and reads as [`Append::NotAnswerable`].
 async fn append(
-    transaction: &mut Transaction<'_, Postgres>,
+    connection: &mut PgConnection,
     thread: ThreadId,
     responds_to: Option<EventId>,
     data: &Value,
 ) -> Result<Append> {
-    // Every writer of a thread's log updates its row first, so holding it serializes the
-    // checks below with other appends, commits and rollbacks.
-    let Some(allocated) = sqlx::query(
-        "UPDATE threads SET next_event_id = next_event_id + 1 \
-         WHERE id = $1 AND state = 'alive' RETURNING next_event_id",
+    let appended = sqlx::query(
+        "WITH allocated AS ( \
+             UPDATE threads SET next_event_id = next_event_id + 1 \
+             WHERE id = $1 AND state = 'alive' AND ($2::BIGINT IS NULL OR EXISTS ( \
+                 SELECT 1 FROM thread_log q \
+                 WHERE q.thread_id = $1 AND q.event_id = $2 AND q.type = 'request' \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM thread_log r \
+                       WHERE r.thread_id = q.thread_id AND r.responds_to = q.event_id))) \
+             RETURNING next_event_id - 1 AS event_id), \
+         appended AS ( \
+             INSERT INTO thread_log (thread_id, event_id, type, responds_to, event_data) \
+             SELECT $1, event_id, 'response', $2, $3 FROM allocated \
+             RETURNING event_id) \
+         SELECT (SELECT event_id FROM appended) AS event_id, \
+             EXISTS (SELECT 1 FROM threads WHERE id = $1 AND state = 'alive') AS alive",
     )
     .bind(thread.0)
-    .fetch_optional(&mut **transaction)
-    .await?
-    else {
-        return Ok(Append::ThreadNotAlive);
-    };
-    let event_id = allocated.try_get::<i64, _>("next_event_id")? - 1;
-
-    if let Some(request) = responds_to {
-        let answerable = sqlx::query(
-            "SELECT event_id FROM thread_log q \
-             WHERE q.thread_id = $1 AND q.event_id = $2 AND q.type = 'request' \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM thread_log r \
-                   WHERE r.thread_id = q.thread_id AND r.responds_to = q.event_id)",
-        )
-        .bind(thread.0)
-        .bind(request.0)
-        .fetch_optional(&mut **transaction)
-        .await?;
-        if answerable.is_none() {
-            return Ok(Append::NotAnswerable);
-        }
-    }
-
-    sqlx::query(
-        "INSERT INTO thread_log \
-         (thread_id, event_id, type, responds_to, event_data) \
-         VALUES ($1, $2, 'response', $3, $4)",
-    )
-    .bind(thread.0)
-    .bind(event_id)
     .bind(responds_to.map(|id| id.0))
     .bind(data.to_string())
-    .execute(&mut **transaction)
-    .await
-    .context("Append the response")?;
+    .fetch_one(connection)
+    .await;
+    let row = match appended {
+        Ok(row) => row,
+        Err(sqlx::Error::Database(error))
+            if matches!(
+                error.constraint(),
+                Some("one_response_per_request" | "responds_to_a_logged_event")
+            ) =>
+        {
+            return Ok(Append::NotAnswerable);
+        }
+        Err(error) => return Err(error).context("Append the response"),
+    };
 
-    Ok(Append::Appended(EventId(event_id)))
+    Ok(match row.try_get::<Option<i64>, _>("event_id")? {
+        Some(event_id) => Append::Appended(EventId(event_id)),
+        None if row.try_get("alive")? => Append::NotAnswerable,
+        None => Append::ThreadNotAlive,
+    })
 }
 
 fn millis(duration: Duration) -> i64 {
