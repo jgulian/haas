@@ -15,9 +15,6 @@ from .diagram import Recorded
 from .postgres import ScratchDatabase
 
 ROOT = Path(__file__).resolve().parents[3]
-# Where `bun run setup` builds OpenCode and its thread plugin, as source.json places them.
-OPENCODE = json.loads((ROOT / "third_party/opencode/source.json").read_text())
-OPENCODE_DIRECTORY = ROOT / OPENCODE["directory"]
 # Where the tests keep guest images without HAAS_QEMU_IMAGE_ROOT, as images.json places them.
 IMAGES = json.loads((ROOT / "tests/support/images.json").read_text())
 
@@ -28,7 +25,6 @@ PANIC = "panicked at"
 BINARIES = {
     "all": "haas",
     "api": "haas-api",
-    "harness": "haas-harness",
     "workspace": "haas-workspace",
 }
 
@@ -54,7 +50,7 @@ class Process:
     free port when it first starts, and start() waits until the trace reports it listening.
 
     stop() and start() restart it on the same port. It runs in its own process group with the
-    Codex, OpenCode and QEMU processes it starts, and kill() acts on the whole group, as when
+    QEMU processes it starts, and kill() acts on the whole group, as when
     the machine or container running it dies. Its output goes to `log`, which
     panicked() reads, so a panic is seen even after the process is gone, and its span trace to
     `trace`, across restarts.
@@ -96,21 +92,11 @@ class Process:
         in `directory` with every other process given them; its log is `<name>.log` and its
         workspaces are under `<name>-workspaces`.
 
-        Assumptions: `bun run setup` ran and QEMU is on PATH. Guest images are kept in
+        Assumptions: QEMU is on PATH. Guest images are kept in
         HAAS_QEMU_IMAGE_ROOT, or without it in the `directory` images.json names in this
         checkout. HAAS_QEMU_IMAGE, when set, names the built-in image workspaces boot.
         """
         defaults = {"RUST_LOG": "info"}
-        if service in ("all", "harness"):
-            defaults |= {
-                "HAAS_HARNESS_OPENCODE_BIN": str(
-                    OPENCODE_DIRECTORY / OPENCODE["binary"]
-                ),
-                "HAAS_HARNESS_OPENCODE_PLUGIN": str(OPENCODE_DIRECTORY / "thread.js"),
-                "HAAS_HARNESS_CONTEXT_LIMIT": "200000",
-                "HAAS_HARNESS_OUTPUT_LIMIT": "32000",
-                "HAAS_HARNESS_CODEX_ROOT": str(ROOT),
-            }
         if service in ("all", "workspace"):
             defaults |= {
                 "HAAS_WORKSPACE_IMAGE_ROOT": os.environ.get(

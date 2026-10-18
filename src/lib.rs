@@ -9,7 +9,6 @@
 //! - [`service`]: what every unit's binary shares: flags, handles and the shutdown signal.
 //! - [`database`]: the shared tables the services coordinate through, on Postgres.
 //! - [`file_store`]: durable storage of immutable files, kept in a local directory.
-//! - [`harness`]: the harness contract, its OpenCode and Codex implementations, and their events.
 //! - [`workspace`]: the workspace service, which builds workspace VMs and runs their requests.
 //! - [`tools`]: the workspace operations harnesses request.
 //! - [`timing`]: the lease durations and timeouts the units choose.
@@ -39,7 +38,6 @@
 pub mod api;
 pub mod database;
 pub mod file_store;
-pub mod harness;
 #[cfg(doc)]
 mod project;
 pub mod service;

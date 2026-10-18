@@ -1,11 +1,9 @@
-//! Runs every unit in one process, sharing one database pool: the API, the harness manager and
-//! the workspace service.
+//! Runs every unit in one process, sharing one database pool: the API and the workspace service.
 
 use anyhow::Result;
 use clap::Parser;
 use haas::{
     api::{self, ApiArgs},
-    harness::manager::{self, HarnessManagerArgs},
     service::{SharedArgs, shutdown_signal},
     workspace::{self, WorkspaceArgs},
 };
@@ -22,8 +20,6 @@ struct Cli {
     #[command(flatten)]
     api: ApiArgs,
     #[command(flatten)]
-    harness: HarnessManagerArgs,
-    #[command(flatten)]
     workspace: WorkspaceArgs,
 }
 
@@ -39,7 +35,6 @@ async fn main() -> Result<()> {
             file_store.clone(),
             shutdown_signal(),
         ) => served?,
-        managed = manager::run(database.clone(), file_store.clone(), cli.harness) => managed?,
         ran = workspace::run(database, file_store, cli.workspace) => ran?,
     }
 

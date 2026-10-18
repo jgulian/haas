@@ -29,21 +29,12 @@ fastrand = "2.5.0"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json"] }
 tempfile = "3"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "time", "sync", "fs", "signal"] }
-codex-utils-string = { git = "https://github.com/openai/codex.git", tag = "rust-v0.159.0" }
-codex-code-mode-protocol = { git = "https://github.com/openai/codex.git", tag = "rust-v0.159.0" }
-codex-protocol = { git = "https://github.com/openai/codex.git", tag = "rust-v0.159.0" }
-codex-utils-output-truncation = { git = "https://github.com/openai/codex.git", tag = "rust-v0.159.0" }
-codex-utils-image = { git = "https://github.com/openai/codex.git", tag = "rust-v0.159.0" }
-deno_core_icudata = "=0.77.0"
-tonic = "0.14.3"
-v8 = "=150.4.0"
 chrono = { version = "0.4", default-features = false, features = ["std", "now", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "json"] }
 uuid = { version = "1", features = ["v4", "v8"] }
-schemars = "1"
 utoipa = { version = "6", features = ["macros", "uuid"] }
 tls-parser = "0.12.2"
 httparse = "1"
@@ -60,10 +51,6 @@ path = "src/bin/haas/main.rs"
 [[bin]]
 name = "haas-api"
 path = "src/bin/haas-api/main.rs"
-
-[[bin]]
-name = "haas-harness"
-path = "src/bin/haas-harness/main.rs"
 
 [[bin]]
 name = "haas-workspace"

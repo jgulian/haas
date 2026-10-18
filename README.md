@@ -7,8 +7,6 @@
 Future features
  * Analytics
  * Live tool call prediction and scaling
- * Codex
-   * Steering (kind of implemented)
  * Auth 
  * Tinker export / integration
 

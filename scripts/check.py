@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 from sim import scratch
 
 # The opt-in tiers, each its own flag, which --merge runs together.
-TIERS = ["opencode", "codex", "qemu", "sim"]
+TIERS = ["qemu", "sim"]
 PYTHON = ["uv", "run", "--frozen", "--all-packages", "--all-extras"]
 # Only a failed test keeps its tmp_path, for inspection.
 PYTEST = [
@@ -35,26 +35,10 @@ PYTHON_SOURCES = [
     "tests/support/sim",
     "tests/sim",
     "scripts",
-    "third_party/opencode/build.py",
-    "third_party/codex/fetch.py",
-    "src/harness/codex/apply_patch.py",
-    "src/harness/opencode/files.py",
     "src/workspace/claim/guest_tools/runner.py",
     "src/workspace/qemu/image/agent.py",
     "src/workspace/channel/channel.py",
 ]
-
-
-def opencode_binary() -> Path:
-    """The patched OpenCode third_party/opencode/build.py builds, as source.json places it."""
-    source = json.loads((ROOT / "third_party/opencode/source.json").read_text())
-    return ROOT / source["directory"] / source["binary"]
-
-
-def codex_binary() -> Path:
-    """The codex-cli build third_party/codex/fetch.py installs, as release.json places it."""
-    release = json.loads((ROOT / "third_party/codex/release.json").read_text())
-    return ROOT / release["directory"] / release["binary"]["path"]
 
 
 def image_root() -> Path:
@@ -106,19 +90,6 @@ def main():
         help=f"Run every opt-in tier: {', '.join(f'--{tier}' for tier in TIERS)}",
     )
     parser.add_argument(
-        "--opencode",
-        action="store_true",
-        help="Also run the real OpenCode harness tests (requires bun run setup)",
-    )
-    parser.add_argument(
-        "--codex",
-        action="store_true",
-        help=(
-            "Also run the real Codex harness tests (requires the pinned codex-cli that bun run "
-            "setup fetches, or HAAS_CODEX_BIN)"
-        ),
-    )
-    parser.add_argument(
         "--qemu",
         action="store_true",
         help=(
@@ -130,8 +101,8 @@ def main():
         "--sim",
         action="store_true",
         help=(
-            "Also run the simulation tests, which run HaaS as real processes with real "
-            "harnesses and VMs; requires what --opencode, --codex and --qemu require"
+            "Also run the simulation tests, which run HaaS as real processes with real VMs; "
+            "requires what --qemu requires"
         ),
     )
     parser.add_argument(
@@ -149,25 +120,17 @@ def main():
         for tier in TIERS:
             setattr(args, tier, True)
 
-    for executable in ["cargo", "cargo-modules", "bun", "uv"]:
+    for executable in ["cargo", "cargo-modules", "uv"]:
         if shutil.which(executable) is None:
             parser.error(f"{executable} must be installed and on PATH")
     if not os.environ.get("HAAS_TEST_POSTGRES_URL"):
         parser.error(
             "Set HAAS_TEST_POSTGRES_URL to a Postgres server whose user can create databases"
         )
-    if args.opencode and not os.access(opencode_binary(), os.X_OK):
-        parser.error(
-            f"OpenCode is missing; run bun run setup to build {opencode_binary()}"
-        )
-    if args.codex and not (
-        os.environ.get("HAAS_CODEX_BIN") or codex_binary().is_file()
-    ):
-        parser.error(f"Codex is missing; run bun run setup to fetch {codex_binary()}")
     if args.images and not (args.qemu or args.sim):
         parser.error("--image selects images for --qemu or --sim")
     if args.sim:
-        args.opencode = args.codex = args.qemu = True
+        args.qemu = True
     if args.qemu:
         os.environ["HAAS_QEMU_IMAGE_ROOT"] = str(image_root())
         for executable in [
@@ -182,7 +145,6 @@ def main():
     # Every temporary file the checks and the HaaS processes they start make lands there.
     scratch.use()
 
-    run(["python3", "third_party/codex/fetch.py", "--check"])
     run(["cargo", "fmt", "--all", "--", "--check"])
     run(
         [
@@ -199,30 +161,11 @@ def main():
     run([*PYTHON, "ruff", "check", *PYTHON_SOURCES])
     run([*PYTHON, "ruff", "format", "--check", *PYTHON_SOURCES])
     run([*PYTHON, "pyright", "sdk/python", "tests/support/sim", "tests/sim"])
-    run(["bun", "run", "format", "--check"])
-    run(["bun", "run", "typecheck"])
-    # The harness tests load the thread plugin this checkout builds, so it matches the source.
-    run(["bun", "run", "build"])
     run(["cargo", "test", "--locked"])
     run([*PYTHON, "python", "scripts/sdk_types.py", "--check"])
     run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 
-    # A real harness test is ignored and named after its harness, real_<harness>_..., wherever
-    # in the library it lives, so that prefix selects every one.
-    for harness in ["opencode", "codex"]:
-        if getattr(args, harness):
-            run(
-                [
-                    "cargo",
-                    "test",
-                    "--locked",
-                    "--lib",
-                    f"real_{harness}_",
-                    "--",
-                    "--ignored",
-                ]
-            )
     selected = args.images or [None]
     if args.qemu:
         with machine_lock():
