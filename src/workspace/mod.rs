@@ -21,7 +21,7 @@
 //!     WS->>DB: claim the workspace and take its lease
 //!     alt requested
 //!         WS->>VM: build from the archive and run the setup script
-//!         WS->>VM: persist: pause, snapshot the disks, save memory, resume
+//!         WS->>VM: snapshot: pause, snapshot the disks, save memory, resume
 //!         WS->>FS: upload the save
 //!         WS->>DB: mark_ready with the save as checkpoint_pointer
 //!     else ready
@@ -34,13 +34,13 @@
 //!         WS->>DB: take the next event
 //!         WS->>VM: run the request
 //!         opt the request asks for a checkpoint, is a Checkpoint, or workspace_consistency is on
-//!             WS->>VM: persist
+//!             WS->>VM: snapshot
 //!             WS->>FS: upload the new files, then the manifest
 //!         end
 //!         WS->>DB: write the response, moving checkpoint_through in the same transaction
 //!         WS->>FS: delete the replaced save's unused objects
 //!     end
-//!     WS->>VM: hibernate: sync, freeze, save memory, flatten the disks
+//!     WS->>VM: hibernate: sync, freeze, snapshot, kill the VM, flatten the disks
 //!     WS->>FS: upload the final save
 //!     WS->>DB: point the checkpoint at it and release the lease
 //! ```

@@ -13,12 +13,12 @@ fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
             "accelerator": "tcg",
             "machine": "q35",
             "cpu": "qemu64",
-            "capabilities": { "network": { "allow": null, "deny": [] } },
+            "capabilities": { "network": { "allow": null, "deny": [] }, "hibernation": {} },
         },
         "qemu_version": {},
         "platform": "alpine",
         "memory": format!("{}/memory.bin", Save::directory(token, generation)),
-        "capabilities": { "network": {} },
+        "capabilities": { "network": {}, "hibernation": { "frozen": false } },
     });
 
     Save {

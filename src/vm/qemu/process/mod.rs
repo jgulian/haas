@@ -17,12 +17,15 @@ use tempfile::TempDir;
 use tokio::process::Child;
 
 use crate::{
-    capabilities::{CapabilityHandles, CapabilityProvider, CapabilityStates, Lives},
+    capabilities::{CapabilityHandles, CapabilityProvider, Lives},
     vm::Usage,
 };
 
 use self::cgroup::Cgroup;
-use super::{config::Config, layout::DiskChains};
+use super::{
+    config::Config,
+    layout::{DiskChains, Logs},
+};
 
 /// Longest byte length (including the NUL terminator) `sockaddr_un.sun_path` holds on Linux.
 const SUN_PATH_LIMIT: usize = 108;
@@ -73,23 +76,21 @@ pub(super) struct Process {
     pub(super) lives: Lives,
     cgroup: Cgroup,
     pub(super) sockets: Sockets,
+    /// QEMU's stderr, in the VM directory's logs.
+    pub(super) log: PathBuf,
 }
 
 impl Process {
     /// Starts QEMU on the tops of `disks`, with the guest channel's network from `channel` and
     /// the capabilities `config` selects launched from `capability_provider` and bound to
-    /// `capability_handles`, given `capability_states`; with `incoming`, it waits paused for
-    /// migration.
+    /// `capability_handles`; with `incoming`, it waits paused for migration. Its logs take the
+    /// next number in the VM directory's logs.
     ///
     /// # Errors
     /// - The socket directory cannot be created, or its paths exceed the Unix socket limit.
-    /// - Paths are not UTF-8, the log file cannot be created, a capability fails to launch, or
-    ///   QEMU cannot be spawned.
+    /// - The logs can't be listed, paths are not UTF-8, the log file cannot be created, a
+    ///   capability fails to launch, or QEMU cannot be spawned.
     /// - QEMU's cgroup can't be created; QEMU is killed.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Each service is passed on its own"
-    )]
     pub(super) fn spawn(
         config: &Config,
         directory: &Path,
@@ -98,9 +99,10 @@ impl Process {
         incoming: bool,
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
-        capability_states: CapabilityStates,
     ) -> Result<Self> {
         let sockets = Sockets::create()?;
+        let logs = Logs::of(directory);
+        let number = logs.next_number()?;
         let (mut cmd, lives) = command::build(
             config,
             directory,
@@ -109,8 +111,8 @@ impl Process {
             channel,
             capability_provider,
             capability_handles,
-            capability_states,
             incoming,
+            number,
         )?;
 
         let child = cmd.spawn().context("launch qemu-system-x86_64")?;
@@ -126,6 +128,7 @@ impl Process {
             lives,
             cgroup,
             sockets,
+            log: logs.qemu(number),
         })
     }
 
@@ -158,14 +161,21 @@ impl Process {
 
     /// Closes the capabilities, then kills and reaps QEMU and removes its cgroup. They close
     /// while QEMU still runs, since killing QEMU resets the relay adapter's socket, which its
-    /// task would report as a failure.
+    /// task would report as a failure. A QEMU that already exited on its own is logged with how
+    /// it exited, such as a signal from a crash, since nothing else records it.
     ///
     /// # Errors
     /// - A capability fails to close, QEMU can't be killed, or its cgroup can't be removed.
     ///   QEMU is killed even when a capability failed.
     pub(super) async fn terminate(&mut self) -> Result<()> {
         let closed = std::mem::take(&mut self.lives).close().await;
-        self.child.kill().await.context("kill QEMU")?;
+        match self.child.try_wait().context("check QEMU")? {
+            Some(status) => tracing::error!(
+                "QEMU had already exited {status}; its log is {}",
+                self.log.display()
+            ),
+            None => self.child.kill().await.context("kill QEMU")?,
+        }
         self.cgroup.remove()?;
 
         closed

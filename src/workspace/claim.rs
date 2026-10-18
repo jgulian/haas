@@ -42,11 +42,11 @@
 //!     end
 //!     %% span: claim::lifecycle > claim::save
 //!     WS->>WS: take the workspace's first save, which holds no request yet [takes {{claim::save}}]
-//!     %% span: checkpoint::persist > capabilities::before_snapshot
+//!     %% span: checkpoint::snapshot > capabilities::before_snapshot
 //!     WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
-//!     %% span: checkpoint::persist > checkpoint::begin
+//!     %% span: checkpoint::snapshot > checkpoint::begin
 //!     WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
-//!     %% span: checkpoint::persist > chain::overlays
+//!     %% span: checkpoint::snapshot > chain::overlays
 //!     WS->>D: create a new, empty layer for each disk [takes {{chain::overlays}}]
 //!     %% span: checkpoint::pause > machine::stop
 //!     WS->>Q: pause the CPUs [takes {{machine::stop}}]
@@ -58,9 +58,9 @@
 //!     WS->>Q: start the CPUs again [takes {{machine::cont}}]
 //!     %% span: checkpoint::pause > machine::set_clock
 //!     WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
-//!     %% span: checkpoint::persist > capabilities::after_resume
+//!     %% span: checkpoint::snapshot > capabilities::after_resume
 //!     WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
-//!     %% span: checkpoint::persist > checkpoint::publish
+//!     %% span: checkpoint::snapshot > checkpoint::publish
 //!     WS->>D: flush the saved layers and memory.bin to disk [takes {{checkpoint::publish}}]
 //!     %% span end: claim::lifecycle > claim::save
 //!     WS->>FS: upload the save's files, then its manifest [takes {{checkpoint::publish -> end of claim::save}}]
@@ -87,11 +87,11 @@
 //!         opt the request, or the workspace's consistency, asks for a save
 //!             %% span: claim::answer_running > claim::save
 //!             WS->>WS: save the VM, holding this request and every earlier one [takes {{claim::save}}]
-//!             %% span: checkpoint::persist > capabilities::before_snapshot
+//!             %% span: checkpoint::snapshot > capabilities::before_snapshot
 //!             WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
-//!             %% span: checkpoint::persist > checkpoint::begin
+//!             %% span: checkpoint::snapshot > checkpoint::begin
 //!             WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
-//!             %% span: checkpoint::persist > chain::overlays
+//!             %% span: checkpoint::snapshot > chain::overlays
 //!             WS->>D: create a new, empty layer for each disk [takes {{chain::overlays}}]
 //!             %% span: checkpoint::pause > machine::stop
 //!             WS->>Q: pause the CPUs [takes {{machine::stop}}]
@@ -103,9 +103,9 @@
 //!             WS->>Q: start the CPUs again [takes {{machine::cont}}]
 //!             %% span: checkpoint::pause > machine::set_clock
 //!             WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
-//!             %% span: checkpoint::persist > capabilities::after_resume
+//!             %% span: checkpoint::snapshot > capabilities::after_resume
 //!             WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
-//!             %% span: checkpoint::persist > checkpoint::publish
+//!             %% span: checkpoint::snapshot > checkpoint::publish
 //!             WS->>D: flush the saved layers and memory.bin to disk [takes {{checkpoint::publish}}]
 //!             %% span end: claim::answer_running > claim::save
 //!             WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{checkpoint::publish -> end of claim::save}}]
@@ -148,12 +148,12 @@
 //!     WS->>Q: first adding the devices of each capability the save selects to its command line [takes {{capabilities::launch}}]
 //!     %% span: qemu::restore > migration::load
 //!     WS->>Q: load memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
+//!     %% span: qemu::restore > capabilities::after_resume
+//!     WS->>G: resume each selected capability with what it kept in the save [takes {{capabilities::after_resume}}]
 //!     %% span: qemu::restore > machine::set_clock
 //!     WS->>G: set the clock, which is still at the time of the save [takes {{machine::set_clock}}]
 //!     %% span: claim::wake > qemu::wait_until_ready
 //!     WS->>G: wait until the guest answers over SSH [takes {{qemu::wait_until_ready}}]
-//!     %% span: qemu::wait_until_ready > capabilities::after_resume
-//!     WS->>G: resume each selected capability [takes {{capabilities::after_resume}}]
 //!     %% span: claim::wake > workspace_lease::answered_after
 //!     WS->>DB: read the requests answered after the save, of which the rollback left none [takes {{workspace_lease::answered_after}}]
 //!     %% span end: claim::lifecycle > claim::wake
@@ -179,28 +179,34 @@
 //!         WS->>WS: hibernate the VM [takes {{claim::hibernate}}]
 //!         %% span: claim::hibernate > claim::save
 //!         WS->>WS: take the save, holding every answered request [takes {{claim::save}}]
-//!         %% span: checkpoint::hibernate > capabilities::before_snapshot
+//!         %% span: checkpoint::snapshot > capabilities::before_snapshot
 //!         WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
-//!         %% span: checkpoint::hibernate > checkpoint::begin
+//!         %% span: hibernation::before_snapshot > hibernation::guest_sync
+//!         WS->>G: last running sync in the guest over SSH, flushing its writes to disk [takes {{hibernation::guest_sync}}]
+//!         %% span: hibernation::before_snapshot > hibernation::fsfreeze
+//!         WS->>G: and freezing the filesystems, so nothing writes to the disks [takes {{hibernation::fsfreeze}}]
+//!         %% span: checkpoint::snapshot > checkpoint::begin
 //!         WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
-//!         %% span: checkpoint::hibernate > checkpoint::guest_sync
-//!         WS->>G: run sync in the guest over SSH, flushing its writes to disk [takes {{checkpoint::guest_sync}}]
-//!         %% span: checkpoint::hibernate > checkpoint::fsfreeze
-//!         WS->>G: freeze the filesystems, so nothing writes to the disks [takes {{checkpoint::fsfreeze}}]
-//!         %% span: checkpoint::hibernate > machine::stop
-//!         WS->>Q: pause the CPUs [takes {{machine::stop}}]
-//!         %% span: checkpoint::hibernate > migration::migrate
+//!         %% span: checkpoint::snapshot > chain::overlays
+//!         WS->>D: create a new, empty layer for each disk [takes {{chain::overlays}}]
+//!         %% span: checkpoint::pause > machine::stop
+//!         WS->>Q: pause the CPUs, which stay paused [takes {{machine::stop}}]
+//!         %% span: checkpoint::pause > migration::snapshot
+//!         WS->>Q: send new writes to the new layers, which leaves the old top layers unchanged [takes {{migration::snapshot}}]
+//!         %% span: checkpoint::pause > migration::migrate
 //!         Q->>D: write the guest's memory to memory.bin [takes {{migration::migrate}}]
-//!         %% span: checkpoint::hibernate > chain::flatten
-//!         WS->>D: merge each disk's layers into one file [takes {{chain::flatten}}]
-//!         %% span: checkpoint::hibernate > checkpoint::publish
-//!         WS->>D: flush the merged disks and memory.bin to disk [takes {{checkpoint::publish}}]
+//!         %% span: checkpoint::snapshot > checkpoint::publish
+//!         WS->>D: flush the saved layers and memory.bin to disk [takes {{checkpoint::publish}}]
 //!         %% span: claim::save > qemu::kill
 //!         WS->>Q: stop the QEMU process [takes {{qemu::kill}}]
 //!         %% span: qemu::kill > capabilities::close
 //!         WS->>Q: first closing each selected capability [takes {{capabilities::close}}]
+//!         %% span: claim::save > chain::flatten
+//!         WS->>D: merge each disk's saved layers into one file [takes {{chain::flatten}}]
+//!         %% span: claim::save > checkpoint::publish
+//!         WS->>D: flush the merged disks to disk [takes {{checkpoint::publish}}]
 //!         %% span end: claim::hibernate > claim::save
-//!         WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{qemu::kill -> end of claim::save}}]
+//!         WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{chain::flatten -> end of claim::save}}]
 //!         %% span: claim::hibernate > workspace_lease::set_checkpoint
 //!         WS->>DB: point the workspace at the hibernation [takes {{workspace_lease::set_checkpoint}}]
 //!         %% span: claim::rest > save::delete_replaced
@@ -254,14 +260,14 @@
 //!     WS->>Q: first adding the devices of each capability the save selects to its command line [takes {{capabilities::launch}}]
 //!     %% span: qemu::restore > migration::load
 //!     WS->>Q: load memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
-//!     %% span: qemu::restore > checkpoint::thaw
-//!     WS->>G: unfreeze the filesystems the hibernation froze [takes {{checkpoint::thaw}}]
+//!     %% span: qemu::restore > capabilities::after_resume
+//!     WS->>G: resume each selected capability with what it kept in the save [takes {{capabilities::after_resume}}]
+//!     %% span: hibernation::after_resume > hibernation::thaw
+//!     WS->>G: first unfreezing the filesystems the hibernation froze [takes {{hibernation::thaw}}]
 //!     %% span: qemu::restore > machine::set_clock
 //!     WS->>G: set the clock, which is still at the time of the save [takes {{machine::set_clock}}]
 //!     %% span: claim::wake > qemu::wait_until_ready
 //!     WS->>G: wait until the guest answers over SSH [takes {{qemu::wait_until_ready}}]
-//!     %% span: qemu::wait_until_ready > capabilities::after_resume
-//!     WS->>G: resume each selected capability [takes {{capabilities::after_resume}}]
 //!     %% span: claim::wake > workspace_lease::answered_after
 //!     WS->>DB: read the requests answered from the hibernation's disk since the save
 //!     loop each write answered from the hibernation's disk, in order
@@ -910,12 +916,11 @@ impl<'a> WorkspaceClaim<'a> {
     /// Saves the VM, holding every request through [`WorkspaceClaim::through`], with the runner's
     /// sessions and its usage, `before` plus what the running QEMU process used, and uploads
     /// what `previous` didn't already store. A `Checkpoint` save leaves the VM running; a
-    /// `Hibernate` one kills it and empties [`WorkspaceClaim::vm`]. The save isn't committed
-    /// until the database points at it.
+    /// `Hibernate` one then kills it, empties [`WorkspaceClaim::vm`] and flattens the save. The
+    /// save isn't committed until the database points at it.
     ///
     /// # Assumptions
-    /// - Killing a VM a hibernation stopped never fails: its QEMU process and cgroup are this
-    ///   process's own.
+    /// - Killing the VM never fails: its QEMU process and cgroup are this process's own.
     ///
     /// # Errors
     /// - The VM's usage can't be read, or the file store fails; uploaded objects are then
@@ -934,18 +939,18 @@ impl<'a> WorkspaceClaim<'a> {
         let usage = before.then(vm.usage()?);
         self.generation += 1;
         let directory = Save::directory(self.lease.token(), self.generation);
-        let manifest = match purpose {
-            SnapshotPurpose::Checkpoint => vm.persist(&directory, capability_provider).await,
-            SnapshotPurpose::Hibernate => {
-                let vm = self.vm.take().expect(RUNNING);
-                let (manifest, stopped) = vm.hibernate(&directory).await;
-                stopped
-                    .kill()
-                    .await
-                    .expect("A VM a hibernation stopped can always be killed");
-                manifest
-            }
-        };
+        let mut manifest = vm.snapshot(&directory, purpose, capability_provider).await;
+        if purpose == SnapshotPurpose::Hibernate {
+            self.vm
+                .take()
+                .expect(RUNNING)
+                .kill()
+                .await
+                .expect("A VM this process started can always be killed");
+            manifest = manifest
+                .flatten(self.saves.directory(), self.lease.token())
+                .await;
+        }
         let save = Save {
             directory,
             vm: manifest,

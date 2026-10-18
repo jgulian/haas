@@ -26,7 +26,7 @@ use tracing::instrument;
 
 use self::socket::SocketAdapter;
 use super::{Capability, ResumeFrom};
-use crate::vm::qemu::{Guest, Nic, Qmp, SnapshotPurpose};
+use crate::vm::qemu::{Guest, GuestAgent, Nic, SnapshotPurpose};
 
 pub use self::policy::NetworkPolicy;
 pub(crate) use self::tunnel::{Relay, Routed, TunnelStream};
@@ -228,7 +228,7 @@ impl Capability for Network {
         _live: &mut NetworkLive,
         _from: ResumeFrom,
         _state: NetworkState,
-        _qmp: &Qmp,
+        _guest_agent: &GuestAgent,
         _guest: &Guest,
     ) -> Result<()> {
         Ok(())
@@ -237,7 +237,7 @@ impl Capability for Network {
     /// Detaches nothing, as for `after_resume`, whatever the snapshot is for, and keeps nothing
     /// for the save.
     ///
-    /// Preparing the network capability, before each snapshot:
+    /// Preparing the network capability for a snapshot, before each one:
     ///
     /// ```mermaid
     /// sequenceDiagram
@@ -253,7 +253,7 @@ impl Capability for Network {
         &self,
         _live: &mut NetworkLive,
         _purpose: SnapshotPurpose,
-        _qmp: &Qmp,
+        _guest_agent: &GuestAgent,
         _guest: &Guest,
     ) -> Result<NetworkState> {
         Ok(NetworkState {})

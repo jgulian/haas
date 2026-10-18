@@ -12,7 +12,10 @@ use haas::{
     },
     vm::{
         Resources,
-        qemu::{Accelerator, Base, ImageMetadata, Manifest, Qemu, Recipe, VmImage, VmImageCache},
+        qemu::{
+            Accelerator, Base, ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImage,
+            VmImageCache,
+        },
     },
     workspace::{self, WorkspaceArgs},
 };
@@ -129,11 +132,22 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
         boot.stderr
     );
     reach_gateway(&vm, &metadata.root).await?;
-    vm.persist("saves/persisted", &capability_provider).await;
+    vm.snapshot(
+        "saves/persisted",
+        SnapshotPurpose::Checkpoint,
+        &capability_provider,
+    )
+    .await;
     reach_gateway(&vm, &metadata.root).await?;
 
-    let (manifest, stopped) = vm.hibernate("saves/hibernated").await;
-    stopped.kill().await?;
+    let manifest = vm
+        .snapshot(
+            "saves/hibernated",
+            SnapshotPurpose::Hibernate,
+            &capability_provider,
+        )
+        .await;
+    vm.kill().await?;
     let mut restored = Qemu::restore(
         manifest,
         &directory,
@@ -283,7 +297,12 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
 
     let mut vm = boot(&image, &directory, SMALL, &capability_provider()?).await?;
     assert!(vm.guest().exec("true").await?.success());
-    vm.persist("saves/persisted", &capability_provider()?).await;
+    vm.snapshot(
+        "saves/persisted",
+        SnapshotPurpose::Checkpoint,
+        &capability_provider()?,
+    )
+    .await;
     vm.kill().await?;
 
     Ok(())
@@ -312,7 +331,12 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     );
 
     // A save pauses the guest while it captures memory.
-    vm.persist("saves/persisted", &capability_provider()?).await;
+    vm.snapshot(
+        "saves/persisted",
+        SnapshotPurpose::Checkpoint,
+        &capability_provider()?,
+    )
+    .await;
     let skew = clock_skew(&vm).await?;
     anyhow::ensure!(
         skew < Duration::from_secs(2),
@@ -321,8 +345,14 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
 
     // A restore resumes the guest long after the save captured its clock.
     let before = guest_monotonic(&vm).await?;
-    let (manifest, stopped) = vm.hibernate("saves/hibernated").await;
-    stopped.kill().await?;
+    let manifest = vm
+        .snapshot(
+            "saves/hibernated",
+            SnapshotPurpose::Hibernate,
+            &capability_provider()?,
+        )
+        .await;
+    vm.kill().await?;
     let saved_for = Duration::from_secs(3);
     tokio::time::sleep(saved_for).await;
     let restored = Qemu::restore(
@@ -591,7 +621,7 @@ async fn hibernation_disk_is_consistent_offline() -> anyhow::Result<()> {
     let (image, _) = image().await?;
     let root = tempfile::tempdir()?;
     let directory = vm_directory(root.path(), "vm")?;
-    let vm = boot(
+    let mut vm = boot(
         &image,
         &directory,
         Resources::default(),
@@ -610,8 +640,15 @@ async fn hibernation_disk_is_consistent_offline() -> anyhow::Result<()> {
         .exec("awk '$2 == \"/\" { print $1 }' /proc/mounts")
         .await?;
     assert!(root_device.success(), "{}", root_device.stderr);
-    let (manifest, stopped) = vm.hibernate("saves/hibernated").await;
-    stopped.kill().await?;
+    let manifest = vm
+        .snapshot(
+            "saves/hibernated",
+            SnapshotPurpose::Hibernate,
+            &capability_provider()?,
+        )
+        .await;
+    vm.kill().await?;
+    let manifest = manifest.flatten(&directory, 1).await;
     let (os, workspace) = chains(&directory, &manifest)?;
     assert_eq!((os.len(), workspace.len()), (1, 1));
     assert_eq!(

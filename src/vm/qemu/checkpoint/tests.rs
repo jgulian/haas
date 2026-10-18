@@ -15,11 +15,11 @@ fn a_manifest_keeps_what_its_capabilities_kept() {
             "accelerator": "kvm",
             "machine": "q35",
             "cpu": "host",
-            "capabilities": { "network": { "allow": null, "deny": [] } },
+            "capabilities": { "network": { "allow": null, "deny": [] }, "hibernation": {} },
         },
         "qemu_version": { "qemu": { "major": 9, "minor": 2, "micro": 0 } },
         "platform": "x86_64",
-        "capabilities": { "network": {} },
+        "capabilities": { "network": {}, "hibernation": { "frozen": true } },
     });
 
     let manifest: Manifest = serde_json::from_value(stored.clone()).unwrap();

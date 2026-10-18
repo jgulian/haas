@@ -142,6 +142,7 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
                     "deny": ["files.pythonhosted.org"],
                     "routes": ["10.0.0.5:22"],
                 },
+                "hibernation": {},
             },
         })
     );

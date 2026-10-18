@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use super::error::{ApiError, ErrorBody};
 use crate::{
-    capabilities::{Capabilities, Network, NetworkPolicy},
+    capabilities::{Capabilities, Hibernation, Network, NetworkPolicy},
     database::{Consistency, Database, Keyed, WorkspaceId},
     file_store::{FileStore, ObjectKey},
     vm::{DeviceConfig, Gpu, Resources, Usage, qemu::Recipe},
@@ -156,6 +156,7 @@ pub(super) async fn create(
                     .and_then(|policy| Network::new(policy, config.network.routes))
                     .map_err(|error| ApiError::bad_request(format!("Invalid network: {error}")))?,
             ),
+            hibernation: Some(Hibernation::default()),
         },
     };
     let archive = match multipart.next_field().await? {

@@ -8,9 +8,11 @@
 //! each resume, and closes.
 //!
 //! - [`network`]: the data network, through a relay on this host.
+//! - [`hibernation`]: frozen filesystems in a hibernation, so its disks can answer requests.
 //!
 //! Each capability is a child module that imports this one and the QEMU backend's guest
 //! channels, and never another capability.
+pub(crate) mod hibernation;
 pub(crate) mod network;
 #[cfg(test)]
 mod tests;
@@ -22,11 +24,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::process::Command;
 use tracing::instrument;
 
-use crate::vm::qemu::{Guest, Qmp, SnapshotPurpose};
+use crate::vm::qemu::{Guest, GuestAgent, SnapshotPurpose};
 
+pub use hibernation::Hibernation;
 pub use network::{Network, NetworkManager, NetworkPolicy};
 pub(crate) use network::{Relay, Routed, TunnelStream};
 
+use hibernation::HibernationState;
 use network::NetworkState;
 
 /// How a VM's guest came to be runnable, which a capability's `after_resume` is told.
@@ -37,8 +41,8 @@ pub(crate) enum ResumeFrom {
     Boot,
     /// A checkpoint: the same QEMU process continues once its snapshot is taken.
     Checkpoint,
-    /// A restore: a new QEMU process loaded a save, whichever kind it was, and the guest first
-    /// answers. Each capability gets back the state its `before_snapshot` kept for that save.
+    /// A restore: a new QEMU process loaded a save, whichever kind it was, and started its CPUs.
+    /// Each capability gets back the state its `before_snapshot` kept for that save.
     Restore,
 }
 
@@ -104,9 +108,10 @@ trait Capability {
     ) -> Result<Self::Live>;
 
     /// Runs each time the guest becomes runnable, as `from` says: once it first answers after a
-    /// build, before the setup script, or after a restore, which passes `state`, what
-    /// `before_snapshot` kept for the save; and after the resume that follows a checkpoint.
-    /// Every resume but a restore passes the default state.
+    /// build, before the setup script; as soon as a restore has loaded the save's memory, before
+    /// the clock is set or the guest answers, passing `state`, what `before_snapshot` kept for
+    /// the save; and after the resume that follows a checkpoint. Every resume but a restore
+    /// passes the default state.
     /// Attaches what `before_snapshot` took out, so that it is never in a memory image.
     ///
     /// Resuming a VM's capabilities, each time its guest becomes runnable:
@@ -116,12 +121,19 @@ trait Capability {
     ///     %% title: Resuming a VM's capabilities
     ///     participant WS as Workspace service
     ///     loop each time the guest becomes runnable
-    ///         alt the guest first answers, after a build or a restore
+    ///         alt the guest first answers after a build
     ///             %% span: qemu::wait_until_ready > capabilities::after_resume
-    ///             WS->>WS: resume each selected capability, before the setup script or the next request [takes {{capabilities::after_resume}}]
+    ///             WS->>WS: resume each selected capability, before the setup script [takes {{capabilities::after_resume}}]
+    ///         else a restore loaded the save's memory
+    ///             %% span: qemu::restore > capabilities::after_resume
+    ///             WS->>WS: resume each selected capability with what it kept in the save, before the clock is set
     ///         else a checkpoint resumed the guest
-    ///             %% span: checkpoint::persist > capabilities::after_resume
+    ///             %% span: checkpoint::snapshot > capabilities::after_resume
     ///             WS->>WS: resume each selected capability again
+    ///         end
+    ///         opt the workspace selected hibernation
+    ///             %% span: capabilities::after_resume > hibernation::after_resume
+    ///             WS->>WS: resume the hibernation capability [takes {{hibernation::after_resume}}]
     ///         end
     ///         opt the workspace selected network
     ///             %% span: capabilities::after_resume > network::after_resume
@@ -131,48 +143,47 @@ trait Capability {
     /// ```
     ///
     /// # Errors
-    /// - QMP or the guest fails.
+    /// - The guest agent or the guest fails.
     async fn after_resume(
         &self,
         provider: &Self::Provider,
         live: &mut Self::Live,
         from: ResumeFrom,
         state: Self::State,
-        qmp: &Qmp,
+        guest_agent: &GuestAgent,
         guest: &Guest,
     ) -> Result<()>;
 
     /// Runs before every snapshot, while the guest still runs, and removes what `after_resume`
     /// attached. Returns what the save's manifest keeps for a restore's `after_resume`.
     ///
-    /// Preparing a VM's capabilities, before each snapshot:
+    /// Preparing a VM's capabilities for a snapshot, before each one:
     ///
     /// ```mermaid
     /// sequenceDiagram
     ///     %% title: Preparing a VM's capabilities for a snapshot
     ///     participant WS as Workspace service
-    ///     loop each snapshot
-    ///         alt a checkpoint, which keeps the VM running
-    ///             %% span: checkpoint::persist > capabilities::before_snapshot
-    ///             WS->>WS: prepare each selected capability while the guest still runs, keeping its state for the manifest [takes {{capabilities::before_snapshot}}]
-    ///         else a hibernation, which stops it
-    ///             %% span: checkpoint::hibernate > capabilities::before_snapshot
-    ///             WS->>WS: prepare each selected capability while the guest still runs, keeping its state for the manifest
-    ///         end
+    ///     loop each snapshot, for a checkpoint or a hibernation
+    ///         %% span: checkpoint::snapshot > capabilities::before_snapshot
+    ///         WS->>WS: prepare each selected capability while the guest still runs, keeping its state for the manifest [takes {{capabilities::before_snapshot}}]
     ///         opt the workspace selected network
     ///             %% span: capabilities::before_snapshot > network::before_snapshot
     ///             WS->>WS: prepare the network capability [takes {{network::before_snapshot}}]
+    ///         end
+    ///         opt the workspace selected hibernation
+    ///             %% span: capabilities::before_snapshot > hibernation::before_snapshot
+    ///             WS->>WS: prepare the hibernation capability [takes {{hibernation::before_snapshot}}]
     ///         end
     ///     end
     /// ```
     ///
     /// # Errors
-    /// - QMP or the guest fails.
+    /// - The guest agent or the guest fails.
     async fn before_snapshot(
         &self,
         live: &mut Self::Live,
         purpose: SnapshotPurpose,
-        qmp: &Qmp,
+        guest_agent: &GuestAgent,
         guest: &Guest,
     ) -> Result<Self::State>;
 
@@ -210,6 +221,9 @@ trait Capability {
 pub struct Capabilities {
     /// Without it, the guest reaches nothing beyond its host.
     pub network: Option<Network>,
+    /// Without it, a hibernation's disks may miss writes the guest still held, so a hibernated
+    /// workspace's requests can't be answered from them.
+    pub hibernation: Option<Hibernation>,
 }
 
 /// What each capability's `before_snapshot` kept for a save, one per capability; one the
@@ -219,6 +233,7 @@ pub struct Capabilities {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CapabilityStates {
     network: NetworkState,
+    hibernation: HibernationState,
 }
 
 /// What provides each capability on this host, created once at startup and passed to whatever
@@ -249,8 +264,7 @@ pub struct CapabilityHandles {
 #[derive(Default)]
 pub(crate) struct Lives {
     network: Option<(Network, <Network as Capability>::Live)>,
-    /// What the launch was given, until a restore's first `after_resume` gives it back.
-    states: CapabilityStates,
+    hibernation: Option<(Hibernation, <Hibernation as Capability>::Live)>,
     first_resume: ResumeFrom,
 }
 
@@ -258,12 +272,16 @@ pub(crate) struct Lives {
 #[derive(Clone, Copy)]
 enum Kind {
     Network,
+    Hibernation,
 }
 
 impl Kind {
     /// Every kind of capability, lowest priority first.
-    fn by_priority() -> [Self; 1] {
-        let mut kinds = [(Network::PRIORITY, Self::Network)];
+    fn by_priority() -> [Self; 2] {
+        let mut kinds = [
+            (Network::PRIORITY, Self::Network),
+            (Hibernation::PRIORITY, Self::Hibernation),
+        ];
         kinds.sort_by_key(|(priority, _)| *priority);
 
         kinds.map(|(_, kind)| kind)
@@ -272,19 +290,19 @@ impl Kind {
 
 impl Default for Capabilities {
     /// What a workspace selects when its creator names nothing: the data network, admitting
-    /// every connection.
+    /// every connection, and hibernation.
     fn default() -> Self {
         Self {
             network: Some(Network::default()),
+            hibernation: Some(Hibernation::default()),
         }
     }
 }
 
 impl Capabilities {
     /// Adds each selected capability's devices to `command`, starting what they need from
-    /// `capability_provider` and binding it to `capability_handles`. A restore passes
-    /// `capability_states`, what the save's capabilities kept, and `first_resume`, which hands
-    /// them back to the first `after_resume`; a build passes the default states.
+    /// `capability_provider` and binding it to `capability_handles`. `first_resume` says how the
+    /// guest first becomes runnable.
     ///
     /// # Errors
     /// - A capability's provider can't start what its devices need. What earlier capabilities
@@ -294,7 +312,6 @@ impl Capabilities {
         &self,
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
-        capability_states: CapabilityStates,
         first_resume: ResumeFrom,
         command: &mut Command,
     ) -> Result<Lives> {
@@ -309,10 +326,16 @@ impl Capabilities {
             )),
             None => None,
         };
+        let hibernation = match &self.hibernation {
+            Some(hibernation) => {
+                Some((hibernation.clone(), hibernation.launch(&(), &(), command)?))
+            }
+            None => None,
+        };
 
         Ok(Lives {
             network,
-            states: capability_states,
+            hibernation,
             first_resume,
         })
     }
@@ -325,22 +348,19 @@ impl Lives {
     }
 
     /// Resumes each selected capability, highest priority first, as
-    /// [`Capability::after_resume`] describes. A restore's first resume gives each its state.
+    /// [`Capability::after_resume`] describes, giving each its part of `capability_states`.
     ///
     /// # Errors
-    /// - QMP or the guest fails.
+    /// - The guest agent or the guest fails.
     #[instrument(skip_all)]
     pub(crate) async fn after_resume(
         &mut self,
         capability_provider: &CapabilityProvider,
         from: ResumeFrom,
-        qmp: &Qmp,
+        mut capability_states: CapabilityStates,
+        guest_agent: &GuestAgent,
         guest: &Guest,
     ) -> Result<()> {
-        let mut states = match from {
-            ResumeFrom::Restore => mem::take(&mut self.states),
-            ResumeFrom::Boot | ResumeFrom::Checkpoint => CapabilityStates::default(),
-        };
         for kind in Kind::by_priority().into_iter().rev() {
             match kind {
                 Kind::Network => {
@@ -350,8 +370,22 @@ impl Lives {
                                 &capability_provider.network,
                                 live,
                                 from,
-                                mem::take(&mut states.network),
-                                qmp,
+                                mem::take(&mut capability_states.network),
+                                guest_agent,
+                                guest,
+                            )
+                            .await?;
+                    }
+                }
+                Kind::Hibernation => {
+                    if let Some((hibernation, live)) = &mut self.hibernation {
+                        hibernation
+                            .after_resume(
+                                &(),
+                                live,
+                                from,
+                                mem::take(&mut capability_states.hibernation),
+                                guest_agent,
                                 guest,
                             )
                             .await?;
@@ -367,12 +401,12 @@ impl Lives {
     /// [`Capability::before_snapshot`] describes, and returns what each kept for the save.
     ///
     /// # Errors
-    /// - QMP or the guest fails.
+    /// - The guest agent or the guest fails.
     #[instrument(skip_all)]
     pub(crate) async fn before_snapshot(
         &mut self,
         purpose: SnapshotPurpose,
-        qmp: &Qmp,
+        guest_agent: &GuestAgent,
         guest: &Guest,
     ) -> Result<CapabilityStates> {
         let mut states = CapabilityStates::default();
@@ -380,7 +414,16 @@ impl Lives {
             match kind {
                 Kind::Network => {
                     if let Some((network, live)) = &mut self.network {
-                        states.network = network.before_snapshot(live, purpose, qmp, guest).await?;
+                        states.network = network
+                            .before_snapshot(live, purpose, guest_agent, guest)
+                            .await?;
+                    }
+                }
+                Kind::Hibernation => {
+                    if let Some((hibernation, live)) = &mut self.hibernation {
+                        states.hibernation = hibernation
+                            .before_snapshot(live, purpose, guest_agent, guest)
+                            .await?;
                     }
                 }
             }
@@ -395,6 +438,10 @@ impl Lives {
     /// - A task a capability's live state owns failed.
     #[instrument(skip_all)]
     pub(crate) async fn close(self) -> Result<()> {
+        if let Some((_, live)) = self.hibernation {
+            Hibernation::close(live).await?;
+        }
+
         match self.network {
             Some((_, live)) => Network::close(live).await,
             None => Ok(()),

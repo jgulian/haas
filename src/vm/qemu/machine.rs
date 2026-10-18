@@ -3,14 +3,14 @@
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{sleep, timeout};
 use tracing::{Instrument, info_span, instrument};
 
 use crate::{
-    capabilities::{CapabilityHandles, CapabilityProvider, CapabilityStates},
+    capabilities::{CapabilityHandles, CapabilityProvider},
     vm::Usage,
 };
 
@@ -18,7 +18,7 @@ use super::{
     config::Config,
     control::{Guest, GuestAgent, Qmp, qmp_request},
     host::{QMP_PROBE_TIMEOUT, QMP_STARTUP_TIMEOUT, poll},
-    layout::{DiskChains, Runtime},
+    layout::DiskChains,
     process::Process,
 };
 
@@ -64,7 +64,6 @@ impl Machine {
         platform: String,
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
-        capability_states: CapabilityStates,
     ) -> Result<Self> {
         let mut process = Process::spawn(
             &config,
@@ -74,10 +73,9 @@ impl Machine {
             restore_version.is_some(),
             capability_provider,
             capability_handles,
-            capability_states,
         )?;
 
-        let version = wait_for_qmp(&mut process, &Runtime::of(&directory).qemu_log()).await?;
+        let version = wait_for_qmp(&mut process).await?;
         if let Some(expected) = restore_version {
             ensure!(
                 &version == expected,
@@ -177,12 +175,13 @@ impl Machine {
 }
 
 /// Waits for the QMP socket to answer and returns the QEMU version.
-async fn wait_for_qmp(process: &mut Process, log: &Path) -> Result<Value> {
+async fn wait_for_qmp(process: &mut Process) -> Result<Value> {
     let socket = process.sockets.qmp();
+    let log = process.log.clone();
 
     poll(QMP_STARTUP_TIMEOUT, "QMP startup timed out", || {
         let exited = process.child.try_wait();
-        let socket = &socket;
+        let (socket, log) = (&socket, &log);
 
         async move {
             if let Some(status) = exited? {

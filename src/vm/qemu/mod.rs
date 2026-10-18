@@ -2,9 +2,9 @@
 //! immutable disk files.
 //!
 //! A VM is spawned by [`QemuBuilder::spawn`], runs commands through [`Qemu::guest`], is saved
-//! with [`Qemu::persist`] (keeps running on new overlays) or [`Qemu::hibernate`] (stops it,
-//! leaving a [`Hibernated`] VM to kill), and is started again from a save's [`Manifest`] with
-//! [`Qemu::restore`]. Callers name the directory a save's own files go in, and the manifest
+//! with [`Qemu::snapshot`], and is started again from a save's [`Manifest`] with
+//! [`Qemu::restore`]. A hibernation is a snapshot whose VM is then killed and whose save is
+//! flattened with [`Manifest::flatten`]. Callers name the directory a save's own files go in, and the manifest
 //! lists every file; the workspace service uploads them to the file store. Every VM runs the
 //! secure core plus the [capabilities](crate::capabilities) its configuration selects, which
 //! these operations launch, run before each snapshot and after each resume, and close at the points
@@ -12,7 +12,7 @@
 //!
 //! Start with [`Qemu`], which ties a running [`machine::Machine`] to its guest channel:
 //! - [`machine`]: the running QEMU process, its control clients, and the primitives saves use.
-//! - [`checkpoint`]: persisting, hibernating and restoring a machine, and save manifests.
+//! - [`checkpoint`]: snapshotting and restoring a machine, and save manifests.
 //! - [`process`]: the child process and its command line.
 //! - [`control`]: QMP and guest agent clients for a running VM, and the SSH guest channel.
 //! - [`disk`]: host disk files, from `qemu-img` chains to the ext4 workspace disk.
@@ -59,7 +59,7 @@ use std::{path::Path, time::SystemTime};
 use tracing::instrument;
 
 use crate::{
-    capabilities::{CapabilityHandles, CapabilityProvider},
+    capabilities::{CapabilityHandles, CapabilityProvider, CapabilityStates, ResumeFrom},
     vm::Usage,
 };
 
@@ -68,7 +68,7 @@ pub use checkpoint::{Manifest, SnapshotPurpose};
 pub use config::Accelerator;
 pub(crate) use config::Nic;
 pub use control::Guest;
-pub(crate) use control::Qmp;
+pub(crate) use control::GuestAgent;
 pub(crate) use disk::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
 pub use image::{Base, ImageMetadata, Recipe, VmImage, VmImageCache};
 
@@ -85,11 +85,6 @@ use self::{
 pub struct Qemu {
     machine: Machine,
     guest: Guest,
-}
-
-/// A VM a hibernation stopped, with its guest frozen: all that is left is to kill it.
-pub struct Hibernated {
-    machine: Machine,
 }
 
 impl Qemu {
@@ -114,43 +109,43 @@ impl Qemu {
         Ok(Self { machine, guest })
     }
 
-    /// Takes a crash-consistent save and keeps running. Writes the save's own files, such as
-    /// its memory image, into `save`, a new `/`-separated path relative to the VM directory,
-    /// and returns the manifest naming every file of the save. The guest resumes, with its
-    /// capabilities resumed from `capability_provider`.
-    pub async fn persist(
+    /// Takes a crash-consistent save for `purpose`, as [`checkpoint::snapshot`] describes:
+    /// after a checkpoint the VM keeps running, and after a hibernation it is only left to kill.
+    /// Writes the save's own files, such as its memory image, into `save`, a new `/`-separated
+    /// path relative to the VM directory, and returns the manifest naming every file of the
+    /// save.
+    pub async fn snapshot(
         &mut self,
         save: &str,
+        purpose: SnapshotPurpose,
         capability_provider: &CapabilityProvider,
     ) -> Manifest {
-        checkpoint::persist(&mut self.machine, &self.guest, capability_provider, save).await
-    }
-
-    /// Takes a flat-disk save as `persist` does, leaving the guest stopped and frozen with its
-    /// capabilities prepared for the snapshot, so the VM can only be killed.
-    pub async fn hibernate(mut self, save: &str) -> (Manifest, Hibernated) {
-        let manifest = checkpoint::hibernate(&mut self.machine, &self.guest, save).await;
-
-        (
-            manifest,
-            Hibernated {
-                machine: self.machine,
-            },
+        checkpoint::snapshot(
+            &mut self.machine,
+            &self.guest,
+            capability_provider,
+            save,
+            purpose,
         )
+        .await
     }
 
     /// Starts a new runtime from a save, writing to new overlays on its disks, with the
     /// capabilities the save's configuration selects launched from `capability_provider` and bound to
     /// `capability_handles`. Disk files it
     /// creates are named with `token`, so VMs with different tokens can share `directory`.
+    /// Once the save's memory is loaded, its capabilities resume with what they kept in the
+    /// save, before the guest's clock is set to this host's: the clock resumes at the time of
+    /// the save, and the guest agent refuses to set it while a hibernation's filesystems are
+    /// still frozen.
     ///
     /// # Assumptions
     /// - `directory` holds every file `manifest` lists, and no VM still runs in `directory`.
     ///
     /// # Errors
-    /// - File system, `qemu-img`, capability launch, QEMU launch or migration failures, or a
-    ///   hibernated guest that does not thaw. A partly started runtime is left behind; the next
-    ///   restore replaces it.
+    /// - File system, `qemu-img`, capability launch, QEMU launch or migration failures, a
+    ///   capability that fails to resume, or a guest agent that fails to set the clock. A partly
+    ///   started runtime is left behind; the next restore replaces it.
     #[instrument(name = "restore", skip_all)]
     pub async fn restore(
         manifest: Manifest,
@@ -159,9 +154,9 @@ impl Qemu {
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
     ) -> Result<Self> {
-        Self::new(
+        let mut vm = Self::new(
             checkpoint::restore(
-                manifest,
+                &manifest,
                 directory,
                 token,
                 capability_provider,
@@ -169,7 +164,21 @@ impl Qemu {
             )
             .await?,
         )
-        .await
+        .await?;
+        vm.machine
+            .process
+            .lives
+            .after_resume(
+                capability_provider,
+                ResumeFrom::Restore,
+                manifest.capabilities,
+                &vm.machine.guest_agent,
+                &vm.guest,
+            )
+            .await?;
+        vm.machine.set_clock().await?;
+
+        Ok(vm)
     }
 
     /// The guest, for running commands in it.
@@ -177,9 +186,9 @@ impl Qemu {
         &self.guest
     }
 
-    /// Waits for guest SSH and the guest agent, then resumes the VM's capabilities from
-    /// `capability_provider`, as each must be once its guest first answers after a spawn or a
-    /// restore.
+    /// Waits for guest SSH and the guest agent, then, for a spawned VM, resumes its capabilities
+    /// from `capability_provider`, as each must be once its guest first answers. A restored VM's
+    /// capabilities already resumed in [`Qemu::restore`].
     ///
     /// # Errors
     /// - QEMU exits, or a capability fails to resume.
@@ -190,11 +199,20 @@ impl Qemu {
     ) -> Result<()> {
         self.machine.wait_until_ready(&self.guest).await?;
 
-        let from = self.machine.process.lives.first_resume();
+        if self.machine.process.lives.first_resume() == ResumeFrom::Restore {
+            return Ok(());
+        }
+
         self.machine
             .process
             .lives
-            .after_resume(capability_provider, from, &self.machine.qmp, &self.guest)
+            .after_resume(
+                capability_provider,
+                ResumeFrom::Boot,
+                CapabilityStates::default(),
+                &self.machine.guest_agent,
+                &self.guest,
+            )
             .await
     }
 
@@ -215,12 +233,6 @@ impl Qemu {
         self.machine.usage()
     }
 
-    pub async fn kill(mut self) -> Result<()> {
-        self.machine.kill().await
-    }
-}
-
-impl Hibernated {
     #[instrument(skip_all)]
     pub async fn kill(mut self) -> Result<()> {
         self.machine.kill().await

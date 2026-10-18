@@ -11,17 +11,18 @@
 //!   image/                          ImageFiles: per-VM constants, written once at spawn
 //!     seed.img
 //!     id_ed25519                    copy of the image's SSH key
-//!   runtime/                        Runtime: the live VM's logs and host keys, never saved
-//!     qemu.log
-//!     serial.log
+//!   runtime/                        Runtime: the live VM's host keys, never saved
 //!     known_hosts
-//!   disks/                          DiskFiles: chain positions of both disks; persist and
-//!                                   hibernate remove every file the live chains don't name
+//!   logs/                           Logs: every QEMU process's logs, kept across relaunches
+//!     qemu-<n>.log                  QEMU's stderr, from the n-th process started here
+//!     serial-<n>.log                the guest's serial console, from the same process
+//!   disks/                          DiskFiles: chain positions of both disks; a snapshot
+//!                                   removes every file the live chains don't name
 //!     os-<token>-<n>.qcow2          OS disk: a flat image, or an overlay on the previous position
 //!     workspace-<token>-<n>.raw     flat sparse ext4 workspace disk, labelled WORKSPACE_LABEL
 //!     workspace-<token>-<n>.qcow2   workspace overlay on the previous position
 //!
-//!   <save>/                         chosen by the caller of persist or hibernate, one per save
+//!   <save>/                         chosen by the caller of a snapshot, one per save
 //!     memory.bin                    MEMORY: saved RAM and device state, beside a `.done`
 //!                                   marker while it is written
 //!
@@ -66,6 +67,8 @@ const IMAGE_DIRECTORY: &str = "image";
 
 const DISK_DIRECTORY: &str = "disks";
 
+const LOG_DIRECTORY: &str = "logs";
+
 /// Each disk's chain of file names in `disks/`, base first; the last one is the top.
 ///
 /// # Assumptions
@@ -87,7 +90,7 @@ impl DiskChains {
     }
 }
 
-/// The live VM's logs and host keys inside `runtime/`.
+/// The live VM's host keys inside `runtime/`.
 pub(super) struct Runtime {
     path: PathBuf,
 }
@@ -103,16 +106,54 @@ impl Runtime {
         &self.path
     }
 
-    pub(super) fn qemu_log(&self) -> PathBuf {
-        self.path.join("qemu.log")
-    }
-
-    pub(super) fn serial_log(&self) -> PathBuf {
-        self.path.join("serial.log")
-    }
-
     pub(super) fn known_hosts(&self) -> PathBuf {
         self.path.join("known_hosts")
+    }
+}
+
+/// Every QEMU process's logs inside `logs/`, numbered in the order the processes started. A
+/// restore replaces `runtime/` but never this, so a VM that died leaves its logs for whoever
+/// looks next.
+pub(super) struct Logs {
+    path: PathBuf,
+}
+
+impl Logs {
+    pub(super) fn of(directory: &Path) -> Self {
+        Self {
+            path: directory.join(LOG_DIRECTORY),
+        }
+    }
+
+    /// QEMU's stderr, from process `number`.
+    pub(super) fn qemu(&self, number: u64) -> PathBuf {
+        self.path.join(format!("qemu-{number}.log"))
+    }
+
+    /// The guest's serial console, from process `number`.
+    pub(super) fn serial(&self, number: u64) -> PathBuf {
+        self.path.join(format!("serial-{number}.log"))
+    }
+
+    /// Creates the directory if needed and returns a number above every existing log's, so a
+    /// new process never overwrites an earlier one's logs.
+    ///
+    /// # Errors
+    /// - The directory can't be created or listed.
+    pub(super) fn next_number(&self) -> Result<u64> {
+        std::fs::create_dir_all(&self.path)?;
+        let mut highest = 0;
+        for entry in std::fs::read_dir(&self.path)? {
+            let number = entry?
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".log"))
+                .and_then(|stem| stem.rsplit_once('-'))
+                .and_then(|(_, number)| number.parse().ok());
+            highest = highest.max(number.unwrap_or(0));
+        }
+
+        Ok(highest + 1)
     }
 }
 

@@ -6,15 +6,13 @@ use anyhow::{Context, Result};
 use std::{fs::File, path::Path, process::Stdio};
 use tokio::process::Command;
 
-use crate::capabilities::{
-    CapabilityHandles, CapabilityProvider, CapabilityStates, Lives, ResumeFrom,
-};
+use crate::capabilities::{CapabilityHandles, CapabilityProvider, Lives, ResumeFrom};
 
 use super::{
     super::{
         config::{Config, SERIAL_SLOT},
         layout::{
-            DiskChains, DiskFiles, ImageFiles, OS_DISK, Runtime, WORKSPACE_DISK, disk_format,
+            DiskChains, DiskFiles, ImageFiles, Logs, OS_DISK, Runtime, WORKSPACE_DISK, disk_format,
         },
     },
     Sockets,
@@ -22,10 +20,10 @@ use super::{
 
 /// Builds the command that starts QEMU on the tops of `disks`, with its QMP and guest agent
 /// sockets in `sockets`, the guest channel's network from `channel`, and the devices of the
-/// capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`
-/// and given `capability_states`, which a restore's first resume gives back to them. With
-/// `incoming`, QEMU waits paused for incoming migration. Their devices come after
-/// the channel's card and before the disks, so their fixed slots stay free.
+/// capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`.
+/// With `incoming`, QEMU waits paused for incoming migration. Their devices come after
+/// the channel's card and before the disks, so their fixed slots stay free. QEMU writes its
+/// stderr and the guest's serial console to the logs numbered `log`.
 ///
 /// # Errors
 /// - Paths are not UTF-8, the QEMU log cannot be created, or a capability fails to launch.
@@ -41,10 +39,10 @@ pub(super) fn build(
     channel: &[String],
     capability_provider: &CapabilityProvider,
     capability_handles: &CapabilityHandles,
-    capability_states: CapabilityStates,
     incoming: bool,
+    log: u64,
 ) -> Result<(Command, Lives)> {
-    let logs = Runtime::of(directory);
+    let logs = Logs::of(directory);
     let seed = ImageFiles::of(directory).seed();
     let files = DiskFiles::of(directory);
     let drive_of = |id: &str, chain: &[String]| -> Result<String> {
@@ -56,11 +54,11 @@ pub(super) fn build(
     };
     let mut cmd = Command::new("qemu-system-x86_64");
 
-    cmd.current_dir(logs.path())
+    cmd.current_dir(Runtime::of(directory).path())
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(File::create(logs.qemu_log())?)
+        .stderr(File::create(logs.qemu(log))?)
         .args([
             "-machine",
             &config.machine,
@@ -82,7 +80,7 @@ pub(super) fn build(
             "-monitor",
             "none",
             "-serial",
-            &format!("file:{}", logs.serial_log().display()),
+            &format!("file:{}", logs.serial(log).display()),
             "-qmp",
             &qmp_option(&sockets.qmp())?,
         ])
@@ -105,7 +103,6 @@ pub(super) fn build(
     let lives = config.capabilities.launch(
         capability_provider,
         capability_handles,
-        capability_states,
         first_resume,
         &mut cmd,
     )?;

@@ -7,7 +7,7 @@ mod guest_agent;
 mod qmp;
 mod ssh;
 
-pub(super) use guest_agent::GuestAgent;
+pub(crate) use guest_agent::GuestAgent;
 pub(crate) use qmp::Qmp;
 pub(super) use qmp::qmp_request;
 pub use ssh::Guest;
