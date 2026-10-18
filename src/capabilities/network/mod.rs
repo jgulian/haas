@@ -285,11 +285,20 @@ impl Capability for Network {
 }
 
 /// Attaches the data card, `eth1`, to the relay at the other end of `socket`.
+///
+/// The card uses QEMU's `stream` network, not its `socket` one, though both carry the same
+/// length-prefixed frames. QEMU 10.2's `socket` network reads in a handler of the main loop's
+/// io_uring monitor, which can call it when the socket has nothing to read, and it then aborts
+/// on `assert(size == 0)` in `net_fill_rstate`. The `stream` network waits on a glib watch
+/// instead.
 #[instrument(skip_all)]
 fn attach_data_nic(command: &mut Command, socket: OwnedFd) {
     command.args([
         "-netdev",
-        &format!("socket,id=data,fd={}", socket.as_raw_fd()),
+        &format!(
+            "stream,id=data,addr.type=fd,addr.str={}",
+            socket.as_raw_fd()
+        ),
         "-device",
         &DATA_NIC.device("data"),
     ]);

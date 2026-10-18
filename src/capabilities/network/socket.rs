@@ -1,4 +1,4 @@
-//! Carries Ethernet frames between QEMU's socket network and a relay's attachment. Start at
+//! Carries Ethernet frames between QEMU's stream network and a relay's attachment. Start at
 //! [`SocketAdapter::start`].
 #[cfg(test)]
 mod tests;

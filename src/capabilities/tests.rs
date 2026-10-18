@@ -51,7 +51,7 @@ async fn the_network_capability_attaches_the_data_card_to_its_relay() {
     let arguments = arguments(&command);
     assert_eq!(arguments[0], "-netdev");
     assert!(
-        arguments[1].starts_with("socket,id=data,fd="),
+        arguments[1].starts_with("stream,id=data,addr.type=fd,addr.str="),
         "{}",
         arguments[1]
     );
