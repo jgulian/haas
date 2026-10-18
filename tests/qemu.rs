@@ -21,7 +21,6 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    net::SocketAddr,
     num::{NonZeroU16, NonZeroU32},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -34,7 +33,7 @@ mod shared;
 
 use shared::workspace_thread;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UdpSocket, UnixStream},
     runtime::Runtime,
 };
@@ -151,13 +150,9 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Serves `body` at `/payload` to one HTTP client on a listener at a host address the relay
-/// reaches, in the IP version of `route`; returns the address and the server's task.
-async fn serve_payload(
-    route: &str,
-    body: String,
-) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)> {
-    // The host's source address toward `route` is one the relay can dial.
+/// A listener on the host's own address toward `route`, in the IP version of `route`: the
+/// address a guest would dial to reach a service the host serves on all its addresses.
+async fn listen_on_host_address(route: &str) -> anyhow::Result<TcpListener> {
     let unspecified = if route.starts_with('[') {
         "[::]:0"
     } else {
@@ -165,36 +160,17 @@ async fn serve_payload(
     };
     let probe = UdpSocket::bind(unspecified).await?;
     probe.connect(route).await?;
-    let listener = TcpListener::bind((probe.local_addr()?.ip(), 0)).await?;
-    let address = listener.local_addr()?;
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await?;
-        let mut request = Vec::new();
-        while !request.ends_with(b"\r\n\r\n") {
-            let byte = stream.read_u8().await?;
-            request.push(byte);
-            anyhow::ensure!(request.len() < 8192, "request header too large");
-        }
-        anyhow::ensure!(request.starts_with(b"GET /payload "), "unexpected request");
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(header.as_bytes()).await?;
-        stream.write_all(body.as_bytes()).await?;
-        stream.shutdown().await?;
-        Ok::<_, anyhow::Error>(())
-    });
 
-    Ok((address, server))
+    Ok(TcpListener::bind((probe.local_addr()?.ip(), 0)).await?)
 }
 
 #[tokio::test]
 #[ignore = "requires QEMU and host IPv6"]
-async fn socket_network_tcp_download() -> anyhow::Result<()> {
-    let body = "relay-data-0123456789\n".repeat(16384);
-    let (address, server) = serve_payload("192.0.2.1:80", body.clone()).await?;
-    let (address_v6, server_v6) = serve_payload("[2001:db8::1]:80", body.clone()).await?;
+async fn socket_network_refuses_the_host() -> anyhow::Result<()> {
+    let listeners = [
+        listen_on_host_address("192.0.2.1:80").await?,
+        listen_on_host_address("[2001:db8::1]:80").await?,
+    ];
     let root = tempfile::tempdir()?;
     let (image, _) = image().await?;
     let vm = boot(
@@ -262,18 +238,34 @@ async fn socket_network_tcp_download() -> anyhow::Result<()> {
         dns.stdout,
         dns.stderr
     );
-    for address in [address, address_v6] {
-        let result = tokio::time::timeout(
-            Duration::from_secs(45),
-            vm.guest()
-                .exec(&format!("python3 -c {FETCH} http://{address}/payload")),
-        )
-        .await??;
-        anyhow::ensure!(result.success(), "{address}: {}", result.stderr);
-        assert_eq!(result.stdout, body, "{address}");
+
+    // The relay reaches none of the host's own addresses. It completes the guest's handshake
+    // before it decides, so the guest sees its connection reset rather than refused.
+    for listener in &listeners {
+        let address = listener.local_addr()?;
+        let (host, port) = (address.ip(), address.port());
+        let escape = vm
+            .guest()
+            .exec(&format!(
+                "python3 -c 'import socket\n\
+                 connection = socket.create_connection((\"{host}\", {port}), 5)\n\
+                 try:\n    print(connection.recv(1))\n\
+                 except ConnectionResetError:\n    print(\"reset\")'"
+            ))
+            .await?;
+        assert_eq!(
+            (escape.stdout.as_str(), escape.stderr.as_str()),
+            ("reset\n", ""),
+            "{address}"
+        );
+        // A fixed wait, to show that no connection arrives.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .is_err(),
+            "The guest reached the host's address {address} through the relay"
+        );
     }
-    server.await??;
-    server_v6.await??;
     vm.kill().await?;
     Ok(())
 }
@@ -568,10 +560,6 @@ async fn built(recipe: &Recipe) -> anyhow::Result<(Image, ImageMetadata)> {
 /// Shell that sets `$data` to the name the guest gives the relay's NIC, which differs by
 /// distro.
 const DATA_NIC: &str = "data=$(ip -o link | awk -F': ' '/52:54:00:12:34:57/ { print $2 }')";
-
-/// A guest command that prints the body at the URL its first argument names.
-const FETCH: &str = "'import sys, urllib.request; \
-                     sys.stdout.write(urllib.request.urlopen(sys.argv[1], timeout=30).read().decode())'";
 
 /// A guest command that succeeds when the DNS server at `server` answers a query within five
 /// seconds.

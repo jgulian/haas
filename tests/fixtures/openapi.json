@@ -1053,7 +1053,7 @@
       },
       "NetworkConfig": {
         "type": "object",
-        "description": "Which names the workspace's guest may open TCP connections to, read from the TLS server\nname or HTTP `Host` each connection carries, and which addresses its caller answers instead.\nEach name is a domain name, matched exactly. A refused connection is reset. DNS is always\nanswered. Fixed when the workspace is created.",
+        "description": "Which names the workspace's guest may open TCP connections to, read from the TLS server\nname or HTTP `Host` each connection carries, and which addresses its caller answers instead.\nEach name is a domain name, matched exactly. Whatever the names admit, a connection to the\nservice's host or the networks around it (loopback, private, link-local and shared\naddresses, or a name that resolves to one) is refused; `routes` reach services there. A\nrefused connection is reset. DNS is always answered. Fixed when the workspace is created.",
         "properties": {
           "allow": {
             "type": [

@@ -1,7 +1,7 @@
 //! The network capability: a workspace VM reaches the network only through a relay on its own
 //! host, attached to the guest's data card, `eth1`. Start at [`Network`]. `relay` terminates
-//! the guest's TCP and dials out from the host, as `policy` admits, or hands it to the
-//! workspace's caller; `tunnel` is the relay's side of the caller's tunnel; `socket` carries
+//! the guest's TCP and dials out from the host, as `policy` admits and never to the host
+//! itself or the networks around it, or hands it to the workspace's caller; `tunnel` is the relay's side of the caller's tunnel; `socket` carries
 //! frames between QEMU and an attachment.
 mod policy;
 mod relay;

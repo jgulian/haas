@@ -93,8 +93,10 @@ class NetworkConfig(BaseModel):
     """
     Which names the workspace's guest may open TCP connections to, read from the TLS server
     name or HTTP `Host` each connection carries, and which addresses its caller answers instead.
-    Each name is a domain name, matched exactly. A refused connection is reset. DNS is always
-    answered. Fixed when the workspace is created.
+    Each name is a domain name, matched exactly. Whatever the names admit, a connection to the
+    service's host or the networks around it (loopback, private, link-local and shared
+    addresses, or a name that resolves to one) is refused; `routes` reach services there. A
+    refused connection is reset. DNS is always answered. Fixed when the workspace is created.
     """
 
     model_config = ConfigDict(

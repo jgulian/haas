@@ -1,6 +1,7 @@
 //! The relay: a userspace network stack that terminates the guest's TCP and DNS and carries
-//! them over host sockets, as the workspace's policy admits. Start at [`run`]; [`sniff`] reads
-//! a connection's name from its first bytes.
+//! them over host sockets, as the workspace's policy admits, never to an address on the host's
+//! side. Start at [`run`]; [`connect`] decides which addresses it dials; [`sniff`] reads a
+//! connection's name from its first bytes.
 mod sniff;
 #[cfg(test)]
 mod tests;
@@ -8,7 +9,7 @@ mod tests;
 use std::{
     collections::{BTreeSet, HashMap, hash_map::RandomState},
     hash::{BuildHasher, Hasher},
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -28,7 +29,7 @@ use smoltcp::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{
-        TcpStream, ToSocketAddrs, UdpSocket,
+        TcpStream, ToSocketAddrs, UdpSocket, lookup_host,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
     },
     sync::{Notify, mpsc},
@@ -302,14 +303,18 @@ impl Drop for Connection {
 
 /// Where a connection's other end is.
 enum Peer {
-    /// A host socket dialed to `destination`. Under a `policy`, the relay first reads the
-    /// connection's name, refuses it unless the policy admits it, and dials the name as the
-    /// host resolves it, so the address the guest chose can't pair an admitted name with
-    /// another server; a connection without a name still goes to `destination`.
+    /// A host socket dialed to `destination`, as [`connect`] admits it. Under a `policy`, the
+    /// relay first reads the connection's name, refuses it unless the policy admits it, and
+    /// dials the name as the host resolves it, so the address the guest chose can't pair an
+    /// admitted name with another server; a connection without a name still goes to
+    /// `destination`.
     Host {
         destination: SocketAddr,
         policy: Option<Arc<NetworkPolicy>>,
     },
+    /// A host socket dialed to the host's resolver, for TCP DNS. The resolver is often on the
+    /// host's loopback, which [`connect`] refuses for every other connection.
+    Resolver(SocketAddr),
     /// The workspace's caller, for a connection the guest opened to a routed address. Without
     /// a caller the connection is refused.
     Caller {
@@ -338,7 +343,8 @@ impl Peer {
     /// the connection's name.
     ///
     /// # Errors
-    /// - The policy refuses the connection, dialing fails, or no caller takes it.
+    /// - The policy refuses the connection, [`connect`] refuses its address, dialing fails, or
+    ///   no caller takes it.
     async fn open(
         self,
         from_guest: &mut mpsc::Receiver<Bytes>,
@@ -364,6 +370,9 @@ impl Peer {
                     Some(name) => connect((name, destination.port())).await?,
                     None => connect(destination).await?,
                 }
+            }
+            Peer::Resolver(resolver) => {
+                tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(resolver)).await??
             }
             Peer::Caller {
                 caller,
@@ -457,12 +466,79 @@ impl PeerWriter {
     }
 }
 
-/// Dials `address` from the host.
+/// Dials `address` from the host, as the host resolves it, at the addresses [`beyond_host`]
+/// admits, given the host's [`source_toward`] each. Checking the
+/// resolved addresses, not the name or the address the guest chose, keeps a name that
+/// resolves to the host from reaching it.
 ///
 /// # Errors
-/// - Resolving or connecting fails, or outlives [`CONNECT_TIMEOUT`].
+/// - Resolving or connecting fails, every address it resolves to is on the host's side, or it
+///   outlives [`CONNECT_TIMEOUT`].
 async fn connect(address: impl ToSocketAddrs) -> anyhow::Result<TcpStream> {
-    Ok(tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await??)
+    tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let beyond: Vec<SocketAddr> = lookup_host(address)
+            .await?
+            .filter(|candidate| beyond_host(*candidate, source_toward(*candidate)))
+            .collect();
+        ensure!(
+            !beyond.is_empty(),
+            "The relay refuses to dial addresses on the host's side"
+        );
+
+        Ok(TcpStream::connect(beyond.as_slice()).await?)
+    })
+    .await?
+}
+
+/// Whether `ip` is on the host's side by its kind: a loopback or unspecified address, which
+/// reach the host itself, or a link-local, private, shared or broadcast one, which reach the
+/// networks around it. An IPv4 address mapped into IPv6 counts as itself.
+fn on_host_networks(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_link_local()
+                || ip.is_private()
+                || ip.is_broadcast()
+                || shared(ip)
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local()
+        }
+    }
+}
+
+/// Whether `ip` is in the shared address space, `100.64.0.0/10`, which carrier and VPN
+/// networks use.
+fn shared(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+
+    first == 100 && second & 0b1100_0000 == 0b0100_0000
+}
+
+/// Whether `address` is beyond the host's side, given `source`, the host's own address for a
+/// socket aimed at it: not on the host's networks by its kind, routed (`source` is known), and
+/// not one of the host's own addresses (the host would answer from `address` itself).
+fn beyond_host(address: SocketAddr, source: Option<IpAddr>) -> bool {
+    !on_host_networks(address.ip()) && source.is_some_and(|source| source != address.ip())
+}
+
+/// The host's own address for a socket aimed at `address`, or `None` when the host has no
+/// route to it. Aiming a UDP socket sends nothing, and it follows the host's interfaces as they
+/// come and go.
+fn source_toward(address: SocketAddr) -> Option<IpAddr> {
+    let unspecified: IpAddr = match address {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let probe = std::net::UdpSocket::bind((unspecified, 0)).ok()?;
+    probe.connect(address).ok()?;
+
+    Some(probe.local_addr().ok()?.ip())
 }
 
 /// Reads the guest's first bytes on a connection into `first` until they name it or show it
@@ -627,7 +703,8 @@ fn open_inbound(
 }
 
 /// Relays the guest's IPv4 and IPv6 TCP connections through host sockets, as `policy` admits
-/// them, and its DNS to `resolver`, until either end of the VM's attachment is dropped. DNS to
+/// them and never to an address on the host's side (see [`connect`]), and its DNS to
+/// `resolver`, until either end of the VM's attachment is dropped. DNS to
 /// port 53 on any address, over UDP or TCP, reaches `resolver` whatever the policy, so all of
 /// the guest's plain DNS uses the host's resolver. A connection to one of `routes` goes to the
 /// caller `ends` names when it's opened, whatever the policy, and the connections `ends`
@@ -697,10 +774,7 @@ pub(super) async fn run(
             {
                 let handle = sockets.add(socket);
                 let peer = if flow.destination.port() == DNS_PORT {
-                    Peer::Host {
-                        destination: resolver,
-                        policy: None,
-                    }
+                    Peer::Resolver(resolver)
                 } else if routes.contains(&flow.destination) {
                     Peer::Caller {
                         caller: ends.caller(),
