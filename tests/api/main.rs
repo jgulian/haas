@@ -314,7 +314,7 @@ async fn messages_and_interrupts_are_responses_and_deleting_is_idempotent() -> R
             "/threads",
             json!({
                 "workspace_id": workspace,
-                "harness": "opencode",
+                "harness": "hermes",
                 "tools": [],
                 "metadata": { "model": "gpt-5" },
             }),
@@ -497,7 +497,7 @@ async fn a_subagent_thread_is_covered_by_its_workspace_subscription() -> Result<
     let child = NewThread {
         parent_thread_id: Some(ThreadId(parent)),
         workspace_id: WorkspaceId(workspace),
-        harness: HarnessType::OpenCode,
+        harness: HarnessType::Codex,
         system_prompt: None,
         available_tools: json!([]),
         metadata: ThreadMetadata {

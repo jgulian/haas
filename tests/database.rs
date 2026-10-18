@@ -90,7 +90,7 @@ async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
     let record = database.thread(thread).await?.unwrap();
     assert!(record.alive);
     assert_eq!(record.workspace_id, workspace);
-    assert_eq!(record.harness, HarnessType::OpenCode);
+    assert_eq!(record.harness, HarnessType::Codex);
     assert_eq!(record.available_tools, json!([{ "name": "echo" }]));
 
     database.mark_thread_dead(thread).await?;

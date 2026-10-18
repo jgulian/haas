@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 from sim import scratch
 
 # The opt-in tiers, each its own flag, which --merge runs together.
-TIERS = ["qemu", "sim"]
+TIERS = ["firecracker", "qemu", "sim"]
 PYTHON = ["uv", "run", "--frozen", "--all-packages", "--all-extras"]
 # Only a failed test keeps its tmp_path, for inspection.
 PYTEST = [
@@ -35,6 +35,8 @@ PYTHON_SOURCES = [
     "tests/support/sim",
     "tests/sim",
     "scripts",
+    "src/harness/image/build.py",
+    "src/harness/image/agent.py",
     "src/workspace/claim/guest_tools/runner.py",
     "src/workspace/qemu/image/agent.py",
     "src/workspace/channel/channel.py",
@@ -90,6 +92,14 @@ def main():
         help=f"Run every opt-in tier: {', '.join(f'--{tier}' for tier in TIERS)}",
     )
     parser.add_argument(
+        "--firecracker",
+        action="store_true",
+        help=(
+            "Also build the harness microVM image and run the real Firecracker tests; "
+            "requires KVM and docker"
+        ),
+    )
+    parser.add_argument(
         "--qemu",
         action="store_true",
         help=(
@@ -127,6 +137,11 @@ def main():
         parser.error(
             "Set HAAS_TEST_POSTGRES_URL to a Postgres server whose user can create databases"
         )
+    if args.firecracker:
+        if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+            parser.error("--firecracker needs read and write access to /dev/kvm")
+        if shutil.which("docker") is None:
+            parser.error("docker must be on PATH for --firecracker")
     if args.images and not (args.qemu or args.sim):
         parser.error("--image selects images for --qemu or --sim")
     if args.sim:
@@ -145,6 +160,7 @@ def main():
     # Every temporary file the checks and the HaaS processes they start make lands there.
     scratch.use()
 
+    run(["python3", "src/harness/image/build.py", "--check"])
     run(["cargo", "fmt", "--all", "--", "--check"])
     run(
         [
@@ -166,6 +182,19 @@ def main():
     run(["python3", "scripts/docs.py", "build"])
     run([*PYTEST, "sdk/python", "-ra"])
 
+    if args.firecracker:
+        run(["python3", "src/harness/image/build.py"])
+        run(
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "--lib",
+                "real_firecracker_",
+                "--",
+                "--ignored",
+            ]
+        )
     selected = args.images or [None]
     if args.qemu:
         with machine_lock():

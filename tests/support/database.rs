@@ -41,12 +41,12 @@ pub(super) async fn workspace_thread(
     Ok((workspace, thread))
 }
 
-/// An OpenCode thread on `workspace` whose client answers its model calls.
+/// A Codex thread on `workspace` whose client answers its model calls.
 pub(super) fn new_thread(workspace: WorkspaceId, parent: Option<ThreadId>) -> NewThread {
     NewThread {
         parent_thread_id: parent,
         workspace_id: workspace,
-        harness: HarnessType::OpenCode,
+        harness: HarnessType::Codex,
         system_prompt: Some("Answer briefly.".into()),
         available_tools: json!([{ "name": "echo" }]),
         metadata: ThreadMetadata {

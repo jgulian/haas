@@ -38,6 +38,7 @@
 pub mod api;
 pub mod database;
 pub mod file_store;
+pub mod harness;
 #[cfg(doc)]
 mod project;
 pub mod service;

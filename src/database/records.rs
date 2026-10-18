@@ -252,19 +252,17 @@ pub struct ThreadMetadata {
     /// The name the thread's parent shows for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// OpenCode's agent profile, such as `explore`. Codex ignores it.
+    /// The harness's agent profile for the thread, such as `explore`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// Codex's reasoning effort, such as `high`. OpenCode ignores it.
+    /// The reasoning effort the thread's model calls ask for, such as `high`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     /// A forked child's last row copied from its parent: its own log starts after it. Only a
     /// spawn sets it; the API rejects it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_through: Option<EventId>,
-    /// How many ancestors the thread has, 0 for a root. OpenCode's `task` refuses past its depth
-    /// limit, and a child's OpenCode session gets its subagent's permissions; Codex ignores it.
-    /// Only a spawn sets it; the API rejects it.
+    /// How many ancestors the thread has, 0 for a root. Only a spawn sets it; the API rejects it.
     #[serde(default)]
     pub depth: u32,
     /// Who makes the thread's model calls. A subagent's child takes its parent's.

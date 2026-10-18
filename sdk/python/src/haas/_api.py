@@ -256,13 +256,11 @@ class ThreadMetadata(BaseModel):
     )
     agent: str | None = None
     """
-    OpenCode's agent profile, such as `explore`. Codex ignores it.
+    The harness's agent profile for the thread, such as `explore`.
     """
     depth: Annotated[int | None, Field(ge=0)] = None
     """
-    How many ancestors the thread has, 0 for a root. OpenCode's `task` refuses past its depth
-    limit, and a child's OpenCode session gets its subagent's permissions; Codex ignores it.
-    Only a spawn sets it; the API rejects it.
+    How many ancestors the thread has, 0 for a root. Only a spawn sets it; the API rejects it.
     """
     forked_through: int | None = None
     model: str
@@ -279,7 +277,7 @@ class ThreadMetadata(BaseModel):
     """
     reasoning_effort: str | None = None
     """
-    Codex's reasoning effort, such as `high`. OpenCode ignores it.
+    The reasoning effort the thread's model calls ask for, such as `high`.
     """
 
 
@@ -633,7 +631,7 @@ class CreateThread(BaseModel):
         extra="forbid",
         frozen=True,
     )
-    harness: Literal["opencode", "codex"]
+    harness: Literal["codex", "hermes"]
     idempotency_key: str | None = None
     """
     A retry with the same key gets the thread the first attempt created.

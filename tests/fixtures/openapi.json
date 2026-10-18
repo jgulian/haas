@@ -968,8 +968,8 @@
       "HarnessType": {
         "type": "string",
         "enum": [
-          "opencode",
-          "codex"
+          "codex",
+          "hermes"
         ]
       },
       "Interrupt": {
@@ -1410,12 +1410,12 @@
               "string",
               "null"
             ],
-            "description": "OpenCode's agent profile, such as `explore`. Codex ignores it."
+            "description": "The harness's agent profile for the thread, such as `explore`."
           },
           "depth": {
             "type": "integer",
             "format": "int32",
-            "description": "How many ancestors the thread has, 0 for a root. OpenCode's `task` refuses past its depth\nlimit, and a child's OpenCode session gets its subagent's permissions; Codex ignores it.\nOnly a spawn sets it; the API rejects it.",
+            "description": "How many ancestors the thread has, 0 for a root. Only a spawn sets it; the API rejects it.",
             "minimum": 0
           },
           "forked_through": {
@@ -1449,7 +1449,7 @@
               "string",
               "null"
             ],
-            "description": "Codex's reasoning effort, such as `high`. OpenCode ignores it."
+            "description": "The reasoning effort the thread's model calls ask for, such as `high`."
           }
         },
         "additionalProperties": false

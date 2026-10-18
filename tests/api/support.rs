@@ -136,7 +136,7 @@ impl Server {
                 "/threads",
                 json!({
                     "workspace_id": workspace,
-                    "harness": "opencode",
+                    "harness": "hermes",
                     "tools": tools,
                     "metadata": { "model": "gpt-5" },
                 }),

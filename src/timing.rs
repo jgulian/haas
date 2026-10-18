@@ -15,13 +15,6 @@ use std::time::Duration;
 
 use chrono::Utc;
 
-/// How long a harness manager's claim on a thread lasts without renewal. A manager that dies
-/// holding a thread releases it this long after its last renewal.
-pub(crate) const THREAD_LEASE: Duration = Duration::from_secs(30);
-
-/// How often a harness manager renews a thread lease while its session waits.
-pub(crate) const THREAD_RENEW_INTERVAL: Duration = Duration::from_secs(10);
-
 /// How long a workspace service's claim on a workspace lasts without renewal. A service that
 /// dies holding a workspace releases it this long after its last renewal.
 pub(crate) const WORKSPACE_LEASE: Duration = Duration::from_secs(30);
@@ -52,9 +45,3 @@ pub(crate) const RUNNER_ATTEMPTS: u32 = 3;
 
 /// How long a workspace waits before retrying a failed runner call.
 pub(crate) const RUNNER_RETRY_DELAY: Duration = Duration::from_secs(1);
-
-/// The current time in Unix milliseconds: what harnesses log as event times and wake times, and
-/// what the harness manager compares wake times with.
-pub(crate) fn unix_millis() -> u64 {
-    u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default()
-}
