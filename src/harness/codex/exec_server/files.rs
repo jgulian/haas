@@ -73,7 +73,7 @@ async fn read_file(
     file_store: &dyn FileStore,
 ) -> Result<Value, ErrorAnswer> {
     let path = workspace_path(&read.path)?;
-    let key = match ask_workspace(calls, WorkspaceTool::ReadFile { path }).await {
+    let key = match ask_workspace(calls, WorkspaceTool::ReadFile { path }, None).await {
         Some(WorkspaceResult::File { key, .. }) => key,
         answer => return Err(failure(answer)),
     };
@@ -102,7 +102,7 @@ async fn write_file(
         path,
         key: key.as_str().to_owned(),
     };
-    match ask_workspace(calls, tool).await {
+    match ask_workspace(calls, tool, None).await {
         Some(WorkspaceResult::Written) => Ok(json!({})),
         answer => Err(failure(answer)),
     }
@@ -136,7 +136,7 @@ async fn run_script(
     ];
     let mut request = shell(argv, "/".to_owned());
     request.stdin = contents;
-    let command = match ask_workspace(calls, WorkspaceTool::Shell(request)).await {
+    let command = match ask_workspace(calls, WorkspaceTool::Shell(request), None).await {
         Some(WorkspaceResult::Command(command)) => command,
         answer => return Err(failure(answer)),
     };

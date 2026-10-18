@@ -11,6 +11,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
+use super::CodexToolCall;
 use crate::{
     harness::contract::{ToolDefinition, ToolResult},
     tools::ToolCall,
@@ -66,9 +67,7 @@ struct RawMessage {
 pub(super) struct DynamicToolCall {
     /// Codex's ID for its request, which the answer names.
     request_id: Value,
-    pub(super) thread: String,
-    /// The model's ID for the call.
-    pub(super) call_id: String,
+    pub(super) tool_call: CodexToolCall,
     pub(super) call: ToolCall,
 }
 
@@ -90,11 +89,26 @@ enum Message {
 }
 
 impl AppServer {
-    /// Starts `codex app-server` with `codex_home` as its home, and opens the connection.
+    /// Starts `codex app-server` with the existing `codex_home` as its home, and opens the
+    /// connection. Threads' commands and file operations go to the exec-server at
+    /// `exec_server_url`, the only environment Codex is given: without `include_local = false`,
+    /// Codex adds its own machine to every resumed thread.
     ///
     /// # Errors
-    /// Codex can't start, or doesn't answer `initialize`.
-    pub(super) async fn start(codex: &Path, codex_home: &Path) -> Result<Self> {
+    /// Codex's environments can't be written, or Codex can't start or doesn't answer
+    /// `initialize`.
+    pub(super) async fn start(
+        codex: &Path,
+        codex_home: &Path,
+        exec_server_url: &str,
+    ) -> Result<Self> {
+        let environments = codex_home.join("environments.toml");
+        let toml = format!(
+            "default = \"{WORKSPACE_ENVIRONMENT}\"\ninclude_local = false\n\n[[environments]]\n\
+             id = \"{WORKSPACE_ENVIRONMENT}\"\nurl = \"{exec_server_url}\"\n"
+        );
+        std::fs::write(&environments, toml)
+            .with_context(|| format!("write {}", environments.display()))?;
         let mut child = Command::new(codex)
             .arg("app-server")
             .env("CODEX_HOME", codex_home)
@@ -113,7 +127,7 @@ impl AppServer {
             unread: VecDeque::new(),
         };
 
-        // `environment/add` and a thread's `environments` are experimental.
+        // A thread's `environments` are experimental.
         let params = json!({
             "clientInfo": {"name": "haas", "version": env!("CARGO_PKG_VERSION")},
             "capabilities": {"experimentalApi": true},
@@ -125,31 +139,20 @@ impl AppServer {
 
     /// Starts a thread on `model`, working in the workspace's `workdir`, and returns its ID. Its
     /// model calls go to the Responses API at `model_provider_url`, its commands and file
-    /// operations to the exec-server at `exec_server_url`, and calls to its own `tools` come back
-    /// as [`CodexMessage::ToolCall`]. It asks for no approvals, since nothing would give them, runs
+    /// operations to the workspace, and calls to its own `tools` come back as
+    /// [`CodexMessage::ToolCall`]. It asks for no approvals, since nothing would give them, runs
     /// commands without Codex's sandbox, since the microVM is the boundary, and has no
     /// `request_user_input` tool.
     ///
     /// # Errors
-    /// Codex refuses the environment or the thread, or its answer has no thread ID.
+    /// Codex refuses the thread, or its answer has no thread ID.
     pub(super) async fn start_thread(
         &mut self,
         model: &str,
         workdir: &str,
         tools: &[ToolDefinition],
         model_provider_url: &str,
-        exec_server_url: &str,
     ) -> Result<String> {
-        let environment =
-            json!({"environmentId": WORKSPACE_ENVIRONMENT, "execServerUrl": exec_server_url});
-        self.request("environment/add", environment).await?;
-
-        let config = json!({
-            format!("model_providers.{MODEL_PROVIDER}.name"): MODEL_PROVIDER,
-            format!("model_providers.{MODEL_PROVIDER}.base_url"): model_provider_url,
-            format!("model_providers.{MODEL_PROVIDER}.wire_api"): "responses",
-            "tools.experimental_request_user_input.enabled": false,
-        });
         let tools: Vec<Value> = tools
             .iter()
             .map(|tool| {
@@ -168,7 +171,7 @@ impl AppServer {
             "environments": [{"environmentId": WORKSPACE_ENVIRONMENT, "cwd": workdir}],
             "approvalPolicy": "never",
             "sandbox": "danger-full-access",
-            "config": config,
+            "config": model_provider_config(model_provider_url),
             "dynamicTools": tools,
         });
         let started = self.request("thread/start", params).await?;
@@ -178,12 +181,41 @@ impl AppServer {
         Ok(thread.to_owned())
     }
 
+    /// Resumes `thread` from its rollout file at `path`, on `model`, which Codex would otherwise
+    /// swap for its default. Everything else [`Self::start_thread`] set is in the file, except
+    /// where its model calls go, which is `model_provider_url` again.
+    ///
+    /// # Errors
+    /// Codex refuses to resume it.
+    pub(super) async fn resume_thread(
+        &mut self,
+        thread: &str,
+        path: &Path,
+        model: &str,
+        model_provider_url: &str,
+    ) -> Result<()> {
+        let params = json!({
+            "threadId": thread,
+            "path": path,
+            "model": model,
+            "modelProvider": MODEL_PROVIDER,
+            "config": model_provider_config(model_provider_url),
+        });
+        self.request("thread/resume", params).await?;
+        Ok(())
+    }
+
     /// Starts a turn on the idle `thread` with the user's `text`, and returns the turn's ID.
+    /// Without `text`, the model picks up from the thread's history as it stands.
     ///
     /// # Errors
     /// Codex refuses the turn, or its answer has no turn ID.
-    pub(super) async fn start_turn(&mut self, thread: &str, text: &str) -> Result<String> {
-        let params = json!({"threadId": thread, "input": text_input(text)});
+    pub(super) async fn start_turn(&mut self, thread: &str, text: Option<&str>) -> Result<String> {
+        let input = match text {
+            Some(text) => json!([{"type": "text", "text": text}]),
+            None => json!([]),
+        };
+        let params = json!({"threadId": thread, "input": input});
         let started = self.request("turn/start", params).await?;
         let Some(turn) = started["turn"]["id"].as_str() else {
             bail!("Codex started a turn without an ID: {started}");
@@ -284,8 +316,10 @@ impl AppServer {
                 Ok(Message::FromCodex(CodexMessage::ToolCall(
                     DynamicToolCall {
                         request_id,
-                        thread: params.thread_id,
-                        call_id: params.call_id,
+                        tool_call: CodexToolCall {
+                            thread: params.thread_id,
+                            call_id: params.call_id,
+                        },
                         call: ToolCall {
                             name: params.tool,
                             arguments: params.arguments,
@@ -303,7 +337,13 @@ impl AppServer {
     }
 }
 
-/// A turn's input of one text item.
-fn text_input(text: &str) -> Value {
-    json!([{"type": "text", "text": text}])
+/// The configuration that sends a thread's model calls to the Responses API at `url`, and leaves
+/// out the `request_user_input` tool.
+fn model_provider_config(url: &str) -> Value {
+    json!({
+        format!("model_providers.{MODEL_PROVIDER}.name"): MODEL_PROVIDER,
+        format!("model_providers.{MODEL_PROVIDER}.base_url"): url,
+        format!("model_providers.{MODEL_PROVIDER}.wire_api"): "responses",
+        "tools.experimental_request_user_input.enabled": false,
+    })
 }

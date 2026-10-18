@@ -7,10 +7,13 @@ use super::answer;
 use crate::{
     file_store::{FileStore, LocalFileStore},
     harness::{
-        codex::{exec_server::INTERNAL_ERROR, host_workspace::answer_on_host},
+        codex::{
+            exec_server::{ExecRequest, INTERNAL_ERROR},
+            host_workspace::answer_on_host,
+        },
         relay::Call,
     },
-    tools::{WorkspaceRequest, WorkspaceResult},
+    tools::WorkspaceResult,
 };
 
 #[tokio::test]
@@ -21,11 +24,11 @@ async fn writing_without_following_symlinks_refuses_a_path_through_a_link() {
     symlink("real", root.path().join("link")).unwrap();
     let file_store: Arc<dyn FileStore> =
         Arc::new(LocalFileStore::open(root.path().join("file-store")).unwrap());
-    let (calls, mut asked) = mpsc::channel::<Call<WorkspaceRequest, WorkspaceResult>>(1);
+    let (calls, mut asked) = mpsc::channel::<Call<ExecRequest, WorkspaceResult>>(1);
     let workspace_store = file_store.clone();
     tokio::spawn(async move {
         while let Some(call) = asked.recv().await {
-            let answer = answer_on_host(&call.request, &*workspace_store).await;
+            let answer = answer_on_host(&call.request.workspace, &*workspace_store).await;
             call.answer(answer);
         }
     });

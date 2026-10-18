@@ -1,18 +1,39 @@
 //! This machine standing in for a workspace's VM in tests, so that Codex's workspace requests
-//! really run. Start at [`answer_on_host`].
+//! really run. Start at [`exec_server_on_host`].
 
-use std::{io::ErrorKind, path::Path, process::Stdio};
+use std::{io::ErrorKind, path::Path, process::Stdio, sync::Arc};
 
 use bytes::Bytes;
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc};
 use uuid::Uuid;
 
+use super::exec_server::{self, ExecRequest, WorkspaceCalls};
 use crate::{
     file_store::{FileStore, ObjectKey},
     tools::{
         CommandResult, FileError, ShellRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool,
     },
 };
+
+/// Starts an exec-server whose workspace requests this machine answers as they come, and returns
+/// its URL, its caller and each request it answered. File contents move through `file_store`.
+pub(super) async fn exec_server_on_host(
+    file_store: Arc<dyn FileStore>,
+) -> (String, WorkspaceCalls, mpsc::UnboundedReceiver<ExecRequest>) {
+    let mut exec = exec_server::start(file_store.clone()).await.unwrap();
+    let url = exec.url().to_owned();
+    let caller = exec.caller();
+    let (answered, requests) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(call) = exec.next_call().await {
+            let answer = answer_on_host(&call.request.workspace, &*file_store).await;
+            // Fails only once the test stopped looking at the requests.
+            let _ = answered.send(call.request.clone());
+            call.answer(answer);
+        }
+    });
+    (url, caller, requests)
+}
 
 /// Answers a workspace request as the workspace would, on this machine.
 pub(super) async fn answer_on_host(

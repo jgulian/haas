@@ -1,5 +1,5 @@
 //! The exec-server protocol, served to Codex so that its commands and file operations run in the
-//! workspace. Codex connects over WebSocket to the environment `environment/add` names, as
+//! workspace. Codex connects over WebSocket to the environment its `environments.toml` names, as
 //! JSON-RPC without the `jsonrpc` field, and each request becomes workspace requests for the
 //! relay's owner to answer.
 //!
@@ -8,7 +8,8 @@
 //! Codex's `exec_command` waits on its own yield time, so a long command shows the model as still
 //! running until it exits. Processes that read input, with a terminal or piped standard input,
 //! are refused: feeding one would mean polling the workspace's `write_stdin`, which waits a fixed
-//! time instead of for output. [`files`] answers file operations. Start at [`start`].
+//! time instead of for output. Each process's request names the model's tool call it runs for.
+//! [`files`] answers file operations. Start at [`start`].
 mod files;
 
 use std::{
@@ -37,6 +38,7 @@ use tokio::{
 use url::Url;
 use uuid::Uuid;
 
+use super::CodexToolCall;
 use crate::{
     file_store::FileStore,
     harness::relay::{Call, Relay, ask},
@@ -52,10 +54,29 @@ const INVALID_REQUEST: i64 = -32600;
 /// The JSON-RPC error code for any other failure.
 const INTERNAL_ERROR: i64 = -32603;
 
-/// An exec-server whose URL `environment/add` takes, and whose calls are workspace requests.
-pub(super) type ExecServer = Relay<WorkspaceRequest, WorkspaceResult>;
+/// An exec-server whose URL Codex's `environments.toml` names, and whose calls are workspace
+/// requests.
+pub(super) type ExecServer = Relay<ExecRequest, WorkspaceResult>;
 
-type WorkspaceCalls = mpsc::Sender<Call<WorkspaceRequest, WorkspaceResult>>;
+/// Where the exec-server asks for workspace requests: its relay's [`Relay::caller`].
+pub(super) type WorkspaceCalls = mpsc::Sender<Call<ExecRequest, WorkspaceResult>>;
+
+/// A workspace request Codex made, and the model's tool call it runs for when Codex names one: a
+/// process names its call, a file operation doesn't.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ExecRequest {
+    pub(super) workspace: WorkspaceRequest,
+    pub(super) tool_call: Option<CodexToolCall>,
+}
+
+/// How a process Codex started ended, from the workspace's answer to its command. A command the
+/// workspace couldn't run exits with code -1, printing why to its standard error.
+pub(super) struct ProcessEnd {
+    pub(super) output: String,
+    pub(super) printed_to_stderr: bool,
+    pub(super) exit_code: i32,
+    pub(super) wall_time_ms: u64,
+}
 
 /// A request or notification from Codex.
 #[derive(Deserialize)]
@@ -86,6 +107,15 @@ struct ProcessStart {
     env: BTreeMap<String, String>,
     tty: bool,
     pipe_stdin: bool,
+    metadata: Option<ProcessMetadata>,
+}
+
+/// The tool call a process runs for, in `process/start`'s parameters.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessMetadata {
+    thread_id: String,
+    tool_call_id: String,
 }
 
 /// The parameters of `process/write` and `process/terminate`, as far as they are followed.
@@ -120,6 +150,19 @@ async fn upgrade(
             tracing::warn!(%error, "Codex's exec-server connection failed");
         }
     })
+}
+
+/// Answers Codex's file operation `method` with `params` as the exec-server does, asking the
+/// workspace through `calls`: its result, or the message of the error Codex would get.
+pub(super) async fn answer_file_operation(
+    method: &str,
+    params: Value,
+    calls: &WorkspaceCalls,
+    file_store: &dyn FileStore,
+) -> Result<Value, String> {
+    files::answer(method, params, calls, file_store)
+        .await
+        .map_err(|error| error.message)
 }
 
 /// Answers one connection until Codex closes it, which stops waiting on its processes and file
@@ -210,9 +253,14 @@ fn handle(
         "process/start" => {
             let start: ProcessStart = serde_json::from_value(params)?;
             let shell = start.shell_request()?;
+            let tool_call = start.metadata.map(|metadata| CodexToolCall {
+                thread: metadata.thread_id,
+                call_id: metadata.tool_call_id,
+            });
             let process = running.spawn(run_process(
                 start.process_id.clone(),
                 shell,
+                tool_call,
                 calls.clone(),
                 outgoing.clone(),
             ));
@@ -320,21 +368,55 @@ fn workspace_path(uri: &str) -> Result<String> {
     Ok(path)
 }
 
-/// Asks the relay's owner to run `tool` in the workspace: `None` once the owner is gone.
-async fn ask_workspace(calls: &WorkspaceCalls, tool: WorkspaceTool) -> Option<WorkspaceResult> {
-    let request = WorkspaceRequest {
+/// Asks the relay's owner to run `tool` in the workspace for `tool_call`: `None` once the owner
+/// is gone.
+async fn ask_workspace(
+    calls: &WorkspaceCalls,
+    tool: WorkspaceTool,
+    tool_call: Option<CodexToolCall>,
+) -> Option<WorkspaceResult> {
+    let workspace = WorkspaceRequest {
         tool,
         checkpoint: false,
     };
-    ask(calls, request).await
+    ask(
+        calls,
+        ExecRequest {
+            workspace,
+            tool_call,
+        },
+    )
+    .await
 }
 
-/// Runs one process through the workspace, then pushes what it printed and how it exited to
-/// Codex. A command the workspace couldn't run exits with code -1, printing why to its standard
-/// error.
+impl From<WorkspaceResult> for ProcessEnd {
+    fn from(result: WorkspaceResult) -> Self {
+        match result {
+            WorkspaceResult::Command(command) => Self {
+                output: command.output,
+                printed_to_stderr: false,
+                exit_code: command.exit_code.expect(
+                    "a shell request without a yield time is answered once its command exits",
+                ),
+                wall_time_ms: command.wall_time_ms,
+            },
+            WorkspaceResult::Error(error) => Self {
+                output: format!("haas: {error}\n"),
+                printed_to_stderr: true,
+                exit_code: -1,
+                wall_time_ms: 0,
+            },
+            other => panic!("the workspace answered a command with {other:?}"),
+        }
+    }
+}
+
+/// Runs one process for `tool_call` through the workspace, then pushes what it printed and how it
+/// exited to Codex.
 async fn run_process(
     process_id: String,
     shell: ShellRequest,
+    tool_call: Option<CodexToolCall>,
     calls: WorkspaceCalls,
     outgoing: mpsc::UnboundedSender<Value>,
 ) {
@@ -346,27 +428,22 @@ async fn run_process(
         // Fails only once Codex has disconnected, and then nobody waits for the process.
         let _ = outgoing.send(json!({"method": method, "params": params}));
     };
-    let Some(result) = ask_workspace(&calls, WorkspaceTool::Shell(shell)).await else {
+    let Some(result) = ask_workspace(&calls, WorkspaceTool::Shell(shell), tool_call).await else {
         return;
     };
-    let (stream, output, exit_code) = match result {
-        WorkspaceResult::Command(command) => (
-            "stdout",
-            command.output,
-            command
-                .exit_code
-                .expect("a shell request without a yield time is answered once its command exits"),
-        ),
-        WorkspaceResult::Error(error) => ("stderr", format!("haas: {error}\n"), -1),
-        other => panic!("the workspace answered a command with {other:?}"),
-    };
-    if !output.is_empty() {
-        let chunk = STANDARD.encode(output);
+    let end = ProcessEnd::from(result);
+    if !end.output.is_empty() {
+        let stream = if end.printed_to_stderr {
+            "stderr"
+        } else {
+            "stdout"
+        };
+        let chunk = STANDARD.encode(end.output);
         notify("process/output", json!({"stream": stream, "chunk": chunk}));
     }
     notify(
         "process/exited",
-        json!({"exitCode": exit_code, "sandboxDenied": false}),
+        json!({"exitCode": end.exit_code, "sandboxDenied": false}),
     );
     notify("process/closed", json!({}));
 }

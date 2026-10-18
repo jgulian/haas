@@ -77,6 +77,9 @@ struct Decoder {
     model: Option<String>,
     /// Tool calls an item reported failed or declined, until their output arrives.
     failed_calls: HashSet<String>,
+    /// Whether a turn started and hasn't ended. A thread rebuilt mid-turn goes on in a Codex turn
+    /// of its own, which is the same turn to HaaS.
+    turn_is_open: bool,
 }
 
 impl Rollouts {
@@ -258,8 +261,15 @@ impl Decoder {
     /// for its tool call's output.
     fn event_msg(&mut self, payload: &Value) -> Option<Event> {
         let error = payload["error"]["message"].as_str().map(str::to_owned);
-        match payload["type"].as_str()? {
-            "task_started" => Some(Event::TurnStarted),
+        let kind = payload["type"].as_str()?;
+        let turn_was_open = self.turn_is_open;
+        match kind {
+            "task_started" => self.turn_is_open = true,
+            "task_complete" | "turn_aborted" => self.turn_is_open = false,
+            _ => {}
+        }
+        match kind {
+            "task_started" => (!turn_was_open).then_some(Event::TurnStarted),
             "task_complete" => Some(Event::TurnFinished {
                 outcome: match error {
                     Some(message) => TurnOutcome::Failed { message },
