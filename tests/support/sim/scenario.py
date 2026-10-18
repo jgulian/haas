@@ -127,9 +127,6 @@ class Scenario:
     async def _steps(
         self, processes: dict[str, Process], marks: list[Recorded]
     ) -> None:
-        def mark(name: str) -> None:
-            marks.append(Recorded(datetime.now(UTC), CLIENT, Mark("client", name)))
-
         served = next(process for process in processes.values() if process.serves_api)
         async with AsyncExitStack() as stack:
             api = await stack.enter_async_context(Api(served.url))
@@ -137,6 +134,14 @@ class Scenario:
             thread = await api.create_thread(
                 workspace, harness=self.harness, model=self.model, tools=self.tools
             )
+
+            def mark(name: str) -> None:
+                fields = {"thread": thread, "workspace": workspace}
+                client_mark = Mark("client", name)
+                marks.append(
+                    Recorded(datetime.now(UTC), CLIENT, client_mark, fields=fields)
+                )
+
             responder = await stack.enter_async_context(api.responder([workspace]))
             sent = 0
             for index, step in enumerate(self.steps, 1):

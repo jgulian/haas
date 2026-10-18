@@ -117,8 +117,16 @@ TRACES = {
         [],
         [
             Span("manager::drive", "haas", 0.0, 0.25, 0.02, 0.23, None, {"thread": 1}),
+            # It takes the thread of the span it runs under.
             Span(
-                "codex::advance", "haas", 0.001, 0.0035, 0.0015, 0.001, "manager::drive"
+                "codex::advance",
+                "haas",
+                0.001,
+                0.0035,
+                0.0015,
+                0.001,
+                "manager::drive",
+                {"thread": 1},
             ),
         ],
         0,
@@ -271,6 +279,7 @@ def test_a_profile_is_trace_events_with_spans_that_overlap_without_nesting_on_la
                 "tid": 1,
                 "name": "client::send",
                 "ts": 250_000,
+                "args": {},
             },
             {
                 "ph": "X",

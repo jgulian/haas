@@ -367,7 +367,7 @@ impl<'a> Holder<'a> {
     /// # Errors
     /// - The archive or a save can't be downloaded, the VM fails to start or save, a request
     ///   fails to run, or the database or file store fails.
-    #[instrument(skip_all)]
+    #[instrument(skip_all, fields(workspace = self.lease.workspace().id.0))]
     pub(super) async fn lifecycle(
         &mut self,
         database: &Database,

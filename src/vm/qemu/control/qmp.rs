@@ -48,7 +48,7 @@ impl Qmp {
 }
 
 // Connecting per command keeps QMP stateless: QEMU serves one QMP client at a
-// time, so a held connection would lock out external clients such as qemu-profile.
+// time, so a held connection would lock out external clients.
 pub(crate) async fn qmp_request(path: &Path, command: &str, arguments: Value) -> Result<Value> {
     let (reader, mut writer) = UnixStream::connect(path).await?.into_split();
     let mut lines = BufReader::new(reader).lines();

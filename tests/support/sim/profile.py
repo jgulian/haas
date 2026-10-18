@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .diagram import CLIENT, Recorded
+from .diagram import CLIENT, INHERITED, Recorded
 
 SECOND = timedelta(seconds=1)
 # A trace event's time and length are in microseconds.
@@ -93,7 +93,7 @@ class Span:
         by a metadata event, and each span a complete event on a lane, its tid, where spans
         that overlap without nesting take different lanes. Its args hold its busy and idle
         times, its parent and its fields. The client's marks are instant events in the pid
-        CLIENT. `otherData` names the HaaS `revision`, HaaS's processes in pid order, and how
+        CLIENT, with their fields as args. `otherData` names the HaaS `revision`, HaaS's processes in pid order, and how
         many spans never ended."""
         ordered = sorted(spans, key=Span._order)
         processes = list(
@@ -112,7 +112,9 @@ class Span:
             ts = _microseconds(span.start)
             if span.process == CLIENT:
                 instant = {"ph": "i", "s": "t", "pid": pids[CLIENT], "tid": 1}
-                events.append(instant | {"name": span.name, "ts": ts})
+                events.append(
+                    instant | {"name": span.name, "ts": ts, "args": span.fields}
+                )
                 continue
             args: dict[str, Any] = {
                 "busy_us": _microseconds(span.busy),
@@ -153,7 +155,10 @@ class Span:
                 continue
             start = event["ts"] / MICROSECONDS
             if event["ph"] == "i":
-                spans.append(cls(event["name"], names[event["pid"]], start, start))
+                process = names[event["pid"]]
+                spans.append(
+                    cls(event["name"], process, start, start, fields=event["args"])
+                )
                 continue
             args = dict(event["args"])
             spans.append(
@@ -171,8 +176,9 @@ class Span:
         return sorted(spans, key=Span._order)
 
     def sample(self) -> dict:
-        """The span as one of a sample's entries."""
-        return {"span": self.name, "start": self.start, "end": self.end}
+        """The span as one of a sample's entries, with the INHERITED fields it has."""
+        own = {key: self.fields[key] for key in INHERITED if key in self.fields}
+        return {"span": self.name, "start": self.start, "end": self.end} | own
 
     def _lane(self, lanes: list[list["Span"]]) -> int:
         """The first of a process's `lanes` the span fits on, counting from 1, added to it.

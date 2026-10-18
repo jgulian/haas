@@ -73,7 +73,9 @@
 
   // `{{a | b}}` is the mean length of every a or b span; `{{a -> b}}` the mean time from the
   // latest end of an `a` to each start of a `b` in the same sample, or to its end with
-  // `end of b`. Null without a measurement.
+  // `end of b`, from an `a` that ran inside it. An `a` and a `b` pair only when they have the
+  // same thread and workspace, where both record them, and an `a` pairs only with the first
+  // `b` after it. Null without a measurement.
   function measure(template, samples) {
     const names = (text) => text.split("|").map((name) => name.trim());
     const [from, to] = template.split("->").map((side) => side.trim());
@@ -86,17 +88,28 @@
         continue;
       }
       const toEnd = to.startsWith("end of ");
-      const targets = names(to.replace(/^end of /, ""));
-      for (const span of sample) {
-        if (!targets.includes(span.span)) continue;
-        const at = toEnd ? span.end : span.start;
+      const targets = sample.filter((span) => names(to.replace(/^end of /, "")).includes(span.span));
+      const reached = (span) => (toEnd ? span.end : span.start);
+      for (const span of targets) {
+        const at = reached(span);
         const ends = sample
           .filter((other) => names(from).includes(other.span) && other.end <= at)
+          .filter((other) => !toEnd || other.start >= span.start)
+          .filter((other) => sameGroup(other, span))
           .map((other) => other.end);
-        if (ends.length) found.push(at - Math.max(...ends));
+        if (!ends.length) continue;
+        const latest = Math.max(...ends);
+        const earlier = targets.some(
+          (other) => other !== span && sameGroup(other, span) && reached(other) >= latest && reached(other) < at,
+        );
+        if (!earlier) found.push(at - latest);
       }
     }
     return found.length ? found.reduce((sum, value) => sum + value, 0) / found.length : null;
+  }
+
+  function sameGroup(a, b) {
+    return ["thread", "workspace"].every((key) => a[key] === undefined || b[key] === undefined || a[key] === b[key]);
   }
 
   function format(seconds) {

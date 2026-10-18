@@ -30,6 +30,8 @@ LIFELINES = {"SDK": "sdk", "API": "api", "HM": "harness", "H": "harness"}
 WORKSPACE = "workspace"
 # The process a scenario's client marks are recorded as, beside HaaS's own.
 CLIENT = "client"
+# The fields a span takes from the spans it runs under, which the docs' timings pair spans by.
+INHERITED = ("thread", "workspace")
 ARROW = re.compile(r"^(\w+)\s*-{1,2}>>?\s*(\w+)\s*:")
 MARK = re.compile(r"^%%\s*(span end|span|client):\s*(.+)$")
 
@@ -64,8 +66,9 @@ class Block:
 class Recorded:
     """A mark the process `process` recorded at `time`, where the client's marks are CLIENT's.
     A span's end also carries how long the span spent running (`busy`) and awaiting (`idle`),
-    which add up to its length. A span's start and end carry its fields and its parent's
-    function, as the trace records them."""
+    which add up to its length. A span's start and end carry its fields, with the INHERITED
+    ones of the spans it runs under that it lacks, and its parent's function, as the trace
+    records them."""
 
     time: datetime
     process: str
@@ -87,10 +90,16 @@ class Recorded:
             kind = {"new": "span", "close": "end"}.get(event["fields"].get("message"))
             if kind is None or "span" not in event:
                 continue
-            fields = dict(event["span"])
+            parents = event.get("spans", [])
+            fields = {
+                key: parent[key]
+                for parent in parents
+                for key in INHERITED
+                if key in parent
+            }
+            fields |= event["span"]
             module = event["target"].rsplit("::", 1)[-1]
             name = f"{module}::{fields.pop('name')}"
-            parents = event.get("spans", [])
             entry = cls(
                 datetime.fromisoformat(event["timestamp"]),
                 process,

@@ -252,7 +252,7 @@ impl Responder {
     }
 
     /// Sends a newly open request to the client.
-    #[instrument(skip_all)]
+    #[instrument(skip_all, fields(thread = request.thread_id.0))]
     async fn offer(&mut self, request: PendingRequest) -> Result<()> {
         self.send(&ServerMessage::Request {
             workspace_id: request.workspace_id,
