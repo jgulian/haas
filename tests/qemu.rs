@@ -195,7 +195,7 @@ async fn socket_network_refuses_the_host() -> anyhow::Result<()> {
         &capability_provider()?,
     )
     .await?;
-    // Wait for cloud-init: SSH readiness alone does not imply boot setup is finished.
+    // Wait for cloud-init to finish booting.
     // The test takes about 20 seconds.
     let booted = tokio::time::timeout(
         Duration::from_secs(55),
@@ -206,9 +206,7 @@ async fn socket_network_refuses_the_host() -> anyhow::Result<()> {
     anyhow::ensure!(booted.success(), "{}", booted.stderr);
     let routes = vm
         .guest()
-        .exec(
-            "ip -4 route get 198.51.100.10; ip -4 route get 10.0.2.2; ip -6 route get 2001:db8::10",
-        )
+        .exec("ip -4 route get 198.51.100.10; ip -6 route get 2001:db8::10")
         .await?;
     anyhow::ensure!(routes.success(), "{}", routes.stderr);
     let lines: Vec<_> = routes
@@ -217,27 +215,7 @@ async fn socket_network_refuses_the_host() -> anyhow::Result<()> {
         .filter(|line| !line.trim_start().starts_with("cache"))
         .collect();
     assert!(lines[0].contains("src 192.0.2.2"), "{}", routes.stdout);
-    assert!(lines[1].contains("src 10.0.2.15"), "{}", routes.stdout);
-    assert!(lines[2].contains("src fd00::2"), "{}", routes.stdout);
-
-    // QEMU's network reaches neither the host's loopback services nor its DNS.
-    let loopback = TcpListener::bind("127.0.0.1:0").await?;
-    let loopback_port = loopback.local_addr()?.port();
-    let escape = vm
-        .guest()
-        .exec(&format!(
-            "python3 -c 'import socket; socket.create_connection((\"10.0.2.2\", {loopback_port}), 5)'"
-        ))
-        .await?;
-    assert!(!escape.success(), "{} {}", escape.stdout, escape.stderr);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), loopback.accept())
-            .await
-            .is_err(),
-        "The guest reached the host's loopback through QEMU's network"
-    );
-    let qemu_dns = vm.guest().exec(&dns_query("10.0.2.3")).await?;
-    assert!(!qemu_dns.success(), "{}", qemu_dns.stdout);
+    assert!(lines[1].contains("src fd00::2"), "{}", routes.stdout);
 
     // The relay answers DNS, and the guest's resolver asks it.
     let dns = vm
@@ -383,6 +361,101 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         "the guest's monotonic clock advanced {elapsed:?} across a {saved_for:?} save"
     );
     restored.kill().await?;
+
+    Ok(())
+}
+
+/// A guest program for the relay test: it sends `GUEST_MESSAGES` large messages on the
+/// `relay` channel while receiving the host's until `done`, then reports which it received
+/// and whether each came whole.
+const RELAY_PROGRAM: &str = r#"
+import sys, threading
+sys.path.insert(0, "/usr/local/lib/haas")
+from channel import Channel
+channel = Channel.connect("relay")
+def send():
+    for n in range(1, 41):
+        channel.send({"n": n, "data": "g" * 300000})
+sender = threading.Thread(target=send)
+sender.start()
+received = []
+whole = True
+while True:
+    message = channel.receive()
+    if message.get("done"):
+        break
+    received.append(message["n"])
+    whole = whole and message["data"] == "h" * 300000
+sender.join()
+channel.send({"received": received, "whole": whole})
+"#;
+
+const GUEST_MESSAGES: u64 = 40;
+const HOST_MESSAGES: u64 = 40;
+
+/// A relay message's number, if it came whole.
+fn relay_number(message: &Value) -> Option<u64> {
+    let whole = message["data"]
+        .as_str()
+        .is_some_and(|data| data == "g".repeat(300_000));
+    message["n"].as_u64().filter(|_| whole)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires QEMU"]
+async fn channel_messages_cross_a_checkpoint_once_whole_and_in_order() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (image, _) = image().await?;
+    let directory = vm_directory(root.path(), "vm")?;
+    let mut vm = boot(&image, &directory, SMALL, &capability_provider()?).await?;
+    let mut relay = vm.channel("relay");
+    let started = vm
+        .guest()
+        .exec(&format!(
+            "setsid python3 -B -c '{RELAY_PROGRAM}' </dev/null >/dev/null 2>&1 &"
+        ))
+        .await?;
+    anyhow::ensure!(started.success(), "the relay program didn't start");
+
+    // Both sides stream lines of 300 KB, more than the window holds, while the checkpoint
+    // stops the guest, so messages are in flight, some partly written, both ways.
+    let sender = relay.sender();
+    let sending = tokio::spawn(async move {
+        for n in 1..=HOST_MESSAGES {
+            sender
+                .send(&json!({ "n": n, "data": "h".repeat(300_000) }))
+                .await?;
+        }
+        sender.send(&json!({ "done": true })).await
+    });
+    let (count, mut counted) = tokio::sync::watch::channel(0);
+    let receiving = tokio::spawn(async move {
+        let mut received = Vec::new();
+        while received.len() < GUEST_MESSAGES as usize {
+            received.push(relay_number(&relay.receive().await?));
+            count.send_replace(received.len());
+        }
+        let report: Value = relay.receive().await?;
+
+        anyhow::Ok((received, report))
+    });
+    counted.wait_for(|count| *count >= 5).await?;
+    vm.snapshot(
+        "saves/checkpoint",
+        SnapshotPurpose::Checkpoint,
+        &capability_provider()?,
+    )
+    .await;
+
+    sending.await??;
+    let (received, report) = receiving.await??;
+    let expected: Vec<_> = (1..=GUEST_MESSAGES).map(Some).collect();
+    assert_eq!(received, expected);
+    assert_eq!(
+        report,
+        json!({ "received": (1..=HOST_MESSAGES).collect::<Vec<_>>(), "whole": true })
+    );
+    vm.kill().await?;
 
     Ok(())
 }
@@ -533,7 +606,6 @@ async fn boot(
 ) -> anyhow::Result<Qemu> {
     let mut vm = Qemu::builder(&image.disk)
         .seed(&image.seed)
-        .identity(&image.identity_file)
         .accelerator(accelerator())
         .resources(resources)
         .spawn(

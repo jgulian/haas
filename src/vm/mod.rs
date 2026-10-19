@@ -1,7 +1,9 @@
 //! Virtual machines behind workspaces. [`qemu`] is the only backend, and workspaces drive it
-//! directly; this module holds only what is independent of it: command output, host usage,
-//! the devices a workspace's VM is given, shell quoting and durable file helpers. Start at
+//! directly; this module holds only what is independent of it: the [`channel`]s between host
+//! and guest, command output, host usage, the devices a workspace's VM is given, shell quoting
+//! and durable file helpers. Start at
 //! [`qemu::Qemu`].
+pub mod channel;
 mod devices;
 mod fs;
 pub mod qemu;

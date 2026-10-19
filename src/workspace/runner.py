@@ -5,7 +5,7 @@ The `git_root` and `status` operations name no single session and only read the 
 Every command runs under a detached supervisor that owns its stdin, merges its output into
 `<sessions>/<id>/output` and writes `exit` when it ends. Times are the guest's `CLOCK_MONOTONIC`
 in seconds, which skips the time the VM spends saved. Each operation returns quickly and is
-safe to repeat, so the caller can retry one whose SSH connection failed. Standard library
+safe to repeat, so the caller can retry one whose call failed. Standard library
 only, Python 3.9 or newer.
 """
 

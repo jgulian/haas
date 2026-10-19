@@ -9,9 +9,7 @@ mod migration;
 mod tests;
 
 use std::{
-    fs::Permissions,
     io::ErrorKind,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -268,6 +266,9 @@ async fn capture(
     layer: String,
 ) -> Result<()> {
     machine.stop().await?;
+    // With the CPUs stopped, no message moves on the guest channels, so this is where a save
+    // would record each channel's positions and unacked messages for a restore to start from.
+    // It doesn't yet: see the gap `crate::vm::channel` notes.
     migration::snapshot(&machine.qmp, disks, &overlays).await?;
     machine.process.disks = overlays;
     save_memory(&machine.qmp, memory).await?;
@@ -276,8 +277,8 @@ async fn capture(
 }
 
 /// Starts a new runtime from a save, running the guest from where it was captured, with the
-/// capabilities its configuration selects launched from `capability_provider`. The caller
-/// resumes them and sets the clock.
+/// capabilities its configuration selects launched from `capability_provider`, and returns it
+/// with its guest. The caller resumes them and sets the clock.
 ///
 /// # Assumptions
 /// - `directory` holds every file `manifest` lists, and no VM runs in `directory`.
@@ -298,7 +299,7 @@ pub(super) async fn restore(
     token: i64,
     capability_provider: &CapabilityProvider,
     capability_handles: &CapabilityHandles,
-) -> Result<Machine> {
+) -> Result<(Machine, Guest)> {
     let directory = tokio::fs::canonicalize(directory).await?;
     let memory = directory.join(&manifest.memory);
     let disks = unpack(manifest, &directory, token).await?;
@@ -308,7 +309,7 @@ pub(super) async fn restore(
         manifest.ram.clone(),
     )
     .await?;
-    let machine = Machine::launch(
+    let (machine, guest) = Machine::launch(
         manifest.config.clone(),
         directory,
         disks,
@@ -322,7 +323,7 @@ pub(super) async fn restore(
     .await?;
     load(&machine.qmp, &memory).await?;
 
-    Ok(machine)
+    Ok((machine, guest))
 }
 
 /// The first steps of every save of `machine`: removes the disk files and RAM layers its
@@ -401,13 +402,6 @@ async fn unpack(manifest: &Manifest, directory: &Path, token: i64) -> Result<Dis
 
     let disks = DiskFiles::of(directory);
     let number = disks.next_number().await?;
-    let chains = overlays(&disks, &manifest.disks, token, number).await?;
 
-    // A downloaded copy of the key may not keep the permissions SSH insists on.
-    let identity = ImageFiles::of(directory).identity();
-    if tokio::fs::try_exists(&identity).await? {
-        tokio::fs::set_permissions(&identity, Permissions::from_mode(0o600)).await?;
-    }
-
-    Ok(chains)
+    overlays(&disks, &manifest.disks, token, number).await
 }

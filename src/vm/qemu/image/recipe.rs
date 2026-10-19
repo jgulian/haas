@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 
 use super::super::{
-    config::{CHANNEL_NIC, GUEST_UID, GUEST_USER},
+    config::{GUEST_UID, GUEST_USER},
     layout::WORKSPACE_LABEL,
 };
 use crate::{
@@ -27,6 +27,15 @@ const CONTRACT_COMMANDS: [&str; 3] = ["bash", "git", "python3"];
 /// The guest agent's package on every supported distro; checkpoints freeze the guest through it.
 const AGENT_PACKAGE: &str = "qemu-guest-agent";
 
+/// haas-agent, which runs the host's commands on the `exec` guest channel, and where images
+/// install it. It writes nothing to disk, so it runs from a frozen or read-only root too.
+const HAAS_AGENT: &str = include_str!("agent.py");
+const HAAS_AGENT_PATH: &str = "/usr/local/lib/haas/agent.py";
+
+/// The guest channels' library, installed beside the guest programs that import it.
+const CHANNEL_LIBRARY: &str = include_str!("../../channel/channel.py");
+const CHANNEL_LIBRARY_PATH: &str = "/usr/local/lib/haas/channel.py";
+
 /// The size of every base image's OS disk; the guest grows its root filesystem to it on its
 /// first boot.
 pub(super) const DISK_SIZE: &str = "16G";
@@ -34,10 +43,6 @@ pub(super) const DISK_SIZE: &str = "16G";
 /// Changes whenever a build step changes in a way the rendered seed and script don't show, so
 /// every image built before the change gets a new ID.
 const FORMAT: u32 = 1;
-
-/// What stands for the image's SSH public key while its ID is computed: each build makes a new
-/// key, which is not part of what the image is.
-const KEY_PLACEHOLDER: &str = "<public key>";
 
 /// What an image is built from: a built-in base and, for a user-defined image, the packages and
 /// script it adds to the base. A recipe that adds nothing is the base image itself.
@@ -111,7 +116,7 @@ impl Recipe {
             parent: parent.as_ref().map(Recipe::id),
             cloud_image: parent.is_none().then(|| self.base.sha256()),
             disk_size: DISK_SIZE,
-            user_data: self.user_data(KEY_PLACEHOLDER),
+            user_data: self.user_data(),
             network_config: network_config(),
             bake: self.bake(),
         };
@@ -133,11 +138,25 @@ impl Recipe {
         }
     }
 
-    /// The cloud-init user data: the guest user with `public_key`, the workspace mount, the
-    /// runner's session directory and the distro's files. cloud-init reads it as YAML, of which
-    /// JSON is a subset.
-    pub(super) fn user_data(&self, public_key: &str) -> String {
+    /// The cloud-init user data: the guest user, the workspace mount, the runner's session
+    /// directory, the distro's files, the guest channels' library, and
+    /// haas-agent with its service, which
+    /// starts on every boot and, through `runcmd`, on an instance's first. cloud-init reads it
+    /// as YAML, of which JSON is a subset.
+    pub(super) fn user_data(&self) -> String {
         let distro = self.base.distro();
+        let mut files = distro.files();
+        files.push(json!({
+            "path": CHANNEL_LIBRARY_PATH,
+            "permissions": "0644",
+            "content": CHANNEL_LIBRARY,
+        }));
+        files.push(json!({
+            "path": HAAS_AGENT_PATH,
+            "permissions": "0644",
+            "content": HAAS_AGENT,
+        }));
+        files.push(distro.agent_service());
         let data = json!({
             "users": [{
                 "name": GUEST_USER,
@@ -145,13 +164,10 @@ impl Recipe {
                 "shell": "/bin/sh",
                 "lock_passwd": false,
                 "hashed_passwd": "*",
-                "ssh_authorized_keys": [public_key],
             }],
-            "ssh_pwauth": false,
-            "ssh_genkeytypes": ["ed25519"],
             "disable_root": true,
-            // Like bootcmd, mounts run before cloud-init creates the SSH user, so SSH readiness
-            // implies both.
+            // Like bootcmd, mounts run before cloud-init's final stage, which haas-agent follows,
+            // so its readiness implies both.
             "mounts": [[
                 format!("LABEL={WORKSPACE_LABEL}"),
                 GUEST_WORKSPACE,
@@ -161,17 +177,22 @@ impl Recipe {
                 "2",
             ]],
             // The workspace runner keeps its sessions in /run/haas; /run is tmpfs, emptied on
-            // every boot.
-            "bootcmd": [[
-                "install",
-                "-d",
-                "-o",
-                GUEST_UID.to_string(),
-                "-g",
-                GUEST_UID.to_string(),
-                "/run/haas",
-            ]],
-            "write_files": distro.files(),
+            // every boot. Guest programs of any user read their CID from /dev/vsock to open
+            // their channels.
+            "bootcmd": [
+                [
+                    "install",
+                    "-d",
+                    "-o",
+                    GUEST_UID.to_string(),
+                    "-g",
+                    GUEST_UID.to_string(),
+                    "/run/haas",
+                ],
+                ["chmod", "a+r", "/dev/vsock"],
+            ],
+            "write_files": files,
+            "runcmd": distro.start_agent(),
         });
 
         format!(
@@ -216,19 +237,13 @@ impl Recipe {
 }
 
 /// cloud-init's network config, version 2: the network capability's data NIC carries the
-/// relay's addresses, routes and DNS; the channel NIC takes only its DHCP address, which carries
-/// SSH from the host. Interfaces are matched by their pinned MACs, whatever the distro names
-/// them.
+/// relay's addresses, routes and DNS. It is matched by its pinned MAC, whatever the distro names
+/// it.
 pub(super) fn network_config() -> String {
     let data = json!({
         "version": 2,
         "ethernets": {
             "eth0": {
-                "match": { "macaddress": CHANNEL_NIC.mac },
-                "dhcp4": true,
-                "dhcp4-overrides": { "use-dns": false, "use-routes": false },
-            },
-            "eth1": {
                 "match": { "macaddress": DATA_NIC.mac },
                 "addresses": [format!("{GUEST}/{PREFIX}"), format!("{GUEST_V6}/{PREFIX_V6}")],
                 "routes": [
@@ -244,8 +259,8 @@ pub(super) fn network_config() -> String {
 }
 
 /// The cloud-init meta data. The instance ID is the image's, so cloud-init's per-instance setup
-/// runs once when the image is baked, again for an image built on it with its own key, and not
-/// on the VMs that boot from it.
+/// runs once when the image is baked, again for an image built on it, and not on the VMs that
+/// boot from it.
 pub(super) fn meta_data(id: &str) -> String {
     format!("instance-id: {id}\nlocal-hostname: haas-vm\n")
 }
@@ -289,8 +304,8 @@ impl Distro {
         }
     }
 
-    /// The files that let the guest user become root, and that keep the channel NIC's DHCP
-    /// lease from taking the relay's default route or DNS.
+    /// The files that let the guest user become root, and on Alpine the relay as the guest's DNS
+    /// server.
     fn files(self) -> Vec<Value> {
         match self {
             Self::Alpine => vec![
@@ -298,13 +313,6 @@ impl Distro {
                     "path": "/etc/doas.d/haas.conf",
                     "permissions": "0600",
                     "content": format!("permit nopass {GUEST_USER} as root\n"),
-                }),
-                // Alpine's renderer ignores `dhcp4-overrides`, and dhcpcd would rewrite
-                // resolv.conf on every lease event.
-                json!({
-                    "path": "/etc/dhcpcd.conf",
-                    "append": true,
-                    "content": "nogateway\nnohook resolv.conf\n",
                 }),
                 json!({
                     "path": "/etc/resolv.conf",
@@ -316,6 +324,67 @@ impl Distro {
                 "permissions": "0440",
                 "content": format!("{GUEST_USER} ALL=(ALL) NOPASSWD:ALL\n"),
             })],
+        }
+    }
+
+    /// haas-agent's service, which runs it as root with commands run as the guest user, after
+    /// cloud-init and qemu-guest-agent, so its `ready` means both are up. Its supervisor starts
+    /// it again if it exits. It and its errors go to the serial port. The Ubuntu unit is untested.
+    fn agent_service(self) -> Value {
+        let command = format!("/usr/bin/python3 -B {HAAS_AGENT_PATH} {GUEST_USER}");
+        match self {
+            Self::Alpine => json!({
+                "path": "/etc/init.d/haas-agent",
+                "permissions": "0755",
+                "content": format!(
+                    "#!/sbin/openrc-run\n\
+                     description=\"haas-agent, the guest end of the host connection\"\n\
+                     command=/usr/bin/python3\n\
+                     command_args=\"-B {HAAS_AGENT_PATH} {GUEST_USER}\"\n\
+                     supervisor=supervise-daemon\n\
+                     error_log=/dev/ttyS0\n\
+                     depend() {{\n\
+                     \tafter cloud-final qemu-guest-agent\n\
+                     }}\n"
+                ),
+            }),
+            // cloud-final is ordered after multi-user.target, so the unit hangs off
+            // cloud-init.target, which follows cloud-final.
+            Self::Ubuntu => json!({
+                "path": "/etc/systemd/system/haas-agent.service",
+                "permissions": "0644",
+                "content": format!(
+                    "[Unit]\n\
+                     Description=haas-agent, the guest end of the host connection\n\
+                     After=cloud-final.service qemu-guest-agent.service\n\
+                     \n\
+                     [Service]\n\
+                     ExecStart={command}\n\
+                     Restart=always\n\
+                     StandardError=file:/dev/ttyS0\n\
+                     \n\
+                     [Install]\n\
+                     WantedBy=cloud-init.target\n"
+                ),
+            }),
+        }
+    }
+
+    /// The commands that enable haas-agent's service and start it on an instance's first boot,
+    /// once cloud-final, which runs them, has finished: the boot's services were chosen before
+    /// cloud-init wrote the service.
+    fn start_agent(self) -> Value {
+        match self {
+            Self::Alpine => json!([[
+                "sh",
+                "-c",
+                "rc-update add haas-agent default && rc-service haas-agent start \
+                 >/dev/console 2>&1 &",
+            ]]),
+            Self::Ubuntu => json!([
+                ["systemctl", "enable", "haas-agent.service"],
+                ["systemctl", "start", "--no-block", "haas-agent.service"],
+            ]),
         }
     }
 }

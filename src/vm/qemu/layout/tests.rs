@@ -85,12 +85,8 @@ async fn image_files_are_named_relative_to_the_vm_directory() -> Result<()> {
     let image = ImageFiles::of(root.path());
     std::fs::create_dir(image.path())?;
     std::fs::write(image.seed(), b"")?;
-    std::fs::write(image.identity(), b"")?;
 
-    assert_eq!(
-        image.relative().await?,
-        ["image/id_ed25519", "image/seed.img"]
-    );
+    assert_eq!(image.relative().await?, ["image/seed.img"]);
 
     Ok(())
 }

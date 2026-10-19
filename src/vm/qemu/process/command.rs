@@ -6,7 +6,10 @@ use anyhow::{Context, Result};
 use std::{fs::File, path::Path, process::Stdio};
 use tokio::process::Command;
 
-use crate::capabilities::{CapabilityHandles, CapabilityProvider, Lives, ResumeFrom};
+use crate::{
+    capabilities::{CapabilityHandles, CapabilityProvider, Lives, ResumeFrom},
+    vm::channel::VsockDevice,
+};
 
 use super::{
     super::{
@@ -20,10 +23,11 @@ use super::{
 };
 
 /// Builds the command that starts QEMU on the tops of `disks` with `ram` as the guest's RAM,
-/// with its QMP and guest agent sockets in `sockets`, the guest channel's network from
-/// `channel`, and the devices of the capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`.
+/// with its QMP and guest agent sockets in `sockets`, the guest channels' `vsock` device, and
+/// the devices of the capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`.
 /// With `incoming`, QEMU waits paused for incoming migration. Their devices come after
-/// the channel's card and before the disks, so their fixed slots stay free. QEMU writes its
+/// the guest agent's controller and before the disks, so their fixed slots stay free. The vsock device
+/// comes after them, so QEMU gives it the first free slot, the same on every launch. QEMU writes its
 /// stderr and the guest's serial console to the logs numbered `log`.
 ///
 /// # Errors
@@ -39,7 +43,7 @@ pub(super) fn build(
     disks: &DiskChains,
     ram: &GuestRam,
     sockets: &Sockets,
-    channel: &[String],
+    vsock: &VsockDevice,
     capability_provider: &CapabilityProvider,
     capability_handles: &CapabilityHandles,
     incoming: bool,
@@ -99,7 +103,6 @@ pub(super) fn build(
             "-device",
             "virtserialport,bus=serial0.0,chardev=qga0,name=org.qemu.guest_agent.0",
         ]);
-    cmd.args(channel);
     let first_resume = match incoming {
         true => ResumeFrom::Restore,
         false => ResumeFrom::Boot,
@@ -111,6 +114,7 @@ pub(super) fn build(
         &mut cmd,
     )?;
 
+    cmd.args(vsock.qemu_arguments());
     cmd.args(["-drive", &drive_of(WORKSPACE_DISK, &disks.workspace)?]);
 
     if seed.exists() {

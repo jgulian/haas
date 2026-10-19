@@ -1,22 +1,25 @@
 //! One running QEMU process and the control channels into it: launching it, the primitives
 //! saves are built from, and stopping it. Saves themselves live in [`super::checkpoint`].
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tracing::{Instrument, info_span, instrument};
 
 use crate::{
     capabilities::{CapabilityHandles, CapabilityProvider},
-    vm::Usage,
+    vm::{
+        Usage,
+        channel::{Connection, VsockDevice},
+    },
 };
 
 use super::{
     config::Config,
-    control::{Guest, GuestAgent, Qmp, qmp_request},
+    control::{EXEC, Guest, GuestAgent, Qmp, qmp_request},
     host::{QMP_PROBE_TIMEOUT, QMP_STARTUP_TIMEOUT, poll},
     layout::DiskChains,
     memory::GuestRam,
@@ -24,11 +27,13 @@ use super::{
 };
 
 /// The running VM behind a `Qemu` handle: the QEMU child (through [`Process`]), the clients
-/// for its QMP and guest agent channels, and what every save of it records.
+/// for its QMP and guest agent channels, its guest channels, and what every save of it
+/// records.
 pub(super) struct Machine {
     pub(super) process: Process,
     pub(super) qmp: Qmp,
     pub(super) guest_agent: GuestAgent,
+    pub(super) channels: Connection,
     pub(super) config: Config,
     /// The running QEMU's version, which a restore must match.
     pub(super) version: Value,
@@ -40,7 +45,9 @@ pub(super) struct Machine {
 
 impl Machine {
     /// Starts QEMU on `disks` with `ram` as the guest's RAM, with the capabilities `config`
-    /// selects launched from `capability_provider`, and waits until QMP answers.
+    /// selects launched from `capability_provider`, and waits until QMP answers. Returns the
+    /// machine and its guest, reached through the `exec` guest channel on the CID a new
+    /// [`VsockDevice`] draws.
     ///
     /// With `restore_version`, QEMU waits paused for incoming migration instead of booting.
     ///
@@ -48,7 +55,8 @@ impl Machine {
     /// - The runtime directory exists and is empty; `disks` exist in the VM's `disks/`.
     ///
     /// # Errors
-    /// - Invalid `config`, a capability fails to launch, or the RAM can't be shared.
+    /// - Invalid `config`, the host has no vsock, a capability fails to launch, or the RAM
+    ///   can't be shared.
     /// - QEMU fails to start, exits, or does not answer QMP in time; the error includes its log.
     /// - The running QEMU's version differs from `restore_version`.
     #[instrument(skip_all)]
@@ -66,13 +74,16 @@ impl Machine {
         platform: String,
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Guest)> {
+        let (vsock, accepted) = VsockDevice::listen()?;
+        let channels = Connection::start(accepted);
+        let guest = Guest::new(channels.declare(EXEC));
         let mut process = Process::spawn(
             &config,
             &directory,
             disks,
             ram,
-            &Guest::qemu_arguments(),
+            &vsock,
             restore_version.is_some(),
             capability_provider,
             capability_handles,
@@ -89,34 +100,41 @@ impl Machine {
         let qmp = Qmp::new(process.sockets.qmp());
         let guest_agent = GuestAgent::new(process.sockets.guest_agent());
 
-        Ok(Self {
+        let machine = Self {
             process,
             qmp,
             guest_agent,
+            channels,
             config,
             version,
             directory,
             token,
             platform,
-        })
+        };
+
+        Ok((machine, guest))
     }
 
-    /// Polls `guest` and the guest agent once a second until both answer.
+    /// Waits until the guest is ready, for at most `limit`: until haas-agent's end of the
+    /// `exec` channel has connected to this machine's channels. On a boot it starts once
+    /// qemu-guest-agent and the guest contract are up; on a restore it reconnects as soon as
+    /// the restore resets its old connection.
     ///
     /// # Errors
-    /// - QEMU exits.
-    pub(super) async fn wait_until_ready(&mut self, guest: &Guest) -> Result<()> {
-        loop {
-            if let Some(status) = self.process.child.try_wait()? {
-                bail!("QEMU exited: {status}");
+    /// - QEMU exits, the guest breaks its channels' protocol, or `limit` passes.
+    pub(super) async fn wait_until_ready(&mut self, limit: Duration) -> Result<()> {
+        let connected = self.channels.connected(EXEC);
+        let child = &mut self.process.child;
+        let ready = self.channels.unless_ended(async {
+            tokio::select! {
+                connected = connected => connected,
+                status = child.wait() => Err(anyhow!("QEMU exited: {status:?}")),
             }
+        });
 
-            if guest.ready().await && self.guest_agent.answers(QMP_PROBE_TIMEOUT).await {
-                return Ok(());
-            }
-
-            sleep(Duration::from_secs(1)).await;
-        }
+        timeout(limit, ready)
+            .await
+            .with_context(|| format!("The guest wasn't ready within {limit:?}"))??
     }
 
     /// The guest's clock, read through the guest agent.

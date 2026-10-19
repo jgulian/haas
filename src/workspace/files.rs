@@ -1,5 +1,5 @@
 //! Copies files and snapshots between the guest's workspace and the file store through
-//! `files.py`, sent with `python3 -c` over SSH, and turns what the workspace's files refuse
+//! `files.py`, sent with `python3 -c` through [`Guest`], and turns what the workspace's files refuse
 //! into a [`FileError`] answer. Uses the runner's retries, since every copy is safe to repeat.
 //! Start at [`read_file`].
 
@@ -31,7 +31,7 @@ const REFUSED: i32 = 3;
 /// key. What the workspace's files refuse is answered with a [`FileError`].
 ///
 /// # Errors
-/// - SSH keeps failing or `files.py` fails some other way, or the file store or a host
+/// - The guest keeps failing or `files.py` fails some other way, or the file store or a host
 ///   temporary file fails.
 pub(super) async fn read_file(
     guest: &Guest,
@@ -64,7 +64,7 @@ pub(super) async fn read_file(
 /// - `key` names an object in the file store; the API checked it.
 ///
 /// # Errors
-/// - SSH keeps failing or `files.py` fails some other way, or the file store or a host
+/// - The guest keeps failing or `files.py` fails some other way, or the file store or a host
 ///   temporary file fails.
 #[instrument(skip_all)]
 pub(super) async fn write_file(
@@ -98,7 +98,7 @@ pub(super) async fn write_file(
 /// snapshot the guest fails is answered with an error carrying its stderr.
 ///
 /// # Errors
-/// - SSH keeps failing, or the file store or a host temporary file fails.
+/// - The guest keeps failing, or the file store or a host temporary file fails.
 pub(super) async fn snapshot(
     guest: &Guest,
     store: &dyn FileStore,

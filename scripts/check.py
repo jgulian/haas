@@ -40,6 +40,8 @@ PYTHON_SOURCES = [
     "src/harness/codex/apply_patch.py",
     "src/harness/opencode/files.py",
     "src/workspace/runner.py",
+    "src/vm/qemu/image/agent.py",
+    "src/vm/channel/channel.py",
 ]
 
 
@@ -171,10 +173,7 @@ def main():
         for executable in [
             "qemu-system-x86_64",
             "qemu-img",
-            "ssh",
-            "scp",
             "curl",
-            "ssh-keygen",
             "cloud-localds",
         ]:
             if shutil.which(executable) is None:

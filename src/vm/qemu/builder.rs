@@ -1,9 +1,5 @@
 use anyhow::{Context, Result};
-use std::{
-    fs::Permissions,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use tracing::instrument;
 
 use crate::{
@@ -29,7 +25,6 @@ pub struct QemuBuilder {
     config: Config,
     disk: PathBuf,
     seed: Option<PathBuf>,
-    identity: Option<PathBuf>,
     overlay: bool,
 }
 
@@ -46,7 +41,6 @@ impl QemuBuilder {
             },
             disk: disk.as_ref().into(),
             seed: None,
-            identity: None,
             overlay: false,
         }
     }
@@ -65,13 +59,6 @@ impl QemuBuilder {
 
     pub fn seed(mut self, value: impl AsRef<Path>) -> Self {
         self.seed = Some(value.as_ref().into());
-
-        self
-    }
-
-    /// The SSH private key the guest image accepts for its user.
-    pub fn identity(mut self, value: impl AsRef<Path>) -> Self {
-        self.identity = Some(value.as_ref().into());
 
         self
     }
@@ -120,34 +107,33 @@ impl QemuBuilder {
         let (chains, platform) = self.prepare(archive, &directory, token).await?;
         let ram = GuestRam::create(self.config.ram_bytes())?;
 
-        Qemu::new(
-            Machine::launch(
-                self.config,
-                directory,
-                chains,
-                ram,
-                None,
-                token,
-                platform,
-                capability_provider,
-                capability_handles,
-            )
-            .await?,
+        let (machine, guest) = Machine::launch(
+            self.config,
+            directory,
+            chains,
+            ram,
+            None,
+            token,
+            platform,
+            capability_provider,
+            capability_handles,
         )
-        .await
+        .await?;
+
+        Ok(Qemu { machine, guest })
     }
 
     /// Creates a new VM's disks, named with `token`, its image files and runtime in
     /// `directory`, and returns the disk chains and the image's platform.
     ///
     /// # Errors
-    /// - The disk, its metadata, archive, seed or identity cannot be read.
+    /// - The disk, its metadata, archive or seed cannot be read.
     /// - `qemu-img`, `tar`, `mkfs.ext4` or `debugfs` fail, or file system errors.
     ///
     /// # Steps
     /// 1. Copy the base image into a private qcow2 and build the workspace disk from `archive`,
     ///    or empty without one.
-    /// 2. Copy the seed and SSH identity into the VM directory.
+    /// 2. Copy the seed into the VM directory.
     #[instrument(skip_all)]
     async fn prepare(
         &self,
@@ -179,10 +165,6 @@ impl QemuBuilder {
         tokio::fs::create_dir(image.path()).await?;
         if let Some(seed) = &self.seed {
             copy_sync(seed, image.seed()).await?;
-        }
-        if let Some(key) = &self.identity {
-            copy_sync(key, image.identity()).await?;
-            tokio::fs::set_permissions(image.identity(), Permissions::from_mode(0o600)).await?;
         }
         sync_file(image.path()).await?;
         sync_file(directory).await?;

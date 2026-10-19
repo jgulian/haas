@@ -14,7 +14,8 @@
 //! - [`machine`]: the running QEMU process, its control clients, and the primitives saves use.
 //! - [`checkpoint`]: snapshotting and restoring a machine, and save manifests.
 //! - [`process`]: the child process and its command line.
-//! - [`control`]: QMP and guest agent clients for a running VM, and the SSH guest channel.
+//! - [`control`]: QMP and guest agent clients for a running VM, and the guest it runs
+//!   commands in through the `exec` guest channel.
 //! - [`disk`]: host disk files, from `qemu-img` chains to the ext4 workspace disk.
 //! - [`memory`]: the guest's RAM, shared with QEMU, and the layers saves keep of it.
 //! - [`layout`]: where QEMU's files live inside a VM directory.
@@ -64,7 +65,8 @@ use tracing::instrument;
 
 use crate::{
     capabilities::{CapabilityHandles, CapabilityProvider, CapabilityStates, ResumeFrom},
-    vm::Usage,
+    timing::{GUEST_BOOT_LIMIT, GUEST_RESUME_LIMIT},
+    vm::{Usage, channel::ChannelEnd},
 };
 
 pub use builder::QemuBuilder;
@@ -76,10 +78,7 @@ pub(crate) use control::GuestAgent;
 pub(crate) use disk::{Access, FreeSpace, Inode, InodeKind, OfflineDisk};
 pub use image::{Base, ImageMetadata, Recipe, VmImage, VmImageCache};
 
-use self::{
-    layout::{ImageFiles, Runtime},
-    machine::Machine,
-};
+use self::machine::Machine;
 
 /// One running VM.
 ///
@@ -98,19 +97,6 @@ impl Qemu {
 
     pub fn qmp_socket_path(&self) -> &Path {
         self.machine.qmp.socket()
-    }
-
-    /// Wraps a launched machine, reaching its guest with the SSH key in its image files.
-    ///
-    /// # Errors
-    /// - The image files can't be read, or QMP reports no SSH forward.
-    async fn new(machine: Machine) -> Result<Self> {
-        let identity = ImageFiles::of(&machine.directory).identity();
-        let identity = tokio::fs::try_exists(&identity).await?.then_some(identity);
-        let known_hosts = Runtime::of(&machine.directory).known_hosts();
-        let guest = Guest::connect(&machine.qmp, identity, known_hosts).await?;
-
-        Ok(Self { machine, guest })
     }
 
     /// Takes a crash-consistent save for `purpose`, as [`checkpoint::snapshot`] describes:
@@ -158,17 +144,15 @@ impl Qemu {
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
     ) -> Result<Self> {
-        let mut vm = Self::new(
-            checkpoint::restore(
-                &manifest,
-                directory,
-                token,
-                capability_provider,
-                capability_handles,
-            )
-            .await?,
+        let (machine, guest) = checkpoint::restore(
+            &manifest,
+            directory,
+            token,
+            capability_provider,
+            capability_handles,
         )
         .await?;
+        let mut vm = Self { machine, guest };
         vm.machine
             .process
             .lives
@@ -190,22 +174,33 @@ impl Qemu {
         &self.guest
     }
 
-    /// Waits for guest SSH and the guest agent, then, for a spawned VM, resumes its capabilities
-    /// from `capability_provider`, as each must be once its guest first answers. A restored VM's
-    /// capabilities already resumed in [`Qemu::restore`].
+    /// Declares the guest channel `name` on this VM and returns its host end, for a guest
+    /// program that opens it with `channel.py` after this returns.
+    ///
+    /// # Panics
+    /// - `name` was declared already on this VM, as `exec` is.
+    pub fn channel(&self, name: &'static str) -> ChannelEnd {
+        self.machine.channels.declare(name)
+    }
+
+    /// Waits until the guest is ready, as [`Machine::wait_until_ready`] describes, within
+    /// [`GUEST_BOOT_LIMIT`] of a boot or [`GUEST_RESUME_LIMIT`] of a restore. Then, for a
+    /// spawned VM, resumes its capabilities from `capability_provider`, as each must be once its
+    /// guest first answers. A restored VM's capabilities already resumed in [`Qemu::restore`].
     ///
     /// # Errors
-    /// - QEMU exits, or a capability fails to resume.
+    /// - The guest isn't ready in time, as [`Machine::wait_until_ready`] lists, or a capability
+    ///   fails to resume.
     #[instrument(skip_all)]
     pub async fn wait_until_ready(
         &mut self,
         capability_provider: &CapabilityProvider,
     ) -> Result<()> {
-        self.machine.wait_until_ready(&self.guest).await?;
-
         if self.machine.process.lives.first_resume() == ResumeFrom::Restore {
-            return Ok(());
+            return self.machine.wait_until_ready(GUEST_RESUME_LIMIT).await;
         }
+
+        self.machine.wait_until_ready(GUEST_BOOT_LIMIT).await?;
 
         self.machine
             .process

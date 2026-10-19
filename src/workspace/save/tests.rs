@@ -7,7 +7,7 @@ fn save(token: i64, generation: u64, os: &[&str], workspace: &[&str]) -> Save {
         "purpose": "checkpoint",
         "disks": { "os": os, "workspace": workspace },
         "ram": [],
-        "image": ["image/id_ed25519", "image/seed.img"],
+        "image": ["image/seed.img"],
         "config": {
             "memory_mib": 512,
             "cpus": 1,
@@ -48,7 +48,6 @@ fn a_save_names_its_objects_by_token_and_generation() {
         [
             "disks/os-3-1.qcow2",
             "disks/workspace-3-1.raw",
-            "image/id_ed25519",
             "image/seed.img",
             "saves/3-1/memory.bin",
         ]
@@ -65,7 +64,7 @@ fn a_save_uploads_only_what_the_previous_one_lacks_and_replaces_the_rest() {
         &["workspace-3-1.raw", "workspace-5-2.qcow2"],
     );
 
-    assert_eq!(first.uploads(None).len(), 5);
+    assert_eq!(first.uploads(None).len(), 4);
     assert_eq!(
         second.uploads(Some(&first)),
         [
@@ -101,7 +100,6 @@ fn only_objects_of_the_workspace_outside_the_latest_save_are_unreferenced() {
         "workspaces/1/disks/os-4-2.qcow2",
         "workspaces/1/disks/os-5-3.qcow2",
         "workspaces/1/disks/workspace-5-3.raw",
-        "workspaces/1/image/id_ed25519",
         "workspaces/1/image/seed.img",
         "workspaces/1/saves/4-1/memory.bin",
         "workspaces/1/saves/5-2/manifest.json",
@@ -122,7 +120,7 @@ fn only_objects_of_the_workspace_outside_the_latest_save_are_unreferenced() {
             "workspaces/1/saves/4-1/memory.bin",
         ]
     );
-    assert_eq!(unreferenced(None).len(), 8);
+    assert_eq!(unreferenced(None).len(), 7);
 }
 
 #[test]

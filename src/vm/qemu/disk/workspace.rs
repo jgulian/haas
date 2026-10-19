@@ -16,7 +16,7 @@ use super::{
 const SIZE_BYTES: u64 = 16 << 30;
 
 /// Extracts a tar.gz archive, or nothing without one, into a new sparse raw ext4 image whose
-/// files belong to the guest SSH user.
+/// files belong to the guest user.
 ///
 /// # Assumptions
 /// - `image` does not exist and its parent directory does.

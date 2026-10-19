@@ -36,13 +36,19 @@ pub(crate) const WORKSPACE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 /// The longest a workspace's setup script may run.
 pub(crate) const WORKSPACE_SETUP_LIMIT: Duration = Duration::from_secs(1800);
 
+/// The longest a booting workspace VM's guest takes to say it is ready.
+pub(crate) const GUEST_BOOT_LIMIT: Duration = Duration::from_secs(120);
+
+/// The longest a restored workspace VM's guest takes to open its connection again.
+pub(crate) const GUEST_RESUME_LIMIT: Duration = Duration::from_secs(60);
+
 /// The longest one workspace runner call waits for a command to exit.
 pub(crate) const RUNNER_WAIT_SLICE: Duration = Duration::from_secs(5);
 
-/// The SSH limit for one workspace runner call: a wait slice plus connection setup.
+/// The limit for one workspace runner call: a wait slice plus starting the runner.
 pub(crate) const RUNNER_CALL_LIMIT: Duration = Duration::from_secs(30);
 
-/// The SSH limit for copying one file or snapshot into or out of the guest.
+/// The limit for copying one file or snapshot into or out of the guest.
 pub(crate) const FILE_TRANSFER_LIMIT: Duration = Duration::from_secs(600);
 
 /// Runner calls made before a failure counts as the workspace VM being gone.

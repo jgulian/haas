@@ -71,46 +71,37 @@ fn a_base_bakes_the_guest_contract_and_a_user_image_bakes_only_its_own_layer() {
 }
 
 #[test]
-fn user_data_creates_the_guest_user_with_the_key_and_the_distros_root_rule() {
-    let alpine = cloud_config(&Recipe::from(Base::Alpine324).user_data("ssh-ed25519 KEY"));
+fn user_data_creates_the_guest_user_and_the_distros_root_rule() {
+    let alpine = cloud_config(&Recipe::from(Base::Alpine324).user_data());
     assert_eq!(alpine["users"][0]["name"], GUEST_USER);
     assert_eq!(alpine["users"][0]["uid"], GUEST_UID);
-    assert_eq!(
-        alpine["users"][0]["ssh_authorized_keys"],
-        json!(["ssh-ed25519 KEY"])
-    );
     assert_eq!(alpine["mounts"][0][1], GUEST_WORKSPACE);
     assert_eq!(alpine["write_files"][0]["path"], "/etc/doas.d/haas.conf");
 
-    let ubuntu = cloud_config(&Recipe::from(Base::Ubuntu2604).user_data("ssh-ed25519 KEY"));
+    let ubuntu = cloud_config(&Recipe::from(Base::Ubuntu2604).user_data());
     assert_eq!(
-        ubuntu["write_files"],
-        json!([{
+        ubuntu["write_files"][0],
+        json!({
             "path": "/etc/sudoers.d/haas",
             "permissions": "0440",
             "content": "haas ALL=(ALL) NOPASSWD:ALL\n",
-        }])
+        })
     );
     assert_eq!(Recipe::from(Base::Ubuntu2604).root(), "sudo");
     assert_eq!(Recipe::from(Base::Alpine324).root(), "doas");
 }
 
 #[test]
-fn the_network_config_matches_the_pinned_nics_and_carries_the_relays_addresses() {
+fn the_network_config_matches_the_pinned_nic_and_carries_the_relays_addresses() {
     let config: Value = serde_json::from_str(&network_config()).unwrap();
     let ethernets = &config["ethernets"];
-    assert_eq!(ethernets["eth0"]["match"]["macaddress"], CHANNEL_NIC.mac);
+    assert_eq!(ethernets["eth0"]["match"]["macaddress"], DATA_NIC.mac);
     assert_eq!(
-        ethernets["eth0"]["dhcp4-overrides"],
-        json!({ "use-dns": false, "use-routes": false })
-    );
-    assert_eq!(ethernets["eth1"]["match"]["macaddress"], DATA_NIC.mac);
-    assert_eq!(
-        ethernets["eth1"]["addresses"],
+        ethernets["eth0"]["addresses"],
         json!(["192.0.2.2/24", "fd00::2/64"])
     );
     assert_eq!(
-        ethernets["eth1"]["nameservers"]["addresses"],
+        ethernets["eth0"]["nameservers"]["addresses"],
         json!(["192.0.2.1"])
     );
 }

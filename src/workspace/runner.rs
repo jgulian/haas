@@ -1,6 +1,6 @@
 //! Runs `shell` and `write_stdin` inside the guest through `runner.py`, sent with `python3 -c`
-//! over SSH, and measures each thread's command time on the guest's clock. Every call is safe to
-//! repeat, so a failed SSH call is retried, and no runner call lasts as long as the command.
+//! through [`Guest`], and measures each thread's command time on the guest's clock. Every call is safe to
+//! repeat, so a failed call is retried, and no runner call lasts as long as the command.
 //! Start at [`Runner`].
 
 #[cfg(test)]
@@ -94,7 +94,7 @@ impl Runner {
     /// Starts a command, then waits for it as [`Self::collect`] does.
     ///
     /// # Errors
-    /// - The runner keeps failing over SSH; the command may be running.
+    /// - The runner keeps failing; the command may be running.
     pub(super) async fn shell(
         &mut self,
         guest: &Guest,
@@ -130,7 +130,7 @@ impl Runner {
     /// [`Self::collect`] does.
     ///
     /// # Errors
-    /// - The runner keeps failing over SSH.
+    /// - The runner keeps failing.
     pub(super) async fn write_stdin(
         &mut self,
         guest: &Guest,
@@ -164,7 +164,7 @@ impl Runner {
     /// which answered its previous workspace response.
     ///
     /// # Errors
-    /// - The runner keeps failing over SSH.
+    /// - The runner keeps failing.
     pub(super) async fn command_time(&mut self, guest: &Guest, thread: i64) -> Result<CommandTime> {
         let now = self.refresh(guest).await?;
         let open: Vec<Duration> = self
@@ -199,7 +199,7 @@ impl Runner {
     /// background jobs that outlive it don't count.
     ///
     /// # Errors
-    /// - The runner keeps failing over SSH.
+    /// - The runner keeps failing.
     pub(super) async fn running(&mut self, guest: &Guest) -> Result<bool> {
         self.refresh(guest).await?;
 
@@ -213,7 +213,7 @@ impl Runner {
     /// clock now.
     ///
     /// # Errors
-    /// - The runner keeps failing over SSH.
+    /// - The runner keeps failing.
     async fn refresh(&mut self, guest: &Guest) -> Result<Duration> {
         let running: Vec<u64> = self
             .sessions
@@ -245,7 +245,7 @@ impl Runner {
     /// The nearest directory at or above `directory` in the guest that holds `.git`.
     ///
     /// # Errors
-    /// - The runner keeps failing over SSH.
+    /// - The runner keeps failing.
     pub(super) async fn git_root(guest: &Guest, directory: &str) -> Result<Option<String>> {
         call(guest, json!({ "op": "git_root", "directory": directory })).await
     }
@@ -308,7 +308,7 @@ impl Runner {
 /// Runs one runner operation and reads its JSON reply.
 ///
 /// # Errors
-/// - Every attempt fails: SSH fails or times out, the runner exits unsuccessfully, or it
+/// - Every attempt fails: the guest fails or the call times out, the runner exits unsuccessfully, or it
 ///   prints something that isn't the expected reply.
 #[instrument(skip_all)]
 async fn call<T: DeserializeOwned>(guest: &Guest, operation: Value) -> Result<T> {

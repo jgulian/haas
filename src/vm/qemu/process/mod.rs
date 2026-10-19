@@ -18,7 +18,7 @@ use tokio::process::Child;
 
 use crate::{
     capabilities::{CapabilityHandles, CapabilityProvider, Lives},
-    vm::Usage,
+    vm::{Usage, channel::VsockDevice},
 };
 
 use self::cgroup::Cgroup;
@@ -84,7 +84,7 @@ pub(super) struct Process {
 
 impl Process {
     /// Starts QEMU on the tops of `disks` with `ram` as the guest's RAM, with the guest
-    /// channel's network from `channel` and the capabilities `config` selects launched from
+    /// channels' `vsock` device and the capabilities `config` selects launched from
     /// `capability_provider` and bound to `capability_handles`; with `incoming`, it waits
     /// paused for migration. Its logs take the
     /// next number in the VM directory's logs.
@@ -104,7 +104,7 @@ impl Process {
         directory: &Path,
         disks: DiskChains,
         ram: GuestRam,
-        channel: &[String],
+        vsock: &VsockDevice,
         incoming: bool,
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
@@ -118,7 +118,7 @@ impl Process {
             &disks,
             &ram,
             &sockets,
-            channel,
+            vsock,
             capability_provider,
             capability_handles,
             incoming,

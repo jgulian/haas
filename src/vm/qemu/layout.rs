@@ -4,15 +4,12 @@
 //! <image dir>/                      built by `VmImageCache`, shared by every VM
 //!   base.qcow2                      IMAGE_DISK: OS disk the first OS chain position is copied from
 //!   seed.img                        IMAGE_SEED: cloud-init seed
-//!   id_ed25519                      IMAGE_IDENTITY: SSH private key
 //!
 //! <VM directory>/                   chosen by the caller; successive VMs of one workspace may
 //!                                   share it, since every disk file they create carries a token
 //!   image/                          ImageFiles: per-VM constants, written once at spawn
 //!     seed.img
-//!     id_ed25519                    copy of the image's SSH key
-//!   runtime/                        Runtime: the live VM's host keys, never saved
-//!     known_hosts
+//!   runtime/                        Runtime: the live VM's working directory, never saved
 //!   logs/                           Logs: every QEMU process's logs, kept across relaunches
 //!     qemu-<n>.log                  QEMU's stderr, from the n-th process started here
 //!     serial-<n>.log                the guest's serial console, from the same process
@@ -58,8 +55,6 @@ pub(super) const WORKSPACE_LABEL: &str = "workspace";
 pub(super) const IMAGE_DISK: &str = "base.qcow2";
 
 pub(super) const IMAGE_SEED: &str = "seed.img";
-
-pub(super) const IMAGE_IDENTITY: &str = "id_ed25519";
 
 const MEMORY: &str = "memory.bin";
 
@@ -111,10 +106,6 @@ impl Runtime {
 
     pub(super) fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub(super) fn known_hosts(&self) -> PathBuf {
-        self.path.join("known_hosts")
     }
 }
 
@@ -182,10 +173,6 @@ impl ImageFiles {
 
     pub(super) fn seed(&self) -> PathBuf {
         self.path.join(IMAGE_SEED)
-    }
-
-    pub(super) fn identity(&self) -> PathBuf {
-        self.path.join(IMAGE_IDENTITY)
     }
 
     /// Every image file's path relative to the VM directory, sorted.

@@ -27,13 +27,13 @@
 //!     %% span: claim::lifecycle > claim::build
 //!     WS->>FS: download the workspace's archive, or make an empty one when it has none [takes {{claim::archive}}]
 //!     %% span: builder::spawn > builder::prepare
-//!     WS->>D: copy the image's OS disk, build the workspace disk from the archive, copy the image's seed and SSH key [takes {{builder::prepare}}]
+//!     WS->>D: copy the image's OS disk, build the workspace disk from the archive, copy the image's seed [takes {{builder::prepare}}]
 //!     %% span: builder::spawn > machine::launch
 //!     WS->>Q: start QEMU on the new disks and wait until it answers commands [takes {{machine::launch}}]
 //!     %% span: machine::launch > capabilities::launch
 //!     WS->>Q: first adding each selected capability's devices to its command line [takes {{capabilities::launch}}]
 //!     %% span: claim::build > qemu::wait_until_ready
-//!     WS->>G: wait until the guest answers over SSH [takes {{qemu::wait_until_ready}}]
+//!     WS->>G: wait until the guest says it is ready [takes {{qemu::wait_until_ready}}]
 //!     %% span: qemu::wait_until_ready > capabilities::after_resume
 //!     WS->>G: resume each selected capability [takes {{capabilities::after_resume}}]
 //!     opt the workspace has a setup script
@@ -167,7 +167,7 @@
 //!     %% span: qemu::restore > machine::set_clock
 //!     WS->>G: set the clock, which is still at the time of the save [takes {{machine::set_clock}}]
 //!     %% span: claim::wake > qemu::wait_until_ready
-//!     WS->>G: wait until the guest answers over SSH [takes {{qemu::wait_until_ready}}]
+//!     WS->>G: wait until the guest says it is ready [takes {{qemu::wait_until_ready}}]
 //!     %% span: claim::wake > workspace_lease::answered_after
 //!     WS->>DB: read the requests answered after the save, of which the rollback left none [takes {{workspace_lease::answered_after}}]
 //!     %% span end: claim::lifecycle > claim::wake
@@ -196,7 +196,7 @@
 //!         %% span: checkpoint::snapshot > capabilities::before_snapshot
 //!         WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
 //!         %% span: hibernation::before_snapshot > hibernation::guest_sync
-//!         WS->>G: last running sync in the guest over SSH, flushing its writes to disk [takes {{hibernation::guest_sync}}]
+//!         WS->>G: last running sync in the guest, flushing its writes to disk [takes {{hibernation::guest_sync}}]
 //!         %% span: hibernation::before_snapshot > hibernation::fsfreeze
 //!         WS->>G: and freezing the filesystems, so nothing writes to the disks [takes {{hibernation::fsfreeze}}]
 //!         %% span: checkpoint::snapshot > checkpoint::begin
@@ -289,7 +289,7 @@
 //!     %% span: qemu::restore > machine::set_clock
 //!     WS->>G: set the clock, which is still at the time of the save [takes {{machine::set_clock}}]
 //!     %% span: claim::wake > qemu::wait_until_ready
-//!     WS->>G: wait until the guest answers over SSH [takes {{qemu::wait_until_ready}}]
+//!     WS->>G: wait until the guest says it is ready [takes {{qemu::wait_until_ready}}]
 //!     %% span: claim::wake > workspace_lease::answered_after
 //!     WS->>DB: read the requests answered from the hibernation's disk since the save
 //!     loop each write answered from the hibernation's disk, in order
@@ -574,7 +574,7 @@ impl<'a> WorkspaceClaim<'a> {
     ///
     /// # Errors
     /// - The image can't be built, the archive can't be downloaded, QEMU fails to start, or
-    ///   the guest never answers SSH.
+    ///   the guest is never ready.
     /// - The setup script exits non-zero or outlives its limit. The workspace stays requested,
     ///   so the next holder builds it again.
     #[instrument(skip_all)]
@@ -619,7 +619,6 @@ impl<'a> WorkspaceClaim<'a> {
             .resources(devices.resources)
             .capabilities(devices.capabilities.clone())
             .seed(&image.seed)
-            .identity(image.identity_file)
             .accelerator(args.workspace_accelerator)
             .spawn(
                 archive.as_deref(),
@@ -685,7 +684,7 @@ impl<'a> WorkspaceClaim<'a> {
     ///   was given from its disk.
     ///
     /// # Errors
-    /// - A download fails, the VM fails to restore or answer SSH, a replayed write fails to
+    /// - A download fails, the VM fails to restore or become ready, a replayed write fails to
     ///   run, or the database or file store fails.
     #[instrument(skip_all)]
     async fn wake(
@@ -1019,7 +1018,7 @@ fn recorded(response: Value) -> WorkspaceResult {
 /// request the workspace can't carry out is answered with an error.
 ///
 /// # Errors
-/// - The runner keeps failing over SSH; the VM is then treated as gone.
+/// - The runner keeps failing; the VM is then treated as gone.
 /// - The file store fails to take or give a file.
 #[instrument(skip_all, fields(thread = thread))]
 async fn answer(

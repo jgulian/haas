@@ -1,6 +1,6 @@
 //! What a workspace's VM is given beyond the secure core. The core reaches nothing off its
-//! host: it has the OS and workspace disks, the guest agent, and the SSH channel the host drives
-//! it through. Each capability adds one way across that boundary, and a workspace selects its
+//! host: it has the OS and workspace disks, the guest agent, and the guest channels the host
+//! drives it through. Each capability adds one way across that boundary, and a workspace selects its
 //! capabilities when it is created.
 //!
 //! Start at [`Capability`], the phases every capability implements, and [`Capabilities`], the

@@ -1,5 +1,5 @@
 //! The network capability: a workspace VM reaches the network only through a relay on its own
-//! host, attached to the guest's data card, `eth1`. Start at [`Network`]. `relay` terminates
+//! host, attached to the guest's data card, `eth0`. Start at [`Network`]. `relay` terminates
 //! the guest's TCP and dials out from the host, as `policy` admits and never to the host
 //! itself or the networks around it, or hands it to the workspace's caller; `tunnel` is the relay's side of the caller's tunnel; `socket` carries
 //! frames between QEMU and an attachment.
@@ -31,10 +31,10 @@ use crate::vm::qemu::{Guest, GuestAgent, Nic, SnapshotPurpose};
 pub use self::policy::NetworkPolicy;
 pub(crate) use self::tunnel::{Relay, Routed, TunnelStream};
 
-/// `eth1`: the data card, through this host's relay. Its slot follows the channel card's, as
-/// [`Nic`] requires.
+/// `eth0`: the data card, through this host's relay. Its slot is the first after the guest
+/// agent's controller, as [`Nic`] requires.
 pub(crate) const DATA_NIC: Nic = Nic {
-    slot: 4,
+    slot: 3,
     mac: "52:54:00:12:34:57",
 };
 
@@ -60,7 +60,7 @@ pub(crate) const PREFIX_V6: u8 = 64;
 /// The host file naming its DNS resolvers.
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
-/// The network capability: the data card, `eth1`, through a relay on this host that admits
+/// The network capability: the data card, `eth0`, through a relay on this host that admits
 /// what `policy` admits and hands connections to `routes` to the workspace's caller. Stored as
 /// the policy's fields, with the routes beside them when there are any.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,7 +190,7 @@ impl Capability for Network {
     ///         %% span: network::launch > socket::start
     ///         WS->>A: create a socket pair and start the task carrying frames between one end and the relay [takes {{socket::start}}]
     ///         %% span: network::launch > network::attach_data_nic
-    ///         WS->>Q: add the data card, eth1, at its fixed slot and MAC, on the pair's other end, which only QEMU inherits [takes {{network::attach_data_nic}}]
+    ///         WS->>Q: add the data card, eth0, at its fixed slot and MAC, on the pair's other end, which only QEMU inherits [takes {{network::attach_data_nic}}]
     ///     end
     /// ```
     #[instrument(skip_all)]
@@ -284,7 +284,7 @@ impl Capability for Network {
     }
 }
 
-/// Attaches the data card, `eth1`, to the relay at the other end of `socket`.
+/// Attaches the data card, `eth0`, to the relay at the other end of `socket`.
 ///
 /// The card uses QEMU's `stream` network, not its `socket` one, though both carry the same
 /// length-prefixed frames. QEMU 10.2's `socket` network reads in a handler of the main loop's

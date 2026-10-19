@@ -7,8 +7,7 @@
 //! <root>/
 //!   <id>/                  one built image
 //!     base.qcow2           OS disk: baked, or an overlay on its parent's for a user-defined image
-//!     seed.img             cloud-init seed, holding the SSH key's public half
-//!     id_ed25519           SSH private key
+//!     seed.img             cloud-init seed
 //!     metadata.json        ImageMetadata
 //!   .downloads/<sha256>    cloud images, by checksum
 //!   .build-XXXXXX/         an image being built, published as <id>/ when done
@@ -30,15 +29,12 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::{
-    process::Command,
-    time::{sleep, timeout},
-};
+use tokio::{process::Command, time::timeout};
 
 use super::{
     Accelerator, Qemu, disk,
     host::checked,
-    layout::{DiskFiles, IMAGE_DISK, IMAGE_IDENTITY, IMAGE_SEED},
+    layout::{DiskFiles, IMAGE_DISK, IMAGE_SEED},
 };
 use crate::{
     capabilities::{CapabilityHandles, CapabilityProvider},
@@ -67,7 +63,6 @@ const BAKE_TIMEOUT: Duration = Duration::from_secs(1800);
 pub struct VmImage {
     pub disk: PathBuf,
     pub seed: PathBuf,
-    pub identity_file: PathBuf,
 }
 
 /// What the host needs to know about the guest an image boots, stored beside its disk.
@@ -98,7 +93,6 @@ impl VmImage {
         Self {
             disk: directory.join(IMAGE_DISK),
             seed: directory.join(IMAGE_SEED),
-            identity_file: directory.join(IMAGE_IDENTITY),
         }
     }
 }
@@ -133,8 +127,8 @@ impl VmImageCache {
     ///
     /// # Errors
     /// - The root can't be created or locked, or a file system operation fails.
-    /// - The download fails or doesn't match its checksum; `curl`, `qemu-img`, `ssh-keygen` or
-    ///   `cloud-localds` fail.
+    /// - The download fails or doesn't match its checksum; `curl`, `qemu-img` or `cloud-localds`
+    ///   fail.
     /// - The VM fails to start or answer, the bake script fails, the image doesn't meet the
     ///   guest contract, or the bake outlives [`BAKE_TIMEOUT`].
     ///
@@ -268,7 +262,7 @@ impl VmImageCache {
     /// `staging`, on `parent`'s image for a user-defined image.
     ///
     /// # Steps
-    /// 1. Make the SSH key, the seed and the metadata.
+    /// 1. Make the seed and the metadata.
     /// 2. Boot the source disk: the base's cloud image grown to the disk size, or the parent's
     ///    disk. Run the bake script as root, check the guest contract, flush and stop it.
     /// 3. Keep the VM's OS disk as the image's: a copy of the source for a base image, an
@@ -283,16 +277,9 @@ impl VmImageCache {
         accelerator: Accelerator,
     ) -> Result<()> {
         let image = VmImage::in_directory(staging);
-        checked(
-            Command::new("ssh-keygen")
-                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-                .arg(&image.identity_file),
-        )
-        .await?;
-        let public = tokio::fs::read_to_string(image.identity_file.with_extension("pub")).await?;
         let seed = staging.join("seed");
         tokio::fs::create_dir(&seed).await?;
-        tokio::fs::write(seed.join("user-data"), recipe.user_data(public.trim())).await?;
+        tokio::fs::write(seed.join("user-data"), recipe.user_data()).await?;
         tokio::fs::write(seed.join("meta-data"), recipe::meta_data(id)).await?;
         tokio::fs::write(seed.join("network-config"), recipe::network_config()).await?;
         checked(
@@ -334,7 +321,6 @@ impl VmImageCache {
         }
         let vm = builder
             .seed(&image.seed)
-            .identity(&image.identity_file)
             .accelerator(accelerator)
             .spawn(
                 None,
@@ -417,13 +403,11 @@ impl VmImageCache {
 /// # Errors
 /// - The bake script fails, the image doesn't meet the guest contract,
 ///   or stopping the VM fails; a failure to stop is attached to an earlier failure.
-async fn bake(vm: Qemu, recipe: &Recipe) -> Result<()> {
+async fn bake(mut vm: Qemu, recipe: &Recipe) -> Result<()> {
     let baked = async {
-        // A cloud image has no guest agent yet, so this waits for SSH alone, which the caller's
-        // timeout bounds.
-        while !vm.guest().ready().await {
-            sleep(Duration::from_secs(1)).await;
-        }
+        // cloud-init starts haas-agent on a cloud image's first boot, which can take longer
+        // than a workspace's boot, so only the caller's timeout bounds it.
+        vm.machine.wait_until_ready(BAKE_TIMEOUT).await?;
         let command = format!(
             "cloud-init status --wait >/dev/null; {} -n sh -c {}",
             recipe.root(),

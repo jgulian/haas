@@ -98,7 +98,7 @@ impl Capability for Hibernation {
     ///         WS->>WS: prepare the hibernation capability [takes {{hibernation::before_snapshot}}]
     ///         opt a hibernation
     ///             %% span: hibernation::before_snapshot > hibernation::guest_sync
-    ///             WS->>G: run sync in the guest over SSH, flushing its writes to disk [takes {{hibernation::guest_sync}}]
+    ///             WS->>G: run sync in the guest, flushing its writes to disk [takes {{hibernation::guest_sync}}]
     ///             %% span: hibernation::before_snapshot > hibernation::fsfreeze
     ///             WS->>G: freeze the filesystems, so nothing writes to the disks [takes {{hibernation::fsfreeze}}]
     ///         end

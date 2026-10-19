@@ -8,7 +8,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-/// Bounds host commands, SSH commands and checkpoint waits.
+/// Bounds host commands, guest commands and checkpoint waits.
 pub(super) const OP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Bounds one QMP or guest agent request.

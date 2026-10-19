@@ -7,7 +7,7 @@ use crate::capabilities::NetworkManager;
 fn image(root: &Path, name: &str, recipe: Recipe) {
     let directory = root.join(name);
     std::fs::create_dir_all(&directory).unwrap();
-    for file in [IMAGE_DISK, IMAGE_SEED, IMAGE_IDENTITY] {
+    for file in [IMAGE_DISK, IMAGE_SEED] {
         std::fs::write(directory.join(file), "").unwrap();
     }
     let metadata = ImageMetadata {

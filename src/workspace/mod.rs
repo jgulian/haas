@@ -60,7 +60,7 @@
 //!     HM->>DB: commit the read_file request and its workspace_events row
 //!     alt the workspace is running
 //!         WS->>DB: take the next event
-//!         WS->>VM: files.py read over SSH
+//!         WS->>VM: files.py read through the guest
 //!         VM-->>WS: the file's bytes, or the refusal
 //!         WS->>FS: put the bytes under files/{uuid}
 //!         WS->>DB: write the response
