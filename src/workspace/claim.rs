@@ -680,6 +680,10 @@ async fn answer(
         WorkspaceTool::WriteStdin(write) => {
             runner.write_stdin(guest, sequence_index, &write).await?
         }
+        WorkspaceTool::Operation(operation) => WorkspaceResult::Error(format!(
+            "no handler {} runs in the guest",
+            operation.handler
+        )),
         WorkspaceTool::ReadFile { path } => {
             guest_tools::read_file(guest, file_store, GUEST_WORKSPACE, &path).await?
         }

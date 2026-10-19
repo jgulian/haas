@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use chrono::DateTime;
 use serde_json::{Value, json};
@@ -7,7 +7,6 @@ use tokio::time::timeout;
 use super::{rebuild, truncated_like_codex};
 use crate::{
     database::EventId,
-    file_store::{FileStore, LocalFileStore},
     harness::{
         Assets, ContentKind, Event, TurnOutcome,
         codex::{
@@ -16,10 +15,7 @@ use crate::{
         contract::{LogEntry, LogRow, Request, Response},
         relay::model,
     },
-    tools::{
-        AfterExit, CommandResult, CommandTime, ShellRequest, WorkspaceRequest, WorkspaceResult,
-        WorkspaceTool,
-    },
+    tools::{CommandTime, OperationRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
 };
 
 /// A turn Codex 0.163 recorded: the model runs `echo hi`, then answers "Done.".
@@ -29,9 +25,8 @@ const TURN: &str = include_str!("../../../../tests/fixtures/codex_rollout.jsonl"
 #[ignore = "requires src/harness/image/build.py"]
 async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_without_rerunning_it() {
     let scratch = tempfile::tempdir().unwrap();
-    let file_store: Arc<dyn FileStore> =
-        Arc::new(LocalFileStore::open(scratch.path().join("file-store")).unwrap());
-    let (exec_server_url, mut workspace_requests) = exec_server_on_host(file_store).await;
+    let (exec_server_url, mut workspace_requests) =
+        exec_server_on_host(&Assets::built().codex).await;
     let mut model = model::start().await.unwrap();
     // The log as it stood once the workspace answered `echo hi`: Codex had logged the model's
     // call, but not yet the command's output.
@@ -47,44 +42,77 @@ async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_witho
             },
         })
         .collect();
-    let command = ShellRequest {
-        argv: vec!["/bin/bash".into(), "-lc".into(), "echo hi".into()],
-        workdir: "/workspace".to_owned(),
-        stdin: None,
-        tty: false,
-        yield_time_ms: None,
-        timeout_ms: None,
-        after_exit: AfterExit::KillGroup,
-    };
-    rows.push(LogRow {
-        id: EventId(12),
-        entry: LogEntry::Request {
-            request: Request::Workspace(WorkspaceRequest {
-                tool: WorkspaceTool::Shell(command),
-                checkpoint: false,
+    // Codex started `echo hi` for the model's call, and a read of it saw it exit.
+    let operation = |method: &str, params: Value| {
+        Request::Workspace(WorkspaceRequest {
+            tool: WorkspaceTool::Operation(OperationRequest {
+                handler: "codex-exec-server".to_owned(),
+                body: json!({"method": method, "params": params}),
             }),
-            native: json!({"thread": "01a15021-2738-7423-abbd-d87428787dbe", "call_id": "call_1"}),
+            checkpoint: false,
+        })
+    };
+    let answer = |result: Value| Response::Workspace {
+        result: WorkspaceResult::Operation(json!({"result": result})),
+        command_time: CommandTime {
+            step_ms: 0,
+            total_ms: 0,
         },
+    };
+    let start = json!({
+        "processId": "p1",
+        "argv": ["/bin/bash", "-lc", "echo hi"],
+        "cwd": "file:///workspace",
+        "env": {},
+        "tty": false,
+        "arg0": null,
     });
-    rows.push(LogRow {
-        id: EventId(13),
-        entry: LogEntry::Response {
-            response: Response::Workspace {
-                result: WorkspaceResult::Command(CommandResult {
-                    output: "hi\n".to_owned(),
-                    exit_code: Some(0),
-                    session_id: None,
-                    timed_out: false,
-                    wall_time_ms: 12,
-                }),
-                command_time: CommandTime {
-                    step_ms: 12,
-                    total_ms: 12,
-                },
+    let read = json!({"processId": "p1", "afterSeq": 0, "maxBytes": null, "waitMs": 86_400_000});
+    let read_answer = json!({
+        "chunks": [{"seq": 1, "stream": "stdout", "chunk": "aGkK"}],
+        "nextSeq": 4,
+        "exited": true,
+        "exitCode": 0,
+        "closed": true,
+        "failure": null,
+        "sandboxDenied": false,
+    });
+    let tool_call = json!({"thread": "01a15021-2738-7423-abbd-d87428787dbe", "call_id": "call_1"});
+    for (id, entry) in [
+        (
+            12,
+            LogEntry::Request {
+                request: operation("process/start", start),
+                native: tool_call,
             },
-            responds_to: Some(EventId(12)),
-        },
-    });
+        ),
+        (
+            13,
+            LogEntry::Response {
+                response: answer(json!({"processId": "p1"})),
+                responds_to: Some(EventId(12)),
+            },
+        ),
+        (
+            14,
+            LogEntry::Request {
+                request: operation("process/read", read),
+                native: Value::Null,
+            },
+        ),
+        (
+            15,
+            LogEntry::Response {
+                response: answer(read_answer),
+                responds_to: Some(EventId(14)),
+            },
+        ),
+    ] {
+        rows.push(LogRow {
+            id: EventId(id),
+            entry,
+        });
+    }
 
     let now = DateTime::from_timestamp_millis(1_792_400_000_000).unwrap();
     let (mut codex, mut rollouts) = rebuild(
@@ -98,7 +126,7 @@ async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_witho
     .await
     .unwrap();
 
-    let output = "Chunk ID: 00000d\nWall time: 0.0120 seconds\nProcess exited with code 0\n\
+    let output = "Chunk ID: 00000f\nWall time: 0.0000 seconds\nProcess exited with code 0\n\
                   Original token count: 1\nOutput:\nhi\n";
     let mut model_was_given = None;
     loop {
@@ -183,14 +211,14 @@ async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_witho
             },
         ]
     );
-    let mut commands = Vec::new();
+    let mut starts = Vec::new();
     while let Ok(request) = workspace_requests.try_recv() {
-        if matches!(&request.workspace.tool, WorkspaceTool::Shell(shell) if shell.argv[0] == "env")
+        if matches!(&request.workspace.tool, WorkspaceTool::Operation(operation) if operation.body["method"] == "process/start")
         {
-            commands.push(request);
+            starts.push(request);
         }
     }
-    assert_eq!(commands, []);
+    assert_eq!(starts, []);
 }
 
 #[test]

@@ -9,6 +9,6 @@ mod workspace;
 
 pub use client::ToolCall;
 pub use workspace::{
-    AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceMetadata,
-    WorkspaceRequest, WorkspaceResult, WorkspaceTool, WriteStdinRequest,
+    AfterExit, CommandResult, CommandTime, FileError, OperationRequest, ShellRequest,
+    WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool, WriteStdinRequest,
 };

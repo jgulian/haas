@@ -1123,6 +1123,21 @@
         },
         "additionalProperties": false
       },
+      "OperationRequest": {
+        "type": "object",
+        "description": "One request in a protocol the harness defines, such as Codex's exec-server, for the guest\nprogram named `handler` to answer. The workspace passes `body` to it unread and answers with\n[`WorkspaceResult::Operation`] whenever the handler does, or with [`WorkspaceResult::Error`]\nwhen no such handler runs in the guest.",
+        "required": [
+          "handler",
+          "body"
+        ],
+        "properties": {
+          "body": {},
+          "handler": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "Recipe": {
         "type": "object",
         "description": "What an image is built from: a built-in base and, for a user-defined image, the packages and\nscript it adds to the base. A recipe that adds nothing is the base image itself.",
@@ -1745,6 +1760,28 @@
               }
             ],
             "title": "WriteStdin"
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/OperationRequest"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "tool"
+                ],
+                "properties": {
+                  "tool": {
+                    "type": "string",
+                    "enum": [
+                      "operation"
+                    ]
+                  }
+                }
+              }
+            ],
+            "title": "Operation"
           },
           {
             "type": "object",

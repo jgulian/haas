@@ -2,7 +2,8 @@
 //! where Codex keeps them and the thread is resumed, so Codex holds exactly what the log does.
 //!
 //! A log that ends mid-turn is first made consistent: a tool call whose result is in the log gets
-//! its output, appended the way Codex writes it. A call with no result in the log is left for
+//! its output, appended the way Codex writes it. A command's result is in the log once a read of
+//! its process saw it exit. A call with no result in the log is left for
 //! Codex, which tells the model it was aborted. Codex never continues a turn it resumes, so the
 //! thread then starts a turn of its own with no input, which gives the model the history as it
 //! stands and which [`Rollouts`] records as the same turn going on. The appended lines come out of
@@ -17,7 +18,7 @@
 mod tests;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -27,10 +28,16 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
-use super::{CodexToolCall, app_server::AppServer, exec_server::ProcessEnd, rollout::Rollouts};
+use super::{
+    CodexToolCall,
+    app_server::AppServer,
+    exec_protocol::{CodexAnswer, CodexRequest, CodexResult, ProcessReadResult},
+    rollout::Rollouts,
+};
 use crate::{
     database::EventId,
     harness::contract::{LogEntry, LogRow, Request, Response, ToolResult},
+    tools::{WorkspaceRequest, WorkspaceResult, WorkspaceTool},
 };
 
 /// One thread's rollout file as its log holds it, and the lines that make it consistent.
@@ -98,7 +105,10 @@ impl LoggedRollout {
     /// The rollout of the thread whose log is `rows`, kept under `sessions`.
     fn from_log(rows: &[LogRow], sessions: &Path, now: DateTime<Utc>) -> Self {
         let mut lines = Vec::new();
-        let mut tool_calls = HashMap::new();
+        let mut client_calls = HashMap::new();
+        let mut process_calls = HashMap::new();
+        let mut process_reads = HashMap::new();
+        let mut processes: HashMap<String, ProcessOutput> = HashMap::new();
         let mut outputs = HashMap::new();
         for row in rows {
             match &row.entry {
@@ -106,22 +116,63 @@ impl LoggedRollout {
                     native: Some(line), ..
                 } => lines.push(line.clone()),
                 LogEntry::Request {
-                    request: Request::Workspace(_) | Request::Client(_),
+                    request:
+                        Request::Workspace(WorkspaceRequest {
+                            tool: WorkspaceTool::Operation(operation),
+                            ..
+                        }),
+                    native,
+                } => {
+                    let request: CodexRequest = serde_json::from_value(operation.body.clone())
+                        .expect("the relay's operations are Codex requests");
+                    match request {
+                        CodexRequest::ProcessStart(start) if !native.is_null() => {
+                            process_calls.insert(start.process_id, tool_call_id(native));
+                        }
+                        CodexRequest::ProcessRead(ref read) => {
+                            process_reads.insert(row.id, (read.process_id.clone(), request));
+                        }
+                        _ => {}
+                    }
+                }
+                LogEntry::Request {
+                    request: Request::Client(_),
                     native,
                 } if !native.is_null() => {
-                    let tool_call: CodexToolCall = serde_json::from_value(native.clone())
-                        .expect("a Codex tool request's native is its tool call");
-                    tool_calls.insert(row.id, tool_call.call_id);
+                    client_calls.insert(row.id, tool_call_id(native));
                 }
                 LogEntry::Response {
                     response,
                     responds_to: Some(request),
                 } => {
-                    if let Some(call_id) = tool_calls.get(request) {
-                        outputs.insert(call_id.clone(), tool_output(response, row.id));
+                    if let Some(call_id) = client_calls.get(request) {
+                        outputs.insert(call_id.clone(), client_output(response));
+                    }
+                    if let (
+                        Some((process_id, read)),
+                        Response::Workspace {
+                            result: WorkspaceResult::Operation(answer),
+                            ..
+                        },
+                    ) = (process_reads.get(request), response)
+                        && let Ok(CodexAnswer::Result(result)) = read.answer(answer.clone())
+                        && let CodexResult::ProcessRead(read) = *result
+                    {
+                        processes
+                            .entry(process_id.clone())
+                            .or_default()
+                            .add(read, row.id);
                     }
                 }
                 _ => {}
+            }
+        }
+        for (process_id, call_id) in process_calls {
+            if let Some(output) = processes
+                .get(&process_id)
+                .and_then(ProcessOutput::tool_output)
+            {
+                outputs.insert(call_id, output);
             }
         }
 
@@ -191,25 +242,59 @@ impl LoggedRollout {
     }
 }
 
-/// The output Codex gives the model for a tool call that `response`, the row `row`, answers. A
-/// command's is formatted and truncated as Codex's `exec_command` does it, with the row's ID as
-/// its chunk ID, where Codex's are random, and the workspace's wall time rather than Codex's.
-fn tool_output(response: &Response, row: EventId) -> String {
+/// The call ID of a tool request whose `native` is its [`CodexToolCall`].
+fn tool_call_id(native: &Value) -> String {
+    let tool_call: CodexToolCall = serde_json::from_value(native.clone())
+        .expect("a Codex tool request's native is its tool call");
+    tool_call.call_id
+}
+
+/// The output Codex gives the model for a call to one of the thread's own tools, which
+/// `response` answers.
+fn client_output(response: &Response) -> String {
     match response {
-        Response::Workspace { result, .. } => {
-            let end = ProcessEnd::from(result.clone());
-            format!(
-                "Chunk ID: {:06x}\nWall time: {:.4} seconds\nProcess exited with code {}\n\
-                 Original token count: {}\nOutput:\n{}",
-                row.0 & 0xff_ffff,
-                end.wall_time_ms as f64 / 1000.0,
-                end.exit_code,
-                tokens(end.output.len()),
-                truncated_like_codex(&end.output),
-            )
-        }
         Response::Client(ToolResult::Output(text) | ToolResult::Error(text)) => text.clone(),
-        other => panic!("a tool call was answered with {other:?}"),
+        other => panic!("a client tool call was answered with {other:?}"),
+    }
+}
+
+/// What a process printed and how it exited, from the logged answers to the reads of it.
+#[derive(Default)]
+struct ProcessOutput {
+    /// Each chunk's bytes, by its number in the process's sequence, so that reads returning
+    /// the same chunk count it once.
+    chunks: BTreeMap<u64, Vec<u8>>,
+    /// The exit code, and the row of the first answer that held it.
+    exit: Option<(i32, EventId)>,
+}
+
+impl ProcessOutput {
+    /// Adds what `read`, answered in the row `row`, returned.
+    fn add(&mut self, read: ProcessReadResult, row: EventId) {
+        for chunk in read.chunks {
+            self.chunks.insert(chunk.seq, chunk.chunk.0);
+        }
+        if let (None, Some(exit_code)) = (self.exit, read.exit_code) {
+            self.exit = Some((exit_code, row));
+        }
+    }
+
+    /// The output Codex gives the model once the process exited, formatted and truncated as
+    /// Codex's `exec_command` does it, or `None` while it runs. Its chunk ID is the row that
+    /// first held the exit, where Codex's are random, and its wall time is 0, as the log doesn't
+    /// hold how long the process ran.
+    fn tool_output(&self) -> Option<String> {
+        let (exit_code, row) = self.exit?;
+        let output =
+            String::from_utf8_lossy(&self.chunks.values().flatten().copied().collect::<Vec<_>>())
+                .into_owned();
+        Some(format!(
+            "Chunk ID: {:06x}\nWall time: 0.0000 seconds\nProcess exited with code {exit_code}\n\
+             Original token count: {}\nOutput:\n{}",
+            row.0 & 0xff_ffff,
+            tokens(output.len()),
+            truncated_like_codex(&output),
+        ))
     }
 }
 

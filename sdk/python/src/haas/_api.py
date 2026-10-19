@@ -151,6 +151,22 @@ class NetworkConfig(BaseModel):
     """
 
 
+class OperationRequest(BaseModel):
+    """
+    One request in a protocol the harness defines, such as Codex's exec-server, for the guest
+    program named `handler` to answer. The workspace passes `body` to it unread and answers with
+    [`WorkspaceResult::Operation`] whenever the handler does, or with [`WorkspaceResult::Error`]
+    when no such handler runs in the guest.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+    )
+    body: Any
+    handler: str
+
+
 class Recipe(BaseModel):
     """
     What an image is built from: a built-in base and, for a user-defined image, the packages and
@@ -450,6 +466,17 @@ class Shell(ShellRequest):
     tool: Literal["shell"]
 
 
+class Operation(OperationRequest):
+    """
+    What a [`WorkspaceRequest`] asks the workspace to do.
+    """
+
+    model_config = ConfigDict(
+        frozen=True,
+    )
+    tool: Literal["operation"]
+
+
 class ReadFile(BaseModel):
     """
     Copy one file, relative to the working directory, into the file store.
@@ -551,7 +578,7 @@ class WorkspaceRequest4(Shell, WorkspaceRequest1):
     )
 
 
-class WorkspaceRequest6(ReadFile, WorkspaceRequest1):
+class WorkspaceRequest6(Operation, WorkspaceRequest1):
     """
     A request for the workspace: what to do, and whether its answer must be durable.
     """
@@ -561,7 +588,7 @@ class WorkspaceRequest6(ReadFile, WorkspaceRequest1):
     )
 
 
-class WorkspaceRequest7(WriteFile, WorkspaceRequest1):
+class WorkspaceRequest7(ReadFile, WorkspaceRequest1):
     """
     A request for the workspace: what to do, and whether its answer must be durable.
     """
@@ -571,7 +598,7 @@ class WorkspaceRequest7(WriteFile, WorkspaceRequest1):
     )
 
 
-class WorkspaceRequest8(Snapshot, WorkspaceRequest1):
+class WorkspaceRequest8(WriteFile, WorkspaceRequest1):
     """
     A request for the workspace: what to do, and whether its answer must be durable.
     """
@@ -581,7 +608,17 @@ class WorkspaceRequest8(Snapshot, WorkspaceRequest1):
     )
 
 
-class WorkspaceRequest9(Checkpoint, WorkspaceRequest1):
+class WorkspaceRequest9(Snapshot, WorkspaceRequest1):
+    """
+    A request for the workspace: what to do, and whether its answer must be durable.
+    """
+
+    model_config = ConfigDict(
+        frozen=True,
+    )
+
+
+class WorkspaceRequest10(Checkpoint, WorkspaceRequest1):
     """
     A request for the workspace: what to do, and whether its answer must be durable.
     """
@@ -839,7 +876,8 @@ WorkspaceRequest = TypeAliasType(
     | WorkspaceRequest6
     | WorkspaceRequest7
     | WorkspaceRequest8
-    | WorkspaceRequest9,
+    | WorkspaceRequest9
+    | WorkspaceRequest10,
 )
 """
 A request for the workspace: what to do, and whether its answer must be durable.
@@ -852,6 +890,7 @@ WorkspaceTool = TypeAliasType(
     | Clock
     | Shell
     | WriteStdin
+    | Operation
     | ReadFile
     | WriteFile
     | Snapshot

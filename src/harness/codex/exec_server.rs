@@ -1,23 +1,29 @@
 //! The exec-server protocol, served to Codex so that its commands and file operations run in the
 //! workspace. Codex connects over WebSocket to the environment its `environments.toml` names, as
-//! JSON-RPC without the `jsonrpc` field, and each request becomes workspace requests for the
-//! relay's owner to answer.
+//! JSON-RPC without the `jsonrpc` field. `exec_server/README.md` lists every method.
 //!
-//! Each process Codex starts becomes one `shell` request, which runs the command to completion;
-//! its answer is pushed to Codex as `process/output`, `process/exited` and `process/closed`.
-//! Codex's `exec_command` waits on its own yield time, so a long command shows the model as still
-//! running until it exits. Processes that read input, with a terminal or piped standard input,
-//! are refused: feeding one would mean polling the workspace's `write_stdin`, which waits a fixed
-//! time instead of for output. Each process's request names the model's tool call it runs for.
-//! [`files`] answers file operations. Start at [`start`].
-mod files;
+//! The server is a relay: each request Codex makes, but `initialize`, is parsed as a
+//! [`CodexRequest`] and becomes one workspace [`OperationRequest`] for Codex's own exec-server in
+//! the guest, [`HANDLER`], with the request, without its ID, as its body. The operation's answer
+//! is the guest server's answer, `{"result": …}` or `{"error": …}`, also without its ID, which is
+//! parsed as the request's [`CodexAnswer`] and goes back to Codex. A request or answer that
+//! doesn't parse is answered with an error. A `process/start` names the model's tool call it
+//! runs for.
+//!
+//! The guest server's notifications have no request to answer, so they never leave the guest.
+//! Codex needs them to learn what its processes print and when they end, so once a process has
+//! started, the relay reads it with `process/read` operations that wait for its next output, and
+//! pushes what each read returns as `process/output`, `process/exited` and `process/closed`
+//! ([`ProcessReadResult::notifications`]). Everything Codex is told about a process is then in
+//! a logged answer. Start at [`start`].
+//!
+//! [`ProcessReadResult::notifications`]: super::exec_protocol::ProcessReadResult::notifications
+//!
+//! Known gap: the guest server's other notifications and requests, `http/request/bodyDelta` and
+//! the managed network's, never reach Codex, so a streamed HTTP response or a process started
+//! with `networkProxy` doesn't work.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
-
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use axum::{
     Router,
     extract::{
@@ -27,31 +33,34 @@ use axum::{
     response::Response,
     routing::any,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio::{
-    sync::mpsc,
-    task::{AbortHandle, JoinSet},
-};
-use url::Url;
+use serde_json::Value;
+use tokio::{sync::mpsc, task::JoinSet};
 use uuid::Uuid;
 
-use super::CodexToolCall;
+use super::{
+    CodexToolCall,
+    exec_protocol::{
+        CodexAnswer, CodexRequest, CodexResult, InitializeResult, ProcessReadParams, RpcError,
+    },
+};
 use crate::{
-    file_store::FileStore,
     harness::relay::{Call, Relay, ask},
-    tools::{AfterExit, ShellRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
+    tools::{OperationRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
 };
 
-/// The JSON-RPC error code Codex reads as a missing file.
-const NOT_FOUND: i64 = -32004;
+/// The guest program that answers Codex's operations: Codex's own exec-server.
+pub(super) const HANDLER: &str = "codex-exec-server";
 
-/// The JSON-RPC error code Codex reads as invalid input.
+/// How long one of the relay's reads waits for a process's next output before it is sent again.
+/// A read returns as soon as the process prints, exits or closes, so this only bounds how long
+/// one operation stays open.
+const READ_WAIT_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The JSON-RPC error code for a request Codex sent that the relay can't follow.
 const INVALID_REQUEST: i64 = -32600;
 
-/// The JSON-RPC error code for any other failure.
+/// The JSON-RPC error code for a request the workspace couldn't answer.
 const INTERNAL_ERROR: i64 = -32603;
 
 /// An exec-server whose URL Codex's `environments.toml` names, and whose calls are workspace
@@ -60,107 +69,39 @@ pub(super) type ExecServer = Relay<ExecRequest, WorkspaceResult>;
 
 type WorkspaceCalls = mpsc::Sender<Call<ExecRequest, WorkspaceResult>>;
 
-/// A workspace request Codex made, and the model's tool call it runs for when Codex names one: a
-/// process names its call, a file operation doesn't.
+/// A workspace request Codex made, or the relay made for it, and the model's tool call it runs
+/// for when Codex names one: a process's start names its call, nothing else does.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ExecRequest {
     pub(super) workspace: WorkspaceRequest,
     pub(super) tool_call: Option<CodexToolCall>,
 }
 
-/// How a process Codex started ended, from the workspace's answer to its command. A command the
-/// workspace couldn't run exits with code -1, printing why to its standard error.
-pub(super) struct ProcessEnd {
-    pub(super) output: String,
-    pub(super) printed_to_stderr: bool,
-    pub(super) exit_code: i32,
-    pub(super) wall_time_ms: u64,
-}
-
-/// A request or notification from Codex.
-#[derive(Deserialize)]
-struct Incoming {
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
-
-/// An error answer, whose code Codex turns into an I/O error's kind.
-#[derive(Debug, Deserialize)]
-struct ErrorAnswer {
-    code: i64,
-    message: String,
-}
-
-/// `process/start`'s parameters, as far as the workspace can follow them. Codex's `envPolicy`
-/// inherits the workspace's own environment, which the workspace does anyway.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProcessStart {
-    process_id: String,
-    argv: Vec<String>,
-    /// A `file://` URI.
-    cwd: String,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    tty: bool,
-    pipe_stdin: bool,
-    metadata: Option<ProcessMetadata>,
-}
-
-/// The tool call a process runs for, in `process/start`'s parameters.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProcessMetadata {
-    thread_id: String,
-    tool_call_id: String,
-}
-
-/// The parameters of `process/write` and `process/terminate`, as far as they are followed.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProcessParams {
-    process_id: String,
-}
-
-/// One connection's processes, by Codex's process ID, each finished once its command exited.
-type Processes = HashMap<String, AbortHandle>;
-
-/// Starts the exec-server. File operations move file contents through `file_store`.
+/// Starts the exec-server.
 ///
 /// # Errors
 /// No port can be bound.
-pub(super) async fn start(file_store: Arc<dyn FileStore>) -> Result<ExecServer> {
+pub(super) async fn start() -> Result<ExecServer> {
     Relay::start("ws", "", |calls| {
-        Router::new()
-            .route("/", any(upgrade))
-            .with_state((calls, file_store))
+        Router::new().route("/", any(upgrade)).with_state(calls)
     })
     .await
 }
 
-async fn upgrade(
-    State((calls, file_store)): State<(WorkspaceCalls, Arc<dyn FileStore>)>,
-    upgrade: WebSocketUpgrade,
-) -> Response {
+async fn upgrade(State(calls): State<WorkspaceCalls>, upgrade: WebSocketUpgrade) -> Response {
     upgrade.on_upgrade(|socket| async move {
-        if let Err(error) = serve(socket, calls, file_store).await {
+        if let Err(error) = serve(socket, calls).await {
             tracing::warn!(%error, "Codex's exec-server connection failed");
         }
     })
 }
 
-/// Answers one connection until Codex closes it, which stops waiting on its processes and file
-/// operations.
-async fn serve(
-    socket: WebSocket,
-    calls: WorkspaceCalls,
-    file_store: Arc<dyn FileStore>,
-) -> Result<()> {
+/// Answers one connection until Codex closes it, which stops waiting on its requests and
+/// processes. Notifications from Codex, which are only `initialized`, are dropped. A connection
+/// that resumes an earlier session is refused, since the relay keeps nothing of a closed one.
+async fn serve(socket: WebSocket, calls: WorkspaceCalls) -> Result<()> {
     let (mut sink, mut stream) = socket.split();
     let (outgoing, mut unsent) = mpsc::unbounded_channel::<Value>();
-    let mut processes = Processes::new();
     let mut running = JoinSet::new();
     let reader = async {
         while let Some(message) = stream.next().await {
@@ -168,36 +109,32 @@ async fn serve(
             let Message::Text(text) = message? else {
                 continue;
             };
-            let incoming: Incoming = serde_json::from_str(&text)
+            let mut message: Value = serde_json::from_str(&text)
                 .with_context(|| format!("parse Codex's message {text:?}"))?;
-            let Some(id) = incoming.id else {
+            let Some(id) = message
+                .as_object_mut()
+                .and_then(|message| message.remove("id"))
+            else {
                 continue;
             };
-            if incoming.method.starts_with("fs/") {
-                let calls = calls.clone();
-                let file_store = file_store.clone();
-                let outgoing = outgoing.clone();
-                running.spawn(async move {
-                    let answer =
-                        files::answer(&incoming.method, incoming.params, &calls, &*file_store)
-                            .await;
-                    // Fails only once Codex has disconnected, and then nobody waits for it.
-                    let _ = outgoing.send(response(id, answer));
-                });
-                continue;
-            }
-            let answer = handle(
-                &incoming.method,
-                incoming.params,
-                &calls,
-                &outgoing,
-                &mut processes,
-                &mut running,
-            );
-            // The process a `process/start` answer names may notify right after it, so the
-            // answer goes first.
+            let answer = match serde_json::from_value(message) {
+                Err(error) => error_answer(INVALID_REQUEST, error.to_string()),
+                Ok(CodexRequest::Initialize(initialize)) => match initialize.resume_session_id {
+                    Some(_) => error_answer(INTERNAL_ERROR, "the relay can't resume a session"),
+                    None => {
+                        CodexAnswer::Result(Box::new(CodexResult::Initialize(InitializeResult {
+                            session_id: Uuid::new_v4().to_string(),
+                            environment_info: None,
+                        })))
+                    }
+                },
+                Ok(request) => {
+                    running.spawn(relay(id, request, calls.clone(), outgoing.clone()));
+                    continue;
+                }
+            };
             outgoing
-                .send(response(id, answer))
+                .send(response(id, &answer))
                 .expect("the writer runs while the reader does");
         }
         anyhow::Ok(())
@@ -214,222 +151,127 @@ async fn serve(
     }
 }
 
-/// The response to request `id`.
-fn response(id: Value, answer: Result<Value, ErrorAnswer>) -> Value {
-    match answer {
-        Ok(result) => json!({"id": id, "result": result}),
-        Err(ErrorAnswer { code, message }) => {
-            json!({"id": id, "error": {"code": code, "message": message}})
-        }
+/// Passes Codex's `request`, whose ID is `id`, to the guest server and its answer back. A
+/// process that started is then read until it closes.
+async fn relay(
+    id: Value,
+    request: CodexRequest,
+    calls: WorkspaceCalls,
+    outgoing: mpsc::UnboundedSender<Value>,
+) {
+    let started = match &request {
+        CodexRequest::ProcessStart(start) => Some(start.process_id.clone()),
+        _ => None,
+    };
+    let tool_call = match &request {
+        CodexRequest::ProcessStart(start) => start.metadata.as_ref().and_then(|metadata| {
+            Some(CodexToolCall {
+                thread: metadata.thread_id.clone()?,
+                call_id: metadata.tool_call_id.clone()?,
+            })
+        }),
+        _ => None,
+    };
+    let Some(answer) = ask_guest(&calls, &request, tool_call).await else {
+        return;
+    };
+    let started = started.filter(|_| matches!(answer, CodexAnswer::Result(_)));
+    // Fails only once Codex has disconnected, and then nobody waits for the answer.
+    let _ = outgoing.send(response(id, &answer));
+    if let Some(process_id) = started {
+        push_events(process_id, &calls, &outgoing).await;
     }
 }
 
-/// Answers a request that isn't a file operation. A started process runs in `running`,
-/// notifying through `outgoing`.
-fn handle(
-    method: &str,
-    params: Value,
+/// Reads the started process `process_id` until it closes, pushing what each read returns to
+/// Codex. A read the guest server refuses ends it; Codex then finds the gap in the process's
+/// sequence and reads it itself.
+async fn push_events(
+    process_id: String,
     calls: &WorkspaceCalls,
     outgoing: &mpsc::UnboundedSender<Value>,
-    processes: &mut Processes,
-    running: &mut JoinSet<()>,
-) -> Result<Value, ErrorAnswer> {
-    match method {
-        "initialize" => Ok(json!({"sessionId": Uuid::new_v4().to_string()})),
-        "process/start" => {
-            let start: ProcessStart = serde_json::from_value(params)?;
-            let shell = start.shell_request()?;
-            let tool_call = start.metadata.map(|metadata| CodexToolCall {
-                thread: metadata.thread_id,
-                call_id: metadata.tool_call_id,
-            });
-            let process = running.spawn(run_process(
-                start.process_id.clone(),
-                shell,
-                tool_call,
-                calls.clone(),
-                outgoing.clone(),
-            ));
-            processes.insert(start.process_id.clone(), process);
-            Ok(json!({"processId": start.process_id}))
-        }
-        "process/write" => {
-            let write: ProcessParams = serde_json::from_value(params)?;
-            let status = if processes.contains_key(&write.process_id) {
-                "stdinClosed"
-            } else {
-                "unknownProcess"
-            };
-            Ok(json!({"status": status}))
-        }
-        "process/terminate" => {
-            let terminate: ProcessParams = serde_json::from_value(params)?;
-            match processes.get(&terminate.process_id) {
-                Some(process) if !process.is_finished() => Err(ErrorAnswer::invalid_request(
-                    "the workspace can't stop a running command",
-                )),
-                _ => {
-                    processes.remove(&terminate.process_id);
-                    Ok(json!({"running": false}))
-                }
+) {
+    let mut last_seq = 0;
+    let mut exit_pushed = false;
+    loop {
+        let read = CodexRequest::ProcessRead(ProcessReadParams {
+            process_id: process_id.clone(),
+            after_seq: Some(last_seq),
+            max_bytes: None,
+            wait_ms: Some(READ_WAIT_MS),
+        });
+        let Some(answer) = ask_guest(calls, &read, None).await else {
+            return;
+        };
+        let read = match answer {
+            CodexAnswer::Result(result) => match *result {
+                CodexResult::ProcessRead(read) => read,
+                other => panic!("a read's answer parses as a read's result, not {other:?}"),
+            },
+            CodexAnswer::Error(error) => {
+                tracing::warn!(?error, "Codex's exec-server refused a read");
+                return;
             }
+        };
+        for notification in read.notifications(&process_id, last_seq, exit_pushed) {
+            // Fails only once Codex has disconnected, and then nobody waits for the process.
+            let _ = outgoing
+                .send(serde_json::to_value(notification).expect("a notification encodes as JSON"));
         }
-        _ => Err(ErrorAnswer::invalid_request(format!(
-            "{method} is not supported"
-        ))),
-    }
-}
-
-impl ErrorAnswer {
-    fn invalid_request(message: impl Into<String>) -> Self {
-        Self {
-            code: INVALID_REQUEST,
-            message: message.into(),
-        }
-    }
-
-    fn internal_error(message: impl Into<String>) -> Self {
-        Self {
-            code: INTERNAL_ERROR,
-            message: message.into(),
+        exit_pushed |= read.exited;
+        last_seq = read.next_seq.saturating_sub(1).max(last_seq);
+        if read.closed {
+            return;
         }
     }
 }
 
-/// Anything Codex sent that can't be followed is an invalid request.
-impl<E: Into<anyhow::Error>> From<E> for ErrorAnswer {
-    fn from(error: E) -> Self {
-        Self::invalid_request(format!("{:#}", error.into()))
-    }
+/// The response to request `id`.
+fn response(id: Value, answer: &CodexAnswer) -> Value {
+    let mut response = serde_json::to_value(answer).expect("an answer encodes as JSON");
+    response["id"] = id;
+    response
 }
 
-impl ProcessStart {
-    /// The workspace request that runs the process. Codex's environment variables ride along
-    /// through `env`, since a workspace command takes none of its own.
-    ///
-    /// # Errors
-    /// The process reads input, or its `cwd` is not a UTF-8 file URI.
-    fn shell_request(&self) -> Result<ShellRequest> {
-        if self.tty || self.pipe_stdin {
-            bail!("the workspace only runs commands that read no input");
-        }
-        let mut argv = Vec::new();
-        if !self.env.is_empty() {
-            argv.push("env".to_owned());
-            argv.extend(
-                self.env
-                    .iter()
-                    .map(|(name, value)| format!("{name}={value}")),
-            );
-        }
-        argv.extend(self.argv.iter().cloned());
-        Ok(shell(argv, workspace_path(&self.cwd)?))
-    }
+fn error_answer(code: i64, message: impl Into<String>) -> CodexAnswer {
+    CodexAnswer::Error(RpcError {
+        code,
+        data: None,
+        message: message.into(),
+    })
 }
 
-/// A workspace request that runs `argv` in `workdir` to completion, reading no input.
-fn shell(argv: Vec<String>, workdir: String) -> ShellRequest {
-    ShellRequest {
-        argv,
-        workdir,
-        stdin: None,
-        tty: false,
-        yield_time_ms: None,
-        timeout_ms: None,
-        after_exit: AfterExit::KillGroup,
-    }
-}
-
-/// The workspace path a `file://` URI names.
-///
-/// # Errors
-/// The URI is not a UTF-8 file URI.
-fn workspace_path(uri: &str) -> Result<String> {
-    let Ok(path) = Url::parse(uri)?.to_file_path() else {
-        bail!("{uri} is not a file URI");
-    };
-    let Ok(path) = path.into_os_string().into_string() else {
-        bail!("{uri} is not UTF-8");
-    };
-    Ok(path)
-}
-
-/// Asks the relay's owner to run `tool` in the workspace for `tool_call`: `None` once the owner
-/// is gone.
-async fn ask_workspace(
+/// Asks the relay's owner to have the guest server answer `request` for `tool_call`: its answer,
+/// an error answer when the workspace or the guest server answered in a way that doesn't parse,
+/// or `None` once the owner is gone.
+async fn ask_guest(
     calls: &WorkspaceCalls,
-    tool: WorkspaceTool,
+    request: &CodexRequest,
     tool_call: Option<CodexToolCall>,
-) -> Option<WorkspaceResult> {
+) -> Option<CodexAnswer> {
     let workspace = WorkspaceRequest {
-        tool,
+        tool: WorkspaceTool::Operation(OperationRequest {
+            handler: HANDLER.to_owned(),
+            body: serde_json::to_value(request).expect("a request encodes as JSON"),
+        }),
         checkpoint: false,
     };
-    ask(
+    let result = ask(
         calls,
         ExecRequest {
             workspace,
             tool_call,
         },
     )
-    .await
-}
-
-impl From<WorkspaceResult> for ProcessEnd {
-    fn from(result: WorkspaceResult) -> Self {
-        match result {
-            WorkspaceResult::Command(command) => Self {
-                output: command.output,
-                printed_to_stderr: false,
-                exit_code: command.exit_code.expect(
-                    "a shell request without a yield time is answered once its command exits",
-                ),
-                wall_time_ms: command.wall_time_ms,
-            },
-            WorkspaceResult::Error(error) => Self {
-                output: format!("haas: {error}\n"),
-                printed_to_stderr: true,
-                exit_code: -1,
-                wall_time_ms: 0,
-            },
-            other => panic!("the workspace answered a command with {other:?}"),
-        }
-    }
-}
-
-/// Runs one process for `tool_call` through the workspace, then pushes what it printed and how it
-/// exited to Codex.
-async fn run_process(
-    process_id: String,
-    shell: ShellRequest,
-    tool_call: Option<CodexToolCall>,
-    calls: WorkspaceCalls,
-    outgoing: mpsc::UnboundedSender<Value>,
-) {
-    let mut seq = 0;
-    let mut notify = |method: &str, mut params: Value| {
-        seq += 1;
-        params["processId"] = json!(process_id);
-        params["seq"] = json!(seq);
-        // Fails only once Codex has disconnected, and then nobody waits for the process.
-        let _ = outgoing.send(json!({"method": method, "params": params}));
-    };
-    let Some(result) = ask_workspace(&calls, WorkspaceTool::Shell(shell), tool_call).await else {
-        return;
-    };
-    let end = ProcessEnd::from(result);
-    if !end.output.is_empty() {
-        let stream = if end.printed_to_stderr {
-            "stderr"
-        } else {
-            "stdout"
-        };
-        let chunk = STANDARD.encode(end.output);
-        notify("process/output", json!({"stream": stream, "chunk": chunk}));
-    }
-    notify(
-        "process/exited",
-        json!({"exitCode": end.exit_code, "sandboxDenied": false}),
-    );
-    notify("process/closed", json!({}));
+    .await?;
+    Some(match result {
+        WorkspaceResult::Operation(answer) => request
+            .answer(answer)
+            .unwrap_or_else(|error| error_answer(INTERNAL_ERROR, error.to_string())),
+        WorkspaceResult::Error(error) => error_answer(INTERNAL_ERROR, error),
+        other => error_answer(
+            INTERNAL_ERROR,
+            format!("the workspace answered with {other:?}"),
+        ),
+    })
 }

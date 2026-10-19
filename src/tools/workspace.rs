@@ -1,6 +1,6 @@
 //! What a harness or a client asks of the workspace: its metadata, its clock, one of the two
-//! workspace tools every native harness tool maps onto, a file copied out or in, a snapshot, or
-//! only a checkpoint, each optionally checkpointed. `tests/fixtures/tools.json` pins the JSON.
+//! workspace tools every native harness tool maps onto, a message in the harness's own protocol,
+//! a file copied out or in, a snapshot, or only a checkpoint, each optionally checkpointed. `tests/fixtures/tools.json` pins the JSON.
 //! Types only: the workspace service answers them. Start at [`WorkspaceRequest`].
 
 use std::fmt;
@@ -37,6 +37,8 @@ pub enum WorkspaceTool {
     Shell(ShellRequest),
     #[schema(title = "WriteStdin")]
     WriteStdin(WriteStdinRequest),
+    #[schema(title = "Operation")]
+    Operation(OperationRequest),
     /// Copy one file, relative to the working directory, into the file store.
     #[schema(title = "ReadFile")]
     ReadFile { path: String },
@@ -110,6 +112,17 @@ pub struct WriteStdinRequest {
     pub yield_time_ms: u64,
 }
 
+/// One request in a protocol the harness defines, such as Codex's exec-server, for the guest
+/// program named `handler` to answer. The workspace passes `body` to it unread and answers with
+/// [`WorkspaceResult::Operation`] whenever the handler does, or with [`WorkspaceResult::Error`]
+/// when no such handler runs in the guest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OperationRequest {
+    pub handler: String,
+    pub body: serde_json::Value,
+}
+
 /// The workspace's answer to a [`WorkspaceRequest`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -119,6 +132,8 @@ pub enum WorkspaceResult {
     Clock(#[serde(with = "chrono::serde::ts_milliseconds")] DateTime<Utc>),
     /// The command ran, whatever its exit code.
     Command(CommandResult),
+    /// The handler's answer to an [`OperationRequest`], as it gave it.
+    Operation(serde_json::Value),
     /// The workspace could not run it, for example because the session is unknown.
     Error(String),
     /// The workspace's files refused a `read_file` or `write_file`.

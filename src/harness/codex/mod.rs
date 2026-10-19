@@ -4,6 +4,7 @@
 //! [`rollout`] files, from which [`rebuild`] brings the threads back. Start at
 //! [`app_server::AppServer::start`].
 mod app_server;
+mod exec_protocol;
 mod exec_server;
 #[cfg(test)]
 mod host_workspace;

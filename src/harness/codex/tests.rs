@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -11,20 +11,18 @@ use super::{
     host_workspace::exec_server_on_host,
 };
 use crate::{
-    file_store::{FileStore, LocalFileStore},
     harness::{
         Assets,
         contract::{ToolDefinition, ToolResult},
         relay::model::{self, ModelRelay},
     },
-    tools::{AfterExit, ShellRequest, ToolCall, WorkspaceRequest, WorkspaceTool},
+    tools::{ToolCall, WorkspaceTool},
 };
 
 /// Codex on a thread working in `workspace` with its own `tools`, whose model calls the test
 /// answers. This machine
 /// stands in for the workspace's VM, answering Codex's workspace requests as they come, from the
-/// thread's start on, and sending each one it answered. The temporary directory holds Codex's home
-/// and the file store.
+/// thread's start on, and sending each one it answered. The temporary directory holds Codex's home.
 async fn start_codex(
     workspace: &Path,
     tools: &[ToolDefinition],
@@ -36,10 +34,8 @@ async fn start_codex(
     mpsc::UnboundedReceiver<ExecRequest>,
 ) {
     let scratch = tempfile::tempdir().unwrap();
-    let file_store: Arc<dyn FileStore> =
-        Arc::new(LocalFileStore::open(scratch.path().join("file-store")).unwrap());
     let model = model::start().await.unwrap();
-    let (exec_server_url, requests) = exec_server_on_host(file_store).await;
+    let (exec_server_url, requests) = exec_server_on_host(&Assets::built().codex).await;
     let mut codex = AppServer::start(&Assets::built().codex, scratch.path(), &exec_server_url)
         .await
         .unwrap();
@@ -155,34 +151,22 @@ async fn real_codex_runs_a_command_in_the_workspace_to_completion() {
         }
     }
 
-    // Codex's environment variables lead its commands, but not its file operations, and hold
-    // fresh IDs.
-    let mut commands = Vec::new();
+    // The command starts in the workspace for the model's call.
+    let mut starts = Vec::new();
     while let Ok(request) = workspace_requests.try_recv() {
-        if matches!(&request.workspace.tool, WorkspaceTool::Shell(shell) if shell.argv[0] == "env")
-        {
-            commands.push(request.workspace);
+        let WorkspaceTool::Operation(operation) = request.workspace.tool else {
+            unreachable!();
+        };
+        if operation.body["method"] == "process/start" {
+            starts.push((
+                request.tool_call.unwrap().call_id,
+                operation.body["params"].clone(),
+            ));
         }
     }
-    let WorkspaceTool::Shell(shell) = &mut commands[0].tool else {
-        unreachable!();
-    };
-    shell.argv.drain(..shell.argv.len() - 3);
-    assert_eq!(
-        commands,
-        [WorkspaceRequest {
-            tool: WorkspaceTool::Shell(ShellRequest {
-                argv: vec!["/bin/bash".into(), "-lc".into(), "echo hi".into()],
-                workdir: workspace.path().to_str().unwrap().to_owned(),
-                stdin: None,
-                tty: false,
-                yield_time_ms: None,
-                timeout_ms: None,
-                after_exit: AfterExit::KillGroup,
-            }),
-            checkpoint: false,
-        }]
-    );
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0].0, "call");
+    assert_eq!(starts[0].1["argv"], json!(["/bin/bash", "-lc", "echo hi"]));
     let command_output = command_output.unwrap();
     assert!(
         command_output.contains("Process exited with code 0")

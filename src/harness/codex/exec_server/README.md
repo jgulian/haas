@@ -4,12 +4,18 @@ Codex runs a thread's commands and file operations in an *environment*, which it
 an exec-server. HaaS's exec-server (`../exec_server.rs`) is the only environment Codex is given, so
 this is the whole interface between Codex and the workspace.
 
+HaaS's exec-server answers `initialize` itself and passes every other request to Codex's own
+exec-server in the guest, as one workspace `operation` each, so each method below works as it does
+in Codex. It pushes the process notifications from reads it makes of its own, as
+`../exec_server.rs` describes.
+
 This reference comes from Codex's own documentation on `main`, not from Codex 0.163, which HaaS
 runs, so a field may differ:
 
 - [exec-server README](https://raw.githubusercontent.com/openai/codex/main/codex-rs/exec-server/README.md)
 - [protocol crate](https://raw.githubusercontent.com/openai/codex/main/codex-rs/exec-server-protocol/src/protocol.rs),
-  which is the authority where the README leaves fields out
+  which is the authority where the README leaves fields out. `../exec_protocol.rs` holds its types
+  as of `rust-v0.163.0`
 - `codex-rs/exec-server/src/local_process.rs` and `rpc.rs`, for how Codex's own server behaves
 
 ## Transport
@@ -27,13 +33,13 @@ runs, so a field may differ:
 
 The client sends `initialize`, waits for its answer, sends `initialized`, then makes any other call.
 
-| Method | Kind | Params | Result | HaaS today |
-| --- | --- | --- | --- | --- |
-| `initialize` | request | `clientName`, `resumeSessionId?` | `sessionId`, `environmentInfo` | Answered, without `environmentInfo` |
-| `initialized` | notification, Codex → server | ignored | — | Ignored |
-| `environment/info` | request | none | `environmentInfo` | Not supported |
-| `environment/status` | request | none | `{status: "ready"}`, a liveness check | Not supported |
-| `environmentConfig/read` | request, needs `environmentConfigRead` | `cwd`, `configPaths`, `requirementsPaths` (TOML key paths) | `userHomeDir?`, `codexHomeDir`, `hostname?`, `config` and `requirements` layer stacks | Not supported |
+| Method | Kind | Params | Result |
+| --- | --- | --- | --- |
+| `initialize` | request | `clientName`, `resumeSessionId?` | `sessionId`, `environmentInfo` |
+| `initialized` | notification, Codex → server | ignored | — |
+| `environment/info` | request | none | `environmentInfo` |
+| `environment/status` | request | none | `{status: "ready"}`, a liveness check |
+| `environmentConfig/read` | request, needs `environmentConfigRead` | `cwd`, `configPaths`, `requirementsPaths` (TOML key paths) | `userHomeDir?`, `codexHomeDir`, `hostname?`, `config` and `requirements` layer stacks |
 
 `environmentInfo` holds:
 
@@ -47,16 +53,16 @@ The client sends `initialize`, waits for its answer, sends `initialized`, then m
 
 ## Processes
 
-| Method | Kind | Params | Result | HaaS today |
-| --- | --- | --- | --- | --- |
-| `process/start` | request | see below | `processId`, `sandboxType?` | Runs the command to completion as one workspace `shell` request |
-| `process/read` | request | `processId`, `afterSeq?`, `maxBytes?`, `waitMs?` | see below | Not supported |
-| `process/write` | request | `processId`, `chunk` (base64), `writeId` | `status`: `accepted`, `unknownProcess`, `stdinClosed` or `starting` | Answers `stdinClosed` or `unknownProcess` |
-| `process/signal` | request | `processId`, `signal`, whose only value is `interrupt` | `{}` | Not supported |
-| `process/terminate` | request | `processId` | `running` | Refused while the command runs |
-| `process/output` | notification, server → Codex | `processId`, `seq`, `stream` (`stdout`, `stderr` or `pty`), `chunk` (base64) | — | Sent once, with all of the output, after the command exits |
-| `process/exited` | notification, server → Codex | `processId`, `seq`, `exitCode`, `sandboxDenied?` | — | Sent |
-| `process/closed` | notification, server → Codex | `processId`, `seq` | — | Sent |
+| Method | Kind | Params | Result |
+| --- | --- | --- | --- |
+| `process/start` | request | see below | `processId`, `sandboxType?` |
+| `process/read` | request | `processId`, `afterSeq?`, `maxBytes?`, `waitMs?` | see below |
+| `process/write` | request | `processId`, `chunk` (base64), `writeId` | `status`: `accepted`, `unknownProcess`, `stdinClosed` or `starting` |
+| `process/signal` | request | `processId`, `signal`, whose only value is `interrupt` | `{}` |
+| `process/terminate` | request | `processId` | `running` |
+| `process/output` | notification, server → Codex | `processId`, `seq`, `stream` (`stdout`, `stderr` or `pty`), `chunk` (base64) | — |
+| `process/exited` | notification, server → Codex | `processId`, `seq`, `exitCode`, `sandboxDenied?` | — |
+| `process/closed` | notification, server → Codex | `processId`, `seq` | — |
 
 ### `process/start`
 
@@ -118,31 +124,31 @@ Reading pulls output instead of waiting for it to be pushed.
 Every path is a `file:` URI; a plain path is refused. Every method also takes an optional
 `sandbox`, which runs it under Codex's sandbox.
 
-| Method | Params | Result | HaaS today |
-| --- | --- | --- | --- |
-| `fs/readFile` | `path`, `followSymlinks?` | `dataBase64` | Answered |
-| `fs/writeFile` | `path`, `dataBase64`, `followSymlinks?` | `{}` | Answered |
-| `fs/getMetadata` | `path`, `followSymlinks?` | `isDirectory`, `isFile`, `isSymlink`, `size`, `createdAtMs`, `modifiedAtMs` | Answered |
-| `fs/readDirectory` | `path` | `entries`, each `{fileName, isDirectory, isFile}` | Answered |
-| `fs/createDirectory` | `path`, `recursive?`, `followSymlinks?` | `{}` | Answered |
-| `fs/remove` | `path`, `recursive?`, `force?`, `followSymlinks?` | `{}` | Answered |
-| `fs/copy` | `sourcePath`, `destinationPath`, `recursive` | `{}` | Answered |
-| `fs/canonicalize` | `path` | `path` | Answered |
-| `fs/walk` | `path`, `options` | a walk's outcome | Not supported |
-| `fs/open` | `handleId`, `path`, `mode?`: `read` (the default) or `replace` (create or truncate, needs `fileWriteStreaming`) | `handleId` | Not supported |
-| `fs/readBlock` | `handleId`, `offset`, `len` | `chunk` (base64), `eof` | Not supported |
-| `fs/writeBlock` | `handleId`, `offset`, `chunk` (base64, non-empty, at most 1 MiB) | `{}`, once every byte is written | Not supported |
-| `fs/close` | `handleId` | `{}` | Not supported |
+| Method | Params | Result |
+| --- | --- | --- |
+| `fs/readFile` | `path`, `followSymlinks?` | `dataBase64` |
+| `fs/writeFile` | `path`, `dataBase64`, `followSymlinks?` | `{}` |
+| `fs/getMetadata` | `path`, `followSymlinks?` | `isDirectory`, `isFile`, `isSymlink`, `size`, `createdAtMs`, `modifiedAtMs` |
+| `fs/readDirectory` | `path` | `entries`, each `{fileName, isDirectory, isFile}` |
+| `fs/createDirectory` | `path`, `recursive?`, `followSymlinks?` | `{}` |
+| `fs/remove` | `path`, `recursive?`, `force?`, `followSymlinks?` | `{}` |
+| `fs/copy` | `sourcePath`, `destinationPath`, `recursive` | `{}` |
+| `fs/canonicalize` | `path` | `path` |
+| `fs/walk` | `path`, `options` | a walk's outcome |
+| `fs/open` | `handleId`, `path`, `mode?`: `read` (the default) or `replace` (create or truncate, needs `fileWriteStreaming`) | `handleId` |
+| `fs/readBlock` | `handleId`, `offset`, `len` | `chunk` (base64), `eof` |
+| `fs/writeBlock` | `handleId`, `offset`, `chunk` (base64, non-empty, at most 1 MiB) | `{}`, once every byte is written |
+| `fs/close` | `handleId` | `{}` |
 
 ## HTTP
 
 Requests that Codex wants made from the environment's network, such as MCP over HTTP and OAuth
 discovery.
 
-| Method | Kind | Params | Result | HaaS today |
-| --- | --- | --- | --- | --- |
-| `http/request` | request | `method`, `url`, `headers` (each `{name, value, valueEnvVar?}`), `bodyBase64?`, `timeoutMs?`, `redirectPolicy?` (`follow` or `stop`), `requestId`, `streamResponse?` | `status`, `headers`, `bodyBase64` | Not supported |
-| `http/request/bodyDelta` | notification, server → Codex | `requestId`, `seq` (from 1), `deltaBase64` (at most 1 MiB), `done`, `error?` | — | Not supported |
+| Method | Kind | Params | Result |
+| --- | --- | --- | --- |
+| `http/request` | request | `method`, `url`, `headers` (each `{name, value, valueEnvVar?}`), `bodyBase64?`, `timeoutMs?`, `redirectPolicy?` (`follow` or `stop`), `requestId`, `streamResponse?` | `status`, `headers`, `bodyBase64` |
+| `http/request/bodyDelta` | notification, server → Codex | `requestId`, `seq` (from 1), `deltaBase64` (at most 1 MiB), `done`, `error?` | — |
 
 - `requestId` must stay unique on the connection until its last body delta.
 - With `streamResponse`, the request returns once the headers arrive, with an empty
@@ -151,10 +157,10 @@ discovery.
 
 ## Plugins and skills
 
-| Method | Params | Result | HaaS today |
-| --- | --- | --- | --- |
-| `capabilities/discoverV2`, needs `capabilityDiscoveryV2` | `cwd`, `sandbox?` | `plugins`, `skills`, `warnings` | Not supported |
-| `capabilityRoots/discoverV1` | `roots`, each `{id, path, sandbox?}` | `roots`, in the same order, each with its `plugin?`, `skills`, `namespaceManifests`, `warnings` and `error?` | Not supported |
+| Method | Params | Result |
+| --- | --- | --- |
+| `capabilities/discoverV2`, needs `capabilityDiscoveryV2` | `cwd`, `sandbox?` | `plugins`, `skills`, `warnings` |
+| `capabilityRoots/discoverV1` | `roots`, each `{id, path, sandbox?}` | `roots`, in the same order, each with its `plugin?`, `skills`, `namespaceManifests`, `warnings` and `error?` |
 
 A root that fails to load fails alone, without discarding the others.
 
@@ -162,31 +168,46 @@ A root that fails to load fails alone, without discarding the others.
 
 Only used for a process started with `networkProxy`.
 
-| Method | Kind | Params | Result | HaaS today |
-| --- | --- | --- | --- | --- |
-| `network/policyRequest` | request, server → Codex | `processId`, `request` (`{protocol, host, port}`) | `decision`: `allow`, `deny` with a `reason`, or `ask` with a `reason` | Not supported |
-| `network/policyDecision` | notification, server → Codex | `processId`, `timestamp`, `scope`, `decision`, `source`, `reason`, `protocol`, `host`, `port`, `method?`, `client?`, `policyOverride` | — | Not supported |
+| Method | Kind | Params | Result |
+| --- | --- | --- | --- |
+| `network/policyRequest` | request, server → Codex | `processId`, `request` (`{protocol, host, port}`) | `decision`: `allow`, `deny` with a `reason`, or `ask` with a `reason` |
+| `network/policyDecision` | notification, server → Codex | `processId`, `timestamp`, `scope`, `decision`, `source`, `reason`, `protocol`, `host`, `port`, `method?`, `client?`, `policyOverride` | — |
 
 `protocol` is `http`, `https_connect`, `socks5_tcp` or `socks5_udp`. `network/policyDecision` is an
 audit event, sent on a best-effort basis.
 
 ## Errors
 
-| Code | Meaning |
-| --- | --- |
-| `-32600` | Invalid request |
-| `-32601` | Method not found |
-| `-32602` | Invalid params |
-| `-32603` | Internal error |
-| `-32004` | Not found; Codex reads it as a missing file |
-| `-32010` | Session already attached |
+| Code |
+| --- |
+| `-32600` |
+| `-32601` |
+| `-32602` |
+| `-32603` |
+| `-32004` |
+| `-32010` |
 
 When `params` is missing, it's read as `null`.
+
+## How Codex 0.163 uses processes
+
+From Codex's source at `rust-v0.163.0`:
+
+- Pushed `process/output`, `process/exited` and `process/closed` are how unified exec learns what
+  a process prints and when it ends. A notification with a `seq` past the next one, a lagging
+  receiver, or an exit without `sandboxDenied` makes Codex read the process itself.
+- Codex's own reads are `{afterSeq: <last seq it saw>, maxBytes: null, waitMs: 0}`. It never
+  long-polls.
+- Once a remote process has exited but not closed, Codex waits 5 seconds, reads once, and
+  terminates it.
+- On a dropped connection Codex reconnects with `initialize {resumeSessionId}`, expects the same
+  `sessionId` back, and reads each process once to fill what it missed.
+- `process/write` numbers its `writeId`s per process from `"1"` and resends the same one after a
+  reconnect. `process/signal` is only sent for `write_stdin` of `"\u0003"` without a terminal.
+- `process/terminate` is also sent for processes that have already closed, when Codex drops them.
 
 ## Not covered by Codex's docs
 
 - Which OS signals `process/signal` and `process/terminate` send.
 - The fields of `fs/walk`'s options and outcome, and of `sandbox`.
 - What sets `failure` on a remote process's read.
-- Whether Codex 0.163 calls `process/read` against a remote exec-server, or only reads the pushed
-  `process/output` notifications.
