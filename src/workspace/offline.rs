@@ -13,14 +13,16 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use tempfile::NamedTempFile;
 
-use super::files::stored;
-use crate::{
-    file_store::{FileStore, ObjectKey},
-    tools::{FileError, WorkspaceResult, WorkspaceTool},
+use super::{
+    files::stored,
     vm::{
         GUEST_WORKSPACE,
         qemu::{Access, FreeSpace, Inode, InodeKind, OfflineDisk},
     },
+};
+use crate::{
+    file_store::{FileStore, ObjectKey},
+    tools::{FileError, WorkspaceResult, WorkspaceTool},
 };
 
 /// The longest name answered offline. The guest's `write_file` stages a file named

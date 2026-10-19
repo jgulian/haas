@@ -40,8 +40,8 @@ PYTHON_SOURCES = [
     "src/harness/codex/apply_patch.py",
     "src/harness/opencode/files.py",
     "src/workspace/runner.py",
-    "src/vm/qemu/image/agent.py",
-    "src/vm/channel/channel.py",
+    "src/workspace/vm/qemu/image/agent.py",
+    "src/workspace/vm/channel/channel.py",
 ]
 
 

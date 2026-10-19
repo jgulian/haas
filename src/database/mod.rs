@@ -42,7 +42,7 @@ use tracing::instrument;
 pub use records::{
     Append, ClientRequest, Consistency, EntryType, EventId, Issuer, Keyed, LogRow, ModelCaller,
     NewEntry, NewThread, PendingRequest, SequenceIndex, Target, ThreadId, ThreadMetadata,
-    ThreadRecord, WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
+    ThreadRecord, Usage, WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
 };
 use signals::Listener;
 pub use signals::{Signal, Subscription};
@@ -51,7 +51,7 @@ pub use workspace_lease::WorkspaceLease;
 
 use crate::{
     timing::instant_at,
-    vm::{DeviceConfig, Usage, qemu::Recipe},
+    workspace::vm::{DeviceConfig, qemu::Recipe},
 };
 
 const SCHEMA: &str = include_str!("schema.sql");

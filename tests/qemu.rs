@@ -1,6 +1,5 @@
 use clap::{Parser, ValueEnum};
 use haas::{
-    capabilities::{CapabilityHandles, CapabilityProvider, NetworkManager},
     database::{
         Commit, Consistency, Database, EventId, Target, ThreadId, WorkspaceId, WorkspaceState,
     },
@@ -10,14 +9,17 @@ use haas::{
         AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
         WorkspaceResult, WorkspaceTool, WriteStdinRequest,
     },
-    vm::{
-        Resources,
-        qemu::{
-            Accelerator, Base, ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImage,
-            VmImageCache,
+    workspace::{
+        self, WorkspaceArgs,
+        capabilities::{CapabilityHandles, CapabilityProvider, NetworkManager},
+        vm::{
+            Resources,
+            qemu::{
+                Accelerator, Base, ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImage,
+                VmImageCache,
+            },
         },
     },
-    workspace::{self, WorkspaceArgs},
 };
 use serde_json::{Value, json};
 use std::{

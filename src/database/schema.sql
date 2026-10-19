@@ -8,10 +8,11 @@ CREATE TABLE IF NOT EXISTS workspaces (
     artifact_pointer TEXT,
     -- A shell script the workspace service runs once, after the archive is in place.
     setup TEXT,
-    -- The VM's size and the names its guest may connect to, as JSON `vm::DeviceConfig`.
+    -- The VM's size and the names its guest may connect to, as JSON
+    -- `workspace::vm::DeviceConfig`.
     device_config JSONB NOT NULL,
-    -- What the VM is built from, as JSON `vm::qemu::Recipe`; NULL for the workspace service's
-    -- default. The service builds the image this recipe names under the current code.
+    -- What the VM is built from, as JSON `workspace::vm::qemu::Recipe`; NULL for the workspace
+    -- service's default. The service builds the image this recipe names under the current code.
     image JSONB,
     checkpoint_pointer TEXT,
     -- The last sequence index whose request the checkpoint holds the effects of, together
@@ -23,7 +24,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     workspace_consistency BOOLEAN NOT NULL,
     next_sequence_index BIGINT NOT NULL DEFAULT 1,
     -- What the workspace's VM has used on the host as of its newest answer or save, as JSON
-    -- `vm::Usage`; zero until the VM first runs.
+    -- `database::Usage`; zero until the VM first runs.
     vm_usage JSONB NOT NULL,
     -- Identifies one create call, so a retry finds the workspace it already made.
     idempotency_key TEXT UNIQUE,

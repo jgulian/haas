@@ -3,7 +3,7 @@ use std::{cell::RefCell, time::Duration};
 use super::*;
 use crate::{
     database::{Consistency, Database, Keyed, postgres::ScratchDatabase},
-    vm::DeviceConfig,
+    workspace::vm::DeviceConfig,
 };
 
 #[tokio::test]

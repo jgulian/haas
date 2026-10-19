@@ -5,10 +5,12 @@ use anyhow::Result;
 use clap::Parser;
 use haas::{
     api::{self, ApiArgs},
-    capabilities::{CapabilityProvider, NetworkManager},
     harness::manager::{self, HarnessManagerArgs},
     service::{SharedArgs, shutdown_signal},
-    workspace::{self, WorkspaceArgs},
+    workspace::{
+        self, WorkspaceArgs,
+        capabilities::{CapabilityProvider, NetworkManager},
+    },
 };
 
 #[derive(Parser)]

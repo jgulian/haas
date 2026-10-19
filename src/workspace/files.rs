@@ -14,12 +14,14 @@ use tempfile::NamedTempFile;
 use tracing::instrument;
 use uuid::Uuid;
 
-use super::runner::retried;
+use super::{
+    runner::retried,
+    vm::{CommandOutput, qemu::Guest, quote},
+};
 use crate::{
     file_store::{FileStore, ObjectKey},
     timing::FILE_TRANSFER_LIMIT,
     tools::{FileError, WorkspaceResult},
-    vm::{CommandOutput, qemu::Guest, quote},
 };
 
 const FILES: &str = include_str!("files.py");

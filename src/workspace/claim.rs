@@ -4,7 +4,7 @@
 //!
 //! The diagrams below follow a workspace's VM through each kind of claim, from the claim down
 //! to the guest. How disks and RAM are stacked into layers, and what `memory.bin` is, is
-//! explained in [`crate::vm::qemu`]. Every arrow carries a hidden `%% span:` comment naming the
+//! explained in [`crate::workspace::vm::qemu`]. Every arrow carries a hidden `%% span:` comment naming the
 //! span that marks it. `test_a_vm_is_built_saved_hibernated_and_woken` in `tests/sim/test_vm.py` checks a
 //! real run against creating, saving, hibernating and waking, and
 //! `test_a_vm_is_restored_from_a_save_after_a_crash` against creating, saving and restoring. A
@@ -307,24 +307,27 @@ use serde_json::Value;
 use tracing::{Instrument, info_span, instrument};
 
 use super::{
-    WorkspaceArgs, files,
+    WorkspaceArgs,
+    capabilities::{CapabilityHandles, CapabilityProvider},
+    files,
     offline::{self, PendingWrites},
     remove_directory,
     runner::Runner,
     save::{Save, Saves},
+    vm::{
+        GUEST_WORKSPACE,
+        qemu::{ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImageCache},
+        quote,
+    },
 };
 use crate::{
-    capabilities::{CapabilityHandles, CapabilityProvider},
-    database::{Database, SequenceIndex, Signal, WorkspaceEvent, WorkspaceLease, WorkspaceState},
+    database::{
+        Database, SequenceIndex, Signal, Usage, WorkspaceEvent, WorkspaceLease, WorkspaceState,
+    },
     file_store::{FileStore, ObjectKey},
     harness::contract::{Request, Response},
     timing::WORKSPACE_SETUP_LIMIT,
     tools::{WorkspaceMetadata, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
-    vm::{
-        GUEST_WORKSPACE, Usage,
-        qemu::{ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImageCache},
-        quote,
-    },
 };
 
 /// Why a running workspace's VM is in its claim's slot.

@@ -9,10 +9,9 @@ use sqlx::{AssertSqlSafe, Postgres, Row, Transaction, types::Json};
 use tracing::instrument;
 
 use super::{
-    Database, EventId, SequenceIndex, ThreadId, UNCHECKPOINTED, WorkspaceEvent, WorkspaceRecord,
-    millis,
+    Database, EventId, SequenceIndex, ThreadId, UNCHECKPOINTED, Usage, WorkspaceEvent,
+    WorkspaceRecord, millis,
 };
-use crate::vm::Usage;
 
 /// The right to run one workspace. Every write checks that the lease is still held, so a
 /// worker whose lease was taken over can't record results or move the checkpoint.

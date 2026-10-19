@@ -6,14 +6,15 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    database::{Commit, Consistency, EntryType, ModelCaller, NewEntry, postgres::ScratchDatabase},
+    database::{
+        Commit, Consistency, EntryType, ModelCaller, NewEntry, Usage, postgres::ScratchDatabase,
+    },
     harness::{
         HarnessType,
         manager::tests::{plain_thread, thread_database},
         test_support::{TestStore, endpoint},
     },
     timing::THREAD_LEASE,
-    vm::Usage,
 };
 
 fn committed(commit: Commit) -> (Vec<EventId>, EventId) {

@@ -4,11 +4,11 @@ use anyhow::Result;
 use haas::{
     database::{
         Append, ClientRequest, Commit, Consistency, Database, EntryType, EventId, Issuer, Keyed,
-        LogRow, ModelCaller, NewEntry, SequenceIndex, Target, ThreadId, WorkspaceId,
+        LogRow, ModelCaller, NewEntry, SequenceIndex, Target, ThreadId, Usage, WorkspaceId,
         WorkspaceRecord, WorkspaceState,
     },
     harness::HarnessType,
-    vm::{DeviceConfig, Resources, Usage},
+    workspace::vm::{DeviceConfig, Resources},
 };
 use serde_json::{Value, json};
 

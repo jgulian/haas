@@ -6,8 +6,8 @@ from sim.vms import vm_crash
 
 ROOT = Path(__file__).resolve().parents[2]
 CLAIM = ROOT / "src/workspace/claim.rs"
-CAPABILITIES = ROOT / "src/capabilities/mod.rs"
-NETWORK = ROOT / "src/capabilities/network/mod.rs"
+CAPABILITIES = ROOT / "src/workspace/capabilities/mod.rs"
+NETWORK = ROOT / "src/workspace/capabilities/network/mod.rs"
 
 
 def test_a_vm_is_restored_from_a_save_after_a_crash(tmp_path: Path):

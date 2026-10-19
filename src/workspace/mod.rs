@@ -7,7 +7,9 @@
 //! directly. Start at [`run`]; [`capacity`] tracks what this host has left to give, [`mod@claim`]
 //! serves one claim of a workspace, [`save`] names a save's objects and moves them, [`runner`]
 //! runs commands inside the guest, [`files`] copies files in and out of it, [`offline`] answers
-//! file requests from a hibernation's disk, and [`tunnel`] is the tunnel listener.
+//! file requests from a hibernation's disk, [`tunnel`] is the tunnel listener, [`vm`] is the VMs
+//! behind workspaces, with QEMU as the backend, and [`capabilities`] is what a workspace VM is
+//! given beyond the secure core, such as relay networking.
 //!
 //! A workspace's life under one holder. A holder that loses its lease or fails kills the VM
 //! without saving and lets the lease expire, so the next holder restores from the checkpoint.
@@ -127,6 +129,7 @@
 //!     end
 //! ```
 
+pub mod capabilities;
 mod capacity;
 mod claim;
 mod files;
@@ -134,6 +137,7 @@ mod offline;
 mod runner;
 mod save;
 pub(crate) mod tunnel;
+pub mod vm;
 
 use std::{
     collections::HashMap,
@@ -153,20 +157,20 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use self::{
+    capabilities::{CapabilityHandles, CapabilityProvider},
     capacity::Capacity,
     claim::{ClaimEnd, WorkspaceClaim},
     save::Saves,
     tunnel::Tunnels,
-};
-use crate::{
-    capabilities::{CapabilityHandles, CapabilityProvider},
-    database::{Database, Signal, WorkspaceLease},
-    file_store::FileStore,
-    timing::{WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
     vm::{
         Resources,
         qemu::{Accelerator, Base},
     },
+};
+use crate::{
+    database::{Database, Signal, WorkspaceLease},
+    file_store::FileStore,
+    timing::{WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
 };
 
 /// The workspace service's flags. They carry a `workspace-` prefix so every unit's flags fit in

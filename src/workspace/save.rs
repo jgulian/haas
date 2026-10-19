@@ -16,11 +16,10 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
-use super::{remove_directory, runner::Runner};
+use super::{remove_directory, runner::Runner, vm::qemu::Manifest};
 use crate::{
-    database::{SequenceIndex, WorkspaceId},
+    database::{SequenceIndex, Usage, WorkspaceId},
     file_store::{FileStore, ObjectKey},
-    vm::{Usage, qemu::Manifest},
 };
 
 const MANIFEST: &str = "manifest.json";

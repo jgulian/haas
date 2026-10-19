@@ -3,9 +3,11 @@
 use anyhow::Result;
 use clap::Parser;
 use haas::{
-    capabilities::{CapabilityProvider, NetworkManager},
     service::{SharedArgs, shutdown_signal},
-    workspace::{self, WorkspaceArgs},
+    workspace::{
+        self, WorkspaceArgs,
+        capabilities::{CapabilityProvider, NetworkManager},
+    },
 };
 
 #[derive(Parser)]

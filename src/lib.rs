@@ -11,11 +11,8 @@
 //! - [`file_store`]: durable storage of immutable files, kept in a local directory.
 //! - [`harness`]: the harness contract, its OpenCode and Codex implementations, and their events.
 //! - [`workspace`]: the workspace service, which builds workspace VMs and runs their requests.
-//! - [`vm`]: the VMs behind workspaces, with QEMU as the backend.
 //! - [`tools`]: the workspace operations harnesses request.
 //! - [`timing`]: the lease durations and timeouts the units choose.
-//! - [`capabilities`]: what a workspace VM is given beyond the secure core, such as relay
-//!   networking.
 //!
 //! [`project`] holds what the project commits to, including how it handles failure. Clients use
 //! the HTTP API or the [Python SDK](../python-sdk/) built on it, whose reference
@@ -103,7 +100,6 @@
 //! docs fill them in, or leave the brackets out without a measurement. Each mean covers whatever
 //! those profiles ran, such as a replay's real commands beside scripted turns.
 pub mod api;
-pub mod capabilities;
 pub mod database;
 pub mod file_store;
 pub mod harness;
@@ -112,5 +108,4 @@ mod project;
 pub mod service;
 mod timing;
 pub mod tools;
-pub mod vm;
 pub mod workspace;

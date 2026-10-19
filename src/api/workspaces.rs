@@ -23,10 +23,12 @@ use uuid::Uuid;
 
 use super::error::{ApiError, ErrorBody};
 use crate::{
-    capabilities::{Capabilities, Hibernation, Network, NetworkPolicy},
-    database::{Consistency, Database, Keyed, WorkspaceId},
+    database::{Consistency, Database, Keyed, Usage, WorkspaceId},
     file_store::{FileStore, ObjectKey},
-    vm::{DeviceConfig, Gpu, Resources, Usage, qemu::Recipe},
+    workspace::{
+        capabilities::{Capabilities, Hibernation, Network, NetworkPolicy},
+        vm::{DeviceConfig, Gpu, Resources, qemu::Recipe},
+    },
 };
 
 /// The `config` part of a create request.

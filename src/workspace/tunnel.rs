@@ -174,10 +174,8 @@ use tokio::{
 };
 use tracing::instrument;
 
-use crate::{
-    capabilities::{Relay, Routed, TunnelStream},
-    database::WorkspaceId,
-};
+use super::capabilities::{Relay, Routed, TunnelStream};
+use crate::database::WorkspaceId;
 
 /// The largest header a connection may open with.
 const MAX_HEADER: u32 = 4096;

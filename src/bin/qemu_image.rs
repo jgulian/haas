@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use haas::{
+use haas::workspace::{
     capabilities::{CapabilityProvider, NetworkManager},
     vm::qemu::{Accelerator, Base, Recipe, VmImageCache},
 };

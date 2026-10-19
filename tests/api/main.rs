@@ -19,14 +19,11 @@ use serde_json::{Value, json};
 use haas::{
     database::{
         EntryType, EventId, Keyed, ModelCaller, NewEntry, NewThread, Target, ThreadId,
-        ThreadMetadata, WorkspaceId,
+        ThreadMetadata, Usage, WorkspaceId,
     },
     file_store::ObjectKey,
     harness::HarnessType,
-    vm::{
-        Usage,
-        qemu::{Base, Recipe},
-    },
+    workspace::vm::qemu::{Base, Recipe},
 };
 use shared::request;
 use support::{Server, harness_writes};

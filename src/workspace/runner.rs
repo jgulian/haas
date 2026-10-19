@@ -18,11 +18,11 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 use tracing::instrument;
 
+use super::vm::{qemu::Guest, quote};
 use crate::{
     database::SequenceIndex,
     timing::{RUNNER_ATTEMPTS, RUNNER_CALL_LIMIT, RUNNER_RETRY_DELAY, RUNNER_WAIT_SLICE},
     tools::{CommandResult, CommandTime, ShellRequest, WorkspaceResult, WriteStdinRequest},
-    vm::{qemu::Guest, quote},
 };
 
 const RUNNER: &str = include_str!("runner.py");

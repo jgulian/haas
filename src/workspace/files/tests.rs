@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 
 use super::{FILES, refusal};
-use crate::{tools::FileError, vm::CommandOutput};
+use crate::{tools::FileError, workspace::vm::CommandOutput};
 
 /// Runs `files.py` on this machine as the guest would, with `input` on stdin, and returns its
 /// stdout and how it ended.

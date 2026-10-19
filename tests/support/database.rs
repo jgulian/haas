@@ -9,7 +9,7 @@ use haas::{
         ThreadMetadata, WorkspaceId,
     },
     harness::HarnessType,
-    vm::DeviceConfig,
+    workspace::vm::DeviceConfig,
 };
 use serde_json::{Value, json};
 

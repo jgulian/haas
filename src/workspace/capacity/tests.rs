@@ -3,7 +3,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 use super::*;
 use crate::{
     database::{Consistency, WorkspaceId},
-    vm::{DeviceConfig, Gpu},
+    workspace::vm::{DeviceConfig, Gpu},
 };
 
 fn workspace(state: WorkspaceState, cpus: u16, memory_mib: u32) -> WorkspaceRecord {
