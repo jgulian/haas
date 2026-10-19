@@ -1,7 +1,8 @@
 use clap::{Parser, ValueEnum};
 use haas::{
     database::{
-        Commit, Consistency, Database, EventId, Target, ThreadId, WorkspaceId, WorkspaceState,
+        Commit, Consistency, Database, EventId, Resources, Target, ThreadId, WorkspaceId,
+        WorkspaceState,
     },
     file_store::{FileStore, LocalFileStore, ObjectKey},
     harness::contract::{Request, Response},
@@ -12,12 +13,9 @@ use haas::{
     workspace::{
         self, WorkspaceArgs,
         capabilities::{CapabilityHandles, CapabilityProvider, NetworkManager},
-        vm::{
-            Resources,
-            qemu::{
-                Accelerator, Base, ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImage,
-                VmImageCache,
-            },
+        qemu::{
+            Accelerator, Base, ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImage,
+            VmImageCache,
         },
     },
 };

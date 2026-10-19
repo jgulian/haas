@@ -9,9 +9,9 @@ CREATE TABLE IF NOT EXISTS workspaces (
     -- A shell script the workspace service runs once, after the archive is in place.
     setup TEXT,
     -- The VM's size and the names its guest may connect to, as JSON
-    -- `workspace::vm::DeviceConfig`.
+    -- `database::DeviceConfig`.
     device_config JSONB NOT NULL,
-    -- What the VM is built from, as JSON `workspace::vm::qemu::Recipe`; NULL for the workspace
+    -- What the VM is built from, as JSON `workspace::qemu::Recipe`; NULL for the workspace
     -- service's default. The service builds the image this recipe names under the current code.
     image JSONB,
     checkpoint_pointer TEXT,

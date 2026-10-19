@@ -4,8 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::vm::Resources;
-use crate::database::{WorkspaceRecord, WorkspaceState};
+use crate::database::{Resources, WorkspaceRecord, WorkspaceState};
 
 /// The CPUs and memory not reserved by a held workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

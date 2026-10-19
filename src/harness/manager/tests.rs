@@ -7,8 +7,8 @@ use std::{
 use super::*;
 use crate::{
     database::{
-        Consistency, Keyed, ModelCaller, NewThread, Signal, Subscription, ThreadMetadata, Usage,
-        WorkspaceId, postgres::ScratchDatabase,
+        Consistency, DeviceConfig, Keyed, ModelCaller, NewThread, Signal, Subscription,
+        ThreadMetadata, Usage, WorkspaceId, postgres::ScratchDatabase,
     },
     file_store::ObjectKey,
     harness::{
@@ -19,7 +19,6 @@ use crate::{
         },
     },
     tools::{AfterExit, CommandResult, Fork, ShellRequest, ToolCall, WorkspaceResult},
-    workspace::vm::DeviceConfig,
 };
 use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};

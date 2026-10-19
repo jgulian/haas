@@ -7,7 +7,7 @@ use tokio::process::Command;
 use tracing::{Instrument, info_span, instrument};
 
 use super::{Capability, ResumeFrom};
-use crate::workspace::vm::qemu::{Guest, GuestAgent, SnapshotPurpose};
+use crate::workspace::qemu::{Guest, GuestAgent, SnapshotPurpose};
 
 /// Flushes and freezes the guest's filesystems before a hibernation, and thaws them when a
 /// restore resumes the guest from it.

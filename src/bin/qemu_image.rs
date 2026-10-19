@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use haas::workspace::{
     capabilities::{CapabilityProvider, NetworkManager},
-    vm::qemu::{Accelerator, Base, Recipe, VmImageCache},
+    qemu::{Accelerator, Base, Recipe, VmImageCache},
 };
 
 #[derive(Parser)]

@@ -23,7 +23,7 @@ use haas::{
     },
     file_store::ObjectKey,
     harness::HarnessType,
-    workspace::vm::qemu::{Base, Recipe},
+    workspace::qemu::{Base, Recipe},
 };
 use shared::request;
 use support::{Server, harness_writes};

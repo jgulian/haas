@@ -16,7 +16,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
-use super::{remove_directory, runner::Runner, vm::qemu::Manifest};
+use super::{claim::guest_tools::Runner, qemu::Manifest, remove_directory};
 use crate::{
     database::{SequenceIndex, Usage, WorkspaceId},
     file_store::{FileStore, ObjectKey},

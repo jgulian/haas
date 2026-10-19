@@ -37,7 +37,7 @@
 //!   guest's answers, and a failure inside the guest during a snapshot panics instead of being
 //!   treated as a guest fault.
 //! - **Channels aren't restart safe.** A restore doesn't bring back each guest channel's
-//!   position and unacked messages ([`vm::channel`]).
+//!   position and unacked messages ([`channel`]).
 //!
 //! # How it works
 //!
@@ -48,14 +48,14 @@
 //! units through the database and the file store, except that the API connects to its tunnel
 //! listener to carry the tunnels of the workspaces it holds, and drives the QEMU backend
 //! directly. Start at [`run`]; [`capacity`] tracks what this host has left to give, [`mod@claim`]
-//! serves one claim of a workspace, [`save`] names a save's objects and moves them, [`runner`]
-//! runs commands inside the guest, [`files`] copies files in and out of it, [`offline`] answers
-//! file requests from a hibernation's disk, [`tunnel`] is the tunnel listener, [`vm`] is the VMs
+//! serves one claim of a workspace, [`save`] names a save's objects and moves them, [`claim::guest_tools`]
+//! runs commands inside the guest, [`claim::guest_tools`] copies files in and out of it, [`tunnel`] is the tunnel listener, [`qemu`] is the VMs
 //! behind workspaces, with QEMU as the backend, and [`capabilities`] is what a workspace VM is
 //! given beyond the secure core, such as relay networking.
 //!
-//! A workspace's life under one holder. A holder that loses its lease or fails kills the VM
-//! without saving and lets the lease expire, so the next holder restores from the checkpoint.
+//! A workspace's life under one lease. A service that loses the lease or fails kills the VM
+//! without saving and lets the lease expire, so the next service to take the lease restores
+//! from the checkpoint.
 //!
 //! [`holder_lifecycle.mmd`](diagram:src/workspace/diagrams/holder_lifecycle.mmd)
 //!
@@ -73,13 +73,11 @@
 
 pub mod capabilities;
 mod capacity;
+mod channel;
 mod claim;
-mod files;
-mod offline;
-mod runner;
+pub mod qemu;
 mod save;
 pub(crate) mod tunnel;
-pub mod vm;
 
 use std::{
     collections::HashMap,
@@ -102,15 +100,12 @@ use self::{
     capabilities::{CapabilityHandles, CapabilityProvider},
     capacity::Capacity,
     claim::{ClaimEnd, WorkspaceClaim},
+    qemu::{Accelerator, Base},
     save::Saves,
     tunnel::Tunnels,
-    vm::{
-        Resources,
-        qemu::{Accelerator, Base},
-    },
 };
 use crate::{
-    database::{Database, Signal, WorkspaceLease},
+    database::{Database, Resources, Signal, WorkspaceLease},
     file_store::FileStore,
     timing::{WORKSPACE_LEASE, WORKSPACE_RENEW_INTERVAL},
 };

@@ -9,10 +9,8 @@ use serde_json::Value;
 use sqlx::{Executor, Postgres, Row, postgres::PgRow, types::Json};
 use utoipa::ToSchema;
 
-use crate::{
-    harness::HarnessType,
-    workspace::vm::{DeviceConfig, qemu::Recipe},
-};
+use super::DeviceConfig;
+use crate::{harness::HarnessType, workspace::qemu::Recipe};
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, ToSchema,

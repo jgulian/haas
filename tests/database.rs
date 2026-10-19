@@ -3,12 +3,11 @@ use std::{net::SocketAddr, num::NonZeroU16, time::Duration};
 use anyhow::Result;
 use haas::{
     database::{
-        Append, ClientRequest, Commit, Consistency, Database, EntryType, EventId, Issuer, Keyed,
-        LogRow, ModelCaller, NewEntry, SequenceIndex, Target, ThreadId, Usage, WorkspaceId,
-        WorkspaceRecord, WorkspaceState,
+        Append, ClientRequest, Commit, Consistency, Database, DeviceConfig, EntryType, EventId,
+        Issuer, Keyed, LogRow, ModelCaller, NewEntry, Resources, SequenceIndex, Target, ThreadId,
+        Usage, WorkspaceId, WorkspaceRecord, WorkspaceState,
     },
     harness::HarnessType,
-    workspace::vm::{DeviceConfig, Resources},
 };
 use serde_json::{Value, json};
 
@@ -1246,67 +1245,6 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
         database.read_log(first, EventId(0), 100).await?,
         before,
         "nothing is past the checkpoint"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn answers_given_offline_after_a_save_survive_a_rollback_to_be_replayed() -> Result<()> {
-    let (database, _scratch) = database().await?;
-    let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
-    let message = append(&database, thread, None, json!("hi")).await?;
-    let harness = database.claim_thread("harness", LEASE).await?.unwrap();
-    let tools = ["saved", "offline", "speculative"];
-    committed(
-        harness
-            .commit(
-                message,
-                tools
-                    .iter()
-                    .map(|tool| request(Target::Workspace, json!({ "tool": tool })))
-                    .collect(),
-                true,
-            )
-            .await?,
-    );
-
-    // The save holds the first answer; the second moves the checkpoint without a new save.
-    let lease = database
-        .claim_workspace("workspace", LEASE, |_| true)
-        .await?
-        .unwrap();
-    for (tool, checkpoint) in tools.iter().zip([Some("saves/1"), Some("saves/1"), None]) {
-        let event = lease.next_event().await?.unwrap();
-        lease
-            .respond(&event, &json!(tool), None, checkpoint, &Usage::default())
-            .await?
-            .unwrap();
-    }
-    assert!(lease.rollback(&Usage::default()).await?);
-
-    let answered = |after| {
-        let lease = &lease;
-        async move {
-            Ok::<_, anyhow::Error>(
-                lease
-                    .answered_after(SequenceIndex(after))
-                    .await?
-                    .into_iter()
-                    .map(|(event, response)| (event.data["tool"].clone(), response))
-                    .collect::<Vec<_>>(),
-            )
-        }
-    };
-    assert_eq!(
-        answered(1).await?,
-        [(json!("offline"), json!("offline"))],
-        "the offline answer is kept, the speculative one rolled back"
-    );
-    assert_eq!(answered(0).await?.len(), 2);
-    assert_eq!(
-        lease.next_event().await?.unwrap().data["tool"],
-        json!("speculative")
     );
 
     Ok(())

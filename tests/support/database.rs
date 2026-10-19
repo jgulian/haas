@@ -5,11 +5,10 @@
 use anyhow::Result;
 use haas::{
     database::{
-        Consistency, Database, Keyed, ModelCaller, NewEntry, NewThread, Target, ThreadId,
-        ThreadMetadata, WorkspaceId,
+        Consistency, Database, DeviceConfig, Keyed, ModelCaller, NewEntry, NewThread, Target,
+        ThreadId, ThreadMetadata, WorkspaceId,
     },
     harness::HarnessType,
-    workspace::vm::DeviceConfig,
 };
 use serde_json::{Value, json};
 

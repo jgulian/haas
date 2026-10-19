@@ -26,7 +26,7 @@ use tracing::instrument;
 
 use self::socket::SocketAdapter;
 use super::{Capability, ResumeFrom};
-use crate::workspace::vm::qemu::{Guest, GuestAgent, Nic, SnapshotPurpose};
+use crate::workspace::qemu::{Guest, GuestAgent, Nic, SnapshotPurpose};
 
 pub use self::policy::NetworkPolicy;
 pub(crate) use self::tunnel::{Relay, Routed, TunnelStream};

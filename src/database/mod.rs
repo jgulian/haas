@@ -12,6 +12,7 @@
 //!
 //! [`schema.mmd`](diagram:target/diagrams/schema.mmd)
 
+mod devices;
 #[cfg(test)]
 #[path = "../../tests/support/postgres.rs"]
 pub(crate) mod postgres;
@@ -33,6 +34,7 @@ use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row, raw_sql, types::Json};
 use tracing::instrument;
 
+pub use devices::{DeviceConfig, Gpu, Resources};
 pub use records::{
     Append, ClientRequest, Consistency, EntryType, EventId, Issuer, Keyed, LogRow, ModelCaller,
     NewEntry, NewThread, PendingRequest, SequenceIndex, Target, ThreadId, ThreadMetadata,
@@ -43,10 +45,7 @@ pub use signals::{Signal, Subscription};
 pub use thread_lease::{Commit, ThreadLease};
 pub use workspace_lease::WorkspaceLease;
 
-use crate::{
-    timing::instant_at,
-    workspace::vm::{DeviceConfig, qemu::Recipe},
-};
+use crate::{timing::instant_at, workspace::qemu::Recipe};
 
 const SCHEMA: &str = include_str!("schema.sql");
 

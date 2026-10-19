@@ -1,10 +1,7 @@
 use std::{cell::RefCell, time::Duration};
 
 use super::*;
-use crate::{
-    database::{Consistency, Database, Keyed, postgres::ScratchDatabase},
-    workspace::vm::DeviceConfig,
-};
+use crate::database::{Consistency, Database, DeviceConfig, Keyed, postgres::ScratchDatabase};
 
 #[tokio::test]
 async fn a_subscription_is_told_which_workspace_a_commit_created() {

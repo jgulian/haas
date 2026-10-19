@@ -4,7 +4,7 @@
 //!
 //! The diagrams below follow a workspace's VM through each kind of claim, from the claim down
 //! to the guest. How disks and RAM are stacked into layers, and what `memory.bin` is, is
-//! explained in [`crate::workspace::vm::qemu`]. Every arrow carries a hidden `%% span:` comment naming the
+//! explained in [`crate::workspace::qemu`]. Every arrow carries a hidden `%% span:` comment naming the
 //! span that marks it. `test_a_vm_is_restored_from_a_save_after_a_crash` in
 //! `tests/sim/test_vm.py` checks a real run against creating, saving and restoring. A
 //! bracketed `{{span}}` in a label is that span's mean length, and `{{a -> end of b}}` the mean
@@ -34,25 +34,23 @@
 //!
 //! [`wake_hibernated_vm.mmd`](diagram:src/workspace/claim/diagrams/wake_hibernated_vm.mmd)
 
+pub(super) mod guest_tools;
+
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use serde_json::Value;
 use tracing::{Instrument, info_span, instrument};
 
+use self::guest_tools::Runner;
 use super::{
     WorkspaceArgs,
     capabilities::{CapabilityHandles, CapabilityProvider},
-    files,
-    offline::{self, PendingWrites},
-    remove_directory,
-    runner::Runner,
-    save::{Save, Saves},
-    vm::{
-        GUEST_WORKSPACE,
-        qemu::{ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImageCache},
+    qemu::{
+        GUEST_WORKSPACE, ImageMetadata, Manifest, Qemu, Recipe, SnapshotPurpose, VmImageCache,
         quote,
     },
+    remove_directory,
+    save::{Save, Saves},
 };
 use crate::{
     database::{
@@ -90,9 +88,8 @@ enum Residency {
         /// The newest save, which the next one replaces.
         latest: Save,
     },
-    /// The VM is hibernated in `save`. Requests are answered from its disk, and the writes
-    /// answered that way are `pending` until a restore replays them.
-    Hibernated { save: Save, pending: PendingWrites },
+    /// The VM is hibernated in this save, and its next request restores it.
+    Hibernated(Save),
 }
 
 /// One claimed workspace: the lease, where its saves live, how many saves this claim has
@@ -193,7 +190,7 @@ impl<'a> WorkspaceClaim<'a> {
                     return Ok(ClaimEnd::LeaseLost);
                 }
                 match save.vm.purpose() {
-                    SnapshotPurpose::Hibernate => self.hibernated(file_store, save).await?,
+                    SnapshotPurpose::Hibernate => Residency::Hibernated(save),
                     SnapshotPurpose::Checkpoint => {
                         self.wake(file_store, capability_provider, capability_handles, save)
                             .await?
@@ -212,7 +209,7 @@ impl<'a> WorkspaceClaim<'a> {
                 .expect("The workspace row is never deleted");
             if current.state == WorkspaceState::Dead {
                 // The final save is a hibernation, which needs the VM.
-                if let Residency::Hibernated { save, .. } = residency {
+                if let Residency::Hibernated(save) = residency {
                     residency = self
                         .wake(file_store, capability_provider, capability_handles, save)
                         .await?;
@@ -233,7 +230,7 @@ impl<'a> WorkspaceClaim<'a> {
 
             let Some(event) = self.lease.next_event().await? else {
                 match &mut residency {
-                    Residency::Hibernated { save, .. } => {
+                    Residency::Hibernated(save) => {
                         return Ok(ClaimEnd::Hibernated(Box::new(save.vm.clone())));
                     }
                     Residency::Running {
@@ -264,21 +261,15 @@ impl<'a> WorkspaceClaim<'a> {
             };
 
             let responded = match &mut residency {
-                Residency::Hibernated { save, pending } => {
-                    let Some(responded) = self
-                        .answer_offline(file_store, &event, save, pending)
-                        .await?
-                    else {
-                        // The request needs the VM; it is answered once the VM runs.
-                        let Residency::Hibernated { save, .. } = residency else {
-                            unreachable!("The residency matched as hibernated");
-                        };
-                        residency = self
-                            .wake(file_store, capability_provider, capability_handles, save)
-                            .await?;
-                        continue;
+                Residency::Hibernated(_) => {
+                    // The request is answered once the VM runs.
+                    let Residency::Hibernated(save) = residency else {
+                        unreachable!("The residency matched as hibernated");
                     };
-                    responded
+                    residency = self
+                        .wake(file_store, capability_provider, capability_handles, save)
+                        .await?;
+                    continue;
                 }
                 Residency::Running {
                     runner,
@@ -391,27 +382,6 @@ impl<'a> WorkspaceClaim<'a> {
         Ok(())
     }
 
-    /// Takes up `save`, a hibernation, without restoring its VM: downloads the files the host
-    /// directory lacks and the writes answered from its disk since.
-    ///
-    /// # Errors
-    /// - A download, the file store or the database fails.
-    #[instrument(skip_all)]
-    async fn hibernated(&self, file_store: &dyn FileStore, save: Save) -> Result<Residency> {
-        self.saves.download(file_store, &save).await?;
-        let mut pending = PendingWrites::default();
-        for (event, response) in self.lease.answered_after(save.through).await? {
-            if let (WorkspaceTool::WriteFile { path, key }, WorkspaceResult::Written) =
-                (parse(&event)?.tool, recorded(response))
-            {
-                let size = offline::object_size(file_store, &key).await?;
-                pending.insert(&path, key, size);
-            }
-        }
-
-        Ok(Residency::Hibernated { save, pending })
-    }
-
     /// Restores the VM from `save`, with the capabilities it was saved with, downloading only
     /// the files the host directory lacks and binding them to `capability_handles`, then replays through it, in order, the writes answered from its disk
     /// after it, so the VM holds every answered request.
@@ -442,66 +412,13 @@ impl<'a> WorkspaceClaim<'a> {
         .await?;
         let vm = self.vm.insert(restored);
         vm.wait_until_ready(capability_provider).await?;
-
-        let mut through = save.through;
-        for (event, response) in self.lease.answered_after(save.through).await? {
-            through = event.sequence_index;
-            match parse(&event)?.tool {
-                WorkspaceTool::ReadFile { .. } => {}
-                WorkspaceTool::WriteFile { path, key } => {
-                    let replayed =
-                        files::write_file(vm.guest(), file_store, GUEST_WORKSPACE, &path, &key)
-                            .await?;
-                    assert_eq!(
-                        replayed,
-                        recorded(response),
-                        "Replaying workspace request {} must reach the answer given offline",
-                        event.sequence_index.0
-                    );
-                }
-                other => unreachable!("Only file reads and writes are answered offline: {other:?}"),
-            }
-        }
-        self.through = through;
+        self.through = save.through;
 
         Ok(Residency::Running {
             runner: save.sessions.clone(),
             before: save.usage,
             latest: save,
         })
-    }
-
-    /// Answers `event` from the disk of `save`, a hibernation, and the `pending` writes, without
-    /// restoring the VM. The answer moves the checkpoint past its request without a new save,
-    /// so a later restore replays it instead of rolling it back. Returns whether the answer was
-    /// recorded before the lease was lost, or `None` when the request needs the VM.
-    ///
-    /// # Errors
-    /// - `debugfs`, the file store or the database fails.
-    #[instrument(skip_all)]
-    async fn answer_offline(
-        &self,
-        file_store: &dyn FileStore,
-        event: &WorkspaceEvent,
-        save: &Save,
-        pending: &mut PendingWrites,
-    ) -> Result<Option<bool>> {
-        let disk = save.vm.offline_disk(self.saves.directory());
-        let tool = parse(event)?.tool;
-        let Some(result) = offline::answer(&disk, file_store, pending, &tool).await? else {
-            return Ok(None);
-        };
-        let response = serde_json::to_value(Response::Workspace {
-            result,
-            command_time: save.sessions.reported(event.thread_id.0),
-        })?;
-        let pointer = self.saves.key(&save.manifest())?;
-        let responded = self
-            .lease
-            .respond(event, &response, None, Some(pointer.as_str()), &save.usage)
-            .await?;
-
-        Ok(Some(responded.is_some()))
     }
 
     /// Runs `event` in the running VM and records its answer, saving the VM first when the
@@ -737,20 +654,6 @@ fn parse(event: &WorkspaceEvent) -> Result<WorkspaceRequest> {
     Ok(request)
 }
 
-/// The workspace's answer recorded in `response`.
-///
-/// # Assumptions
-/// - `response` is a workspace response this service recorded.
-fn recorded(response: Value) -> WorkspaceResult {
-    let Response::Workspace { result, .. } = serde_json::from_value(response)
-        .expect("A workspace request's answer is a workspace response")
-    else {
-        panic!("A workspace request's answer is a workspace response");
-    };
-
-    result
-}
-
 /// Runs the workspace request at `sequence_index`, sent by `thread`, and returns its answer. A
 /// request the workspace can't carry out is answered with an error.
 ///
@@ -778,13 +681,13 @@ async fn answer(
             runner.write_stdin(guest, sequence_index, &write).await?
         }
         WorkspaceTool::ReadFile { path } => {
-            files::read_file(guest, file_store, GUEST_WORKSPACE, &path).await?
+            guest_tools::read_file(guest, file_store, GUEST_WORKSPACE, &path).await?
         }
         WorkspaceTool::WriteFile { path, key } => {
-            files::write_file(guest, file_store, GUEST_WORKSPACE, &path, &key).await?
+            guest_tools::write_file(guest, file_store, GUEST_WORKSPACE, &path, &key).await?
         }
         WorkspaceTool::Snapshot { include, exclude } => {
-            files::snapshot(guest, file_store, GUEST_WORKSPACE, &include, &exclude).await?
+            guest_tools::snapshot(guest, file_store, GUEST_WORKSPACE, &include, &exclude).await?
         }
         WorkspaceTool::Checkpoint => WorkspaceResult::Checkpoint,
         WorkspaceTool::Clock => WorkspaceResult::Clock(vm.time().await?.into()),

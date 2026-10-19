@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::process::Command;
 use tracing::instrument;
 
-use crate::workspace::vm::qemu::{Guest, GuestAgent, SnapshotPurpose};
+use crate::workspace::qemu::{Guest, GuestAgent, SnapshotPurpose};
 
 pub use hibernation::Hibernation;
 pub use network::{Network, NetworkManager, NetworkPolicy};

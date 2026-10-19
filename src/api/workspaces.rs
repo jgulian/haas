@@ -23,11 +23,11 @@ use uuid::Uuid;
 
 use super::error::{ApiError, ErrorBody};
 use crate::{
-    database::{Consistency, Database, Keyed, Usage, WorkspaceId},
+    database::{Consistency, Database, DeviceConfig, Gpu, Keyed, Resources, Usage, WorkspaceId},
     file_store::{FileStore, ObjectKey},
     workspace::{
         capabilities::{Capabilities, Hibernation, Network, NetworkPolicy},
-        vm::{DeviceConfig, Gpu, Resources, qemu::Recipe},
+        qemu::Recipe,
     },
 };
 
