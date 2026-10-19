@@ -20,11 +20,11 @@ sequenceDiagram
     loop until the harness has no request pending
         %% span end: manager::drive > codex::advance | manager::drive > opencode::advance
         H-->>HM: requests for the workspace, the model or a client tool [advance takes {{codex::advance | opencode::advance}}]
-        %% span: manager::drive > thread_lease::commit
-        HM->>DB: commit request rows, and a workspace_events row for each workspace request [takes {{thread_lease::commit}}]
+        %% span: manager::drive > tree_lease::commit
+        HM->>DB: commit request rows, and a workspace_events row for each workspace request [takes {{tree_lease::commit}}]
         alt workspace request
             %% span: claim::answer
-            WS->>DB: take the next event in sequence order [woken after {{thread_lease::commit -> claim::answer}}]
+            WS->>DB: take the next event in sequence order [woken after {{tree_lease::commit -> claim::answer}}]
             %% span end: claim::answer
             WS->>VM: run the request [HaaS latency {{claim::answer}}]
             opt the request or the workspace's consistency asks for a checkpoint
@@ -35,7 +35,7 @@ sequenceDiagram
             WS->>DB: write the response row, with the checkpoint if one was taken [takes {{workspace_lease::respond}}]
         else model or client request
             %% span: responder::offer
-            API->>DB: the responder finds the pending request [woken after {{thread_lease::commit -> responder::offer}}]
+            API->>DB: the responder finds the pending request [woken after {{tree_lease::commit -> responder::offer}}]
             %% client: request
             API->>SDK: send it over the /responder websocket
             %% client: answer
@@ -50,7 +50,7 @@ sequenceDiagram
     end
     %% span end: manager::drive > codex::advance | manager::drive > opencode::advance
     H-->>HM: TurnFinished [advance takes {{codex::advance | opencode::advance}}]
-    %% span: manager::drive > thread_lease::commit
-    HM->>DB: commit it and release the thread lease [takes {{thread_lease::commit}}]
+    %% span: manager::drive > tree_lease::commit
+    HM->>DB: commit it and release the thread lease [takes {{tree_lease::commit}}]
     %% client: turn_finished
-    API-->>SDK: log rows through TurnFinished [polled after {{thread_lease::commit -> client::turn_finished}}]
+    API-->>SDK: log rows through TurnFinished [polled after {{tree_lease::commit -> client::turn_finished}}]

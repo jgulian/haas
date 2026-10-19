@@ -1,50 +1,64 @@
-use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 use super::{
     CodexToolCall,
-    app_server::{AppServer, CodexMessage},
-    exec_server::ExecRequest,
-    host_workspace::exec_server_on_host,
+    app_server::{AppServer, CodexMessage, ModelProvider},
+    exec_server::{self, ExecRequest},
+    stand_in_workspace::StandInWorkspace,
+    vm::CodexVm,
 };
 use crate::{
     harness::{
         Assets,
         contract::{ToolDefinition, ToolResult},
+        firecracker::{HARNESS, MicroVm},
         relay::model::{self, ModelRelay},
     },
     tools::{ToolCall, WorkspaceTool},
+    workspace::qemu::GUEST_WORKSPACE,
 };
 
-/// Codex on a thread working in `workspace` with its own `tools`, whose model calls the test
-/// answers. This machine
-/// stands in for the workspace's VM, answering Codex's workspace requests as they come, from the
-/// thread's start on, and sending each one it answered. The temporary directory holds Codex's home.
+/// Codex in a harness microVM on a thread working in the workspace with its own `tools`, whose
+/// model calls the test answers. A stand-in for the workspace's VM answers Codex's workspace
+/// requests as they come, from the thread's start on, and sends each one it answered.
 async fn start_codex(
-    workspace: &Path,
     tools: &[ToolDefinition],
 ) -> (
-    TempDir,
+    CodexVm,
     AppServer,
     ModelRelay,
     String,
     mpsc::UnboundedReceiver<ExecRequest>,
+    Arc<StandInWorkspace>,
 ) {
-    let scratch = tempfile::tempdir().unwrap();
+    let workspace = StandInWorkspace::start().await;
     let model = model::start().await.unwrap();
-    let (exec_server_url, requests) = exec_server_on_host(&Assets::built().codex).await;
-    let mut codex = AppServer::start(&Assets::built().codex, scratch.path(), &exec_server_url)
+    let exec = exec_server::start().await.unwrap();
+    let vm = MicroVm::boot(&Assets::built(), HARNESS).await.unwrap();
+    let codex = CodexVm::prepare(vm, model.address(), exec.address(), None)
         .await
         .unwrap();
+    let requests = workspace.serve(exec);
+    let app_server = codex.start_app_server().await.unwrap();
     // A model Codex knows, which gets its `apply_patch` tool.
-    let thread = codex
-        .start_thread("gpt-5.5", workspace.to_str().unwrap(), tools, model.url())
+    let thread = app_server
+        .requests()
+        .start_thread(
+            "gpt-5.5",
+            GUEST_WORKSPACE,
+            tools,
+            None,
+            None,
+            &ModelProvider::Haas {
+                url: CodexVm::model_url(),
+            },
+        )
         .await
         .unwrap();
-    (scratch, codex, model, thread, requests)
+    (codex, app_server, model, thread, requests, workspace)
 }
 
 /// A model call's answer: one output item, then the response's end.
@@ -56,12 +70,15 @@ fn model_answer(item: Value) -> Vec<Value> {
 }
 
 #[tokio::test]
-#[ignore = "requires src/harness/image/build.py"]
+#[ignore = "requires KVM and src/harness/image/build.py"]
 async fn real_codex_runs_a_turn_whose_model_call_haas_answers() {
-    let workspace = tempfile::tempdir().unwrap();
-    let (_scratch, mut codex, mut model, thread, _workspace_requests) =
-        start_codex(workspace.path(), &[]).await;
-    codex.start_turn(&thread, Some("Say hi.")).await.unwrap();
+    let (_vm, mut codex, mut model, thread, _workspace_requests, _workspace) =
+        start_codex(&[]).await;
+    codex
+        .requests()
+        .start_turn(&thread, Some("Say hi."))
+        .await
+        .unwrap();
 
     let mut user_inputs = Vec::new();
     let mut turn_statuses = Vec::new();
@@ -111,12 +128,12 @@ async fn real_codex_runs_a_turn_whose_model_call_haas_answers() {
 }
 
 #[tokio::test]
-#[ignore = "requires src/harness/image/build.py"]
+#[ignore = "requires KVM and src/harness/image/build.py"]
 async fn real_codex_runs_a_command_in_the_workspace_to_completion() {
-    let workspace = tempfile::tempdir().unwrap();
-    let (_scratch, mut codex, mut model, thread, mut workspace_requests) =
-        start_codex(workspace.path(), &[]).await;
+    let (_vm, mut codex, mut model, thread, mut workspace_requests, _workspace) =
+        start_codex(&[]).await;
     codex
+        .requests()
         .start_turn(&thread, Some("Run echo hi."))
         .await
         .unwrap();
@@ -176,13 +193,13 @@ async fn real_codex_runs_a_command_in_the_workspace_to_completion() {
 }
 
 #[tokio::test]
-#[ignore = "requires src/harness/image/build.py"]
+#[ignore = "requires KVM and src/harness/image/build.py"]
 async fn real_codex_applies_a_patch_to_the_workspace_files() {
-    let workspace = tempfile::tempdir().unwrap();
-    std::fs::write(workspace.path().join("README.md"), "old\n").unwrap();
-    let (_scratch, mut codex, mut model, thread, _workspace_requests) =
-        start_codex(workspace.path(), &[]).await;
+    let (_vm, mut codex, mut model, thread, _workspace_requests, workspace) =
+        start_codex(&[]).await;
+    workspace.write("/workspace/README.md", "old\n").await;
     codex
+        .requests()
         .start_turn(&thread, Some("Edit the files."))
         .await
         .unwrap();
@@ -219,13 +236,10 @@ async fn real_codex_applies_a_patch_to_the_workspace_files() {
     }
 
     assert_eq!(
-        std::fs::read_to_string(workspace.path().join("notes/hello.txt")).unwrap(),
+        workspace.read("/workspace/notes/hello.txt").await,
         "hello\n"
     );
-    assert_eq!(
-        std::fs::read_to_string(workspace.path().join("README.md")).unwrap(),
-        "new\n"
-    );
+    assert_eq!(workspace.read("/workspace/README.md").await, "new\n");
     let patch_output = patch_output.unwrap();
     assert!(
         patch_output
@@ -235,9 +249,8 @@ async fn real_codex_applies_a_patch_to_the_workspace_files() {
 }
 
 #[tokio::test]
-#[ignore = "requires src/harness/image/build.py"]
+#[ignore = "requires KVM and src/harness/image/build.py"]
 async fn real_codex_hands_a_call_to_one_of_the_threads_tools_to_haas() {
-    let workspace = tempfile::tempdir().unwrap();
     let lookup = ToolDefinition {
         name: "lookup".to_owned(),
         description: "Read a ticket.".to_owned(),
@@ -247,9 +260,10 @@ async fn real_codex_hands_a_call_to_one_of_the_threads_tools_to_haas() {
             "required": ["ticket"],
         }),
     };
-    let (_scratch, mut codex, mut model, thread, _workspace_requests) =
-        start_codex(workspace.path(), &[lookup]).await;
+    let (_vm, mut codex, mut model, thread, _workspace_requests, _workspace) =
+        start_codex(&[lookup]).await;
     codex
+        .requests()
         .start_turn(&thread, Some("Read ticket 7."))
         .await
         .unwrap();
@@ -288,8 +302,8 @@ async fn real_codex_hands_a_call_to_one_of_the_threads_tools_to_haas() {
                 CodexMessage::ToolCall(call) => {
                     tool_calls.push((call.tool_call.clone(), call.call.clone()));
                     codex
+                        .requests()
                         .answer_tool_call(call, ToolResult::Output("Ticket 7 is open.".to_owned()))
-                        .await
                         .unwrap();
                 }
                 CodexMessage::Notification(notification) => {

@@ -115,7 +115,7 @@ async fn workspaces_and_threads_round_trip_and_die() -> Result<()> {
         ClientRequest::ThreadNotAlive,
         "a dead thread takes no client requests"
     );
-    assert!(database.claim_thread("worker", LEASE).await?.is_none());
+    assert!(database.claim_tree("worker", LEASE).await?.is_none());
     // The dead workspace is claimed once more, to clean it up.
     let lease = database
         .claim_workspace("worker", LEASE, |_| true)
@@ -187,20 +187,21 @@ async fn a_claim_skips_workspaces_the_caller_does_not_admit() -> Result<()> {
 async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -> Result<()> {
     let (database, _scratch) = database().await?;
     let (workspace, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
-    assert!(database.claim_thread("harness", LEASE).await?.is_none());
+    assert!(database.claim_tree("harness", LEASE).await?.is_none());
 
     // A user message gives the harness work.
     let message = append(&database, thread, None, json!({ "user": "Echo hello" })).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert!(database.claim_thread("other", LEASE).await?.is_none());
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
+    assert!(database.claim_tree("other", LEASE).await?.is_none());
     let responses = database
-        .read_log(thread, lease.consumed_through(), 100)
+        .read_log(thread, lease.consumed_through(lease.root().id), 100)
         .await?;
     assert_eq!(kinds(&responses), [(1, EntryType::Response, None)]);
 
     let ids = committed(
         lease
             .commit(
+                lease.root().id,
                 message,
                 vec![
                     NewEntry::Log {
@@ -215,7 +216,7 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
             .await?,
     );
     assert_eq!(ids, [EventId(2), EventId(3), EventId(4)]);
-    assert!(database.claim_thread("harness", LEASE).await?.is_none());
+    assert!(database.claim_tree("harness", LEASE).await?.is_none());
 
     // The workspace service takes the workspace request, and only that one.
     let workspace_lease = database
@@ -248,10 +249,10 @@ async fn work_flows_between_the_harness_and_the_workspace_through_the_tables() -
     );
 
     // The result is a response after the harness's last entry, so the thread has work again.
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert_eq!(lease.consumed_through(), EventId(4));
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
+    assert_eq!(lease.consumed_through(lease.root().id), EventId(4));
     let responses = database
-        .read_log(thread, lease.consumed_through(), 100)
+        .read_log(thread, lease.consumed_through(lease.root().id), 100)
         .await?;
     assert_eq!(kinds(&responses), [(5, EntryType::Response, Some(3))]);
     let log = database.read_log(thread, message, 100).await?;
@@ -276,7 +277,7 @@ async fn a_clients_workspace_work_is_queued_in_order_but_never_work_for_the_harn
     let (database, _scratch) = database().await?;
     let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
     let message = append(&database, thread, None, json!({ "user": "Hi" })).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
     assert_eq!(
         database
             .append_client_request(thread, &json!({ "tool": "client" }))
@@ -287,6 +288,7 @@ async fn a_clients_workspace_work_is_queued_in_order_but_never_work_for_the_harn
     let ids = committed(
         lease
             .commit(
+                lease.root().id,
                 message,
                 vec![
                     request(Target::Workspace, json!({ "tool": "harness" })),
@@ -340,8 +342,8 @@ async fn a_clients_workspace_work_is_queued_in_order_but_never_work_for_the_harn
             Issuer::Client,
         ]
     );
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert_eq!(lease.consumed_through(), ids[1]);
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
+    assert_eq!(lease.consumed_through(lease.root().id), ids[1]);
     lease.release().await?;
 
     Ok(())
@@ -360,10 +362,15 @@ async fn a_response_must_answer_an_existing_request_once() -> Result<()> {
         "no such request"
     );
 
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
     let ids = committed(
         lease
-            .commit(message, vec![request(Target::Model, json!({}))], true)
+            .commit(
+                lease.root().id,
+                message,
+                vec![request(Target::Model, json!({}))],
+                true,
+            )
             .await?,
     );
     append(&database, thread, Some(ids[0]), json!("result")).await?;
@@ -429,16 +436,17 @@ async fn a_taken_over_lease_can_no_longer_write() -> Result<()> {
     // A worker that dies without releasing leaves the thread claimable once its lease
     // expires, even with no new responses.
     let crashed = database
-        .claim_thread("crashed", Duration::from_millis(1))
+        .claim_tree("crashed", Duration::from_millis(1))
         .await?
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let current = database.claim_thread("current", LEASE).await?.unwrap();
+    let current = database.claim_tree("current", LEASE).await?.unwrap();
 
     assert!(!crashed.renew(LEASE).await?);
     assert_eq!(
         crashed
             .commit(
+                crashed.root().id,
                 message,
                 vec![NewEntry::Log {
                     data: json!("stale"),
@@ -457,6 +465,7 @@ async fn a_taken_over_lease_can_no_longer_write() -> Result<()> {
     let ids = committed(
         current
             .commit(
+                current.root().id,
                 message,
                 vec![NewEntry::Log {
                     data: json!("fresh"),
@@ -476,10 +485,11 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
     let (database, _scratch) = database().await?;
     let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
     let message = append(&database, thread, None, json!("hi")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
     let first = committed(
         lease
             .commit(
+                lease.root().id,
                 message,
                 vec![request(Target::Workspace, json!({ "tool": "first" }))],
                 true,
@@ -504,10 +514,11 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
         .unwrap();
     let id = workspace.workspace().id;
     assert_eq!(database.workspace_usage(id).await?, Some(answered));
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
     let second = committed(
         lease
             .commit(
+                lease.root().id,
                 speculative,
                 vec![request(Target::Workspace, json!({ "tool": "second" }))],
                 false,
@@ -539,6 +550,7 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
     assert_eq!(
         lease
             .commit(
+                lease.root().id,
                 speculative,
                 vec![NewEntry::Log {
                     data: json!("stale"),
@@ -569,8 +581,8 @@ async fn a_rollback_deletes_speculative_work_and_fences_the_harness() -> Result<
     assert!(workspace.next_event().await?.is_none());
 
     // The replacement is new to the harness, which picks up after its last kept entry.
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert_eq!(lease.consumed_through(), first[0]);
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
+    assert_eq!(lease.consumed_through(lease.root().id), first[0]);
     assert_eq!(
         kinds(&database.read_log(thread, first[0], 100).await?),
         [
@@ -587,13 +599,14 @@ async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
     let (database, _scratch) = database().await?;
     let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
     let first = append(&database, thread, None, json!("first")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
 
     // A message arriving while the harness runs makes its batch stale.
     let second = append(&database, thread, None, json!("second")).await?;
     assert_eq!(
         lease
             .commit(
+                lease.root().id,
                 first,
                 vec![NewEntry::Log {
                     data: json!("answer"),
@@ -610,6 +623,7 @@ async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
     let ids = committed(
         lease
             .commit(
+                lease.root().id,
                 second,
                 vec![NewEntry::Log {
                     data: json!("answer"),
@@ -624,7 +638,9 @@ async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
     // An empty batch still records that the harness consumed the log.
     let empty = append(&database, thread, None, json!("third")).await?;
     assert_eq!(
-        lease.commit(empty, Vec::new(), true).await?,
+        lease
+            .commit(lease.root().id, empty, Vec::new(), true)
+            .await?,
         Commit::Committed {
             ids: Vec::new(),
             through: EventId(5),
@@ -634,7 +650,7 @@ async fn a_batch_commits_only_against_the_log_it_read() -> Result<()> {
     assert_eq!(kinds(&log), [(5, EntryType::Log, None)]);
     assert_eq!(log[0].data, Value::Null);
     assert!(
-        database.claim_thread("harness", LEASE).await?.is_none(),
+        database.claim_tree("harness", LEASE).await?.is_none(),
         "nothing is new to the harness"
     );
 
@@ -739,10 +755,11 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
     let (database, _scratch) = database().await?;
     let (workspace, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
     let message = append(&database, thread, None, json!("hi")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
     committed(
         lease
             .commit(
+                lease.root().id,
                 message,
                 vec![request(Target::Workspace, json!({ "tool": "first" }))],
                 true,
@@ -789,10 +806,11 @@ async fn a_save_commits_with_the_answer_it_holds_and_only_under_the_lease() -> R
     );
 
     // Once a newer holder claims the workspace, the first can't answer or save.
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
     committed(
         lease
             .commit(
+                lease.root().id,
                 answered,
                 vec![request(Target::Workspace, json!({ "tool": "second" }))],
                 false,
@@ -953,10 +971,11 @@ async fn pending_requests_name_who_makes_their_threads_model_calls() -> Result<(
         panic!("a thread on a live workspace is created");
     };
     let message = append(&database, thread, None, json!("hi")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert_eq!(lease.thread().id, thread);
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
+    assert_eq!(lease.root().id, thread);
     lease
         .commit(
+            lease.root().id,
             message,
             vec![
                 request(Target::Model, json!({ "call": 1 })),
@@ -985,10 +1004,11 @@ async fn the_newest_responder_owns_a_workspace_and_sees_its_unanswered_requests(
     let (database, _scratch) = database().await?;
     let (workspace, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
     let message = append(&database, thread, None, json!("hi")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
     let ids = committed(
         lease
             .commit(
+                lease.root().id,
                 message,
                 vec![
                     request(Target::Model, json!({ "call": 1 })),
@@ -1075,10 +1095,11 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
     let (database, _scratch) = database().await?;
     let (_, thread) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
     let message = append(&database, thread, None, json!("hi")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
     let ids = committed(
         lease
             .commit(
+                lease.root().id,
                 message,
                 vec![
                     request(Target::Model, json!({ "call": 1 })),
@@ -1104,10 +1125,10 @@ async fn a_result_the_harness_has_not_seen_survives_a_later_rollback() -> Result
     assert!(workspace.rollback(&Usage::default()).await?);
 
     // The marker isn't a harness entry, so the model result is still new work.
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert_eq!(lease.consumed_through(), ids[1]);
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
+    assert_eq!(lease.consumed_through(lease.root().id), ids[1]);
     let unseen = database
-        .read_log(thread, lease.consumed_through(), 100)
+        .read_log(thread, lease.consumed_through(lease.root().id), 100)
         .await?;
     assert_eq!(
         kinds(&unseen),
@@ -1133,10 +1154,11 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
     let mut requests = Vec::new();
     for (thread, tool) in [(first, "first"), (second, "second")] {
         let message = append(&database, thread, None, json!("hi")).await?;
-        let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+        let lease = database.claim_tree("harness", LEASE).await?.unwrap();
         requests.extend(committed(
             lease
                 .commit(
+                    lease.root().id,
                     message,
                     vec![request(Target::Workspace, json!({ "tool": tool }))],
                     true,
@@ -1167,11 +1189,12 @@ async fn a_rollback_keeps_what_the_checkpoint_holds_and_queues_the_rest_again() 
         .respond(&event, &json!("speculative"), None, None, &Usage::default())
         .await?
         .unwrap();
-    let harness = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert_eq!(harness.thread().id, first);
+    let harness = database.claim_tree("harness", LEASE).await?.unwrap();
+    assert_eq!(harness.root().id, first);
     let third = committed(
         harness
             .commit(
+                harness.root().id,
                 durable,
                 vec![request(Target::Workspace, json!({ "tool": "third" }))],
                 false,
@@ -1236,10 +1259,11 @@ async fn a_request_after_a_speculative_result_waits_until_a_checkpoint_holds_it(
     let (database, _scratch) = database().await?;
     let (workspace, first) = workspace_thread(&database, ARCHIVE, MODEL_WAITS).await?;
     let message = append(&database, first, None, json!("hi")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
     let before = committed(
         lease
             .commit(
+                lease.root().id,
                 message,
                 vec![
                     request(Target::Model, json!({ "call": 1 })),
@@ -1256,11 +1280,12 @@ async fn a_request_after_a_speculative_result_waits_until_a_checkpoint_holds_it(
         panic!("a thread on a live workspace is created");
     };
     let message = append(&database, second, None, json!("hi")).await?;
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert_eq!(lease.thread().id, second);
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
+    assert_eq!(lease.root().id, second);
     let other = committed(
         lease
             .commit(
+                lease.root().id,
                 message,
                 vec![request(Target::Model, json!({ "call": 2 }))],
                 true,
@@ -1277,11 +1302,12 @@ async fn a_request_after_a_speculative_result_waits_until_a_checkpoint_holds_it(
         .respond(&event, &json!("bash"), None, None, &Usage::default())
         .await?
         .unwrap();
-    let lease = database.claim_thread("harness", LEASE).await?.unwrap();
-    assert_eq!(lease.thread().id, first);
+    let lease = database.claim_tree("harness", LEASE).await?.unwrap();
+    assert_eq!(lease.root().id, first);
     let after = committed(
         lease
             .commit(
+                lease.root().id,
                 speculative,
                 vec![
                     request(Target::Model, json!({ "call": 3 })),

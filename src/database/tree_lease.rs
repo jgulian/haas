@@ -1,4 +1,4 @@
-//! A harness worker's lease on one thread, and the writes it fences.
+//! A harness worker's lease on one tree of threads, and the writes it fences.
 
 use std::time::Duration;
 
@@ -9,16 +9,19 @@ use sqlx::{AssertSqlSafe, Row};
 use tracing::instrument;
 
 use super::{
-    Database, EventId, NewEntry, Target, ThreadRecord, checkpoint_waits, millis, records::EntryType,
+    Database, EventId, NewEntry, NewThread, Target, ThreadId, ThreadRecord, checkpoint_waits,
+    millis, records::EntryType,
 };
 
-/// The right to run one thread's harness. Every write checks that the lease is still held: a
-/// claim by another worker or a rollback takes it away.
-pub struct ThreadLease {
+/// The right to run one tree's harness: a root thread and every thread under it. The lease is
+/// the root's, and every write checks that it is still held: a claim by another worker or a
+/// rollback of any of the tree's threads takes it away.
+pub struct TreeLease {
     database: Database,
-    thread: ThreadRecord,
+    /// The tree's alive threads as they were when claimed, parents before their children, the
+    /// root first, each with the harness's last entry in it then.
+    threads: Vec<(ThreadRecord, EventId)>,
     token: i64,
-    consumed_through: EventId,
 }
 
 /// What happened to a harness batch.
@@ -34,30 +37,40 @@ pub enum Commit {
     LeaseLost,
 }
 
-impl ThreadLease {
+impl TreeLease {
     pub(super) fn new(
         database: Database,
-        thread: ThreadRecord,
+        threads: Vec<(ThreadRecord, EventId)>,
         token: i64,
-        consumed_through: EventId,
     ) -> Self {
         Self {
             database,
-            thread,
+            threads,
             token,
-            consumed_through,
         }
     }
 
-    /// The thread as it was when claimed.
-    pub fn thread(&self) -> &ThreadRecord {
-        &self.thread
+    /// The tree's root as it was when claimed.
+    pub fn root(&self) -> &ThreadRecord {
+        &self.threads[0].0
     }
 
-    /// The harness's last entry when the thread was claimed. Every response after it is new to
-    /// the harness, because a batch commits only against the log it read.
-    pub fn consumed_through(&self) -> EventId {
-        self.consumed_through
+    /// The tree's alive threads as they were when claimed, parents before their children.
+    pub fn threads(&self) -> impl Iterator<Item = &ThreadRecord> {
+        self.threads.iter().map(|(thread, _)| thread)
+    }
+
+    /// The harness's last entry in `thread` when the tree was claimed. Every response after it
+    /// is new to the harness, because a batch commits only against the log it read.
+    ///
+    /// # Panics
+    /// `thread` isn't one of the tree's threads when it was claimed.
+    pub fn consumed_through(&self, thread: ThreadId) -> EventId {
+        self.threads
+            .iter()
+            .find(|(record, _)| record.id == thread)
+            .map(|(_, consumed)| *consumed)
+            .expect("the thread was in the tree when it was claimed")
     }
 
     /// Extends the lease. Returns `false` when it's no longer held.
@@ -68,7 +81,7 @@ impl ThreadLease {
              WHERE id = $2 AND lease_token = $3 AND lease_owner IS NOT NULL RETURNING id",
         )
         .bind(Utc::now().timestamp_millis() + millis(duration))
-        .bind(self.thread.id.0)
+        .bind(self.root().id.0)
         .bind(self.token)
         .fetch_optional(&self.database.pool)
         .await?;
@@ -76,12 +89,13 @@ impl ThreadLease {
         Ok(renewed.is_some())
     }
 
-    /// Whether a request with `target` waits for a checkpoint: a result in the thread before
-    /// `before`, or any result when `before` is `None` (a request committed now), is one the
-    /// workspace's consistency makes it wait for. A committed
-    /// request with no answer that doesn't wait is pending.
+    /// Whether a request in `thread` with `target` waits for a checkpoint: a result in the
+    /// thread before `before`, or any result when `before` is `None` (a request committed now),
+    /// is one the workspace's consistency makes it wait for. A committed request with no answer
+    /// that doesn't wait is pending.
     pub async fn waits_for_checkpoint(
         &self,
+        thread: ThreadId,
         target: Target,
         before: Option<EventId>,
     ) -> Result<bool> {
@@ -89,8 +103,8 @@ impl ThreadLease {
             "{} AND ur.event_id < $3 LIMIT 1",
             checkpoint_waits("$1", "$2", &format!("'{}'", target.as_sql()))
         )))
-        .bind(self.thread.workspace_id.0)
-        .bind(self.thread.id.0)
+        .bind(self.root().workspace_id.0)
+        .bind(thread.0)
         .bind(before.map_or(i64::MAX, |before| before.0))
         .fetch_optional(&self.database.pool)
         .await?;
@@ -98,14 +112,16 @@ impl ThreadLease {
         Ok(waits.is_some())
     }
 
-    /// Commits one harness batch in a single statement, only if the log is unchanged since
-    /// the worker read it through `read_through`: the entries in order, and a workspace event
-    /// for every workspace request, each taking the next place in the workspace's queue. An
-    /// empty batch still writes one `log` row with `null` data, recording that the harness
-    /// consumed the log. With `release`, the lease ends in the same statement.
+    /// Commits one harness batch to `thread`, one of the tree's, in a single statement, only if
+    /// its log is unchanged since the worker read it through `read_through`: the entries in
+    /// order, and a workspace event for every workspace request, each taking the next place in
+    /// the workspace's queue. An empty batch still writes one `log` row with `null` data,
+    /// recording that the harness consumed the log. With `release`, the lease ends in the same
+    /// transaction.
     #[instrument(skip_all, ret)]
     pub async fn commit(
         &self,
+        thread: ThreadId,
         read_through: EventId,
         mut entries: Vec<NewEntry>,
         release: bool,
@@ -145,7 +161,9 @@ impl ThreadLease {
             }
         }
         // `position` counts the batch's entries from 1, and `queued` its workspace requests
-        // through each entry.
+        // through each entry. The root's row is locked while the batch commits, so a rollback
+        // that takes the lease waits for it or fences it.
+        let mut transaction = self.database.pool.begin().await?;
         let row = sqlx::query(
             "WITH entries AS ( \
                  SELECT position, type, target, data, harness_time, \
@@ -154,11 +172,11 @@ impl ThreadLease {
                  FROM UNNEST($4::TEXT[], $5::TEXT[], $6::TEXT[], $9::BIGINT[]) \
                      WITH ORDINALITY AS entry (type, target, data, harness_time, position)), \
              thread AS ( \
-                 UPDATE threads SET next_event_id = next_event_id + $7, \
-                     lease_owner = CASE WHEN $8 THEN NULL ELSE lease_owner END, \
-                     lease_expiration = CASE WHEN $8 THEN NULL ELSE lease_expiration END \
-                 WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL \
-                   AND next_event_id = $3 \
+                 UPDATE threads SET next_event_id = next_event_id + $7 \
+                 WHERE id = $1 AND next_event_id = $3 AND EXISTS ( \
+                     SELECT 1 FROM threads r \
+                     WHERE r.id = $8 AND r.lease_token = $2 AND r.lease_owner IS NOT NULL \
+                     FOR SHARE) \
                  RETURNING workspace_id, next_event_id - $7 AS first), \
              queue AS ( \
                  UPDATE workspaces SET next_sequence_index = next_sequence_index + requests.count \
@@ -179,21 +197,26 @@ impl ThreadLease {
                  FROM thread, queue, entries WHERE entries.target = 'workspace') \
              SELECT first FROM thread",
         )
-        .bind(self.thread.id.0)
+        .bind(thread.0)
         .bind(self.token)
         .bind(read_through.0 + 1)
         .bind(types)
         .bind(targets)
         .bind(data)
         .bind(count)
-        .bind(release)
+        .bind(self.root().id.0)
         .bind(harness_times)
-        .fetch_optional(&self.database.pool)
+        .fetch_optional(&mut *transaction)
         .await?;
         let Some(row) = row else {
+            drop(transaction);
             return self.rejection().await;
         };
         let first = row.try_get::<i64, _>("first")?;
+        if release {
+            self.end(&mut transaction).await?;
+        }
+        transaction.commit().await?;
 
         Ok(Commit::Committed {
             ids: (first..first + committed as i64).map(EventId).collect(),
@@ -203,13 +226,42 @@ impl ThreadLease {
 
     /// Ends the lease without writing anything else. Does nothing if it's no longer held.
     pub async fn release(&self) -> Result<()> {
+        let mut connection = self.database.pool.acquire().await?;
+
+        self.end(&mut connection).await
+    }
+
+    /// Creates `child`, a thread the harness started under one of the tree's threads, unless the
+    /// lease is no longer held, which returns `None`. The child joins the tree, so this lease
+    /// covers it, but isn't among [`Self::threads`].
+    pub async fn create_child(&self, child: &NewThread) -> Result<Option<ThreadId>> {
+        let mut transaction = self.database.pool.begin().await?;
+        let held = sqlx::query(
+            "SELECT id FROM threads \
+             WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL FOR SHARE",
+        )
+        .bind(self.root().id.0)
+        .bind(self.token)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if held.is_none() {
+            return Ok(None);
+        }
+        let id = child.insert(&mut *transaction, 1, None).await?;
+        transaction.commit().await?;
+
+        Ok(Some(id))
+    }
+
+    /// Ends the lease on `connection`, inside its transaction when it has one.
+    async fn end(&self, connection: &mut sqlx::PgConnection) -> Result<()> {
         sqlx::query(
             "UPDATE threads SET lease_owner = NULL, lease_expiration = NULL \
              WHERE id = $1 AND lease_token = $2",
         )
-        .bind(self.thread.id.0)
+        .bind(self.root().id.0)
         .bind(self.token)
-        .execute(&self.database.pool)
+        .execute(connection)
         .await?;
 
         Ok(())
@@ -221,7 +273,7 @@ impl ThreadLease {
             "SELECT id FROM threads \
              WHERE id = $1 AND lease_token = $2 AND lease_owner IS NOT NULL",
         )
-        .bind(self.thread.id.0)
+        .bind(self.root().id.0)
         .bind(self.token)
         .fetch_optional(&self.database.pool)
         .await?;

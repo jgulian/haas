@@ -229,22 +229,25 @@ impl Socket {
     }
 }
 
-/// Plays the harness manager: claims the thread, which must have a new response, and commits
-/// `entries` after its whole log.
+/// Plays the harness manager: claims the thread's tree, which must have a new response, and
+/// commits `entries` after the thread's whole log.
 pub(super) async fn harness_writes(
     database: &Database,
     thread: ThreadId,
     entries: Vec<NewEntry>,
 ) -> Result<Vec<EventId>> {
     let lease = database
-        .claim_thread("harness", LEASE)
+        .claim_tree("harness", LEASE)
         .await?
         .context("The thread has no work for the harness")?;
-    ensure!(lease.thread().id == thread, "Claimed another thread");
+    ensure!(
+        lease.threads().any(|leased| leased.id == thread),
+        "Claimed another tree"
+    );
     let log = database.read_log(thread, EventId(0), 10_000).await?;
     let through = log.last().map_or(EventId(0), |row| row.event_id);
 
-    match lease.commit(through, entries, true).await? {
+    match lease.commit(thread, through, entries, true).await? {
         Commit::Committed { ids, .. } => Ok(ids),
         other => bail!("The harness commit failed: {other:?}"),
     }

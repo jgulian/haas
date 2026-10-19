@@ -33,7 +33,7 @@ def test_a_turn_resumes_after_a_crash_once_its_client_request_is_committed(
         steps=[
             Send("Echo hello"),
             Answer("model", answers.calls("r1", ("call_1", "echo", {"text": "hello"}))),
-            Ended("thread_lease::commit", "harness", nth=3, action=Kill("harness")),
+            Ended("tree_lease::commit", "harness", nth=3, action=Kill("harness")),
             Start("harness"),
             Answer(
                 "client",

@@ -36,7 +36,7 @@ def client_tool_turn(harness: str, turns: int = 1) -> Scenario:
             ),
         ]
         if not turn:
-            steps.append(Ended("thread_lease::commit", "haas", nth=3))
+            steps.append(Ended("tree_lease::commit", "haas", nth=3))
         steps += [
             Answer(
                 "client",

@@ -1,15 +1,10 @@
-use super::{GuestCommand, MicroVm, Shape};
+use super::{GuestCommand, HARNESS, MicroVm};
 use crate::harness::Assets;
-
-const SHAPE: Shape = Shape {
-    vcpus: 2,
-    memory_mib: 2048,
-};
 
 #[tokio::test]
 #[ignore = "requires KVM and src/harness/image/build.py"]
 async fn real_firecracker_runs_codex_and_hermes() {
-    let vm = MicroVm::boot(&Assets::built(), SHAPE).await.unwrap();
+    let vm = MicroVm::boot(&Assets::built(), HARNESS).await.unwrap();
 
     let codex = vm
         .run(&GuestCommand::new(["codex", "--version"]))

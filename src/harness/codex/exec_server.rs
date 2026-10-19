@@ -82,10 +82,7 @@ pub(super) struct ExecRequest {
 /// # Errors
 /// No port can be bound.
 pub(super) async fn start() -> Result<ExecServer> {
-    Relay::start("ws", "", |calls| {
-        Router::new().route("/", any(upgrade)).with_state(calls)
-    })
-    .await
+    Relay::start(|calls| Router::new().route("/", any(upgrade)).with_state(calls)).await
 }
 
 async fn upgrade(State(calls): State<WorkspaceCalls>, upgrade: WebSocketUpgrade) -> Response {

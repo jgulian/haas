@@ -16,8 +16,8 @@ use tokio::sync::mpsc;
 
 use super::{Call, Relay, ask};
 
-/// A Responses API endpoint. Its URL is the base URL to configure the harness's model provider
-/// with, and each call is answered with each server-sent event's `data`, in order.
+/// A Responses API endpoint whose base URL is `/v1` on its address. Each call is answered with
+/// each server-sent event's `data`, in order.
 pub(in crate::harness) type ModelRelay = Relay<Value, Vec<Value>>;
 
 /// Starts the endpoint, serving `POST /v1/responses`.
@@ -25,7 +25,7 @@ pub(in crate::harness) type ModelRelay = Relay<Value, Vec<Value>>;
 /// # Errors
 /// No port can be bound.
 pub(in crate::harness) async fn start() -> Result<ModelRelay> {
-    Relay::start("http", "/v1", |calls| {
+    Relay::start(|calls| {
         Router::new()
             .route("/v1/responses", post(respond))
             .with_state(calls)

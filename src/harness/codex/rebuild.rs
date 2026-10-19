@@ -19,24 +19,27 @@ mod tests;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::OpenOptions,
-    io::Write,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
+use futures_util::{FutureExt, future::BoxFuture};
 use serde_json::{Value, json};
 
 use super::{
     CodexToolCall,
-    app_server::AppServer,
+    app_server::{AppServer, ModelProvider},
     exec_protocol::{CodexAnswer, CodexRequest, CodexResult, ProcessReadResult},
     rollout::Rollouts,
+    vm::CodexVm,
 };
 use crate::{
     database::EventId,
-    harness::contract::{LogEntry, LogRow, Request, Response, ToolResult},
+    harness::{
+        contract::{LogEntry, LogRow, Request, Response, ToolResult},
+        firecracker::Mirror,
+    },
     tools::{WorkspaceRequest, WorkspaceResult, WorkspaceTool},
 };
 
@@ -45,6 +48,7 @@ struct LoggedRollout {
     thread: String,
     /// The model of the thread's latest turn.
     model: String,
+    /// Where the file is in Codex's home.
     path: PathBuf,
     lines: Vec<Value>,
     appended: Vec<Value>,
@@ -52,58 +56,101 @@ struct LoggedRollout {
     continues: bool,
 }
 
-/// Rebuilds the threads whose logs are `threads`, parents before their children, in the fresh
-/// `codex_home`, and continues each one the log ends mid-turn. Their model calls go to
-/// `model_provider_url` and their commands to the exec-server at `exec_server_url`. The lines
-/// appended to make the logs consistent are stamped `now`, on the harness's clock.
+/// Codex running the threads [`rebuild`] brings back, and what it writes from then on.
+pub(super) struct Rebuilt {
+    pub(super) app_server: AppServer,
+    pub(super) rollouts: Rollouts,
+    pub(super) mirror: Mirror,
+    /// Each rebuilt thread's Codex ID, in the order its log was given.
+    pub(super) threads: Vec<String>,
+    /// The threads among them that go on with a turn of their own.
+    pub(super) continued: Vec<String>,
+    /// Resumes the threads and starts the turns they go on with, once Codex answers. Codex may
+    /// need its exec-server's calls answered first.
+    pub(super) resumed: BoxFuture<'static, Result<()>>,
+}
+
+/// Rebuilds the threads whose logs are `threads`, parents before their children, in `codex`'s
+/// fresh Codex home, and starts Codex, which resumes them and continues each one the log ends
+/// mid-turn. Each log
+/// holds its thread's rollout lines. Their model calls go to `provider`. The lines appended to
+/// make the logs consistent are stamped `now`, on the harness's clock; they are the first to come
+/// out of the returned [`Rollouts`], which watches the host's copy of the rollout files that the
+/// returned [`Mirror`]'s changes keep.
 ///
 /// # Errors
-/// The rollout files can't be written or watched, or Codex can't start or resume a thread.
+/// The rollout files can't be written or watched, or Codex can't start.
 pub(super) async fn rebuild(
-    codex: &Path,
-    codex_home: &Path,
-    exec_server_url: &str,
-    model_provider_url: &str,
+    codex: &CodexVm,
+    provider: &ModelProvider,
     threads: &[&[LogRow]],
     now: DateTime<Utc>,
-) -> Result<(AppServer, Rollouts)> {
-    let sessions = codex_home.join("sessions");
+) -> Result<Rebuilt> {
     let rollouts: Vec<LoggedRollout> = threads
         .iter()
-        .map(|rows| LoggedRollout::from_log(rows, &sessions, now))
+        .map(|rows| LoggedRollout::from_log(rows, now))
         .collect();
-    std::fs::create_dir_all(&sessions).with_context(|| format!("create {}", sessions.display()))?;
     for rollout in &rollouts {
-        std::fs::create_dir_all(rollout.path.parent().expect("a rollout file is in a day"))?;
-        append(&rollout.path, &rollout.lines)?;
+        codex.append(&rollout.path, &jsonl(&rollout.lines)).await?;
     }
     // Watched after the logged lines are written and before the appended ones, so that only the
     // appended ones come out of it.
-    let watch = Rollouts::watch(&sessions)?;
-    for rollout in &rollouts {
-        append(&rollout.path, &rollout.appended)?;
-    }
-
-    let mut app_server = AppServer::start(codex, codex_home, exec_server_url).await?;
-    for rollout in &rollouts {
-        app_server
-            .resume_thread(
-                &rollout.thread,
-                &rollout.path,
-                &rollout.model,
-                model_provider_url,
-            )
+    let watch = Rollouts::watch(&codex.home().join("sessions"))?;
+    for rollout in rollouts
+        .iter()
+        .filter(|rollout| !rollout.appended.is_empty())
+    {
+        codex
+            .append(&rollout.path, &jsonl(&rollout.appended))
             .await?;
     }
-    for rollout in rollouts.iter().filter(|rollout| rollout.continues) {
-        app_server.start_turn(&rollout.thread, None).await?;
+    // Every line HaaS writes is in both copies by now, so only Codex's own are mirrored.
+    let mirror = codex.mirror().await?;
+
+    let app_server = codex.start_app_server().await?;
+    let requests = app_server.requests().clone();
+    let resumes: Vec<(String, PathBuf, String)> = rollouts
+        .iter()
+        .map(|rollout| {
+            (
+                rollout.thread.clone(),
+                CodexVm::guest_path(&rollout.path),
+                rollout.model.clone(),
+            )
+        })
+        .collect();
+    let continued: Vec<String> = rollouts
+        .iter()
+        .filter(|rollout| rollout.continues)
+        .map(|rollout| rollout.thread.clone())
+        .collect();
+    let continuing = continued.clone();
+    let provider = provider.clone();
+    let resumed = async move {
+        for (thread, path, model) in resumes {
+            requests
+                .resume_thread(&thread, &path, &model, &provider)
+                .await?;
+        }
+        for thread in continuing {
+            requests.start_turn(&thread, None).await?;
+        }
+        Ok(())
     }
-    Ok((app_server, watch))
+    .boxed();
+    Ok(Rebuilt {
+        app_server,
+        rollouts: watch,
+        mirror,
+        threads: rollouts.into_iter().map(|rollout| rollout.thread).collect(),
+        continued,
+        resumed,
+    })
 }
 
 impl LoggedRollout {
-    /// The rollout of the thread whose log is `rows`, kept under `sessions`.
-    fn from_log(rows: &[LogRow], sessions: &Path, now: DateTime<Utc>) -> Self {
+    /// The rollout of the thread whose log is `rows`.
+    fn from_log(rows: &[LogRow], now: DateTime<Utc>) -> Self {
         let mut lines = Vec::new();
         let mut client_calls = HashMap::new();
         let mut process_calls = HashMap::new();
@@ -183,7 +230,7 @@ impl LoggedRollout {
             .as_str()
             .expect("a session_meta names its thread")
             .to_owned();
-        let path = rollout_path(sessions, session_meta, &thread);
+        let path = rollout_path(session_meta, &thread);
         let mut model = None;
         let mut turn_is_open = false;
         let mut calls = Vec::new();
@@ -345,14 +392,14 @@ fn truncated_like_codex(output: &str) -> String {
     )
 }
 
-/// Where Codex keeps `thread`'s rollout file under `sessions`: in a directory for the day the
-/// thread started, named for when it started, both as its `session_meta` records it.
-fn rollout_path(sessions: &Path, session_meta: &Value, thread: &str) -> PathBuf {
+/// Where Codex keeps `thread`'s rollout file in its home: under `sessions`, in a directory for the
+/// day the thread started, named for when it started, both as its `session_meta` records it.
+fn rollout_path(session_meta: &Value, thread: &str) -> PathBuf {
     let started: DateTime<Utc> = session_meta["payload"]["timestamp"]
         .as_str()
         .and_then(|timestamp| timestamp.parse().ok())
         .expect("a session_meta records when its thread started");
-    sessions
+    Path::new("sessions")
         .join(started.format("%Y/%m/%d").to_string())
         .join(format!(
             "rollout-{}-{thread}.jsonl",
@@ -360,17 +407,12 @@ fn rollout_path(sessions: &Path, session_meta: &Value, thread: &str) -> PathBuf 
         ))
 }
 
-/// Appends `lines` to the file at `path`, one JSON object a line.
-fn append(path: &Path, lines: &[Value]) -> Result<()> {
+/// `lines` as a JSONL file holds them, one JSON object a line.
+fn jsonl(lines: &[Value]) -> String {
     let mut text = String::new();
     for line in lines {
         text.push_str(&line.to_string());
         text.push('\n');
     }
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
-        .with_context(|| format!("write {}", path.display()))
+    text
 }

@@ -1284,12 +1284,15 @@ async fn harness_request(
     request: &WorkspaceRequest,
 ) -> anyhow::Result<EventId> {
     let lease = database
-        .claim_thread("harness", Duration::from_secs(30))
+        .claim_tree("harness", Duration::from_secs(30))
         .await?
         .ok_or_else(|| anyhow::anyhow!("The thread has work"))?;
     let data = serde_json::to_value(Request::Workspace(request.clone()))?;
     let entry = shared::request(Target::Workspace, data);
-    let Commit::Committed { ids, .. } = lease.commit(after, vec![entry], true).await? else {
+    let Commit::Committed { ids, .. } = lease
+        .commit(lease.root().id, after, vec![entry], true)
+        .await?
+    else {
         anyhow::bail!("The harness commit failed");
     };
 

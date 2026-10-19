@@ -65,7 +65,7 @@ class Start:
 
 @dataclass(frozen=True)
 class Ended:
-    """Waits until the span `name`, like `thread_lease::commit`, has ended `nth` times in the
+    """Waits until the span `name`, like `tree_lease::commit`, has ended `nth` times in the
     trace of the process named `process`, counting every start of it, then runs `action`.
     Without an action it only waits, so the steps after it happen after the span. The trace
     is polled, so the action lands shortly after the span ends, not exactly at it."""

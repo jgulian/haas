@@ -1,67 +1,31 @@
 //! Harnesses run unmodified in harness microVMs: `firecracker` boots one from the image that
 //! `image/build.py` builds, `codex` speaks Codex's protocols, and `relay` serves what a harness
 //! asks the harness manager for, such as its model calls. `contract` holds the log's
-//! `event_data` types, and `event` the harness-neutral events a thread records. Start at
-//! `firecracker`.
+//! `event_data` types and what a harness offers the manager, and `event` the harness-neutral
+//! events a thread records. Start at [`manager`], which runs them.
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the harness manager will be its first production caller"
-    )
-)]
 pub(crate) mod codex;
 pub mod contract;
 mod event;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the harness manager will be its first production caller"
-    )
-)]
 mod firecracker;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the harness manager will be its first production caller"
-    )
-)]
+pub mod manager;
 mod relay;
 
 pub use event::{ContentKind, Event, TurnOutcome};
 
 /// Where the harness binaries and images are, as `image/build.py` names them in its
-/// `harness.json`: Firecracker, the guest kernel and a harness root filesystem, and Codex for
-/// running it on the host.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the harness manager will be its first production caller"
-    )
-)]
+/// `harness.json`: Firecracker, the guest kernel and a harness root filesystem.
 #[derive(Clone, Debug, Deserialize)]
 struct Assets {
     firecracker: PathBuf,
     kernel: PathBuf,
     rootfs: PathBuf,
-    codex: PathBuf,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the harness manager will be its first production caller"
-    )
-)]
 impl Assets {
     /// Reads `manifest`, whose names are relative to its own directory.
     ///
@@ -83,7 +47,6 @@ impl Assets {
             firecracker: directory.join(names.firecracker),
             kernel: directory.join(names.kernel),
             rootfs: directory.join(names.rootfs),
-            codex: directory.join(names.codex),
         })
     }
 

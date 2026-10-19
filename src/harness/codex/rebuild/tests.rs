@@ -4,15 +4,20 @@ use chrono::DateTime;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use super::{rebuild, truncated_like_codex};
+use super::{Rebuilt, rebuild, truncated_like_codex};
 use crate::{
     database::EventId,
     harness::{
         Assets, ContentKind, Event, TurnOutcome,
         codex::{
-            app_server::CodexMessage, host_workspace::exec_server_on_host, rollout::RolloutLine,
+            app_server::{CodexMessage, ModelProvider},
+            exec_server,
+            rollout::RolloutLine,
+            stand_in_workspace::StandInWorkspace,
+            vm::CodexVm,
         },
         contract::{LogEntry, LogRow, Request, Response},
+        firecracker::{HARNESS, MicroVm},
         relay::model,
     },
     tools::{CommandTime, OperationRequest, WorkspaceRequest, WorkspaceResult, WorkspaceTool},
@@ -22,12 +27,16 @@ use crate::{
 const TURN: &str = include_str!("../../../../tests/fixtures/codex_rollout.jsonl");
 
 #[tokio::test]
-#[ignore = "requires src/harness/image/build.py"]
+#[ignore = "requires KVM and src/harness/image/build.py"]
 async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_without_rerunning_it() {
-    let scratch = tempfile::tempdir().unwrap();
-    let (exec_server_url, mut workspace_requests) =
-        exec_server_on_host(&Assets::built().codex).await;
+    let workspace = StandInWorkspace::start().await;
+    let exec = exec_server::start().await.unwrap();
     let mut model = model::start().await.unwrap();
+    let vm = MicroVm::boot(&Assets::built(), HARNESS).await.unwrap();
+    let codex_vm = CodexVm::prepare(vm, model.address(), exec.address(), None)
+        .await
+        .unwrap();
+    let mut workspace_requests = workspace.serve(exec);
     // The log as it stood once the workspace answered `echo hi`: Codex had logged the model's
     // call, but not yet the command's output.
     let mut rows: Vec<LogRow> = TURN
@@ -115,16 +124,23 @@ async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_witho
     }
 
     let now = DateTime::from_timestamp_millis(1_792_400_000_000).unwrap();
-    let (mut codex, mut rollouts) = rebuild(
-        &Assets::built().codex,
-        &scratch.path().join("codex-home"),
-        &exec_server_url,
-        model.url(),
+    let Rebuilt {
+        app_server: mut codex,
+        mut rollouts,
+        mut mirror,
+        resumed,
+        ..
+    } = rebuild(
+        &codex_vm,
+        &ModelProvider::Haas {
+            url: CodexVm::model_url(),
+        },
         &[&rows],
         now,
     )
     .await
     .unwrap();
+    resumed.await.unwrap();
 
     let output = "Chunk ID: 00000f\nWall time: 0.0000 seconds\nProcess exited with code 0\n\
                   Original token count: 1\nOutput:\nhi\n";
@@ -156,6 +172,7 @@ async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_witho
                     break;
                 }
             }
+            change = mirror.next() => change.unwrap().apply(codex_vm.home()).unwrap(),
         }
     }
 
@@ -166,11 +183,12 @@ async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_witho
         .iter()
         .any(|line: &RolloutLine| matches!(line.event, Some(Event::TurnFinished { .. })))
     {
-        let written = timeout(Duration::from_secs(10), rollouts.next())
-            .await
-            .expect("the turn's lines are watched")
-            .unwrap();
-        lines.extend(written.lines);
+        tokio::select! {
+            written = timeout(Duration::from_secs(10), rollouts.next()) => {
+                lines.extend(written.expect("the turn's lines are watched").unwrap().lines);
+            }
+            change = mirror.next() => change.unwrap().apply(codex_vm.home()).unwrap(),
+        }
     }
     assert_eq!(lines[0].harness_time, 1_792_400_000_000);
     let events: Vec<Event> = lines

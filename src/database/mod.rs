@@ -1,6 +1,6 @@
 //! The shared database the API, harness and workspace services coordinate through: workspaces,
 //! threads, each thread's log, and each workspace's ordered queue of work, on Postgres.
-//! Start at [`Database`]; writes that need a lease live on [`ThreadLease`] and [`WorkspaceLease`],
+//! Start at [`Database`]; writes that need a lease live on [`TreeLease`] and [`WorkspaceLease`],
 //! and what each commit changed is announced through [`Subscription`]s.
 //!
 //! Known gap: services coordinate by interactive transactions that hold row locks across
@@ -18,7 +18,7 @@ mod devices;
 pub(crate) mod postgres;
 mod records;
 mod signals;
-mod thread_lease;
+mod tree_lease;
 mod workspace_lease;
 
 use std::{
@@ -43,7 +43,7 @@ pub use records::{
 };
 use signals::Listener;
 pub use signals::{Signal, Subscription};
-pub use thread_lease::{Commit, ThreadLease};
+pub use tree_lease::{Commit, TreeLease};
 pub use workspace_lease::WorkspaceLease;
 
 use crate::{timing::instant_at, workspace::qemu::Recipe};
@@ -334,9 +334,9 @@ impl Database {
     /// Appends a client's workspace request to `thread`'s log and queues it in the thread's
     /// workspace, in one transaction. The request, and the workspace's answer to it, are a
     /// client's rows, which the thread's harness never sees. The request is taken only while no
-    /// harness holds the thread, or while the harness is blocked on one of its client tool
-    /// calls, so it never lands between two steps of a running harness; otherwise nothing is
-    /// written.
+    /// harness holds the thread's tree, or while the thread's harness is blocked on one of its
+    /// client tool calls, so it never lands between two steps of a running harness; otherwise
+    /// nothing is written.
     pub async fn append_client_request(
         &self,
         thread: ThreadId,
@@ -344,8 +344,9 @@ impl Database {
     ) -> Result<ClientRequest> {
         let row = sqlx::query(
             "WITH thread AS ( \
-                 UPDATE threads SET next_event_id = next_event_id + 1 \
-                 WHERE id = $1 AND state = 'alive' AND (lease_owner IS NULL OR EXISTS ( \
+                 UPDATE threads t SET next_event_id = next_event_id + 1 \
+                 WHERE id = $1 AND state = 'alive' AND ((SELECT r.lease_owner FROM threads r \
+                     WHERE r.id = COALESCE(t.root_thread_id, t.id)) IS NULL OR EXISTS ( \
                      SELECT 1 FROM thread_log q \
                      WHERE q.thread_id = $1 AND q.type = 'request' AND q.target = 'client' \
                        AND NOT EXISTS ( \
@@ -519,35 +520,31 @@ impl Database {
             .collect()
     }
 
-    /// Leases a live thread with work for its harness: a response after the harness's last
-    /// entry, or a previous holder whose lease expired without releasing it. The harness's
-    /// entries are its `request` and `log` rows. A `rollback` row isn't one, so responses on
-    /// either side of it that the harness hasn't seen still count as new. A client's rows are
-    /// neither the harness's entries nor work for it.
-    pub async fn claim_thread(
-        &self,
-        owner: &str,
-        duration: Duration,
-    ) -> Result<Option<ThreadLease>> {
+    /// Leases a live root thread's tree with work for its harness: a response after the
+    /// harness's last entry in any of its alive threads, or a previous holder whose lease
+    /// expired without releasing it. The harness's entries are its `request` and `log` rows. A
+    /// `rollback` row isn't one, so responses on either side of it that the harness hasn't seen
+    /// still count as new. A client's rows are neither the harness's entries nor work for it.
+    pub async fn claim_tree(&self, owner: &str, duration: Duration) -> Result<Option<TreeLease>> {
         let now = Utc::now().timestamp_millis();
-        let row = sqlx::query(AssertSqlSafe(format!(
+        let row = sqlx::query(
             "UPDATE threads SET lease_owner = $1, lease_expiration = $2, lease_token = lease_token + 1 \
              WHERE id = ( \
                  SELECT t.id FROM threads t \
-                 WHERE t.state = 'alive' \
+                 WHERE t.state = 'alive' AND t.parent_thread_id IS NULL \
                    AND (t.lease_expiration IS NULL OR t.lease_expiration < $3) \
                    AND (t.lease_owner IS NOT NULL OR EXISTS ( \
-                       SELECT 1 FROM thread_log r \
-                       WHERE r.thread_id = t.id AND r.type = 'response' \
-                         AND r.issuer = 'harness' \
+                       SELECT 1 FROM threads c JOIN thread_log r ON r.thread_id = c.id \
+                       WHERE (c.id = t.id OR c.root_thread_id = t.id) AND c.state = 'alive' \
+                         AND r.type = 'response' AND r.issuer = 'harness' \
                          AND r.event_id > ( \
                              SELECT COALESCE(MAX(h.event_id), 0) FROM thread_log h \
-                             WHERE h.thread_id = t.id AND h.type IN ('request', 'log') \
+                             WHERE h.thread_id = c.id AND h.type IN ('request', 'log') \
                                AND h.issuer = 'harness'))) \
                  ORDER BY t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED) \
                AND (lease_expiration IS NULL OR lease_expiration < $3) \
-             RETURNING {THREAD_COLUMNS}, lease_token"
-        )))
+             RETURNING id, lease_token",
+        )
         .bind(owner)
         .bind(now + millis(duration))
         .bind(now)
@@ -557,26 +554,37 @@ impl Database {
         let Some(row) = row else {
             return Ok(None);
         };
-        let thread = ThreadRecord::from_row(&row)?;
-        let consumed = sqlx::query(
-            "SELECT COALESCE(MAX(event_id), 0) AS consumed FROM thread_log \
-             WHERE thread_id = $1 AND type IN ('request', 'log') AND issuer = 'harness'",
-        )
-        .bind(thread.id.0)
-        .fetch_one(&self.pool)
-        .await?;
+        let root: i64 = row.try_get("id")?;
+        let threads = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {THREAD_COLUMNS}, ( \
+                 SELECT COALESCE(MAX(h.event_id), 0) FROM thread_log h \
+                 WHERE h.thread_id = threads.id AND h.type IN ('request', 'log') \
+                   AND h.issuer = 'harness') AS consumed \
+             FROM threads WHERE (id = $1 OR root_thread_id = $1) AND state = 'alive' \
+             ORDER BY id"
+        )))
+        .bind(root)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                ThreadRecord::from_row(row)?,
+                EventId(row.try_get("consumed")?),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
-        Ok(Some(ThreadLease::new(
+        Ok(Some(TreeLease::new(
             self.clone(),
-            thread,
+            threads,
             row.try_get("lease_token")?,
-            EventId(consumed.try_get("consumed")?),
         )))
     }
 
     /// When the first thread lease to expire at or after `after` does, or `None` while no
-    /// thread is leased. Until then only a commit can give [`Database::claim_thread`] a thread,
-    /// if it had none at `after`.
+    /// thread is leased. Until then only a commit can give [`Database::claim_tree`] a tree, if
+    /// it had none at `after`.
     pub async fn next_thread_lease_expiry(&self, after: DateTime<Utc>) -> Result<Option<Instant>> {
         let row = sqlx::query(
             "SELECT MIN(lease_expiration) AS expiry FROM threads WHERE lease_expiration >= $1",

@@ -244,8 +244,8 @@ impl WorkspaceLease {
     /// workspace's requests run again from the checkpoint. In each thread with such an
     /// answer, deletes the first one and every later event of the thread, with the workspace
     /// events of deleted requests, appends a `rollback` row naming the deleted range so log
-    /// readers can drop it, and takes the thread's lease away so its current worker can't
-    /// write anymore. The answered requests themselves are kept and queued again, and the VM's
+    /// readers can drop it, and takes the lease on the thread's tree away so its current worker
+    /// can't write anymore. The answered requests themselves are kept and queued again, and the VM's
     /// usage goes back to the checkpoint's `usage`. Returns `false` when this lease is no
     /// longer held, in which case nothing changes.
     ///
@@ -276,9 +276,16 @@ impl WorkspaceLease {
                 .bind(from.0)
                 .execute(&mut *transaction)
                 .await?;
-            let allocated = sqlx::query(
+            sqlx::query(
                 "UPDATE threads SET lease_token = lease_token + 1, lease_owner = NULL, \
-                     lease_expiration = NULL, next_event_id = next_event_id + 1 \
+                     lease_expiration = NULL \
+                 WHERE id = (SELECT COALESCE(root_thread_id, id) FROM threads WHERE id = $1)",
+            )
+            .bind(thread.0)
+            .execute(&mut *transaction)
+            .await?;
+            let allocated = sqlx::query(
+                "UPDATE threads SET next_event_id = next_event_id + 1 \
                  WHERE id = $1 RETURNING next_event_id",
             )
             .bind(thread.0)

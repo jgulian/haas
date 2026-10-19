@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
 CREATE TABLE IF NOT EXISTS threads (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     parent_thread_id BIGINT REFERENCES threads (id),
+    root_thread_id BIGINT REFERENCES threads (id),
     workspace_id BIGINT NOT NULL REFERENCES workspaces (id),
     harness TEXT NOT NULL CHECK (harness IN ('codex', 'hermes')),
     state TEXT NOT NULL CHECK (state IN ('alive', 'dead')),

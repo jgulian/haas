@@ -97,6 +97,8 @@ class Process:
         checkout. HAAS_QEMU_IMAGE, when set, names the built-in image workspaces boot.
         """
         defaults = {"RUST_LOG": "info"}
+        if service == "all":
+            defaults["HAAS_HARNESS_ASSETS"] = str(ROOT / "target/harness/harness.json")
         if service in ("all", "workspace"):
             defaults |= {
                 "HAAS_WORKSPACE_IMAGE_ROOT": os.environ.get(

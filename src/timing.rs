@@ -15,6 +15,13 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
+/// How long a harness manager's claim on a tree of threads lasts without renewal. A manager that
+/// dies holding a tree releases it this long after its last renewal.
+pub(crate) const TREE_LEASE: Duration = Duration::from_secs(30);
+
+/// How often a harness manager renews a tree lease while it drives the tree.
+pub(crate) const TREE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+
 /// How long a workspace service's claim on a workspace lasts without renewal. A service that
 /// dies holding a workspace releases it this long after its last renewal.
 pub(crate) const WORKSPACE_LEASE: Duration = Duration::from_secs(30);

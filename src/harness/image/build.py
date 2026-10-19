@@ -8,9 +8,8 @@ a new one and an unchanged one is not built again; a build removes the ones it r
 <directory>/
   firecracker              the Firecracker binary
   vmlinux                  the guest kernel
-  codex                    the Codex binary, to run it on the host
   rootfs-<id>.ext4         a built root filesystem
-  harness.json             the names of the four above, relative to <directory>
+  harness.json             the names of the three above, relative to <directory>
   .downloads/<sha256>      downloads, by checksum
 
 Requires curl, git and docker.
@@ -138,7 +137,6 @@ def main() -> None:
     directory = ROOT / RELEASE["directory"]
     directory.mkdir(parents=True, exist_ok=True)
     firecracker = directory / "firecracker"
-    codex = directory / "codex"
     codex_archive = download(directory, RELEASE["codex"])
     with tempfile.TemporaryDirectory(dir=directory) as scratch:
         unpacked = Path(scratch) / "firecracker"
@@ -148,9 +146,6 @@ def main() -> None:
             unpacked,
         )
         install(unpacked, firecracker)
-        unpacked = Path(scratch) / "codex"
-        extract(codex_archive, CODEX_BINARY, unpacked)
-        install(unpacked, codex)
     kernel = directory / "vmlinux"
     install(download(directory, RELEASE["kernel"]), kernel)
     rootfs = build_rootfs(directory, codex_archive)
@@ -161,7 +156,6 @@ def main() -> None:
         "firecracker": firecracker.name,
         "kernel": kernel.name,
         "rootfs": rootfs.name,
-        "codex": codex.name,
     }
     (directory / "harness.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps(manifest, indent=2))

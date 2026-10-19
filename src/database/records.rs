@@ -291,7 +291,7 @@ impl ModelCaller {
 }
 
 impl NewThread {
-    /// Inserts the thread, whose first log event will get `next_event_id`.
+    /// Inserts the thread, whose first log event will get `next_event_id`, in its parent's tree.
     pub(super) async fn insert<'e>(
         &self,
         executor: impl Executor<'e, Database = Postgres>,
@@ -299,9 +299,11 @@ impl NewThread {
         idempotency_key: Option<&str>,
     ) -> Result<ThreadId> {
         let row = sqlx::query(
-            "INSERT INTO threads (parent_thread_id, workspace_id, harness, state, system_prompt, \
-             available_tools, metadata, next_event_id, idempotency_key) \
-             VALUES ($1, $2, $3, 'alive', $4, $5, $6, $7, $8) RETURNING id",
+            "INSERT INTO threads (parent_thread_id, root_thread_id, workspace_id, harness, state, \
+             system_prompt, available_tools, metadata, next_event_id, idempotency_key) \
+             VALUES ($1, (SELECT COALESCE(root_thread_id, id) FROM threads WHERE id = $1), $2, \
+                 $3, 'alive', $4, $5, $6, $7, $8) \
+             RETURNING id",
         )
         .bind(self.parent_thread_id.map(|id| id.0))
         .bind(self.workspace_id.0)
