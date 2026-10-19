@@ -2,16 +2,19 @@
 //! where Codex keeps them and the thread is resumed, so Codex holds exactly what the log does.
 //!
 //! A log that ends mid-turn is first made consistent: a tool call whose result is in the log gets
-//! its output, appended the way Codex writes it, and so does a [`view_image`] call, which only
-//! reads and so is read again. An `apply_patch` call is told its write failed partway, since its
-//! file operations aren't atomic. Any other call is left for Codex, which tells the model it was
-//! aborted. Codex never continues a turn it resumes, so the thread then starts a turn of its own
-//! with no input, which gives the model the history as it stands and which [`Rollouts`] records
-//! as the same turn going on. The appended lines come out of the returned [`Rollouts`] first, to
-//! be logged like every other line. Start at [`rebuild`].
+//! its output, appended the way Codex writes it. A call with no result in the log is left for
+//! Codex, which tells the model it was aborted. Codex never continues a turn it resumes, so the
+//! thread then starts a turn of its own with no input, which gives the model the history as it
+//! stands and which [`Rollouts`] records as the same turn going on. The appended lines come out of
+//! the returned [`Rollouts`] first, to be logged like every other line. Start at [`rebuild`].
+//!
+//! Known gap: an appended output is HaaS's copy of what Codex would have written, not Codex's
+//! own. A command's differs in its chunk ID and wall time, and every appended output is logged as
+//! a success, since Codex marks a failed call on a line HaaS can't write. Only `exec_command` and
+//! dynamic tools get one: any other call cut off mid-turn, such as `apply_patch` or `view_image`,
+//! is told it was aborted, even though some of what it did may have happened.
 #[cfg(test)]
 mod tests;
-mod view_image;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,60 +27,28 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
-use super::{
-    CodexToolCall,
-    app_server::AppServer,
-    exec_server::{ProcessEnd, WorkspaceCalls},
-    rollout::Rollouts,
-};
+use super::{CodexToolCall, app_server::AppServer, exec_server::ProcessEnd, rollout::Rollouts};
 use crate::{
     database::EventId,
-    file_store::FileStore,
     harness::contract::{LogEntry, LogRow, Request, Response, ToolResult},
 };
 
-/// One thread's rollout file as its log holds it.
+/// One thread's rollout file as its log holds it, and the lines that make it consistent.
 struct LoggedRollout {
     thread: String,
     /// The model of the thread's latest turn.
     model: String,
-    /// The workspace directory the thread works in.
-    workdir: String,
     path: PathBuf,
     lines: Vec<Value>,
-    /// The tool calls of the turn the log ends in that have no output line, in order. Empty when
-    /// the log doesn't end mid-turn.
-    unanswered: Vec<UnansweredCall>,
+    appended: Vec<Value>,
     /// Whether the log ends mid-turn, so the thread goes on with a turn of its own.
     continues: bool,
 }
 
-/// What a rebuild tells the model of an `apply_patch` call that has no output line, in the shape
-/// Codex gives a patch whose write failed partway, which leaves the files it wrote changed.
-///
-/// Known gap: the patch's file operations were cut off somewhere unknown, so which of its files
-/// were changed isn't known, and Codex itself would name the file it failed to write. The model
-/// is only told that some of the files may already be changed.
-const INTERRUPTED_PATCH: &str = "Exit code: 1\nWall time: 0 seconds\nOutput:\nFailed to write \
-                                 the patch's files: it was interrupted, and some of them may \
-                                 already be changed.\n";
-
-/// A tool call without an output line that a rebuild can give one.
-#[derive(Debug, PartialEq)]
-enum UnansweredCall {
-    /// Its result is in the log, as the output Codex would have written for it.
-    Answered { call_id: String, output: String },
-    /// A `view_image` of `path`.
-    ViewImage { call_id: String, path: String },
-    /// An `apply_patch`.
-    ApplyPatch { call_id: String },
-}
-
 /// Rebuilds the threads whose logs are `threads`, parents before their children, in the fresh
 /// `codex_home`, and continues each one the log ends mid-turn. Their model calls go to
-/// `model_provider_url` and their commands to the exec-server at `exec_server_url`, whose
-/// `workspace` caller reads the images of unanswered `view_image` calls, through `file_store`;
-/// its owner answers those reads while this waits.
+/// `model_provider_url` and their commands to the exec-server at `exec_server_url`. The lines
+/// appended to make the logs consistent are stamped `now`, on the harness's clock.
 ///
 /// # Errors
 /// The rollout files can't be written or watched, or Codex can't start or resume a thread.
@@ -85,15 +56,14 @@ pub(super) async fn rebuild(
     codex: &Path,
     codex_home: &Path,
     exec_server_url: &str,
-    workspace: &WorkspaceCalls,
-    file_store: &dyn FileStore,
     model_provider_url: &str,
     threads: &[&[LogRow]],
+    now: DateTime<Utc>,
 ) -> Result<(AppServer, Rollouts)> {
     let sessions = codex_home.join("sessions");
     let rollouts: Vec<LoggedRollout> = threads
         .iter()
-        .map(|rows| LoggedRollout::from_log(rows, &sessions))
+        .map(|rows| LoggedRollout::from_log(rows, &sessions, now))
         .collect();
     std::fs::create_dir_all(&sessions).with_context(|| format!("create {}", sessions.display()))?;
     for rollout in &rollouts {
@@ -104,38 +74,7 @@ pub(super) async fn rebuild(
     // appended ones come out of it.
     let watch = Rollouts::watch(&sessions)?;
     for rollout in &rollouts {
-        let mut ordinal = rollout
-            .lines
-            .last()
-            .expect("the log holds the session_meta")["ordinal"]
-            .as_u64()
-            .expect("a rollout line has its ordinal");
-        let mut appended = Vec::new();
-        for call in &rollout.unanswered {
-            let (kind, call_id, output) = match call {
-                UnansweredCall::Answered { call_id, output } => {
-                    ("function_call_output", call_id, Value::from(output.clone()))
-                }
-                UnansweredCall::ViewImage { call_id, path } => (
-                    "function_call_output",
-                    call_id,
-                    view_image::output(path, &rollout.workdir, workspace, file_store).await,
-                ),
-                UnansweredCall::ApplyPatch { call_id } => (
-                    "custom_tool_call_output",
-                    call_id,
-                    Value::from(INTERRUPTED_PATCH),
-                ),
-            };
-            ordinal += 1;
-            appended.push(json!({
-                "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                "ordinal": ordinal,
-                "type": "response_item",
-                "payload": {"type": kind, "call_id": call_id, "output": output},
-            }));
-        }
-        append(&rollout.path, &appended)?;
+        append(&rollout.path, &rollout.appended)?;
     }
 
     let mut app_server = AppServer::start(codex, codex_home, exec_server_url).await?;
@@ -157,7 +96,7 @@ pub(super) async fn rebuild(
 
 impl LoggedRollout {
     /// The rollout of the thread whose log is `rows`, kept under `sessions`.
-    fn from_log(rows: &[LogRow], sessions: &Path) -> Self {
+    fn from_log(rows: &[LogRow], sessions: &Path, now: DateTime<Utc>) -> Self {
         let mut lines = Vec::new();
         let mut tool_calls = HashMap::new();
         let mut outputs = HashMap::new();
@@ -193,10 +132,6 @@ impl LoggedRollout {
             .as_str()
             .expect("a session_meta names its thread")
             .to_owned();
-        let workdir = session_meta["payload"]["cwd"]
-            .as_str()
-            .expect("a session_meta names its thread's directory")
-            .to_owned();
         let path = rollout_path(sessions, session_meta, &thread);
         let mut model = None;
         let mut turn_is_open = false;
@@ -210,13 +145,10 @@ impl LoggedRollout {
                 (Some("event_msg"), Some("task_complete" | "turn_aborted")) => {
                     turn_is_open = false;
                 }
-                (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
-                    calls.push(payload);
+                (Some("response_item"), Some("function_call")) => {
+                    calls.push(payload["call_id"].as_str().expect("a tool call has its ID"));
                 }
-                (
-                    Some("response_item"),
-                    Some("function_call_output" | "custom_tool_call_output"),
-                ) => {
+                (Some("response_item"), Some("function_call_output")) => {
                     answered_calls.insert(
                         payload["call_id"]
                             .as_str()
@@ -227,33 +159,22 @@ impl LoggedRollout {
             }
         }
 
-        let mut unanswered = Vec::new();
-        for call in calls.into_iter().filter(|_| turn_is_open) {
-            let call_id = call["call_id"].as_str().expect("a tool call has its ID");
+        let mut ordinal = lines.last().expect("the log holds the session_meta")["ordinal"]
+            .as_u64()
+            .expect("a rollout line has its ordinal");
+        let mut appended = Vec::new();
+        for call_id in calls.into_iter().filter(|_| turn_is_open) {
             if answered_calls.contains(call_id) {
                 continue;
             }
             if let Some(output) = outputs.remove(call_id) {
-                unanswered.push(UnansweredCall::Answered {
-                    call_id: call_id.to_owned(),
-                    output,
-                });
-            } else if call["type"] == "custom_tool_call" && call["name"] == "apply_patch" {
-                unanswered.push(UnansweredCall::ApplyPatch {
-                    call_id: call_id.to_owned(),
-                });
-            } else if call["name"] == "view_image" {
-                // A call whose arguments name no path is left to Codex.
-                let arguments: Value = call["arguments"]
-                    .as_str()
-                    .and_then(|arguments| serde_json::from_str(arguments).ok())
-                    .unwrap_or_default();
-                if let Some(path) = arguments["path"].as_str() {
-                    unanswered.push(UnansweredCall::ViewImage {
-                        call_id: call_id.to_owned(),
-                        path: path.to_owned(),
-                    });
-                }
+                ordinal += 1;
+                appended.push(json!({
+                    "timestamp": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+                    "ordinal": ordinal,
+                    "type": "response_item",
+                    "payload": {"type": "function_call_output", "call_id": call_id, "output": output},
+                }));
             }
         }
 
@@ -263,18 +184,16 @@ impl LoggedRollout {
                 .to_owned(),
             continues: turn_is_open,
             thread,
-            workdir,
             path,
             lines,
-            unanswered,
+            appended,
         }
     }
 }
 
 /// The output Codex gives the model for a tool call that `response`, the row `row`, answers. A
-/// command's is formatted and truncated as Codex's `exec_command` does it, except that Codex's
-/// chunk IDs are random and this one is the row's, and that the wall time is the workspace's
-/// rather than Codex's.
+/// command's is formatted and truncated as Codex's `exec_command` does it, with the row's ID as
+/// its chunk ID, where Codex's are random, and the workspace's wall time rather than Codex's.
 fn tool_output(response: &Response, row: EventId) -> String {
     match response {
         Response::Workspace { result, .. } => {

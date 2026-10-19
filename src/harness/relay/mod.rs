@@ -18,8 +18,6 @@ use tokio::{
 /// An endpoint on localhost whose handlers [`ask`] its owner. Owns the server, stopped on drop.
 pub(super) struct Relay<Request, Answer> {
     url: String,
-    /// What the handlers ask through, kept for [`Self::caller`].
-    caller: mpsc::Sender<Call<Request, Answer>>,
     calls: mpsc::Receiver<Call<Request, Answer>>,
     server: JoinHandle<io::Result<()>>,
 }
@@ -45,26 +43,15 @@ impl<Request: Send + 'static, Answer: Send + 'static> Relay<Request, Answer> {
             .await
             .context("bind a relay")?;
         let url = format!("{scheme}://{}{path}", listener.local_addr()?);
-        let (caller, calls) = mpsc::channel(1);
-        let router = router(caller.clone());
+        let (sender, calls) = mpsc::channel(1);
+        let router = router(sender);
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        Ok(Self {
-            url,
-            caller,
-            calls,
-            server,
-        })
+        Ok(Self { url, calls, server })
     }
 
     /// Where the harness reaches the endpoint.
     pub(super) fn url(&self) -> &str {
         &self.url
-    }
-
-    /// A sender that [`ask`]s the owner as the harness does, so that the owner answers whatever
-    /// else needs it alongside the harness's calls.
-    pub(super) fn caller(&self) -> mpsc::Sender<Call<Request, Answer>> {
-        self.caller.clone()
     }
 
     /// The next call. Cancel safe.

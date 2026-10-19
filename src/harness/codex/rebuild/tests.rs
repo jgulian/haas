@@ -1,10 +1,10 @@
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use chrono::Utc;
+use chrono::DateTime;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
-use super::{LoggedRollout, UnansweredCall, rebuild, truncated_like_codex};
+use super::{rebuild, truncated_like_codex};
 use crate::{
     database::EventId,
     file_store::{FileStore, LocalFileStore},
@@ -31,8 +31,7 @@ async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_witho
     let scratch = tempfile::tempdir().unwrap();
     let file_store: Arc<dyn FileStore> =
         Arc::new(LocalFileStore::open(scratch.path().join("file-store")).unwrap());
-    let (exec_server_url, workspace, mut workspace_requests) =
-        exec_server_on_host(file_store.clone()).await;
+    let (exec_server_url, mut workspace_requests) = exec_server_on_host(file_store).await;
     let mut model = model::start().await.unwrap();
     // The log as it stood once the workspace answered `echo hi`: Codex had logged the model's
     // call, but not yet the command's output.
@@ -87,15 +86,14 @@ async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_witho
         },
     });
 
-    let rebuilt_at = Utc::now().timestamp_millis();
+    let now = DateTime::from_timestamp_millis(1_792_400_000_000).unwrap();
     let (mut codex, mut rollouts) = rebuild(
         &Assets::built().codex,
         &scratch.path().join("codex-home"),
         &exec_server_url,
-        &workspace,
-        &*file_store,
         model.url(),
         &[&rows],
+        now,
     )
     .await
     .unwrap();
@@ -146,10 +144,7 @@ async fn a_turn_rebuilt_after_its_commands_result_goes_on_with_that_result_witho
             .unwrap();
         lines.extend(written.lines);
     }
-    assert!(
-        (rebuilt_at..=Utc::now().timestamp_millis()).contains(&lines[0].harness_time),
-        "the appended output is stamped when it was appended"
-    );
+    assert_eq!(lines[0].harness_time, 1_792_400_000_000);
     let events: Vec<Event> = lines
         .into_iter()
         .filter_map(|line| line.event)
@@ -211,44 +206,4 @@ fn a_long_command_output_is_truncated_as_codex_truncated_it() {
             .collect();
         assert_eq!(truncated_like_codex(&printed), shown, "seq 1 {count}");
     }
-}
-
-#[test]
-fn a_patch_cut_off_mid_turn_is_told_its_write_failed_partway() {
-    let mut lines: Vec<Value> = TURN
-        .lines()
-        .take(9)
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    lines.push(json!({
-        "timestamp": "2026-10-18T17:48:33.000Z",
-        "ordinal": 9,
-        "type": "response_item",
-        "payload": {
-            "type": "custom_tool_call",
-            "call_id": "call_1",
-            "name": "apply_patch",
-            "input": "*** Begin Patch\n*** Add File: notes.txt\n+hi\n*** End Patch\n",
-        },
-    }));
-    let rows: Vec<LogRow> = lines
-        .into_iter()
-        .enumerate()
-        .map(|(index, line)| LogRow {
-            id: EventId(index as i64 + 1),
-            entry: LogEntry::Log {
-                event: None,
-                native: Some(line),
-            },
-        })
-        .collect();
-
-    let rollout = LoggedRollout::from_log(&rows, Path::new("/sessions"));
-
-    assert_eq!(
-        rollout.unanswered,
-        [UnansweredCall::ApplyPatch {
-            call_id: "call_1".to_owned(),
-        }]
-    );
 }

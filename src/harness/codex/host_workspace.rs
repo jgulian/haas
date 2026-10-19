@@ -7,7 +7,7 @@ use bytes::Bytes;
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc};
 use uuid::Uuid;
 
-use super::exec_server::{self, ExecRequest, WorkspaceCalls};
+use super::exec_server::{self, ExecRequest};
 use crate::{
     file_store::{FileStore, ObjectKey},
     tools::{
@@ -16,13 +16,12 @@ use crate::{
 };
 
 /// Starts an exec-server whose workspace requests this machine answers as they come, and returns
-/// its URL, its caller and each request it answered. File contents move through `file_store`.
+/// its URL and each request it answered. File contents move through `file_store`.
 pub(super) async fn exec_server_on_host(
     file_store: Arc<dyn FileStore>,
-) -> (String, WorkspaceCalls, mpsc::UnboundedReceiver<ExecRequest>) {
+) -> (String, mpsc::UnboundedReceiver<ExecRequest>) {
     let mut exec = exec_server::start(file_store.clone()).await.unwrap();
     let url = exec.url().to_owned();
-    let caller = exec.caller();
     let (answered, requests) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok(call) = exec.next_call().await {
@@ -32,7 +31,7 @@ pub(super) async fn exec_server_on_host(
             call.answer(answer);
         }
     });
-    (url, caller, requests)
+    (url, requests)
 }
 
 /// Answers a workspace request as the workspace would, on this machine.

@@ -19,7 +19,6 @@ async-trait = "0.1.92"
 blake3 = "1.8.2"
 bytes = "1"
 futures-util = "0.3.34"
-image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
@@ -44,6 +43,7 @@ notify = { version = "8", default-features = false }
 schemars = "1"
 
 [dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["multipart"] }
 tokio-tungstenite = "0.29"
 

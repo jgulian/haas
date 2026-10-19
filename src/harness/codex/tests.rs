@@ -39,7 +39,7 @@ async fn start_codex(
     let file_store: Arc<dyn FileStore> =
         Arc::new(LocalFileStore::open(scratch.path().join("file-store")).unwrap());
     let model = model::start().await.unwrap();
-    let (exec_server_url, _caller, requests) = exec_server_on_host(file_store).await;
+    let (exec_server_url, requests) = exec_server_on_host(file_store).await;
     let mut codex = AppServer::start(&Assets::built().codex, scratch.path(), &exec_server_url)
         .await
         .unwrap();

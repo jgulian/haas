@@ -58,8 +58,7 @@ const INTERNAL_ERROR: i64 = -32603;
 /// requests.
 pub(super) type ExecServer = Relay<ExecRequest, WorkspaceResult>;
 
-/// Where the exec-server asks for workspace requests: its relay's [`Relay::caller`].
-pub(super) type WorkspaceCalls = mpsc::Sender<Call<ExecRequest, WorkspaceResult>>;
+type WorkspaceCalls = mpsc::Sender<Call<ExecRequest, WorkspaceResult>>;
 
 /// A workspace request Codex made, and the model's tool call it runs for when Codex names one: a
 /// process names its call, a file operation doesn't.
@@ -150,19 +149,6 @@ async fn upgrade(
             tracing::warn!(%error, "Codex's exec-server connection failed");
         }
     })
-}
-
-/// Answers Codex's file operation `method` with `params` as the exec-server does, asking the
-/// workspace through `calls`: its result, or the message of the error Codex would get.
-pub(super) async fn answer_file_operation(
-    method: &str,
-    params: Value,
-    calls: &WorkspaceCalls,
-    file_store: &dyn FileStore,
-) -> Result<Value, String> {
-    files::answer(method, params, calls, file_store)
-        .await
-        .map_err(|error| error.message)
 }
 
 /// Answers one connection until Codex closes it, which stops waiting on its processes and file
