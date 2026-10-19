@@ -1,0 +1,27 @@
+sequenceDiagram
+    %% title: The client connecting to a port on the guest
+    participant SDK
+    participant API
+    participant DB as Database
+    participant WS as Workspace service
+    participant R as Relay
+    participant G as Guest
+    loop each connection the client opens into the guest
+        %% span: tunnel::port
+        SDK->>API: open a websocket to the guest's port
+        %% span: tunnel::port > database::workspace_tunnel
+        API->>DB: read the lease's tunnel address
+        %% span: tunnel::port > tunnel::connect
+        API->>WS: open a connection naming the port
+        %% span: tunnel::connection > tunnel::inbound
+        WS->>WS: find the relay of the workspace's running VM
+        alt the VM runs
+            %% span: tunnel::inbound > tunnel::connect
+            WS->>R: open a connection to the port
+            Note over R,G: the relay connects from the gateway's address, and the guest accepts or resets it
+            %% span: tunnel::inbound > tunnel::splice
+            WS->>R: carry the stream's bytes both ways until both ends finish
+        else the VM isn't running
+            Note over API,WS: the connection, and so the websocket, is reset
+        end
+    end

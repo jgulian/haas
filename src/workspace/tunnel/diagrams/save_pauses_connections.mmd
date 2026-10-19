@@ -1,0 +1,11 @@
+sequenceDiagram
+    %% title: A save pausing a tunnel's connections
+    participant SDK
+    participant WS as Workspace service
+    participant R as Relay
+    participant G as Guest
+    WS->>G: pause the CPUs for the save
+    SDK->>R: bytes keep arriving through the API and the tunnel listener
+    R->>R: hold them until the guest reads, whose window filling holds back the client
+    WS->>G: start the CPUs again
+    R->>G: deliver the held bytes

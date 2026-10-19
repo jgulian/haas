@@ -1,118 +1,15 @@
-<!-- Renders the ```mermaid blocks in doc comments, which rustdoc emits as plain code. In a
-     diagram, a part in brackets or parentheses, in a label or the `%% title:`, holding
-     `{{span}}` or `{{a -> b}}` templates is filled with means from profiles/diagrams.json,
-     which scripts/docs.py publishes from what scripts/profile.py last wrote, and left out when
-     there is none or it lacks a span. Each diagram
-     is anchored as #diagram-<n>, in page order. Clicking a diagram opens it on its own page,
-     diagram.html, full size with a Back button. -->
-<style>
-  .mermaid {
-    width: 100%;
-    cursor: zoom-in;
-  }
-  .mermaid .label-background {
-    fill: var(--main-background-color);
-  }
-</style>
+<!-- Points the diagram links in doc comments at diagram.html. A doc comment links a diagram as
+     `diagram:<path>`, the repository path of its Mermaid file, which scripts/docs.py publishes
+     under diagrams/ at the docs' root; the link becomes `diagram.html?d=<path>` against that
+     root, whatever the page's depth. -->
 <script type="module">
-  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";
-
   const root = new URL(
     document.querySelector('meta[name="rustdoc-vars"]').dataset.rootPath,
     location.href,
   );
-  const { backLabels } = await import(new URL("diagram.js", root).href);
-  // The samples every diagram's timings average over.
-  const samples = await fetch(new URL("profiles/diagrams.json", root)).then(
-    (response) => (response.ok ? response.json() : { samples: [] }),
-    () => ({ samples: [] }),
-  ).then((profile) => profile.samples);
-
-  const dark = ["dark", "ayu"].includes(document.documentElement.dataset.theme);
-  mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default" });
-  const nodes = [...document.querySelectorAll("pre.language-mermaid")].map((pre, index) => {
-    const node = document.createElement("div");
-    node.className = "mermaid";
-    node.id = `diagram-${index + 1}`;
-    node.textContent = fill(pre.textContent, samples);
-    node.addEventListener("click", () => {
-      // The page reads the diagram, and where Back returns to, from this tab's storage.
-      sessionStorage.setItem(
-        "haas-diagram",
-        JSON.stringify({ source: node.dataset.source, back: location.href }),
-      );
-      location.href = new URL("diagram.html", root).href;
-    });
-    node.dataset.source = node.textContent;
-    pre.replaceWith(node);
-    return node;
-  });
-  // Each diagram is drawn with its own id: mermaid otherwise takes ids from the clock, and
-  // diagrams drawn within the same millisecond would draw into one another.
-  for (const node of nodes) {
-    node.innerHTML = (await mermaid.render(`${node.id}-svg`, node.textContent)).svg;
-    backLabels(node);
-  }
-  document.getElementById(location.hash.slice(1))?.scrollIntoView();
-
-  // `source` with each part in brackets or parentheses holding templates filled in from
-  // `samples`, or left out when a template has no measurements.
-  function fill(source, samples) {
-    const closing = { "[": "]", "(": ")" };
-    return source.replace(/ ?(?:\[([^\]]*\{\{[^\]]*)\]|\(([^)]*\{\{[^)]*)\))/g, (_, square, round) => {
-      const open = square === undefined ? "(" : "[";
-      let missing = false;
-      const filled = (square ?? round).replace(/\{\{([^}]*)\}\}/g, (__, template) => {
-        const seconds = measure(template, samples);
-        missing ||= seconds === null;
-        return seconds === null ? "" : format(seconds);
-      });
-      return missing ? "" : ` ${open}${filled}${closing[open]}`;
-    });
-  }
-
-  // `{{a | b}}` is the mean length of every a or b span; `{{a -> b}}` the mean time from the
-  // latest end of an `a` to each start of a `b` in the same sample, or to its end with
-  // `end of b`, from an `a` that ran inside it. An `a` and a `b` pair only when they have the
-  // same thread and workspace, where both record them, and an `a` pairs only with the first
-  // `b` after it. Null without a measurement.
-  function measure(template, samples) {
-    const names = (text) => text.split("|").map((name) => name.trim());
-    const [from, to] = template.split("->").map((side) => side.trim());
-    const found = [];
-    for (const sample of samples) {
-      if (to === undefined) {
-        for (const span of sample) {
-          if (names(from).includes(span.span)) found.push(span.end - span.start);
-        }
-        continue;
-      }
-      const toEnd = to.startsWith("end of ");
-      const targets = sample.filter((span) => names(to.replace(/^end of /, "")).includes(span.span));
-      const reached = (span) => (toEnd ? span.end : span.start);
-      for (const span of targets) {
-        const at = reached(span);
-        const ends = sample
-          .filter((other) => names(from).includes(other.span) && other.end <= at)
-          .filter((other) => !toEnd || other.start >= span.start)
-          .filter((other) => sameGroup(other, span))
-          .map((other) => other.end);
-        if (!ends.length) continue;
-        const latest = Math.max(...ends);
-        const earlier = targets.some(
-          (other) => other !== span && sameGroup(other, span) && reached(other) >= latest && reached(other) < at,
-        );
-        if (!earlier) found.push(at - latest);
-      }
-    }
-    return found.length ? found.reduce((sum, value) => sum + value, 0) / found.length : null;
-  }
-
-  function sameGroup(a, b) {
-    return ["thread", "workspace"].every((key) => a[key] === undefined || b[key] === undefined || a[key] === b[key]);
-  }
-
-  function format(seconds) {
-    return seconds < 1 ? `${Math.round(seconds * 1000)} ms` : `${seconds.toFixed(1)} s`;
+  for (const link of document.querySelectorAll('a[href^="diagram:"]')) {
+    const page = new URL("diagram.html", root);
+    page.searchParams.set("d", link.getAttribute("href").slice("diagram:".length));
+    link.href = page.href;
   }
 </script>

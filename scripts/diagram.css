@@ -45,7 +45,7 @@ button {
 .back {
   font-weight: 600;
 }
-/* Behind each label of a drawn diagram, as diagram.js places them. */
+/* Behind each label of a drawn diagram, as diagram.html places them. */
 .label-background {
   fill: var(--background);
 }

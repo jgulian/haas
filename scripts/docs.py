@@ -26,13 +26,16 @@ INDEX = (
 # The page a diagram in the Rust docs opens on, and its styles.
 DIAGRAM_PAGE = ROOT / "scripts/diagram-page.html"
 DIAGRAM_STYLE = ROOT / "scripts/diagram.css"
-# What the Rust docs and diagram.html share when they draw a diagram.
-DIAGRAM_SCRIPT = ROOT / "scripts/diagram.js"
 # The profiles scripts/profile.py last wrote, whose means fill the diagrams' timing
 # templates. They're measurements of one machine, so only a local build has them.
 PROFILES = ROOT / "target/profiles"
 # A `# Properties` entry names its test as `path/to/file.rs::test_name`.
 TEST_REFERENCE = re.compile(r"`((?:src|tests)/[\w/]+\.rs)::(\w+)`")
+# A doc comment links a Mermaid diagram as `diagram:<path>`, its file's path in the repository,
+# which scripts/rustdoc-header.html points at diagram.html.
+DIAGRAM_LINK = re.compile(r"\]\(diagram:([\w/.]+\.mmd)\)")
+# Where the diagrams are published, each at its path in the repository.
+DIAGRAMS = DOCS / "diagrams"
 
 
 def check_test_references():
@@ -49,9 +52,36 @@ def check_test_references():
         raise SystemExit("Docs name missing tests:\n" + "\n".join(missing))
 
 
+def diagram_links() -> set[str]:
+    """The diagram files the doc comments link to. Fails when a link names a missing file or
+    a diagram under src/ has no link."""
+    linked = {
+        path
+        for source in sorted((ROOT / "src").rglob("*.rs"))
+        for line in source.read_text().splitlines()
+        if line.lstrip().startswith(("//!", "///"))
+        for path in DIAGRAM_LINK.findall(line)
+    }
+    missing = sorted(path for path in linked if not (ROOT / path).is_file())
+    unlinked = sorted(
+        str(path.relative_to(ROOT))
+        for path in (ROOT / "src").rglob("*.mmd")
+        if str(path.relative_to(ROOT)) not in linked
+    )
+    if missing or unlinked:
+        raise SystemExit(
+            "Docs link missing diagrams:\n"
+            + "\n".join(missing)
+            + "\nDiagrams without a doc link:\n"
+            + "\n".join(unlinked)
+        )
+    return linked
+
+
 def build():
     check_test_references()
     subprocess.run([sys.executable, ROOT / "scripts/diagrams.py"], check=True)
+    diagrams = diagram_links()
     # Rustdoc never deletes pages for removed crates or modules.
     shutil.rmtree(DOCS, ignore_errors=True)
     subprocess.run(
@@ -73,7 +103,9 @@ def build():
     (DOCS / "index.html").write_text(INDEX)
     shutil.copy(DIAGRAM_PAGE, DOCS / "diagram.html")
     shutil.copy(DIAGRAM_STYLE, DOCS / "diagram.css")
-    shutil.copy(DIAGRAM_SCRIPT, DOCS / "diagram.js")
+    for path in diagrams:
+        (DIAGRAMS / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / path, DIAGRAMS / path)
     (DOCS / "profiles").mkdir()
     for profile in PROFILES.glob("*.json"):
         shutil.copy(profile, DOCS / "profiles")

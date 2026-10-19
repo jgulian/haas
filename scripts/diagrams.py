@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Generate the Mermaid diagrams the Rust docs include, from the code they describe.
+"""Generate the Mermaid diagrams the Rust docs link to, from the code they describe.
 
 `scripts/docs.py` runs this before every build. Each diagram is written to `target/diagrams/`,
-which the docs include only under `cfg(doc)`, so other builds never need it.
+which `scripts/docs.py` publishes beside the hand-written ones, along with `index.md`, the list
+of every diagram that `src/project.rs` includes.
 """
 
 import re
@@ -21,6 +22,8 @@ USES = re.compile(r'"haas::(\w+)[^"]*" -> "haas::(\w+)[^"]*" \[label="uses"')
 MODULE = re.compile(r'^\s*"haas::(\w+)" \[label="[^"|]*mod\|', re.MULTILINE)
 # A table's statement in the schema, which ends with the first line that closes it.
 TABLE = re.compile(r"^CREATE TABLE .*?^\);", re.MULTILINE | re.DOTALL)
+# The line that names a diagram on its own page.
+TITLE = re.compile(r"^\s*%% title: (.+)$", re.MULTILINE)
 
 
 def schema_diagram() -> str:
@@ -115,11 +118,35 @@ DIAGRAMS: dict[str, Callable[[], str]] = {
     "modules.mmd": module_diagram,
 }
 
+# The modules the generated diagrams describe.
+GENERATED_OWNERS = {"schema.mmd": "database", "modules.mmd": "crate"}
+
+
+def index() -> str:
+    """A Markdown list of every diagram, the hand-written ones under src/ and the generated
+    ones, grouped by the module that owns it, which src/project.rs includes."""
+    owned = {}
+    for path in sorted((ROOT / "src").rglob("diagrams/*.mmd")):
+        module = path.parent.parent.relative_to(ROOT / "src").parts
+        owned.setdefault("::".join(module) or "crate", []).append(path)
+    for name, owner in GENERATED_OWNERS.items():
+        owned.setdefault(owner, []).append(OUTPUT / name)
+    lines = []
+    for module, paths in sorted(owned.items()):
+        links = []
+        for path in paths:
+            title = TITLE.search(path.read_text())
+            text = title.group(1) if title else f"`{path.name}`"
+            links.append(f"[{text}](diagram:{path.relative_to(ROOT)})")
+        lines.append(f"- `{module}`: {', '.join(links)}")
+    return "\n".join(lines) + "\n"
+
 
 def main():
     OUTPUT.mkdir(parents=True, exist_ok=True)
     for name, generate in DIAGRAMS.items():
         (OUTPUT / name).write_text(generate())
+    (OUTPUT / "index.md").write_text(index())
 
 
 if __name__ == "__main__":

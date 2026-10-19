@@ -5,9 +5,8 @@
 //! The diagrams below follow a workspace's VM through each kind of claim, from the claim down
 //! to the guest. How disks and RAM are stacked into layers, and what `memory.bin` is, is
 //! explained in [`crate::workspace::vm::qemu`]. Every arrow carries a hidden `%% span:` comment naming the
-//! span that marks it. `test_a_vm_is_built_saved_hibernated_and_woken` in `tests/sim/test_vm.py` checks a
-//! real run against creating, saving, hibernating and waking, and
-//! `test_a_vm_is_restored_from_a_save_after_a_crash` against creating, saving and restoring. A
+//! span that marks it. `test_a_vm_is_restored_from_a_save_after_a_crash` in
+//! `tests/sim/test_vm.py` checks a real run against creating, saving and restoring. A
 //! bracketed `{{span}}` in a label is that span's mean length, and `{{a -> end of b}}` the mean
 //! time from the end of `a` to the end of `b`, over the profiles `scripts/profile.py diagrams`
 //! last gathered; the docs fill them in, or leave the brackets out without a measurement. A
@@ -15,290 +14,25 @@
 //!
 //! Creating a VM for a new workspace, then taking its first save.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: Creating a VM
-//!     participant WS as Workspace service
-//!     participant DB as Database
-//!     participant FS as File store
-//!     participant D as Host disk files
-//!     participant Q as QEMU
-//!     participant G as Guest
-//!     %% span: claim::lifecycle > claim::build
-//!     WS->>FS: download the workspace's archive, or make an empty one when it has none [takes {{claim::archive}}]
-//!     %% span: builder::spawn > builder::prepare
-//!     WS->>D: copy the image's OS disk, build the workspace disk from the archive, copy the image's seed [takes {{builder::prepare}}]
-//!     %% span: builder::spawn > machine::launch
-//!     WS->>Q: start QEMU on the new disks and wait until it answers commands [takes {{machine::launch}}]
-//!     %% span: machine::launch > capabilities::launch
-//!     WS->>Q: first adding each selected capability's devices to its command line [takes {{capabilities::launch}}]
-//!     %% span: claim::build > qemu::wait_until_ready
-//!     WS->>G: wait until the guest says it is ready [takes {{qemu::wait_until_ready}}]
-//!     %% span: qemu::wait_until_ready > capabilities::after_resume
-//!     WS->>G: resume each selected capability [takes {{capabilities::after_resume}}]
-//!     opt the workspace has a setup script
-//!         %% span: claim::build > claim::setup
-//!         WS->>G: run the setup script as root in /workspace [takes {{claim::setup}}]
-//!     end
-//!     %% span: claim::lifecycle > claim::save
-//!     WS->>WS: take the workspace's first save, which holds no request yet [takes {{claim::save}}]
-//!     %% span: checkpoint::snapshot > capabilities::before_snapshot
-//!     WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
-//!     %% span: checkpoint::snapshot > checkpoint::begin
-//!     WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
-//!     %% span: checkpoint::snapshot > chain::overlays
-//!     WS->>D: create a new, empty layer for each disk [takes {{chain::overlays}}]
-//!     %% span: checkpoint::pause > machine::stop
-//!     WS->>Q: pause the CPUs [takes {{machine::stop}}]
-//!     %% span: checkpoint::pause > migration::snapshot
-//!     WS->>Q: send new writes to the new layers, which leaves the old top layers unchanged [takes {{migration::snapshot}}]
-//!     %% span: checkpoint::pause > migration::migrate
-//!     Q->>D: write the device state to memory.bin [takes {{migration::migrate}}]
-//!     %% span: checkpoint::pause > memory::save
-//!     WS->>D: write the RAM pages that changed since the last save into a new layer [takes {{memory::save}}]
-//!     %% span: checkpoint::pause > machine::cont
-//!     WS->>Q: start the CPUs again [takes {{machine::cont}}]
-//!     %% span: checkpoint::pause > machine::set_clock
-//!     WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
-//!     %% span: checkpoint::snapshot > capabilities::after_resume
-//!     WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
-//!     opt the RAM layers after the first hold more than it
-//!         %% span: checkpoint::snapshot > memory::merge
-//!         WS->>D: merge the RAM's layers into one [takes {{memory::merge}}]
-//!     end
-//!     %% span: checkpoint::snapshot > checkpoint::publish
-//!     WS->>D: flush the saved disk layers, the RAM layers and memory.bin to disk [takes {{checkpoint::publish}}]
-//!     %% span end: claim::lifecycle > claim::save
-//!     WS->>FS: upload the save's files, then its manifest [takes {{checkpoint::publish -> end of claim::save}}]
-//!     %% span: claim::lifecycle > workspace_lease::mark_ready
-//!     WS->>DB: mark the workspace ready, pointing it at the save [takes {{workspace_lease::mark_ready}}]
-//! ```
+//! [`create_vm.mmd`](diagram:src/workspace/claim/diagrams/create_vm.mmd)
 //!
 //! Saving a running VM, after the requests that ask for it.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: Saving a running VM
-//!     participant WS as Workspace service
-//!     participant DB as Database
-//!     participant FS as File store
-//!     participant D as Host disk files
-//!     participant Q as QEMU
-//!     participant G as Guest
-//!     loop each request the running VM answers
-//!         %% span: claim::lifecycle > claim::answer_running
-//!         WS->>WS: take the next request [the whole request takes {{claim::answer_running}}]
-//!         %% span: claim::answer_running > claim::answer
-//!         WS->>G: run the request in the guest [takes {{claim::answer}}]
-//!         opt the request, or the workspace's consistency, asks for a save
-//!             %% span: claim::answer_running > claim::save
-//!             WS->>WS: save the VM, holding this request and every earlier one [takes {{claim::save}}]
-//!             %% span: checkpoint::snapshot > capabilities::before_snapshot
-//!             WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
-//!             %% span: checkpoint::snapshot > checkpoint::begin
-//!             WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
-//!             %% span: checkpoint::snapshot > chain::overlays
-//!             WS->>D: create a new, empty layer for each disk [takes {{chain::overlays}}]
-//!             %% span: checkpoint::pause > machine::stop
-//!             WS->>Q: pause the CPUs [takes {{machine::stop}}]
-//!             %% span: checkpoint::pause > migration::snapshot
-//!             WS->>Q: send new writes to the new layers, which leaves the old top layers unchanged [takes {{migration::snapshot}}]
-//!             %% span: checkpoint::pause > migration::migrate
-//!             Q->>D: write the device state to memory.bin [takes {{migration::migrate}}]
-//!             %% span: checkpoint::pause > memory::save
-//!             WS->>D: write the RAM pages that changed since the last save into a new layer [takes {{memory::save}}]
-//!             %% span: checkpoint::pause > machine::cont
-//!             WS->>Q: start the CPUs again [takes {{machine::cont}}]
-//!             %% span: checkpoint::pause > machine::set_clock
-//!             WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
-//!             %% span: checkpoint::snapshot > capabilities::after_resume
-//!             WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
-//!             opt the RAM layers after the first hold more than it
-//!                 %% span: checkpoint::snapshot > memory::merge
-//!                 WS->>D: merge the RAM's layers into one [takes {{memory::merge}}]
-//!             end
-//!             %% span: checkpoint::snapshot > checkpoint::publish
-//!             WS->>D: flush the saved disk layers, the RAM layers and memory.bin to disk [takes {{checkpoint::publish}}]
-//!             %% span end: claim::answer_running > claim::save
-//!             WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{checkpoint::publish -> end of claim::save}}]
-//!         end
-//!         %% span: claim::answer_running > workspace_lease::respond
-//!         WS->>DB: record the answer, and point the workspace at the new save if there is one [takes {{workspace_lease::respond}}]
-//!         opt a save was taken
-//!             %% span: claim::answer_running > save::delete_replaced
-//!             WS->>FS: delete the objects only the replaced save used, and its memory.bin on this host [takes {{save::delete_replaced}}]
-//!         end
-//!         %% span end: claim::lifecycle > claim::answer_running
-//!         WS->>WS: done with the request
-//!     end
-//! ```
+//! [`save_running_vm.mmd`](diagram:src/workspace/claim/diagrams/save_running_vm.mmd)
 //!
 //! Restoring a VM from a save taken while it ran, as after the holder before crashed.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: Restoring from a save
-//!     participant WS as Workspace service
-//!     participant DB as Database
-//!     participant FS as File store
-//!     participant D as Host disk files
-//!     participant Q as QEMU
-//!     participant G as Guest
-//!     %% span: claim::lifecycle > save::fetch
-//!     WS->>FS: fetch the manifest of the save the workspace points at [takes {{save::fetch}}]
-//!     %% span: claim::lifecycle > workspace_lease::rollback
-//!     WS->>DB: roll back every answer the save doesn't hold, so those requests run again [takes {{workspace_lease::rollback}}]
-//!     %% span: claim::lifecycle > claim::wake
-//!     WS->>WS: restore the VM from the save [takes {{claim::wake}}]
-//!     %% span: claim::wake > save::download
-//!     WS->>FS: download the save's files this host doesn't have [takes {{save::download}}]
-//!     %% span: qemu::restore > checkpoint::unpack
-//!     WS->>D: add a new, empty layer on top of each saved disk, so the save's files stay unchanged [takes {{checkpoint::unpack}}]
-//!     %% span: qemu::restore > memory::load
-//!     WS->>D: write the save's RAM layers, in order, into fresh RAM for the guest [takes {{memory::load}}]
-//!     %% span: qemu::restore > machine::launch
-//!     WS->>Q: start QEMU paused, waiting to load the saved memory [takes {{machine::launch}}]
-//!     %% span: machine::launch > capabilities::launch
-//!     WS->>Q: first adding the devices of each capability the save selects to its command line [takes {{capabilities::launch}}]
-//!     %% span: qemu::restore > migration::load
-//!     WS->>Q: load the device state in memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
-//!     %% span: qemu::restore > capabilities::after_resume
-//!     WS->>G: resume each selected capability with what it kept in the save [takes {{capabilities::after_resume}}]
-//!     %% span: qemu::restore > machine::set_clock
-//!     WS->>G: set the clock, which is still at the time of the save [takes {{machine::set_clock}}]
-//!     %% span: claim::wake > qemu::wait_until_ready
-//!     WS->>G: wait until the guest says it is ready [takes {{qemu::wait_until_ready}}]
-//!     %% span: claim::wake > workspace_lease::answered_after
-//!     WS->>DB: read the requests answered after the save, of which the rollback left none [takes {{workspace_lease::answered_after}}]
-//!     %% span end: claim::lifecycle > claim::wake
-//!     WS->>WS: the VM runs again from the save, and the rolled-back requests are answered next
-//! ```
+//! [`restore_from_save.mmd`](diagram:src/workspace/claim/diagrams/restore_from_save.mmd)
 //!
 //! Hibernating a VM when its workspace goes idle. A deleted workspace takes the same hibernation,
 //! then deletes every other object and its host directory.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: Hibernating an idle VM
-//!     participant WS as Workspace service
-//!     participant DB as Database
-//!     participant FS as File store
-//!     participant D as Host disk files
-//!     participant Q as QEMU
-//!     participant G as Guest
-//!     loop each time the workspace goes idle
-//!         %% span: claim::lifecycle > claim::rest
-//!         WS->>WS: no request came and no command ran for the idle timeout
-//!         %% span: claim::rest > claim::hibernate
-//!         WS->>WS: hibernate the VM [takes {{claim::hibernate}}]
-//!         %% span: claim::hibernate > claim::save
-//!         WS->>WS: take the save, holding every answered request [takes {{claim::save}}]
-//!         %% span: checkpoint::snapshot > capabilities::before_snapshot
-//!         WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
-//!         %% span: hibernation::before_snapshot > hibernation::guest_sync
-//!         WS->>G: last running sync in the guest, flushing its writes to disk [takes {{hibernation::guest_sync}}]
-//!         %% span: hibernation::before_snapshot > hibernation::fsfreeze
-//!         WS->>G: and freezing the filesystems, so nothing writes to the disks [takes {{hibernation::fsfreeze}}]
-//!         %% span: checkpoint::snapshot > checkpoint::begin
-//!         WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
-//!         %% span: checkpoint::snapshot > chain::overlays
-//!         WS->>D: create a new, empty layer for each disk [takes {{chain::overlays}}]
-//!         %% span: checkpoint::pause > machine::stop
-//!         WS->>Q: pause the CPUs, which stay paused [takes {{machine::stop}}]
-//!         %% span: checkpoint::pause > migration::snapshot
-//!         WS->>Q: send new writes to the new layers, which leaves the old top layers unchanged [takes {{migration::snapshot}}]
-//!         %% span: checkpoint::pause > migration::migrate
-//!         Q->>D: write the device state to memory.bin [takes {{migration::migrate}}]
-//!         %% span: checkpoint::pause > memory::save
-//!         WS->>D: write the RAM pages that changed since the last save into a new layer [takes {{memory::save}}]
-//!         opt the RAM layers after the first hold more than it
-//!             %% span: checkpoint::snapshot > memory::merge
-//!             WS->>D: merge the RAM's layers into one [takes {{memory::merge}}]
-//!         end
-//!         %% span: checkpoint::snapshot > checkpoint::publish
-//!         WS->>D: flush the saved disk layers, the RAM layers and memory.bin to disk [takes {{checkpoint::publish}}]
-//!         %% span: claim::save > qemu::kill
-//!         WS->>Q: stop the QEMU process [takes {{qemu::kill}}]
-//!         %% span: qemu::kill > capabilities::close
-//!         WS->>Q: first closing each selected capability [takes {{capabilities::close}}]
-//!         %% span: claim::save > chain::flatten
-//!         WS->>D: merge each disk's saved layers into one file [takes {{chain::flatten}}]
-//!         %% span: claim::save > checkpoint::publish
-//!         WS->>D: flush the merged disks to disk [takes {{checkpoint::publish}}]
-//!         %% span end: claim::hibernate > claim::save
-//!         WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{chain::flatten -> end of claim::save}}]
-//!         %% span: claim::hibernate > workspace_lease::set_checkpoint
-//!         WS->>DB: point the workspace at the hibernation [takes {{workspace_lease::set_checkpoint}}]
-//!         %% span: claim::rest > save::delete_replaced
-//!         WS->>FS: delete the objects only the replaced save used, and its memory.bin on this host [takes {{save::delete_replaced}}]
-//!         %% span: workspace::serve > checkpoint::remove_unused_disks
-//!         WS->>D: delete the disk files the hibernation doesn't use, keeping the rest for a quick wake on this host [takes {{checkpoint::remove_unused_disks}}]
-//!         %% span: workspace::serve > workspace_lease::release
-//!         WS->>DB: release the lease, so the workspace's next request claims it again [takes {{workspace_lease::release}}]
-//!     end
-//! ```
+//! [`hibernate_idle_vm.mmd`](diagram:src/workspace/claim/diagrams/hibernate_idle_vm.mmd)
 //!
 //! Waking a hibernated VM: requests are answered from its disk while they can be, and the first
 //! one that can't restores it.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: Waking a hibernated VM
-//!     participant WS as Workspace service
-//!     participant DB as Database
-//!     participant FS as File store
-//!     participant D as Host disk files
-//!     participant Q as QEMU
-//!     participant G as Guest
-//!     %% span: claim::lifecycle > save::fetch
-//!     WS->>FS: fetch the manifest of the save the workspace points at [takes {{save::fetch}}]
-//!     %% span: claim::lifecycle > workspace_lease::rollback
-//!     WS->>DB: roll back every answer the save doesn't hold, so those requests run again [takes {{workspace_lease::rollback}}]
-//!     %% span: claim::lifecycle > claim::hibernated
-//!     WS->>WS: take up the hibernation without starting the VM [takes {{claim::hibernated}}]
-//!     %% span: claim::hibernated > save::download
-//!     WS->>FS: download the hibernation's files this host doesn't have
-//!     %% span: claim::hibernated > workspace_lease::answered_after
-//!     WS->>DB: read the writes answered from the hibernation's disk since the save, as pending
-//!     loop each request, until one needs the VM
-//!         %% span: claim::lifecycle > claim::answer_offline
-//!         WS->>D: look the request's path up on the hibernation's workspace disk with debugfs [takes {{claim::answer_offline}}]
-//!         opt only a file read or write the guest is certain to answer the same way
-//!             %% span: claim::answer_offline > workspace_lease::respond
-//!             WS->>DB: record the answer, moving checkpoint_through past it without a new save [takes {{workspace_lease::respond}}]
-//!         end
-//!     end
-//!     %% span: claim::lifecycle > claim::wake
-//!     WS->>WS: the request needs the VM: restore it from the hibernation [takes {{claim::wake}}]
-//!     %% span: claim::wake > save::download
-//!     WS->>FS: download the save's files this host doesn't have, which by now is none
-//!     %% span: qemu::restore > checkpoint::unpack
-//!     WS->>D: add a new, empty layer on top of each saved disk, so the save's files stay unchanged [takes {{checkpoint::unpack}}]
-//!     %% span: qemu::restore > memory::load
-//!     WS->>D: write the save's RAM layers, in order, into fresh RAM for the guest [takes {{memory::load}}]
-//!     %% span: qemu::restore > machine::launch
-//!     WS->>Q: start QEMU paused, waiting to load the saved memory [takes {{machine::launch}}]
-//!     %% span: machine::launch > capabilities::launch
-//!     WS->>Q: first adding the devices of each capability the save selects to its command line [takes {{capabilities::launch}}]
-//!     %% span: qemu::restore > migration::load
-//!     WS->>Q: load the device state in memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
-//!     %% span: qemu::restore > capabilities::after_resume
-//!     WS->>G: resume each selected capability with what it kept in the save [takes {{capabilities::after_resume}}]
-//!     %% span: hibernation::after_resume > hibernation::thaw
-//!     WS->>G: first unfreezing the filesystems the hibernation froze [takes {{hibernation::thaw}}]
-//!     %% span: qemu::restore > machine::set_clock
-//!     WS->>G: set the clock, which is still at the time of the save [takes {{machine::set_clock}}]
-//!     %% span: claim::wake > qemu::wait_until_ready
-//!     WS->>G: wait until the guest says it is ready [takes {{qemu::wait_until_ready}}]
-//!     %% span: claim::wake > workspace_lease::answered_after
-//!     WS->>DB: read the requests answered from the hibernation's disk since the save
-//!     loop each write answered from the hibernation's disk, in order
-//!         %% span: claim::wake > files::write_file
-//!         WS->>G: write the file again through the guest, panicking if the answer differs from the one given [takes {{files::write_file}}]
-//!     end
-//!     %% span end: claim::lifecycle > claim::wake
-//!     WS->>WS: the VM runs again, holding every answered request, and answers the request that woke it
-//! ```
+//! [`wake_hibernated_vm.mmd`](diagram:src/workspace/claim/diagrams/wake_hibernated_vm.mmd)
 
 use std::time::{Duration, Instant};
 

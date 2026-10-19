@@ -1,0 +1,25 @@
+sequenceDiagram
+    %% title: The guest connecting to a routed address
+    participant G as Guest
+    participant R as Relay
+    participant WS as Workspace service
+    participant DB as Database
+    participant API
+    participant SDK
+    participant T as The route's target
+    loop each connection the guest opens to a routed address
+        Note over G,WS: the relay accepts the guest's connection, skipping the network policy, and hands its stream to the control connection
+        %% span: tunnel::control > tunnel::announce
+        WS->>API: keep the stream for STREAM_OPEN_TIMEOUT, and announce it on the control connection and so the control websocket
+        %% span: tunnel::stream
+        SDK->>API: open the stream's websocket
+        %% span: tunnel::stream > database::workspace_tunnel
+        API->>DB: read the lease's tunnel address
+        %% span: tunnel::stream > tunnel::connect
+        API->>WS: open the stream's connection
+        %% span: tunnel::connection > tunnel::routed
+        WS->>WS: take the stream the announcement kept
+        %% span: tunnel::routed > tunnel::splice
+        WS->>R: carry the stream's bytes both ways until both ends finish
+        Note over SDK,T: the client connects to the route's address, calls its handler with the stream, or closes the websocket at once when no target answers the route, resetting the guest's connection
+    end

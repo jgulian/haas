@@ -1,0 +1,44 @@
+sequenceDiagram
+    participant CX as Codex app-server
+    participant GW as Gateway
+    participant H as Codex harness
+    participant HM as Harness manager
+    participant DB as Database
+    participant WS as Workspace service
+    participant API
+    participant SDK
+    participant UP as Upstream endpoint
+    H->>CX: thread/start, thread/inject_items with the history, turn/start
+    CX->>GW: POST /v1/responses, signed from auth.json, with thread-id
+    GW->>H: hold the call, keeping its headers
+    H-->>HM: a model request with the body, dated by the workspace's clock
+    HM->>DB: commit the request, behind a checkpoint request when one is needed
+    opt model consistency is on and an earlier workspace result is speculative
+        WS->>DB: take the checkpoint request
+        WS->>WS: save the VM and upload the save
+        WS->>DB: answer it, moving checkpoint_through past the result
+    end
+    alt model_calls is client
+        API->>DB: the responder finds the request pending
+        API->>SDK: send it over the /responder websocket
+        SDK->>API: the model's events
+        API->>DB: write the response row
+    else model_calls is harness
+        opt the session was reopened from the log
+            H->>CX: start a thread with the request's input
+            CX->>GW: ask again, held without logging a second request
+        end
+        HM->>DB: poll until the request is pending
+        HM->>H: native_call, the held call's URL and headers
+        HM->>UP: POST the logged body with those headers
+        UP-->>HM: the server-sent events
+        HM->>DB: append the events as the response row
+    end
+    HM->>DB: read the response row
+    HM->>H: advance with it
+    alt the result has no tool calls
+        H->>GW: answer the held call
+        GW-->>CX: stream the events
+    else the result has tool calls
+        H->>CX: stop the thread, which never sees the result
+    end

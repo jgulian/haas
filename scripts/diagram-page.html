@@ -1,8 +1,12 @@
 <!doctype html>
 <!-- One diagram from the Rust docs on its own page, published as diagram.html: full size, with a
-     Back button to the docs page it came from. The docs page passes the diagram, timings filled
-     in, through this tab's sessionStorage. A diagram's `%% title: <title>` comment, which the
-     docs page doesn't show, titles it here. Ctrl or Cmd with the wheel, or + and -, zooms. -->
+     Back button to the docs page it came from. `?d=<path>` names the diagram by the repository
+     path of its Mermaid file, which scripts/docs.py publishes under diagrams/ beside this page.
+     A part in brackets or parentheses, in a label or the `%% title:`, holding `{{span}}` or
+     `{{a -> b}}` templates is filled with means from profiles/diagrams.json, which
+     scripts/docs.py publishes from what scripts/profile.py last wrote, and left out when there
+     is none or it lacks a span. A diagram's `%% title: <title>` comment titles it here. Ctrl or
+     Cmd with the wheel, or + and -, zooms. -->
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -43,24 +47,30 @@
     <main id="diagram"></main>
     <script type="module">
       import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.esm.min.mjs";
-      import { backLabels } from "./diagram.js";
 
-      const passed = JSON.parse(sessionStorage.getItem("haas-diagram") ?? "null");
-      const back = passed?.back ?? new URL("haas/index.html", location.href).href;
       document.getElementById("back").addEventListener("click", () => {
         // Going back keeps the docs page where it was scrolled to.
         if (history.length > 1 && document.referrer) history.back();
-        else location.href = back;
+        else location.href = new URL("haas/index.html", location.href).href;
       });
 
-      const title = passed?.source.match(/^\s*%% title: (.+)$/m)?.[1].trim();
+      const path = new URLSearchParams(location.search).get("d");
+      const file = path === null ? null : await fetch(new URL(`diagrams/${path}`, location.href));
+      // The samples every diagram's timings average over.
+      const samples = await fetch(new URL("profiles/diagrams.json", location.href)).then(
+        (response) => (response.ok ? response.json() : { samples: [] }),
+        () => ({ samples: [] }),
+      ).then((profile) => profile.samples);
+      const source = file?.ok ? fill(await file.text(), samples) : null;
+
+      const title = source?.match(/^\s*%% title: (.+)$/m)?.[1].trim();
       if (title) {
         document.getElementById("title").textContent = title;
         document.title = title;
       }
 
       const main = document.getElementById("diagram");
-      if (passed === null) {
+      if (source === null) {
         main.textContent = "Open a diagram from the docs to see it here.";
       } else {
         const dark = matchMedia("(prefers-color-scheme: dark)").matches;
@@ -75,7 +85,7 @@
         };
         let drawn = 0;
         const draw = async () => {
-          const { svg } = await mermaid.render(`diagram-${drawn++}`, passed.source);
+          const { svg } = await mermaid.render(`diagram-${drawn++}`, source);
           main.innerHTML = svg;
           backLabels(main);
           width = main.querySelector("svg").viewBox.baseVal.width;
@@ -98,6 +108,85 @@
           { passive: false },
         );
         await draw();
+      }
+
+      // Draws a background behind every label of the diagram in `container`, so lifelines and
+      // the edges of loop and opt boxes that pass behind a label stop at its edges instead of
+      // crossing its words.
+      function backLabels(container) {
+        for (const label of container.querySelectorAll(
+          "text.messageText, text.loopText, text.labelText, text.noteText",
+        )) {
+          const box = label.getBBox();
+          const background = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+          background.setAttribute("class", "label-background");
+          background.setAttribute("x", box.x - 4);
+          background.setAttribute("y", box.y - 1);
+          background.setAttribute("width", box.width + 8);
+          background.setAttribute("height", box.height + 2);
+          label.before(background);
+        }
+      }
+
+      // `source` with each part in brackets or parentheses holding templates filled in from
+      // `samples`, or left out when a template has no measurements.
+      function fill(source, samples) {
+        const closing = { "[": "]", "(": ")" };
+        return source.replace(/ ?(?:\[([^\]]*\{\{[^\]]*)\]|\(([^)]*\{\{[^)]*)\))/g, (_, square, round) => {
+          const open = square === undefined ? "(" : "[";
+          let missing = false;
+          const filled = (square ?? round).replace(/\{\{([^}]*)\}\}/g, (__, template) => {
+            const seconds = measure(template, samples);
+            missing ||= seconds === null;
+            return seconds === null ? "" : format(seconds);
+          });
+          return missing ? "" : ` ${open}${filled}${closing[open]}`;
+        });
+      }
+
+      // `{{a | b}}` is the mean length of every a or b span; `{{a -> b}}` the mean time from the
+      // latest end of an `a` to each start of a `b` in the same sample, or to its end with
+      // `end of b`, from an `a` that ran inside it. An `a` and a `b` pair only when they have
+      // the same thread and workspace, where both record them, and an `a` pairs only with the
+      // first `b` after it. Null without a measurement.
+      function measure(template, samples) {
+        const names = (text) => text.split("|").map((name) => name.trim());
+        const [from, to] = template.split("->").map((side) => side.trim());
+        const found = [];
+        for (const sample of samples) {
+          if (to === undefined) {
+            for (const span of sample) {
+              if (names(from).includes(span.span)) found.push(span.end - span.start);
+            }
+            continue;
+          }
+          const toEnd = to.startsWith("end of ");
+          const targets = sample.filter((span) => names(to.replace(/^end of /, "")).includes(span.span));
+          const reached = (span) => (toEnd ? span.end : span.start);
+          for (const span of targets) {
+            const at = reached(span);
+            const ends = sample
+              .filter((other) => names(from).includes(other.span) && other.end <= at)
+              .filter((other) => !toEnd || other.start >= span.start)
+              .filter((other) => sameGroup(other, span))
+              .map((other) => other.end);
+            if (!ends.length) continue;
+            const latest = Math.max(...ends);
+            const earlier = targets.some(
+              (other) => other !== span && sameGroup(other, span) && reached(other) >= latest && reached(other) < at,
+            );
+            if (!earlier) found.push(at - latest);
+          }
+        }
+        return found.length ? found.reduce((sum, value) => sum + value, 0) / found.length : null;
+      }
+
+      function sameGroup(a, b) {
+        return ["thread", "workspace"].every((key) => a[key] === undefined || b[key] === undefined || a[key] === b[key]);
+      }
+
+      function format(seconds) {
+        return seconds < 1 ? `${Math.round(seconds * 1000)} ms` : `${seconds.toFixed(1)} s`;
       }
     </script>
   </body>

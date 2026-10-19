@@ -1,0 +1,54 @@
+sequenceDiagram
+    %% title: Saving a running VM
+    participant WS as Workspace service
+    participant DB as Database
+    participant FS as File store
+    participant D as Host disk files
+    participant Q as QEMU
+    participant G as Guest
+    loop each request the running VM answers
+        %% span: claim::lifecycle > claim::answer_running
+        WS->>WS: take the next request [the whole request takes {{claim::answer_running}}]
+        %% span: claim::answer_running > claim::answer
+        WS->>G: run the request in the guest [takes {{claim::answer}}]
+        opt the request, or the workspace's consistency, asks for a save
+            %% span: claim::answer_running > claim::save
+            WS->>WS: save the VM, holding this request and every earlier one [takes {{claim::save}}]
+            %% span: checkpoint::snapshot > capabilities::before_snapshot
+            WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
+            %% span: checkpoint::snapshot > checkpoint::begin
+            WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
+            %% span: checkpoint::snapshot > chain::overlays
+            WS->>D: create a new, empty layer for each disk [takes {{chain::overlays}}]
+            %% span: checkpoint::pause > machine::stop
+            WS->>Q: pause the CPUs [takes {{machine::stop}}]
+            %% span: checkpoint::pause > migration::snapshot
+            WS->>Q: send new writes to the new layers, which leaves the old top layers unchanged [takes {{migration::snapshot}}]
+            %% span: checkpoint::pause > migration::migrate
+            Q->>D: write the device state to memory.bin [takes {{migration::migrate}}]
+            %% span: checkpoint::pause > memory::save
+            WS->>D: write the RAM pages that changed since the last save into a new layer [takes {{memory::save}}]
+            %% span: checkpoint::pause > machine::cont
+            WS->>Q: start the CPUs again [takes {{machine::cont}}]
+            %% span: checkpoint::pause > machine::set_clock
+            WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
+            %% span: checkpoint::snapshot > capabilities::after_resume
+            WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
+            opt the RAM layers after the first hold more than it
+                %% span: checkpoint::snapshot > memory::merge
+                WS->>D: merge the RAM's layers into one [takes {{memory::merge}}]
+            end
+            %% span: checkpoint::snapshot > checkpoint::publish
+            WS->>D: flush the saved disk layers, the RAM layers and memory.bin to disk [takes {{checkpoint::publish}}]
+            %% span end: claim::answer_running > claim::save
+            WS->>FS: upload the files the last save didn't have, then the save's manifest [takes {{checkpoint::publish -> end of claim::save}}]
+        end
+        %% span: claim::answer_running > workspace_lease::respond
+        WS->>DB: record the answer, and point the workspace at the new save if there is one [takes {{workspace_lease::respond}}]
+        opt a save was taken
+            %% span: claim::answer_running > save::delete_replaced
+            WS->>FS: delete the objects only the replaced save used, and its memory.bin on this host [takes {{save::delete_replaced}}]
+        end
+        %% span end: claim::lifecycle > claim::answer_running
+        WS->>WS: done with the request
+    end

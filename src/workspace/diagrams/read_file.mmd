@@ -1,0 +1,34 @@
+sequenceDiagram
+    participant HM as Harness manager
+    participant DB as Database
+    participant WS as Workspace service
+    participant Disk as Saved disk
+    participant VM as QEMU VM
+    participant FS as File store
+    HM->>DB: commit the read_file request and its workspace_events row
+    alt the workspace is running
+        WS->>DB: take the next event
+        WS->>VM: files.py read through the guest
+        VM-->>WS: the file's bytes, or the refusal
+        WS->>FS: put the bytes under files/{uuid}
+        WS->>DB: write the response
+    else the workspace is hibernated
+        WS->>DB: claim it, roll back past checkpoint_through, take the next event
+        WS->>FS: download the hibernation's files missing locally
+        WS->>DB: read the writes answered offline since the save, as pending
+        WS->>Disk: debugfs stat of each name on the way to the path
+        alt a pending write put the file there
+            WS->>DB: write the response with that write's key
+        else the guest's answer is certain
+            opt a readable regular file
+                WS->>Disk: debugfs dump of the file
+                WS->>FS: put it under files/{uuid}
+            end
+            WS->>DB: write the response, moving checkpoint_through without a new save
+        else only the guest can say: a symbolic link, odd permissions or flags
+            WS->>VM: restore, replay the pending writes, then read as when running
+        end
+        opt no request is left
+            WS->>DB: release the lease, leaving the VM stopped
+        end
+    end

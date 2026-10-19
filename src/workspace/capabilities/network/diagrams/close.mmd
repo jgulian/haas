@@ -1,0 +1,13 @@
+sequenceDiagram
+    %% title: Closing the network capability
+    participant WS as Workspace service
+    participant A as Socket adapter
+    participant R as Relay
+    loop each QEMU process with the network capability that stops
+        %% span: capabilities::close > network::close
+        WS->>WS: close the network capability, while QEMU still runs [takes {{network::close}}]
+        %% span: network::close > socket::close
+        WS->>A: abort the adapter's task and wait for it to end [takes {{socket::close}}]
+        %% span end: network::close > socket::close
+        A->>R: the task's end drops the relay's attachment, so the relay task ends
+    end

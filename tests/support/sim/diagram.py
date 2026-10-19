@@ -1,4 +1,4 @@
-"""Checks a run against a Mermaid sequence diagram from the docs. Each arrow names what marks
+"""Checks a run against a Mermaid sequence diagram the docs link to. Each arrow names what marks
 it in a `%%` comment above it: `span: <path>` for a span's start, `span end: <path>` for its end,
 or `client: <name>` for something the scenario's client recorded. A path is `module::function`,
 optionally under its parent span, `module::parent > module::function`, which matches the parent
@@ -129,17 +129,9 @@ class Diagram:
     body: list[Arrow | Block]
 
     @classmethod
-    def in_docs(cls, source: Path, title: str) -> "Diagram":
-        """The diagram in the doc comments of `source` that follows the line containing
-        `title`."""
-        lines = [
-            line.strip().removeprefix("//!").removeprefix("///").strip()
-            for line in source.read_text().splitlines()
-        ]
-        start = next(i for i, line in enumerate(lines) if title in line)
-        opening = lines.index("```mermaid", start)
-        closing = lines.index("```", opening + 1)
-        return cls.parse(lines[opening + 1 : closing])
+    def in_file(cls, path: Path) -> "Diagram":
+        """The diagram in the Mermaid file `path`."""
+        return cls.parse([line.strip() for line in path.read_text().splitlines()])
 
     @classmethod
     def parse(cls, lines: list[str]) -> "Diagram":

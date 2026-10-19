@@ -1,4 +1,47 @@
-//! The workspace service: claims workspaces, builds or restores each one's VM, runs its
+//! **Responsibility.** The workspace service responds to the messages sent to a workspace, and
+//! checkpoints it whenever a request asks for it. Deciding when to ask is not its job.
+//!
+//! **Method.** It takes out a lease on the workspace and hosts it in memory while it holds that
+//! lease.
+//!
+//! **Abstraction.** To the harness and the guest, a workspace always exists and answers its
+//! messages in order. Which machine hosts it, whether its VM is running, hibernated or
+//! restored, and whether it moved after a failure are all hidden.
+//!
+//! # Guarantees
+//!
+//! - **Checkpoints are honest.** If the service says a workspace is checkpointed up to a
+//!   request, it is checkpointed up to that request.
+//! - **Restarts are invisible.** Whether the service is stopped and started again or keeps
+//!   running, there is no discernible difference on either end.
+//! - **Machine failures are invisible.** If the machine hosting a workspace goes down, the guest
+//!   and the harness are unaware.
+//! - **The guest can't block progress.** The guest VM can't block the service from making
+//!   progress, either toward answering a tool request or toward shutting the workspace down for
+//!   good.
+//! - **The guest can't cause an infrastructure failure.** Nothing the guest does makes HaaS
+//!   itself fail.
+//!
+//! # Non-guarantees
+//!
+//! - **Tool serving fairness.** The service makes no attempt to serve tool requests fairly
+//!   across workspaces or threads: when too few resources are provisioned, it serves them best
+//!   effort.
+//!
+//! # Gaps
+//!
+//! - **No deadlines on guest calls.** A guest that never answers holds its request forever.
+//! - **No shutdown rule.** A faulty guest should get a soft shutdown through QEMU, then a hard
+//!   kill after a timeout, recorded as a disk-only save that the next request boots from.
+//! - **The guest can panic the service.** Replaying offline writes after a wake asserts on the
+//!   guest's answers, and a failure inside the guest during a snapshot panics instead of being
+//!   treated as a guest fault.
+//! - **Channels aren't restart safe.** A restore doesn't bring back each guest channel's
+//!   position and unacked messages ([`vm::channel`]).
+//!
+//! # How it works
+//!
+//! The service claims workspaces, builds or restores each one's VM, runs its
 //! workspace requests in order, saving the VM to the file store after every request that asks
 //! for a checkpoint, hibernates and releases a workspace left idle, answers what file reads and
 //! writes it can while hibernated, and takes a final save once it's deleted. It meets the other
@@ -14,120 +57,19 @@
 //! A workspace's life under one holder. A holder that loses its lease or fails kills the VM
 //! without saving and lets the lease expire, so the next holder restores from the checkpoint.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     participant DB as Database
-//!     participant WS as Workspace service
-//!     participant VM as QEMU VM
-//!     participant FS as File store
-//!     WS->>DB: claim the workspace and take its lease
-//!     alt requested
-//!         WS->>VM: build from the archive and run the setup script
-//!         WS->>VM: snapshot: pause, snapshot the disks, save memory, resume
-//!         WS->>FS: upload the save
-//!         WS->>DB: mark_ready with the save as checkpoint_pointer
-//!     else ready
-//!         WS->>FS: fetch the save at checkpoint_pointer
-//!         WS->>DB: rollback every answer after checkpoint_through
-//!         WS->>FS: download the save files missing locally
-//!         WS->>VM: restore the disks and memory
-//!     end
-//!     loop each queued request, in sequence order, until the workspace is dead
-//!         WS->>DB: take the next event
-//!         WS->>VM: run the request
-//!         opt the request asks for a checkpoint, is a Checkpoint, or workspace_consistency is on
-//!             WS->>VM: snapshot
-//!             WS->>FS: upload the new files, then the manifest
-//!         end
-//!         WS->>DB: write the response, moving checkpoint_through in the same transaction
-//!         WS->>FS: delete the replaced save's unused objects
-//!     end
-//!     WS->>VM: hibernate: sync, freeze, snapshot, kill the VM, flatten the disks
-//!     WS->>FS: upload the final save
-//!     WS->>DB: point the checkpoint at it and release the lease
-//! ```
+//! [`holder_lifecycle.mmd`](diagram:src/workspace/diagrams/holder_lifecycle.mmd)
 //!
 //! A `read_file` request. A running workspace reads through the guest; a hibernated one answers
 //! from its saved disk when the guest's answer is certain, finding the writes answered that way
 //! first, and restores otherwise.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     participant HM as Harness manager
-//!     participant DB as Database
-//!     participant WS as Workspace service
-//!     participant Disk as Saved disk
-//!     participant VM as QEMU VM
-//!     participant FS as File store
-//!     HM->>DB: commit the read_file request and its workspace_events row
-//!     alt the workspace is running
-//!         WS->>DB: take the next event
-//!         WS->>VM: files.py read through the guest
-//!         VM-->>WS: the file's bytes, or the refusal
-//!         WS->>FS: put the bytes under files/{uuid}
-//!         WS->>DB: write the response
-//!     else the workspace is hibernated
-//!         WS->>DB: claim it, roll back past checkpoint_through, take the next event
-//!         WS->>FS: download the hibernation's files missing locally
-//!         WS->>DB: read the writes answered offline since the save, as pending
-//!         WS->>Disk: debugfs stat of each name on the way to the path
-//!         alt a pending write put the file there
-//!             WS->>DB: write the response with that write's key
-//!         else the guest's answer is certain
-//!             opt a readable regular file
-//!                 WS->>Disk: debugfs dump of the file
-//!                 WS->>FS: put it under files/{uuid}
-//!             end
-//!             WS->>DB: write the response, moving checkpoint_through without a new save
-//!         else only the guest can say: a symbolic link, odd permissions or flags
-//!             WS->>VM: restore, replay the pending writes, then read as when running
-//!         end
-//!         opt no request is left
-//!             WS->>DB: release the lease, leaving the VM stopped
-//!         end
-//!     end
-//! ```
+//! [`read_file.mmd`](diagram:src/workspace/diagrams/read_file.mmd)
 //!
 //! A `write_file` request. A hibernated workspace never changes its saved disk: a write it
 //! answers there stays pending until a restore replays it through the guest, before any other
 //! request runs.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     participant HM as Harness manager
-//!     participant DB as Database
-//!     participant WS as Workspace service
-//!     participant Disk as Saved disk
-//!     participant VM as QEMU VM
-//!     participant FS as File store
-//!     HM->>DB: commit the write_file request, naming an uploaded files/{uuid} object
-//!     alt the workspace is running
-//!         WS->>DB: take the next event
-//!         WS->>FS: download the object
-//!         WS->>VM: files.py write: create directories, stage beside the file, rename over it
-//!         WS->>DB: write the response
-//!     else the workspace is hibernated
-//!         WS->>DB: claim it, roll back past checkpoint_through, take the next event
-//!         WS->>FS: download the hibernation's files missing locally
-//!         WS->>DB: read the writes answered offline since the save, as pending
-//!         WS->>Disk: debugfs stat of each name on the way to the path
-//!         alt the guest's answer is certain, and a write that lands fits
-//!             opt the write lands
-//!                 WS->>FS: download the object for its size
-//!                 WS->>Disk: debugfs stats for the free space
-//!                 Note over WS,Disk: the disk is unchanged and the write is pending
-//!             end
-//!             WS->>DB: write the response, moving checkpoint_through without a new save
-//!         else only the guest can say
-//!             WS->>VM: restore from the hibernation
-//!             loop each write answered offline since the save, in order
-//!                 WS->>VM: files.py write
-//!                 Note over WS,VM: a different answer from the one given panics
-//!             end
-//!             WS->>VM: write as when running
-//!         end
-//!     end
-//! ```
+//! [`write_file.mmd`](diagram:src/workspace/diagrams/write_file.mmd)
 
 pub mod capabilities;
 mod capacity;

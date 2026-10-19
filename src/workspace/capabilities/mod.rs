@@ -80,23 +80,7 @@ trait Capability {
     ///
     /// Launching a VM's capabilities, each time QEMU starts:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Launching a VM's capabilities
-    ///     participant WS as Workspace service
-    ///     participant N as Network capability
-    ///     participant Q as QEMU
-    ///     loop each QEMU process the workspace service starts, for a build or a restore
-    ///         %% span: machine::launch > capabilities::launch
-    ///         WS->>WS: add each selected capability's devices to QEMU's command line [takes {{capabilities::launch}}]
-    ///         opt the workspace selected network
-    ///             %% span: capabilities::launch > network::launch
-    ///             WS->>N: launch the network capability [takes {{network::launch}}]
-    ///         end
-    ///         %% span end: machine::launch > capabilities::launch
-    ///         WS->>Q: QEMU starts on the finished command line
-    ///     end
-    /// ```
+    /// [`launch.mmd`](diagram:src/workspace/capabilities/diagrams/launch.mmd)
     ///
     /// # Errors
     /// - The provider can't start what the devices need, such as a relay adapter's socket pair.
@@ -116,31 +100,7 @@ trait Capability {
     ///
     /// Resuming a VM's capabilities, each time its guest becomes runnable:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Resuming a VM's capabilities
-    ///     participant WS as Workspace service
-    ///     loop each time the guest becomes runnable
-    ///         alt the guest first answers after a build
-    ///             %% span: qemu::wait_until_ready > capabilities::after_resume
-    ///             WS->>WS: resume each selected capability, before the setup script [takes {{capabilities::after_resume}}]
-    ///         else a restore loaded the save's memory
-    ///             %% span: qemu::restore > capabilities::after_resume
-    ///             WS->>WS: resume each selected capability with what it kept in the save, before the clock is set
-    ///         else a checkpoint resumed the guest
-    ///             %% span: checkpoint::snapshot > capabilities::after_resume
-    ///             WS->>WS: resume each selected capability again
-    ///         end
-    ///         opt the workspace selected hibernation
-    ///             %% span: capabilities::after_resume > hibernation::after_resume
-    ///             WS->>WS: resume the hibernation capability [takes {{hibernation::after_resume}}]
-    ///         end
-    ///         opt the workspace selected network
-    ///             %% span: capabilities::after_resume > network::after_resume
-    ///             WS->>WS: resume the network capability [takes {{network::after_resume}}]
-    ///         end
-    ///     end
-    /// ```
+    /// [`resume.mmd`](diagram:src/workspace/capabilities/diagrams/resume.mmd)
     ///
     /// # Errors
     /// - The guest agent or the guest fails.
@@ -159,23 +119,7 @@ trait Capability {
     ///
     /// Preparing a VM's capabilities for a snapshot, before each one:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Preparing a VM's capabilities for a snapshot
-    ///     participant WS as Workspace service
-    ///     loop each snapshot, for a checkpoint or a hibernation
-    ///         %% span: checkpoint::snapshot > capabilities::before_snapshot
-    ///         WS->>WS: prepare each selected capability while the guest still runs, keeping its state for the manifest [takes {{capabilities::before_snapshot}}]
-    ///         opt the workspace selected network
-    ///             %% span: capabilities::before_snapshot > network::before_snapshot
-    ///             WS->>WS: prepare the network capability [takes {{network::before_snapshot}}]
-    ///         end
-    ///         opt the workspace selected hibernation
-    ///             %% span: capabilities::before_snapshot > hibernation::before_snapshot
-    ///             WS->>WS: prepare the hibernation capability [takes {{hibernation::before_snapshot}}]
-    ///         end
-    ///     end
-    /// ```
+    /// [`prepare_snapshot.mmd`](diagram:src/workspace/capabilities/diagrams/prepare_snapshot.mmd)
     ///
     /// # Errors
     /// - The guest agent or the guest fails.
@@ -191,23 +135,7 @@ trait Capability {
     ///
     /// Closing a VM's capabilities, each time QEMU stops:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Closing a VM's capabilities
-    ///     participant WS as Workspace service
-    ///     participant N as Network capability
-    ///     participant Q as QEMU
-    ///     loop each QEMU process the workspace service stops
-    ///         %% span: capabilities::close
-    ///         WS->>WS: end what each selected capability's launch started, while QEMU still runs [takes {{capabilities::close}}]
-    ///         opt the workspace selected network
-    ///             %% span: capabilities::close > network::close
-    ///             WS->>N: close the network capability [takes {{network::close}}]
-    ///         end
-    ///         %% span end: capabilities::close
-    ///         WS->>Q: kill QEMU and remove its cgroup
-    ///     end
-    /// ```
+    /// [`close.mmd`](diagram:src/workspace/capabilities/diagrams/close.mmd)
     ///
     /// # Errors
     /// - A task the live state owns failed.

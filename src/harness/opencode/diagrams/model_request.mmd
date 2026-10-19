@@ -1,0 +1,39 @@
+sequenceDiagram
+    participant OC as OpenCode
+    participant GW as Gateway
+    participant H as OpenCode harness
+    participant HM as Harness manager
+    participant DB as Database
+    participant WS as Workspace service
+    participant API
+    participant SDK
+    participant UP as Upstream endpoint
+    OC->>GW: POST /v1/responses, signed with the provider's API key, with X-HaaS-Session
+    GW->>H: hold the call, keeping its headers
+    H-->>HM: the step's events, then a model request with the call's body
+    HM->>DB: commit the request, behind a checkpoint request when one is needed
+    opt model consistency is on and an earlier workspace result is speculative
+        WS->>DB: take the checkpoint request
+        WS->>WS: save the VM and upload the save
+        WS->>DB: answer it, moving checkpoint_through past the result
+    end
+    alt model_calls is client
+        API->>DB: the responder finds the request pending
+        API->>SDK: send it over the /responder websocket
+        SDK->>API: the model's events
+        API->>DB: write the response row
+    else model_calls is harness
+        opt the session was reopened from the log
+            H->>OC: continue the replayed session
+            OC->>GW: ask again, held without logging a second request
+        end
+        HM->>DB: poll until the request is pending
+        HM->>H: native_call, the held call's URL and headers
+        HM->>UP: POST the logged body with those headers, less X-HaaS-Session
+        UP-->>HM: the server-sent events
+        HM->>DB: append the events as the response row
+    end
+    HM->>DB: read the response row
+    HM->>H: advance with it
+    H->>GW: answer the held call
+    GW-->>OC: stream the events

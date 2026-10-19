@@ -46,21 +46,7 @@ impl Capability for Hibernation {
     ///
     /// Resuming the hibernation capability, each time the guest becomes runnable:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Resuming the hibernation capability
-    ///     %% profile: vm-wake
-    ///     participant WS as Workspace service
-    ///     participant G as Guest
-    ///     loop each time a guest with the hibernation capability becomes runnable
-    ///         %% span: capabilities::after_resume > hibernation::after_resume
-    ///         WS->>WS: resume the hibernation capability [takes {{hibernation::after_resume}}]
-    ///         opt a restore from a hibernation
-    ///             %% span: hibernation::after_resume > hibernation::thaw
-    ///             WS->>G: unfreeze the filesystems the hibernation froze [takes {{hibernation::thaw}}]
-    ///         end
-    ///     end
-    /// ```
+    /// [`resume.mmd`](diagram:src/workspace/capabilities/hibernation/diagrams/resume.mmd)
     ///
     /// # Errors
     /// - The guest agent fails.
@@ -87,23 +73,7 @@ impl Capability for Hibernation {
     ///
     /// Preparing the hibernation capability for a snapshot, before each one:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Preparing the hibernation capability for a snapshot
-    ///     %% profile: vm-hibernate
-    ///     participant WS as Workspace service
-    ///     participant G as Guest
-    ///     loop each snapshot of a guest with the hibernation capability
-    ///         %% span: capabilities::before_snapshot > hibernation::before_snapshot
-    ///         WS->>WS: prepare the hibernation capability [takes {{hibernation::before_snapshot}}]
-    ///         opt a hibernation
-    ///             %% span: hibernation::before_snapshot > hibernation::guest_sync
-    ///             WS->>G: run sync in the guest, flushing its writes to disk [takes {{hibernation::guest_sync}}]
-    ///             %% span: hibernation::before_snapshot > hibernation::fsfreeze
-    ///             WS->>G: freeze the filesystems, so nothing writes to the disks [takes {{hibernation::fsfreeze}}]
-    ///         end
-    ///     end
-    /// ```
+    /// [`prepare_snapshot.mmd`](diagram:src/workspace/capabilities/hibernation/diagrams/prepare_snapshot.mmd)
     ///
     /// # Errors
     /// - The guest's `sync` fails, or the guest agent fails.

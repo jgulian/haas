@@ -175,24 +175,7 @@ impl Capability for Network {
     ///
     /// Launching the network capability, each time QEMU starts:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Launching the network capability
-    ///     participant WS as Workspace service
-    ///     participant R as Relay
-    ///     participant A as Socket adapter
-    ///     participant Q as QEMU
-    ///     loop each QEMU process started with the network capability
-    ///         %% span: capabilities::launch > network::launch
-    ///         WS->>WS: launch the network capability [takes {{network::launch}}]
-    ///         %% span: network::launch > network::attach
-    ///         WS->>R: start a relay task, bound to the workspace's relay handle, that admits what the policy admits and forwards DNS to the host's resolver [takes {{network::attach}}]
-    ///         %% span: network::launch > socket::start
-    ///         WS->>A: create a socket pair and start the task carrying frames between one end and the relay [takes {{socket::start}}]
-    ///         %% span: network::launch > network::attach_data_nic
-    ///         WS->>Q: add the data card, eth0, at its fixed slot and MAC, on the pair's other end, which only QEMU inherits [takes {{network::attach_data_nic}}]
-    ///     end
-    /// ```
+    /// [`launch.mmd`](diagram:src/workspace/capabilities/network/diagrams/launch.mmd)
     #[instrument(skip_all)]
     fn launch(
         &self,
@@ -212,15 +195,7 @@ impl Capability for Network {
     ///
     /// Resuming the network capability, each time the guest becomes runnable:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Resuming the network capability
-    ///     participant WS as Workspace service
-    ///     loop each time a guest with the network capability becomes runnable
-    ///         %% span: capabilities::after_resume > network::after_resume
-    ///         WS->>WS: attach nothing [takes {{network::after_resume}}]
-    ///     end
-    /// ```
+    /// [`resume.mmd`](diagram:src/workspace/capabilities/network/diagrams/resume.mmd)
     #[instrument(skip_all)]
     async fn after_resume(
         &self,
@@ -239,15 +214,7 @@ impl Capability for Network {
     ///
     /// Preparing the network capability for a snapshot, before each one:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Preparing the network capability for a snapshot
-    ///     participant WS as Workspace service
-    ///     loop each snapshot of a guest with the network capability
-    ///         %% span: capabilities::before_snapshot > network::before_snapshot
-    ///         WS->>WS: detach nothing [takes {{network::before_snapshot}}]
-    ///     end
-    /// ```
+    /// [`prepare_snapshot.mmd`](diagram:src/workspace/capabilities/network/diagrams/prepare_snapshot.mmd)
     #[instrument(skip_all)]
     async fn before_snapshot(
         &self,
@@ -263,21 +230,7 @@ impl Capability for Network {
     ///
     /// Closing the network capability, each time QEMU stops:
     ///
-    /// ```mermaid
-    /// sequenceDiagram
-    ///     %% title: Closing the network capability
-    ///     participant WS as Workspace service
-    ///     participant A as Socket adapter
-    ///     participant R as Relay
-    ///     loop each QEMU process with the network capability that stops
-    ///         %% span: capabilities::close > network::close
-    ///         WS->>WS: close the network capability, while QEMU still runs [takes {{network::close}}]
-    ///         %% span: network::close > socket::close
-    ///         WS->>A: abort the adapter's task and wait for it to end [takes {{socket::close}}]
-    ///         %% span end: network::close > socket::close
-    ///         A->>R: the task's end drops the relay's attachment, so the relay task ends
-    ///     end
-    /// ```
+    /// [`close.mmd`](diagram:src/workspace/capabilities/network/diagrams/close.mmd)
     #[instrument(skip_all)]
     async fn close(live: NetworkLive) -> Result<()> {
         live.adapter.close().await

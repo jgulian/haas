@@ -16,7 +16,7 @@ HARNESS = "codex"
 def test_a_turn_with_a_client_tool_completes(tmp_path: Path):
     scenario = client_tool_turn(HARNESS)
     recorded = asyncio.run(scenario.run(tmp_path))
-    Diagram.in_docs(ROOT / "src/lib.rs", "A turn, end to end").check(recorded)
+    Diagram.in_file(ROOT / "src/diagrams/turn.mmd").check(recorded)
 
 
 def test_a_turn_resumes_after_a_crash_once_its_client_request_is_committed(

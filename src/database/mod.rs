@@ -9,14 +9,8 @@
 //! scales; the intended direction is a message broker that owns delivery and ordering.
 //!
 //! The tables, generated from `schema.sql` by `scripts/diagrams.py`:
-#![cfg_attr(
-    all(doc, not(doctest)),
-    doc = concat!(
-        "```mermaid\n",
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/diagrams/schema.mmd")),
-        "```"
-    )
-)]
+//!
+//! [`schema.mmd`](diagram:target/diagrams/schema.mmd)
 
 #[cfg(test)]
 #[path = "../../tests/support/postgres.rs"]

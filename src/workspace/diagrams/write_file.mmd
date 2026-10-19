@@ -1,0 +1,34 @@
+sequenceDiagram
+    participant HM as Harness manager
+    participant DB as Database
+    participant WS as Workspace service
+    participant Disk as Saved disk
+    participant VM as QEMU VM
+    participant FS as File store
+    HM->>DB: commit the write_file request, naming an uploaded files/{uuid} object
+    alt the workspace is running
+        WS->>DB: take the next event
+        WS->>FS: download the object
+        WS->>VM: files.py write: create directories, stage beside the file, rename over it
+        WS->>DB: write the response
+    else the workspace is hibernated
+        WS->>DB: claim it, roll back past checkpoint_through, take the next event
+        WS->>FS: download the hibernation's files missing locally
+        WS->>DB: read the writes answered offline since the save, as pending
+        WS->>Disk: debugfs stat of each name on the way to the path
+        alt the guest's answer is certain, and a write that lands fits
+            opt the write lands
+                WS->>FS: download the object for its size
+                WS->>Disk: debugfs stats for the free space
+                Note over WS,Disk: the disk is unchanged and the write is pending
+            end
+            WS->>DB: write the response, moving checkpoint_through without a new save
+        else only the guest can say
+            WS->>VM: restore from the hibernation
+            loop each write answered offline since the save, in order
+                WS->>VM: files.py write
+                Note over WS,VM: a different answer from the one given panics
+            end
+            WS->>VM: write as when running
+        end
+    end

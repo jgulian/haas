@@ -1,0 +1,18 @@
+sequenceDiagram
+    %% title: A tunnel across hibernating and waking
+    participant SDK
+    participant API
+    participant DB as Database
+    participant WS as Workspace service
+    participant R as Relay
+    WS->>R: close the network capability, which ends the relay and resets its connections
+    WS->>WS: drop the registration, which ends the control connection and the waiting streams
+    WS->>DB: release the lease
+    loop while no lease advertises an endpoint
+        API->>DB: read the lease's tunnel address
+        SDK->>API: a connection to the guest's port is refused
+    end
+    WS->>DB: a request claims the workspace again, here or on another host
+    WS->>DB: advertise the listener's address on the lease
+    API->>WS: open a control connection
+    WS->>R: wake the VM, whose new relay binds the workspace's relay handle, so the control connection reaches it

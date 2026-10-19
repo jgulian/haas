@@ -1,0 +1,15 @@
+sequenceDiagram
+    %% title: Preparing the hibernation capability for a snapshot
+    %% profile: vm-hibernate
+    participant WS as Workspace service
+    participant G as Guest
+    loop each snapshot of a guest with the hibernation capability
+        %% span: capabilities::before_snapshot > hibernation::before_snapshot
+        WS->>WS: prepare the hibernation capability [takes {{hibernation::before_snapshot}}]
+        opt a hibernation
+            %% span: hibernation::before_snapshot > hibernation::guest_sync
+            WS->>G: run sync in the guest, flushing its writes to disk [takes {{hibernation::guest_sync}}]
+            %% span: hibernation::before_snapshot > hibernation::fsfreeze
+            WS->>G: freeze the filesystems, so nothing writes to the disks [takes {{hibernation::fsfreeze}}]
+        end
+    end

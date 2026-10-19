@@ -7,125 +7,25 @@
 //! one relay handle for the whole lease, registered here, and the relay of each VM it starts
 //! binds that handle, so tunnel connections reach whichever VM runs:
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: Advertising the tunnel listener
-//!     participant WS as Workspace service
-//!     participant DB as Database
-//!     participant R as Relay
-//!     %% span: tunnel::bind
-//!     WS->>WS: at startup, bind the tunnel listener
-//!     loop each workspace the service claims
-//!         %% span: workspace::serve > workspace_lease::advertise_tunnel
-//!         WS->>DB: register the workspace as held with its relay handle, and advertise the listener's address on its lease
-//!         opt the workspace's VM starts
-//!             %% span: claim::build | claim::wake
-//!             WS->>R: start the VM, whose network capability starts a relay with the routes, bound to the workspace's relay handle
-//!         end
-//!     end
-//! ```
+//! [`advertise_listener.mmd`](diagram:src/workspace/tunnel/diagrams/advertise_listener.mmd)
 //!
 //! Holding a workspace's tunnel. The client may open the control websocket before or after a
 //! workspace service claims the workspace: the API waits until a lease advertises an endpoint.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: Holding a workspace's tunnel
-//!     participant SDK
-//!     participant API
-//!     participant DB as Database
-//!     participant WS as Workspace service
-//!     participant R as Relay
-//!     %% span: tunnel::hold
-//!     SDK->>API: open the control websocket
-//!     loop until a lease advertises an endpoint
-//!         %% span: tunnel::hold > database::workspace_tunnel
-//!         API->>DB: read the lease's tunnel address
-//!     end
-//!     %% span: tunnel::hold > tunnel::connect
-//!     API->>WS: open a control connection
-//!     %% span: tunnel::connection > tunnel::control
-//!     WS->>R: supersede the workspace's older control connection, and send routed connections to this one
-//! ```
+//! [`hold_tunnel.mmd`](diagram:src/workspace/tunnel/diagrams/hold_tunnel.mmd)
 //!
 //! Each connection the guest opens to a routed address, while a client holds the tunnel:
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: The guest connecting to a routed address
-//!     participant G as Guest
-//!     participant R as Relay
-//!     participant WS as Workspace service
-//!     participant DB as Database
-//!     participant API
-//!     participant SDK
-//!     participant T as The route's target
-//!     loop each connection the guest opens to a routed address
-//!         Note over G,WS: the relay accepts the guest's connection, skipping the network policy, and hands its stream to the control connection
-//!         %% span: tunnel::control > tunnel::announce
-//!         WS->>API: keep the stream for STREAM_OPEN_TIMEOUT, and announce it on the control connection and so the control websocket
-//!         %% span: tunnel::stream
-//!         SDK->>API: open the stream's websocket
-//!         %% span: tunnel::stream > database::workspace_tunnel
-//!         API->>DB: read the lease's tunnel address
-//!         %% span: tunnel::stream > tunnel::connect
-//!         API->>WS: open the stream's connection
-//!         %% span: tunnel::connection > tunnel::routed
-//!         WS->>WS: take the stream the announcement kept
-//!         %% span: tunnel::routed > tunnel::splice
-//!         WS->>R: carry the stream's bytes both ways until both ends finish
-//!         Note over SDK,T: the client connects to the route's address, calls its handler with the stream, or closes the websocket at once when no target answers the route, resetting the guest's connection
-//!     end
-//! ```
+//! [`guest_connection.mmd`](diagram:src/workspace/tunnel/diagrams/guest_connection.mmd)
 //!
 //! Each connection the client opens into the guest. It needs no control connection.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: The client connecting to a port on the guest
-//!     participant SDK
-//!     participant API
-//!     participant DB as Database
-//!     participant WS as Workspace service
-//!     participant R as Relay
-//!     participant G as Guest
-//!     loop each connection the client opens into the guest
-//!         %% span: tunnel::port
-//!         SDK->>API: open a websocket to the guest's port
-//!         %% span: tunnel::port > database::workspace_tunnel
-//!         API->>DB: read the lease's tunnel address
-//!         %% span: tunnel::port > tunnel::connect
-//!         API->>WS: open a connection naming the port
-//!         %% span: tunnel::connection > tunnel::inbound
-//!         WS->>WS: find the relay of the workspace's running VM
-//!         alt the VM runs
-//!             %% span: tunnel::inbound > tunnel::connect
-//!             WS->>R: open a connection to the port
-//!             Note over R,G: the relay connects from the gateway's address, and the guest accepts or resets it
-//!             %% span: tunnel::inbound > tunnel::splice
-//!             WS->>R: carry the stream's bytes both ways until both ends finish
-//!         else the VM isn't running
-//!             Note over API,WS: the connection, and so the websocket, is reset
-//!         end
-//!     end
-//! ```
+//! [`client_connection.mmd`](diagram:src/workspace/tunnel/diagrams/client_connection.mmd)
 //!
 //! A save pauses the guest's CPUs, but preparing the network capability for it leaves the relay
 //! running, so the tunnel's connections stall and then carry on:
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: A save pausing a tunnel's connections
-//!     participant SDK
-//!     participant WS as Workspace service
-//!     participant R as Relay
-//!     participant G as Guest
-//!     WS->>G: pause the CPUs for the save
-//!     SDK->>R: bytes keep arriving through the API and the tunnel listener
-//!     R->>R: hold them until the guest reads, whose window filling holds back the client
-//!     WS->>G: start the CPUs again
-//!     R->>G: deliver the held bytes
-//! ```
+//! [`save_pauses_connections.mmd`](diagram:src/workspace/tunnel/diagrams/save_pauses_connections.mmd)
 //!
 //! The relay's connections aren't part of the save, so a guest restored from it by another
 //! holder finds the connections it had open reset.
@@ -133,26 +33,7 @@
 //! Hibernating ends the tunnel's connections, and the client's control websocket waits for the
 //! workspace's next holder. Holding the tunnel doesn't wake the workspace.
 //!
-//! ```mermaid
-//! sequenceDiagram
-//!     %% title: A tunnel across hibernating and waking
-//!     participant SDK
-//!     participant API
-//!     participant DB as Database
-//!     participant WS as Workspace service
-//!     participant R as Relay
-//!     WS->>R: close the network capability, which ends the relay and resets its connections
-//!     WS->>WS: drop the registration, which ends the control connection and the waiting streams
-//!     WS->>DB: release the lease
-//!     loop while no lease advertises an endpoint
-//!         API->>DB: read the lease's tunnel address
-//!         SDK->>API: a connection to the guest's port is refused
-//!     end
-//!     WS->>DB: a request claims the workspace again, here or on another host
-//!     WS->>DB: advertise the listener's address on the lease
-//!     API->>WS: open a control connection
-//!     WS->>R: wake the VM, whose new relay binds the workspace's relay handle, so the control connection reaches it
-//! ```
+//! [`hibernate_and_wake.mmd`](diagram:src/workspace/tunnel/diagrams/hibernate_and_wake.mmd)
 #[cfg(test)]
 mod tests;
 

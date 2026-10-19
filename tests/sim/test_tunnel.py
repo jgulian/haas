@@ -13,7 +13,7 @@ from sim.diagram import Diagram, Recorded
 from sim.process import Process
 
 ROOT = Path(__file__).resolve().parents[2]
-TUNNEL = ROOT / "src/workspace/tunnel.rs"
+TUNNEL = ROOT / "src/workspace/tunnel/diagrams"
 
 ROUTE = "10.0.0.5:9418"
 HANDLED = "10.0.0.6:6817"
@@ -145,10 +145,10 @@ def test_the_guest_and_the_sdk_connect_both_ways_through_the_tunnel(
     recorded = Recorded.in_trace(api.trace, "api") + Recorded.in_trace(
         workspace_service.trace, "workspace"
     )
-    for title in [
-        "Advertising this listener on each workspace",
-        "Holding a workspace's tunnel",
-        "Each connection the guest opens to a routed address",
-        "Each connection the client opens into the guest",
+    for name in [
+        "advertise_listener",
+        "hold_tunnel",
+        "guest_connection",
+        "client_connection",
     ]:
-        Diagram.in_docs(TUNNEL, title).check(recorded)
+        Diagram.in_file(TUNNEL / f"{name}.mmd").check(recorded)

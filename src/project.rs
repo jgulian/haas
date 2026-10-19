@@ -39,5 +39,25 @@
 //!
 //! - Go through HaaS for gaps in these guarantees, then document or fix each one.
 //! - Formalize which infrastructure failures end in a rollback rather than a new checkpoint.
+//!
+//! # Glossary
+//!
+//! - **Workspace:** a package of execution state apart from any machine, which harness requests
+//!   act on.
+//! - **Guest:** the VM a workspace runs in, and everything running inside it.
+//! - **Harness:** the agent program, such as Codex or OpenCode, whose requests a workspace answers.
+//! - **Checkpoint:** a durable save of a workspace that holds every answer up to a request. A
+//!   workspace never goes back before its latest checkpoint.
+//! - **Infrastructure failure:** a failure of HaaS itself, a workspace's machine or a model,
+//!   rather than of anything the harness or guest did.
+//!
+//! # Diagrams
+//!
+//! Every diagram these docs link to, by the module that owns it, as `scripts/diagrams.py` lists
+//! them.
+#![cfg_attr(
+    all(doc, not(doctest)),
+    doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/diagrams/index.md"))
+)]
 
 use crate::database::{Consistency, Database};
