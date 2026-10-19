@@ -50,7 +50,7 @@ use crate::{
 };
 
 /// The guest program that answers Codex's operations: Codex's own exec-server.
-pub(super) const HANDLER: &str = "codex-exec-server";
+pub(crate) const HANDLER: &str = "codex-exec-server";
 
 /// How long one of the relay's reads waits for a process's next output before it is sent again.
 /// A read returns as soon as the process prints, exits or closes, so this only bounds how long

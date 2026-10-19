@@ -26,7 +26,7 @@ use crate::{
     database::{Consistency, Database, DeviceConfig, Gpu, Keyed, Resources, Usage, WorkspaceId},
     file_store::{FileStore, ObjectKey},
     workspace::{
-        capabilities::{Capabilities, Hibernation, Network, NetworkPolicy},
+        capabilities::{Capabilities, CodexExecServer, Hibernation, Network, NetworkPolicy},
         qemu::Recipe,
     },
 };
@@ -159,6 +159,7 @@ pub(super) async fn create(
                     .map_err(|error| ApiError::bad_request(format!("Invalid network: {error}")))?,
             ),
             hibernation: Some(Hibernation::default()),
+            codex_exec_server: Some(CodexExecServer::default()),
         },
     };
     let archive = match multipart.next_field().await? {

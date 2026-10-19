@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 use haas::{
     database::{
-        EntryType, EventId, HarnessEndpoint, Keyed, ModelCaller, NewEntry, NewThread, Target, ThreadId, ThreadMetadata, Usage, WorkspaceId,
+        EntryType, EventId, HarnessEndpoint, Keyed, ModelCaller, NewEntry, NewThread, Target,
+        ThreadId, ThreadMetadata, Usage, WorkspaceId,
     },
     file_store::ObjectKey,
     harness::HarnessType,
@@ -171,6 +172,7 @@ async fn a_workspace_stores_its_archive_and_a_repeated_key_creates_nothing() -> 
                     "routes": ["10.0.0.5:22"],
                 },
                 "hibernation": {},
+                "codex_exec_server": {},
             },
         })
     );

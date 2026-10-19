@@ -15,7 +15,7 @@ use serde::Deserialize;
         reason = "the harness manager will be its first production caller"
     )
 )]
-mod codex;
+pub(crate) mod codex;
 pub mod contract;
 mod event;
 #[cfg_attr(

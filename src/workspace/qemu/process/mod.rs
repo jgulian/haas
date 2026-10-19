@@ -134,7 +134,8 @@ impl Process {
     ///
     /// Starts QEMU on `drives` with `ram` as the guest's RAM, with the guest
     /// channels' `vsock` device and the capabilities `config` selects launched from
-    /// `capability_provider` and bound to `capability_handles`; with `incoming`, it waits
+    /// `capability_provider`, bound to `capability_handles` and declaring their guest channels
+    /// on the new process's channels; with `incoming`, it waits
     /// paused for migration. Its logs take the
     /// next number in the VM directory's logs.
     ///
@@ -181,6 +182,7 @@ impl Process {
             &ram,
             &sockets,
             &vsock,
+            &channels,
             capability_provider,
             capability_handles,
             restore_version.is_some(),

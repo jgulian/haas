@@ -13,6 +13,7 @@
 //!
 //! - [`network`]: the data network, through a relay on this host.
 //! - [`hibernation`]: frozen filesystems in a hibernation, so its disks can answer requests.
+//! - [`codex_exec_server`]: a Codex exec-server in the guest, answering Codex's operations.
 //!
 //! To keep each one a unit of code, a capability is a child module that imports this one and the
 //! QEMU backend's guest channels, and never another capability.
@@ -34,6 +35,7 @@
 //!   every one.
 //!
 //! [`lifetimes.mmd`](diagram:src/workspace/capabilities/diagrams/lifetimes.mmd)
+pub(crate) mod codex_exec_server;
 pub(crate) mod hibernation;
 pub(crate) mod network;
 #[cfg(test)]
@@ -48,12 +50,18 @@ use tracing::instrument;
 
 use crate::{
     database::WorkspaceLease,
-    workspace::qemu::{Guest, Qga, SnapshotPurpose},
+    workspace::{
+        channel::Connection,
+        qemu::{Guest, Qga, SnapshotPurpose},
+    },
 };
 
+pub use codex_exec_server::CodexExecServer;
+pub(crate) use codex_exec_server::CodexExecServerHandle;
 pub use hibernation::Hibernation;
 pub use network::{Network, NetworkManager, NetworkPolicy};
 
+use codex_exec_server::CodexExecServerState;
 use hibernation::HibernationState;
 use network::{NetworkHandle, NetworkState};
 
@@ -99,8 +107,9 @@ trait Capability {
     type State: Default + Serialize + DeserializeOwned;
 
     /// Adds this capability's devices to the QEMU command line, starting whatever they need on
-    /// the host. A device whose state must not be in a save gets only an empty slot here and is
-    /// attached by `after_resume`.
+    /// the host, and declares the guest channels it needs on `channels`, the new process's, so
+    /// they are declared before its guest runs. A device whose state must not be in a save gets
+    /// only an empty slot here and is attached by `after_resume`.
     ///
     /// Launching a VM's capabilities, each time QEMU starts:
     ///
@@ -113,6 +122,7 @@ trait Capability {
         provider: &Self::Provider,
         handle: &Self::Handle,
         command: &mut Command,
+        channels: &Connection,
     ) -> Result<Self::Live>;
 
     /// Runs each time the guest becomes runnable, as `from` says: once it first answers after a
@@ -176,6 +186,8 @@ pub struct Capabilities {
     /// Without it, a hibernation's disks may miss writes the guest still held, so a hibernated
     /// workspace's requests can't be answered from them.
     pub hibernation: Option<Hibernation>,
+    /// Without it, the workspace answers every operation for Codex's exec-server with an error.
+    pub codex_exec_server: Option<CodexExecServer>,
 }
 
 /// What each capability's `before_snapshot` kept for a save, one per capability; one the
@@ -186,6 +198,7 @@ pub struct Capabilities {
 pub(crate) struct CapabilityStates {
     network: NetworkState,
     hibernation: HibernationState,
+    codex_exec_server: CodexExecServerState,
 }
 
 /// What provides each capability on this host, created once at startup and passed to whatever
@@ -209,6 +222,8 @@ pub struct CapabilityProvider {
 #[derive(Default)]
 pub struct CapabilityHandles {
     network: NetworkHandle,
+    /// The workspace's exec-server, which each process's launch binds.
+    pub(crate) codex_exec_server: CodexExecServerHandle,
 }
 
 /// What each selected capability's launch started, beside the selection itself, for one QEMU
@@ -218,6 +233,7 @@ pub struct CapabilityHandles {
 pub(crate) struct Lives {
     network: Option<(Network, <Network as Capability>::Live)>,
     hibernation: Option<(Hibernation, <Hibernation as Capability>::Live)>,
+    codex_exec_server: Option<(CodexExecServer, <CodexExecServer as Capability>::Live)>,
     first_resume: ResumeFrom,
 }
 
@@ -226,14 +242,16 @@ pub(crate) struct Lives {
 enum Kind {
     Network,
     Hibernation,
+    CodexExecServer,
 }
 
 impl Kind {
     /// Every kind of capability, lowest priority first.
-    fn by_priority() -> [Self; 2] {
+    fn by_priority() -> [Self; 3] {
         let mut kinds = [
             (Network::PRIORITY, Self::Network),
             (Hibernation::PRIORITY, Self::Hibernation),
+            (CodexExecServer::PRIORITY, Self::CodexExecServer),
         ];
         kinds.sort_by_key(|(priority, _)| *priority);
 
@@ -243,11 +261,16 @@ impl Kind {
 
 impl Default for Capabilities {
     /// What a workspace selects when its creator names nothing: the data network, admitting
-    /// every connection, and hibernation.
+    /// every connection, hibernation, and Codex's exec-server.
+    ///
+    /// Known gap: every workspace gets the Codex exec-server, which the API selects too, so its
+    /// guest runs the server whether or not a Codex thread uses the workspace. Its creator can't
+    /// leave it out yet.
     fn default() -> Self {
         Self {
             network: Some(Network::default()),
             hibernation: Some(Hibernation::default()),
+            codex_exec_server: Some(CodexExecServer::default()),
         }
     }
 }
@@ -267,14 +290,17 @@ impl CapabilityHandles {
             None => NetworkHandle::default(),
         };
 
-        Ok(Self { network })
+        Ok(Self {
+            network,
+            codex_exec_server: CodexExecServerHandle::default(),
+        })
     }
 }
 
 impl Capabilities {
     /// Adds each selected capability's devices to `command`, starting what they need from
-    /// `capability_provider` and binding it to `capability_handles`. `first_resume` says how the
-    /// guest first becomes runnable.
+    /// `capability_provider` and binding it to `capability_handles`, and declares their guest
+    /// channels on `channels`. `first_resume` says how the guest first becomes runnable.
     ///
     /// # Errors
     /// - A capability's provider can't start what its devices need. What earlier capabilities
@@ -286,6 +312,7 @@ impl Capabilities {
         capability_handles: &CapabilityHandles,
         first_resume: ResumeFrom,
         command: &mut Command,
+        channels: &Connection,
     ) -> Result<Lives> {
         let network = match &self.network {
             Some(network) => Some((
@@ -294,20 +321,35 @@ impl Capabilities {
                     &capability_provider.network,
                     &capability_handles.network,
                     command,
+                    channels,
                 )?,
             )),
             None => None,
         };
         let hibernation = match &self.hibernation {
-            Some(hibernation) => {
-                Some((hibernation.clone(), hibernation.launch(&(), &(), command)?))
-            }
+            Some(hibernation) => Some((
+                hibernation.clone(),
+                hibernation.launch(&(), &(), command, channels)?,
+            )),
+            None => None,
+        };
+        let codex_exec_server = match &self.codex_exec_server {
+            Some(codex_exec_server) => Some((
+                codex_exec_server.clone(),
+                codex_exec_server.launch(
+                    &(),
+                    &capability_handles.codex_exec_server,
+                    command,
+                    channels,
+                )?,
+            )),
             None => None,
         };
 
         Ok(Lives {
             network,
             hibernation,
+            codex_exec_server,
             first_resume,
         })
     }
@@ -363,6 +405,20 @@ impl Lives {
                             .await?;
                     }
                 }
+                Kind::CodexExecServer => {
+                    if let Some((codex_exec_server, live)) = &mut self.codex_exec_server {
+                        codex_exec_server
+                            .after_resume(
+                                &(),
+                                live,
+                                from,
+                                mem::take(&mut capability_states.codex_exec_server),
+                                qga,
+                                guest,
+                            )
+                            .await?;
+                    }
+                }
             }
         }
 
@@ -396,6 +452,13 @@ impl Lives {
                             .await?;
                     }
                 }
+                Kind::CodexExecServer => {
+                    if let Some((codex_exec_server, live)) = &mut self.codex_exec_server {
+                        states.codex_exec_server = codex_exec_server
+                            .before_snapshot(live, purpose, qga, guest)
+                            .await?;
+                    }
+                }
             }
         }
 
@@ -408,6 +471,10 @@ impl Lives {
     /// - A task a capability's live state owns failed.
     #[instrument(skip_all)]
     pub(crate) async fn close(self) -> Result<()> {
+        if let Some((_, live)) = self.codex_exec_server {
+            CodexExecServer::close(live).await?;
+        }
+
         if let Some((_, live)) = self.hibernation {
             Hibernation::close(live).await?;
         }

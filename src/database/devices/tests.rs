@@ -9,7 +9,11 @@ fn device_config_is_stored_with_its_resources_beside_its_capabilities() {
         serde_json::json!({
             "resources": { "cpus": 1, "memory_mib": 4096 },
             "gpu": null,
-            "capabilities": { "network": { "allow": null, "deny": [] }, "hibernation": {} },
+            "capabilities": {
+                "network": { "allow": null, "deny": [] },
+                "hibernation": {},
+                "codex_exec_server": {},
+            },
         })
     );
     assert_eq!(

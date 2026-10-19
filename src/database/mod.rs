@@ -36,7 +36,10 @@ use tracing::instrument;
 
 pub use devices::{DeviceConfig, Gpu, Resources};
 pub use records::{
-    Append, ClientRequest, Consistency, EntryType, EventId, HarnessEndpoint, Issuer, Keyed, LogRow, ModelCaller, NewEntry, NewThread, PendingRequest, SequenceIndex, Target, ThreadId, ThreadMetadata, ThreadRecord, Usage, WorkspaceEvent, WorkspaceId, WorkspaceRecord, WorkspaceState,
+    Append, ClientRequest, Consistency, EntryType, EventId, HarnessEndpoint, Issuer, Keyed, LogRow,
+    ModelCaller, NewEntry, NewThread, PendingRequest, SequenceIndex, Target, ThreadId,
+    ThreadMetadata, ThreadRecord, Usage, WorkspaceEvent, WorkspaceId, WorkspaceRecord,
+    WorkspaceState,
 };
 use signals::Listener;
 pub use signals::{Signal, Subscription};

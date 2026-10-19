@@ -279,6 +279,7 @@ impl<'a> WorkspaceClaim<'a> {
                     self.answer_running(
                         file_store,
                         capability_provider,
+                        capability_handles,
                         &event,
                         runner,
                         *before,
@@ -421,17 +422,23 @@ impl<'a> WorkspaceClaim<'a> {
         })
     }
 
-    /// Runs `event` in the running VM and records its answer, saving the VM first when the
+    /// Runs `event` in the running VM, an operation through its handler in
+    /// `capability_handles`, and records its answer, saving the VM first when the
     /// request or the workspace asks for a checkpoint; that save replaces `latest`. Returns
     /// whether the answer was recorded before the lease was lost.
     ///
     /// # Errors
     /// - The request fails to run, the VM fails to save, or the database or file store fails.
     #[instrument(skip_all)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each service is passed on its own"
+    )]
     async fn answer_running(
         &mut self,
         file_store: &dyn FileStore,
         capability_provider: &CapabilityProvider,
+        capability_handles: &CapabilityHandles,
         event: &WorkspaceEvent,
         runner: &mut Runner,
         before: Usage,
@@ -446,6 +453,7 @@ impl<'a> WorkspaceClaim<'a> {
             vm,
             runner,
             file_store,
+            capability_handles,
             latest.vm.platform(),
             event.sequence_index,
             event.thread_id.0,
@@ -654,17 +662,26 @@ fn parse(event: &WorkspaceEvent) -> Result<WorkspaceRequest> {
     Ok(request)
 }
 
-/// Runs the workspace request at `sequence_index`, sent by `thread`, and returns its answer. A
-/// request the workspace can't carry out is answered with an error.
+/// Runs the workspace request at `sequence_index`, sent by `thread`, and returns its answer, an
+/// operation's from its handler in `capability_handles`. A request the workspace can't carry
+/// out is answered with an error.
 ///
 /// # Errors
 /// - The runner keeps failing; the VM is then treated as gone.
 /// - The file store fails to take or give a file.
+/// - An operation's handler stops answering, as [`CodexExecServerHandle::answer`] lists.
+///
+/// [`CodexExecServerHandle::answer`]: super::capabilities::CodexExecServerHandle::answer
 #[instrument(skip_all, fields(thread = thread))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each service is passed on its own"
+)]
 async fn answer(
     vm: &Qemu,
     runner: &mut Runner,
     file_store: &dyn FileStore,
+    capability_handles: &CapabilityHandles,
     platform: &str,
     sequence_index: SequenceIndex,
     thread: i64,
@@ -680,10 +697,12 @@ async fn answer(
         WorkspaceTool::WriteStdin(write) => {
             runner.write_stdin(guest, sequence_index, &write).await?
         }
-        WorkspaceTool::Operation(operation) => WorkspaceResult::Error(format!(
-            "no handler {} runs in the guest",
-            operation.handler
-        )),
+        WorkspaceTool::Operation(operation) => {
+            capability_handles
+                .codex_exec_server
+                .answer(operation)
+                .await?
+        }
         WorkspaceTool::ReadFile { path } => {
             guest_tools::read_file(guest, file_store, GUEST_WORKSPACE, &path).await?
         }

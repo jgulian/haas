@@ -23,7 +23,7 @@ use serde_json::Value;
 /// to the guest's server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
-pub(super) enum CodexRequest {
+pub(crate) enum CodexRequest {
     #[serde(rename = "initialize")]
     Initialize(InitializeParams),
     /// Codex sends these two with `null` parameters.
@@ -81,7 +81,7 @@ pub(super) enum CodexRequest {
 /// `{"error": …}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum CodexAnswer {
+pub(crate) enum CodexAnswer {
     Result(Box<CodexResult>),
     Error(RpcError),
 }
@@ -89,7 +89,7 @@ pub(super) enum CodexAnswer {
 /// A successful answer's result, of the type its request's method returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
-pub(super) enum CodexResult {
+pub(crate) enum CodexResult {
     Initialize(InitializeResult),
     EnvironmentInfo(EnvironmentInfo),
     EnvironmentStatus(EnvironmentStatus),
@@ -116,7 +116,7 @@ pub(super) enum CodexResult {
 /// A JSON-RPC error, whose code Codex turns into an I/O error's kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RpcError {
+pub(crate) struct RpcError {
     pub(super) code: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) data: Option<Value>,
@@ -145,11 +145,11 @@ pub(super) struct Base64(pub(super) Vec<u8>);
 /// An empty object.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Empty {}
+pub(crate) struct Empty {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct InitializeParams {
+pub(crate) struct InitializeParams {
     pub(super) client_name: String,
     #[serde(default)]
     pub(super) resume_session_id: Option<String>,
@@ -157,7 +157,7 @@ pub(super) struct InitializeParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct InitializeResult {
+pub(crate) struct InitializeResult {
     pub(super) session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) environment_info: Option<EnvironmentInfo>,
@@ -166,7 +166,7 @@ pub(super) struct InitializeResult {
 /// The environment an exec-server runs commands in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct EnvironmentInfo {
+pub(crate) struct EnvironmentInfo {
     shell: ShellInfo,
     /// `0.0.0` when unknown.
     #[serde(default = "unknown_executor_version")]
@@ -231,7 +231,7 @@ struct ShellInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct EnvironmentStatus {
+pub(crate) struct EnvironmentStatus {
     status: EnvironmentStatusKind,
 }
 
@@ -243,7 +243,7 @@ enum EnvironmentStatusKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct EnvironmentConfigReadParams {
+pub(crate) struct EnvironmentConfigReadParams {
     cwd: String,
     /// TOML key paths.
     config_paths: Vec<Vec<String>>,
@@ -252,7 +252,7 @@ pub(super) struct EnvironmentConfigReadParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct EnvironmentConfigReadResult {
+pub(crate) struct EnvironmentConfigReadResult {
     user_home_dir: Option<String>,
     codex_home_dir: String,
     hostname: Option<String>,
@@ -278,7 +278,7 @@ struct ConfigLayer {
 /// `process/start`'s parameters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ProcessStartParams {
+pub(crate) struct ProcessStartParams {
     /// Chosen by Codex, unique on the connection.
     pub(super) process_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -345,7 +345,7 @@ struct ShellSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ProcessStartResult {
+pub(crate) struct ProcessStartResult {
     process_id: String,
     #[serde(default)]
     sandbox_type: Option<SandboxType>,
@@ -364,7 +364,7 @@ enum SandboxType {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ProcessReadParams {
+pub(crate) struct ProcessReadParams {
     pub(super) process_id: String,
     pub(super) after_seq: Option<u64>,
     pub(super) max_bytes: Option<u64>,
@@ -373,7 +373,7 @@ pub(super) struct ProcessReadParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ProcessReadResult {
+pub(crate) struct ProcessReadResult {
     pub(super) chunks: Vec<OutputChunk>,
     /// Counts the process's exit and close too.
     pub(super) next_seq: u64,
@@ -404,7 +404,7 @@ pub(super) enum OutputStream {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ProcessWriteParams {
+pub(crate) struct ProcessWriteParams {
     process_id: String,
     chunk: Base64,
     /// Accepted once per process, however often it's sent.
@@ -413,7 +413,7 @@ pub(super) struct ProcessWriteParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ProcessWriteResult {
+pub(crate) struct ProcessWriteResult {
     status: WriteStatus,
 }
 
@@ -428,7 +428,7 @@ enum WriteStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ProcessSignalParams {
+pub(crate) struct ProcessSignalParams {
     process_id: String,
     signal: ProcessSignal,
 }
@@ -442,13 +442,13 @@ enum ProcessSignal {
 /// The parameters of a request that names only a process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct ProcessParams {
+pub(crate) struct ProcessParams {
     process_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ProcessTerminateResult {
+pub(crate) struct ProcessTerminateResult {
     /// Whether the process was running or still starting.
     running: bool,
 }
@@ -482,7 +482,7 @@ pub(super) struct ProcessClosedNotification {
 /// The parameters of `fs/readFile` and `fs/getMetadata`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsPathParams {
+pub(crate) struct FsPathParams {
     path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     follow_symlinks: Option<bool>,
@@ -492,20 +492,20 @@ pub(super) struct FsPathParams {
 /// The parameters of `fs/canonicalize` and `fs/readDirectory`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FsUnfollowedPathParams {
+pub(crate) struct FsUnfollowedPathParams {
     path: String,
     sandbox: Option<CodexPolicy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsReadFileResult {
+pub(crate) struct FsReadFileResult {
     data_base64: Base64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsOpenParams {
+pub(crate) struct FsOpenParams {
     handle_id: String,
     path: String,
     #[serde(default)]
@@ -525,7 +525,7 @@ enum FsOpenMode {
 /// The parameters of `fs/close`, and `fs/open`'s result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsHandleParams {
+pub(crate) struct FsHandleParams {
     handle_id: String,
 }
 
@@ -533,7 +533,7 @@ pub(super) type FsHandleResult = FsHandleParams;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsReadBlockParams {
+pub(crate) struct FsReadBlockParams {
     handle_id: String,
     offset: u64,
     len: u64,
@@ -541,14 +541,14 @@ pub(super) struct FsReadBlockParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FsReadBlockResult {
+pub(crate) struct FsReadBlockResult {
     chunk: Base64,
     eof: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsWriteBlockParams {
+pub(crate) struct FsWriteBlockParams {
     handle_id: String,
     offset: u64,
     /// Non-empty, at most 1 MiB.
@@ -557,7 +557,7 @@ pub(super) struct FsWriteBlockParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsWriteFileParams {
+pub(crate) struct FsWriteFileParams {
     path: String,
     data_base64: Base64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,7 +567,7 @@ pub(super) struct FsWriteFileParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsCreateDirectoryParams {
+pub(crate) struct FsCreateDirectoryParams {
     path: String,
     recursive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -577,7 +577,7 @@ pub(super) struct FsCreateDirectoryParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsGetMetadataResult {
+pub(crate) struct FsGetMetadataResult {
     is_directory: bool,
     is_file: bool,
     is_symlink: bool,
@@ -588,13 +588,13 @@ pub(super) struct FsGetMetadataResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FsCanonicalizeResult {
+pub(crate) struct FsCanonicalizeResult {
     path: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FsReadDirectoryResult {
+pub(crate) struct FsReadDirectoryResult {
     entries: Vec<FsDirectoryEntry>,
 }
 
@@ -608,7 +608,7 @@ struct FsDirectoryEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FsWalkParams {
+pub(crate) struct FsWalkParams {
     path: String,
     options: FsWalkOptions,
     sandbox: Option<CodexPolicy>,
@@ -630,7 +630,7 @@ struct FsWalkOptions {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct FsWalkResult {
+pub(crate) struct FsWalkResult {
     entries: Vec<FsWalkEntry>,
     errors: Vec<FsWalkError>,
     truncated: bool,
@@ -660,7 +660,7 @@ struct FsWalkError {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsRemoveParams {
+pub(crate) struct FsRemoveParams {
     path: String,
     recursive: Option<bool>,
     force: Option<bool>,
@@ -671,7 +671,7 @@ pub(super) struct FsRemoveParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct FsCopyParams {
+pub(crate) struct FsCopyParams {
     source_path: String,
     destination_path: String,
     recursive: bool,
@@ -680,7 +680,7 @@ pub(super) struct FsCopyParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CapabilitiesDiscoverParams {
+pub(crate) struct CapabilitiesDiscoverParams {
     cwd: String,
     #[serde(default)]
     sandbox: Option<CodexPolicy>,
@@ -688,7 +688,7 @@ pub(super) struct CapabilitiesDiscoverParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CapabilitiesDiscoverResult {
+pub(crate) struct CapabilitiesDiscoverResult {
     plugins: Vec<Plugin>,
     skills: Vec<Skill>,
     #[serde(default)]
@@ -738,7 +738,7 @@ struct PluginFiles {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CapabilityRootsDiscoverParams {
+pub(crate) struct CapabilityRootsDiscoverParams {
     roots: Vec<CapabilityRoot>,
 }
 
@@ -754,7 +754,7 @@ struct CapabilityRoot {
 /// One discovery per root, in the order asked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CapabilityRootsDiscoverResult {
+pub(crate) struct CapabilityRootsDiscoverResult {
     roots: Vec<CapabilityRootDiscovery>,
 }
 
@@ -786,7 +786,7 @@ struct SkillFiles {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct HttpRequestParams {
+pub(crate) struct HttpRequestParams {
     method: String,
     url: String,
     #[serde(default)]
@@ -824,7 +824,7 @@ struct HttpHeader {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct HttpRequestResult {
+pub(crate) struct HttpRequestResult {
     status: u16,
     headers: Vec<HttpHeader>,
     #[serde(rename = "bodyBase64")]
@@ -837,7 +837,7 @@ impl CodexRequest {
     ///
     /// # Errors
     /// `answer` is neither, or its result isn't what the method returns.
-    pub(super) fn answer(&self, answer: Value) -> serde_json::Result<CodexAnswer> {
+    pub(crate) fn answer(&self, answer: Value) -> serde_json::Result<CodexAnswer> {
         #[derive(Deserialize)]
         #[serde(rename_all = "lowercase", deny_unknown_fields)]
         enum Answer {

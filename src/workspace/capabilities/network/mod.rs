@@ -33,7 +33,10 @@ use self::{
 use super::{Capability, ResumeFrom};
 use crate::{
     database::WorkspaceLease,
-    workspace::qemu::{Guest, Nic, Qga, SnapshotPurpose},
+    workspace::{
+        channel::Connection,
+        qemu::{Guest, Nic, Qga, SnapshotPurpose},
+    },
 };
 
 pub use self::policy::NetworkPolicy;
@@ -230,6 +233,7 @@ impl Capability for Network {
         provider: &NetworkManager,
         handle: &NetworkHandle,
         command: &mut Command,
+        _channels: &Connection,
     ) -> Result<NetworkLive> {
         let attachment = provider.attach(self, &handle.relay);
         let (socket, adapter) = SocketAdapter::start(attachment)?;

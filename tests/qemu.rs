@@ -1,14 +1,15 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, ValueEnum};
 use haas::{
     database::{
-        Commit, Consistency, Database, EventId, Resources, Target, ThreadId, WorkspaceId,
+        Commit, Consistency, Database, EventId, Resources, Signal, Target, ThreadId, WorkspaceId,
         WorkspaceState,
     },
     file_store::{FileStore, LocalFileStore, ObjectKey},
     harness::contract::{Request, Response},
     tools::{
-        AfterExit, CommandResult, CommandTime, FileError, ShellRequest, WorkspaceRequest,
-        WorkspaceResult, WorkspaceTool, WriteStdinRequest,
+        AfterExit, CommandResult, CommandTime, FileError, OperationRequest, ShellRequest,
+        WorkspaceRequest, WorkspaceResult, WorkspaceTool, WriteStdinRequest,
     },
     workspace::{
         self, WorkspaceArgs,
@@ -1033,6 +1034,76 @@ fn real_workspace_copies_files_in_and_out_and_snapshots() -> anyhow::Result<()> 
 
 #[test]
 #[ignore = "requires QEMU"]
+fn the_guests_codex_exec_server_writes_and_reads_files_and_runs_a_process() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let control = Runtime::new()?;
+    let timeout = Duration::from_secs(55);
+    control.block_on(image())?;
+    let (scratch, database, store) = service_storage(root.path(), &control)?;
+    let database = &database;
+    let service = workspace_service(&scratch, &store, &root.path().join("host"), None)?;
+    let (_, thread) = control.block_on(workspace_thread(database, None, Consistency::default()))?;
+    let haas::database::Append::Appended(mut after) =
+        control.block_on(database.append_response(thread, None, &json!("hi")))?
+    else {
+        anyhow::bail!("The thread takes a message");
+    };
+    // Each request Codex sent its own exec-server, and that server's answer.
+    let exchanges: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/codex_exec_server.json"))?;
+    let mut ask = |body: Value| -> anyhow::Result<Value> {
+        let request = WorkspaceRequest {
+            tool: WorkspaceTool::Operation(OperationRequest {
+                handler: "codex-exec-server".into(),
+                body,
+            }),
+            checkpoint: false,
+        };
+        let asked = control.block_on(harness_request(database, after, &request))?;
+        let (answered, result, _) = control.block_on(answer(database, thread, asked, timeout))?;
+        after = answered;
+        let WorkspaceResult::Operation(answer) = result else {
+            anyhow::bail!("Expected the exec-server's answer, got {result:?}");
+        };
+        Ok(answer)
+    };
+
+    // Creating `notes`, writing `notes/hello.txt` and reading it back.
+    for exchange in &exchanges[6..8] {
+        assert_eq!(ask(exchange["request"].clone())?, exchange["answer"]);
+    }
+    let read = ask(exchanges[4]["request"].clone())?;
+    assert_eq!(read, json!({ "result": { "dataBase64": "aGVsbG8K" } }));
+
+    // Running `echo hi`, then reading it until it closes.
+    let start = &exchanges[9];
+    assert_eq!(ask(start["request"].clone())?, start["answer"]);
+    let process = &start["request"]["params"]["processId"];
+    let (mut output, mut seq) = (Vec::new(), 0);
+    let ended = loop {
+        let read = ask(json!({
+            "method": "process/read",
+            "params": { "processId": process, "afterSeq": seq, "maxBytes": null, "waitMs": 30_000 },
+        }))?;
+        let result = &read["result"];
+        for chunk in result["chunks"].as_array().unwrap() {
+            output.extend(STANDARD.decode(chunk["chunk"].as_str().unwrap())?);
+        }
+        seq = result["nextSeq"].as_u64().unwrap() - 1;
+        if result["closed"] == true {
+            break read;
+        }
+    };
+    assert_eq!(output, b"hi\n");
+    assert_eq!(ended["result"]["exited"], true);
+    assert_eq!(ended["result"]["exitCode"], 0);
+
+    service.shutdown_background();
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires QEMU"]
 fn real_workspace_hibernates_when_idle_and_wakes_on_its_next_request() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let control = Runtime::new()?;
@@ -1225,13 +1296,15 @@ async fn harness_request(
     Ok(ids[0])
 }
 
-/// Waits for the workspace's answer to `request`.
+/// Waits for the workspace's answer to `request`, looking again each time `thread`'s log
+/// changes.
 async fn answer(
     database: &Database,
     thread: ThreadId,
     request: EventId,
     timeout: Duration,
 ) -> anyhow::Result<(EventId, WorkspaceResult, CommandTime)> {
+    let mut changes = database.subscribe();
     tokio::time::timeout(timeout, async {
         loop {
             let log = database.read_log(thread, request, 100).await?;
@@ -1246,7 +1319,12 @@ async fn answer(
                 return Ok((row.event_id, result, command_time));
             }
 
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            changes
+                .changed(
+                    |signal| matches!(signal, Signal::Thread { thread: changed, .. } if changed == thread),
+                    None,
+                )
+                .await?;
         }
     })
     .await?

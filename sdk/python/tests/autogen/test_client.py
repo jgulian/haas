@@ -106,7 +106,11 @@ def test_calls_map_errors_and_store_what_they_send(server, tmp_path):
         threads = database.execute(
             "SELECT harness, available_tools, metadata FROM threads ORDER BY id"
         ).fetchall()
-    no_network = {"network": {"allow": None, "deny": []}, "hibernation": {}}
+    no_network = {
+        "network": {"allow": None, "deny": []},
+        "hibernation": {},
+        "codex_exec_server": {},
+    }
     [(setup, device, model, tool_, work, pointer), second] = workspaces
     assert (setup, device, model, tool_, work) == (
         "true",

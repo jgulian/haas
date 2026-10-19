@@ -7,7 +7,10 @@ use tokio::process::Command;
 use tracing::{Instrument, info_span, instrument};
 
 use super::{Capability, ResumeFrom};
-use crate::workspace::qemu::{Guest, Qga, SnapshotPurpose};
+use crate::workspace::{
+    channel::Connection,
+    qemu::{Guest, Qga, SnapshotPurpose},
+};
 
 /// Flushes and freezes the guest's filesystems before a hibernation, and thaws them when a
 /// restore resumes the guest from it.
@@ -37,7 +40,13 @@ impl Capability for Hibernation {
     type State = HibernationState;
 
     /// Adds no devices: the guest agent it freezes through is part of the VM's base.
-    fn launch(&self, _provider: &(), _handle: &(), _command: &mut Command) -> Result<()> {
+    fn launch(
+        &self,
+        _provider: &(),
+        _handle: &(),
+        _command: &mut Command,
+        _channels: &Connection,
+    ) -> Result<()> {
         Ok(())
     }
 

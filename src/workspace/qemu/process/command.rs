@@ -12,7 +12,7 @@ use tokio::process::Command;
 
 use crate::workspace::{
     capabilities::{CapabilityHandles, CapabilityProvider, Lives, ResumeFrom},
-    channel::VsockDevice,
+    channel::{Connection, VsockDevice},
 };
 
 use super::{
@@ -53,7 +53,8 @@ pub(in super::super) struct Drives {
 
 /// Builds the command that starts QEMU on `drives` with `ram` as the guest's RAM,
 /// with its QMP and guest agent sockets in `sockets`, the guest channels' `vsock` device, and
-/// the devices of the capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`.
+/// the devices of the capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`
+/// and declaring their guest channels on `channels`.
 /// With `incoming`, QEMU waits paused for incoming migration. Their devices come after
 /// the guest agent's controller and before the disks, so their fixed slots stay free. The vsock device
 /// comes after them, so QEMU gives it the first free slot, the same on every launch. QEMU writes its
@@ -73,6 +74,7 @@ pub(super) fn build(
     ram: &GuestRam,
     sockets: &Sockets,
     vsock: &VsockDevice,
+    channels: &Connection,
     capability_provider: &CapabilityProvider,
     capability_handles: &CapabilityHandles,
     incoming: bool,
@@ -129,6 +131,7 @@ pub(super) fn build(
         capability_handles,
         first_resume,
         &mut cmd,
+        channels,
     )?;
 
     cmd.args(vsock.qemu_arguments());
