@@ -1,7 +1,11 @@
-//! What a workspace's VM is given beyond the secure core. The core reaches nothing off its
-//! host: it has the OS and workspace disks, the guest agent, and the guest channels the host
-//! drives it through. Each capability adds one way across that boundary, and a workspace selects its
-//! capabilities when it is created.
+//! Capabilities organize the code that adds to a workspace's VM into units. Each capability owns
+//! its devices, its guest programs and its saved state, and a workspace selects its capabilities
+//! when it is created. Whatever no capability owns is the VM's base: the OS and workspace disks,
+//! the guest agent, and the guest channels the host drives it through.
+//!
+//! Capabilities are correct by contract: one that gives each phase of [`Capability`] that phase's
+//! guarantees keeps the workspace's guarantees true with it attached, so each phase's doc says
+//! what its implementor must guarantee.
 //!
 //! Start at [`Capability`], the phases every capability implements, and [`Capabilities`], the
 //! set a workspace selected, which the QEMU backend launches, runs before each snapshot and after
@@ -10,8 +14,26 @@
 //! - [`network`]: the data network, through a relay on this host.
 //! - [`hibernation`]: frozen filesystems in a hibernation, so its disks can answer requests.
 //!
-//! Each capability is a child module that imports this one and the QEMU backend's guest
-//! channels, and never another capability.
+//! To keep each one a unit of code, a capability is a child module that imports this one and the
+//! QEMU backend's guest channels, and never another capability.
+//!
+//! # Glossary
+//!
+//! Each part of a [`Capability`] lives as long as one of these:
+//!
+//! - **Service life:** one workspace service process, from startup until it stops. A
+//!   capability's `Provider` lives this long, and [`CapabilityProvider`] holds every one.
+//! - **Lease:** one workspace service holding a workspace, from taking it until it releases it
+//!   or the lease expires. A capability's `Handle` lives this long, and [`CapabilityHandles`]
+//!   holds every one.
+//! - **Process:** one QEMU process, from its launch, a spawn or a restore, until it's killed. A
+//!   lease runs one or more. A capability's `Live` lives this long, and [`Lives`] holds every
+//!   selected one.
+//! - **Save:** what a snapshot captures, which never changes once it's returned. A capability's
+//!   `State` is kept in it, so it outlives processes and leases, and [`CapabilityStates`] holds
+//!   every one.
+//!
+//! [`lifetimes.mmd`](diagram:src/workspace/capabilities/diagrams/lifetimes.mmd)
 pub(crate) mod hibernation;
 pub(crate) mod network;
 #[cfg(test)]
@@ -46,7 +68,7 @@ pub(crate) enum ResumeFrom {
     Restore,
 }
 
-/// One addition to the secure core VM. An implementor is the workspace's selection as a value,
+/// One unit added to a VM's base. An implementor is the workspace's selection as a value,
 /// such as [`Network`]: fixed when the workspace is created, stored on its row and saved in every
 /// manifest, since a restore must start the same devices.
 trait Capability {
@@ -142,7 +164,7 @@ trait Capability {
     async fn close(live: Self::Live) -> Result<()>;
 }
 
-/// Every capability a workspace's VM is given beyond the secure core, fixed when the workspace
+/// Every capability a workspace's VM is given beyond its base, fixed when the workspace
 /// is created. Stored on the workspace's row and in every save's manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -50,8 +50,8 @@
 //! directly. Start at [`run`]; [`capacity`] tracks what this host has left to give, [`mod@claim`]
 //! serves one claim of a workspace, [`save`] names a save's objects and moves them, [`claim::guest_tools`]
 //! runs commands inside the guest, [`claim::guest_tools`] copies files in and out of it, [`tunnel`] is the tunnel listener, [`qemu`] is the VMs
-//! behind workspaces, with QEMU as the backend, and [`capabilities`] is what a workspace VM is
-//! given beyond the secure core, such as relay networking.
+//! behind workspaces, with QEMU as the backend, and [`capabilities`] organizes what a workspace
+//! VM is given beyond its base into units, such as relay networking.
 //!
 //! A workspace's life under one lease. A service that loses the lease or fails kills the VM
 //! without saving and lets the lease expire, so the next service to take the lease restores

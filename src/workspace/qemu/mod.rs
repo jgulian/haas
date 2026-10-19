@@ -5,8 +5,8 @@
 //! with [`Qemu::snapshot`], and is started again from a save's [`Manifest`] with
 //! [`Qemu::restore`]. A hibernation is a snapshot whose VM is then killed and whose save is
 //! flattened with [`Manifest::flatten`]. Callers name the directory a save's own files go in, and the manifest
-//! lists every file; the workspace service uploads them to the file store. Every VM runs the
-//! secure core plus the [capabilities](crate::workspace::capabilities) its configuration selects,
+//! lists every file; the workspace service uploads them to the file store. Every VM runs its
+//! base plus the [capabilities](crate::workspace::capabilities) its configuration selects,
 //! which these operations launch, run before each snapshot and after each resume, and close at
 //! the points [`Capability`](crate::workspace::capabilities) describes.
 //!

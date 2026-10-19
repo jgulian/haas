@@ -1,0 +1,27 @@
+sequenceDiagram
+    %% title: How long each part of a capability lives
+    participant WS as Workspace service
+    participant P as Provider (one per service)
+    participant H as Handle (one per lease)
+    participant L as Live (one per QEMU process)
+    participant S as State (one per save)
+    WS->>P: create at startup
+    activate P
+    Note over WS: take a workspace's lease
+    WS->>H: create for the lease
+    activate H
+    WS->>L: launch QEMU process 1
+    activate L
+    L->>S: before_snapshot returns the save's State
+    WS->>L: close as process 1 is killed, such as for a hibernation
+    deactivate L
+    Note over WS: a request wakes the workspace
+    WS->>L: launch QEMU process 2, restoring the save
+    activate L
+    S->>L: after_resume is given the save's State
+    WS->>L: close as process 2 is killed
+    deactivate L
+    Note over WS: release the lease
+    WS->>H: drop
+    deactivate H
+    Note over P,S: The Provider lives until the service stops. The State outlives every process and lease, so another host's service can restore from it.

@@ -66,7 +66,7 @@ pub(super) struct Config {
     pub(super) accelerator: Accelerator,
     pub(super) machine: String,
     pub(super) cpu: String,
-    /// What the VM is given beyond the secure core, which a restore launches again.
+    /// What the VM is given beyond its base, which a restore launches again.
     pub(super) capabilities: Capabilities,
 }
 

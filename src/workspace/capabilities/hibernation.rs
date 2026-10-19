@@ -36,7 +36,7 @@ impl Capability for Hibernation {
 
     type State = HibernationState;
 
-    /// Adds no devices: the guest agent it freezes through is part of the secure core.
+    /// Adds no devices: the guest agent it freezes through is part of the VM's base.
     fn launch(&self, _provider: &(), _handle: &(), _command: &mut Command) -> Result<()> {
         Ok(())
     }
