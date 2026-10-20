@@ -4,12 +4,12 @@ sequenceDiagram
     participant N as Network capability
     participant Q as QEMU
     loop each QEMU process the workspace service starts, for a build or a restore
-        %% span: machine::launch > capabilities::launch
+        %% span: process::launch > capabilities::launch
         WS->>WS: add each selected capability's devices to QEMU's command line [takes {{capabilities::launch}}]
         opt the workspace selected network
             %% span: capabilities::launch > network::launch
             WS->>N: launch the network capability [takes {{network::launch}}]
         end
-        %% span end: machine::launch > capabilities::launch
+        %% span end: process::launch > capabilities::launch
         WS->>Q: QEMU starts on the finished command line
     end

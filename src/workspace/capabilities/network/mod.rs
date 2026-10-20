@@ -26,7 +26,7 @@ use tracing::instrument;
 
 use self::socket::SocketAdapter;
 use super::{Capability, ResumeFrom};
-use crate::workspace::qemu::{Guest, GuestAgent, Nic, SnapshotPurpose};
+use crate::workspace::qemu::{Guest, Nic, Qga, SnapshotPurpose};
 
 pub use self::policy::NetworkPolicy;
 pub(crate) use self::tunnel::{Relay, Routed, TunnelStream};
@@ -203,7 +203,7 @@ impl Capability for Network {
         _live: &mut NetworkLive,
         _from: ResumeFrom,
         _state: NetworkState,
-        _guest_agent: &GuestAgent,
+        _qga: &Qga,
         _guest: &Guest,
     ) -> Result<()> {
         Ok(())
@@ -220,7 +220,7 @@ impl Capability for Network {
         &self,
         _live: &mut NetworkLive,
         _purpose: SnapshotPurpose,
-        _guest_agent: &GuestAgent,
+        _qga: &Qga,
         _guest: &Guest,
     ) -> Result<NetworkState> {
         Ok(NetworkState {})

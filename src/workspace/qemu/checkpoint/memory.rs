@@ -28,23 +28,16 @@ use std::{
     fs::File,
     io::{self, Write},
     num::NonZero,
-    os::{
-        fd::{AsRawFd, OwnedFd},
-        unix::fs::FileExt,
-    },
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     thread,
 };
 
 use anyhow::Result;
-use rustix::{
-    fs::{MemfdFlags, memfd_create},
-    io::{FdFlags, fcntl_setfd},
-};
-use tokio::{process::Command, task::spawn_blocking};
+use tokio::task::spawn_blocking;
 use tracing::{Span, instrument};
 
-use super::layout::MemoryFiles;
+use super::{super::process::ram::GuestRam, layout::MemoryFiles};
 
 /// The host's page size, in which QEMU maps a memfd's RAM.
 const PAGE: u64 = 4096;
@@ -52,59 +45,61 @@ const PAGE: u64 = 4096;
 /// How many pages are read or written at once.
 const CHUNK_PAGES: u64 = 256;
 
-/// The QEMU object ID of the guest's RAM backend.
-const BACKEND: &str = "guest-ram";
-
-/// The guest's RAM, a memfd QEMU maps shared as the guest's memory backend, and what the
-/// saved layers hold of it. It lives as long as the QEMU process that maps it.
+/// The layers saves keep of the guest's RAM, and each page's hash as they leave it.
 ///
 /// # Assumptions
 /// - `hashes` holds each page's hash as applying `layers` in order to zeroed RAM leaves it.
-pub(super) struct GuestRam {
-    file: File,
+pub(in super::super) struct RamLayers {
     /// The live chain's layers in `memory/`, first to last; empty before the first save.
     layers: Vec<String>,
     hashes: Vec<u64>,
 }
 
-impl GuestRam {
-    /// All-zero RAM of `bytes`, as a VM boots with, which no layer holds yet.
+impl RamLayers {
+    /// No layers of `ram`, as a VM boots with: all-zero RAM.
     ///
-    /// # Errors
-    /// - The memfd can't be created or sized.
-    pub(super) fn create(bytes: u64) -> Result<Self> {
-        let file = File::from(memfd_create("haas-guest-ram", MemfdFlags::CLOEXEC)?);
-        file.set_len(bytes)?;
-        let pages = usize::try_from(bytes / PAGE).expect("guest RAM fits in the address space");
+    /// # Assumptions
+    /// - `ram` is all zero.
+    pub(in super::super) fn new(ram: &GuestRam) -> Self {
+        let pages =
+            usize::try_from(ram.bytes() / PAGE).expect("guest RAM fits in the address space");
 
-        Ok(Self {
-            file,
+        Self {
             layers: Vec::new(),
             hashes: vec![hash(&[0; PAGE as usize]); pages],
-        })
+        }
     }
 
-    /// RAM of `bytes` holding what applying `layers` from `files` in order leaves, as a restore
-    /// starts with.
+    /// Applies `layers` from `files` in order to `ram`, as a restore starts with, and returns
+    /// them.
+    ///
+    /// # Assumptions
+    /// - `ram` is all zero.
     ///
     /// # Errors
-    /// - The memfd can't be created, or a layer can't be read.
+    /// - The memfd can't be copied, or a layer can't be read.
     #[instrument(skip_all)]
-    pub(super) async fn load(bytes: u64, files: &MemoryFiles, layers: Vec<String>) -> Result<Self> {
-        let mut ram = Self::create(bytes)?;
+    pub(super) async fn load(
+        ram: &GuestRam,
+        files: &MemoryFiles,
+        layers: Vec<String>,
+    ) -> Result<Self> {
+        let mut loaded = Self::new(ram);
+        let file = ram.file().try_clone()?;
         let paths: Vec<PathBuf> = layers.iter().map(|layer| files.file(layer)).collect();
-        ram.blocking(move |file, hashes| {
-            for path in paths {
-                apply(file, &File::open(path)?)?;
-            }
-            changed(file, hashes)?;
+        loaded
+            .blocking(move |hashes| {
+                for path in paths {
+                    apply(&file, &File::open(path)?)?;
+                }
+                changed(&file, hashes)?;
 
-            Ok(())
-        })
-        .await?;
-        ram.layers = layers;
+                Ok(())
+            })
+            .await?;
+        loaded.layers = layers;
 
-        Ok(ram)
+        Ok(loaded)
     }
 
     /// The live chain's layers in `memory/`, first to last.
@@ -112,34 +107,8 @@ impl GuestRam {
         &self.layers
     }
 
-    /// Adds to `command` the arguments that map this RAM as the guest's, through a copy of its
-    /// file descriptor that only the child inherits.
-    ///
-    /// # Errors
-    /// - The file descriptor can't be copied.
-    pub(super) fn add_to(&self, command: &mut Command) -> Result<()> {
-        let inherited = OwnedFd::from(self.file.try_clone()?);
-        let bytes = self.hashes.len() as u64 * PAGE;
-        command.args([
-            "-object",
-            &format!(
-                "memory-backend-file,id={BACKEND},size={bytes},mem-path=/proc/self/fd/{},share=on",
-                inherited.as_raw_fd()
-            ),
-            "-machine",
-            &format!("memory-backend={BACKEND}"),
-        ]);
-
-        // Only the child clears CLOEXEC; other concurrent spawns cannot inherit this FD.
-        unsafe {
-            command.pre_exec(move || fcntl_setfd(&inherited, FdFlags::empty()).map_err(Into::into));
-        }
-
-        Ok(())
-    }
-
-    /// Writes the pages that changed since the last save into the new layer `name` in `files`,
-    /// and adds it to the chain. The span records the layer's size as `bytes`.
+    /// Writes the pages of `ram` that changed since the last save into the new layer `name` in
+    /// `files`, and adds it to the chain. The span records the layer's size as `bytes`.
     ///
     /// # Assumptions
     /// - The guest's CPUs are stopped, and nothing writes the RAM until this returns.
@@ -147,15 +116,21 @@ impl GuestRam {
     /// # Errors
     /// - The RAM can't be read, or the layer can't be written.
     #[instrument(skip_all, fields(bytes))]
-    pub(super) async fn save(&mut self, files: &MemoryFiles, name: String) -> Result<()> {
+    pub(super) async fn save(
+        &mut self,
+        ram: &GuestRam,
+        files: &MemoryFiles,
+        name: String,
+    ) -> Result<()> {
+        let file = ram.file().try_clone()?;
         let path = files.file(&name);
         let bytes = self
-            .blocking(move |file, hashes| {
-                let pieces: Vec<Piece> = changed(file, hashes)?
+            .blocking(move |hashes| {
+                let pieces: Vec<Piece> = changed(&file, hashes)?
                     .into_iter()
                     .map(|run| Piece {
                         run,
-                        source: file,
+                        source: &file,
                         offset: run.first * PAGE,
                     })
                     .collect();
@@ -200,22 +175,21 @@ impl GuestRam {
         let name = MemoryFiles::layer(token, files.next_number().await?);
         let layers: Vec<PathBuf> = self.layers.iter().map(|layer| files.file(layer)).collect();
         let merged = files.file(&name);
-        self.blocking(move |_, hashes| merge_layers(&layers, &merged, hashes))
+        self.blocking(move |hashes| merge_layers(&layers, &merged, hashes))
             .await?;
         self.layers = vec![name];
 
         Ok(())
     }
 
-    /// Runs `work` on the RAM's file and page hashes on a blocking thread.
+    /// Runs `work` on the page hashes on a blocking thread.
     async fn blocking<T: Send + 'static>(
         &mut self,
-        work: impl FnOnce(&File, &mut [u64]) -> Result<T> + Send + 'static,
+        work: impl FnOnce(&mut [u64]) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let file = self.file.try_clone()?;
         let mut hashes = std::mem::take(&mut self.hashes);
         let (hashes, done) = spawn_blocking(move || {
-            let done = work(&file, &mut hashes);
+            let done = work(&mut hashes);
             (hashes, done)
         })
         .await

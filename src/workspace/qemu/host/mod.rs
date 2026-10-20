@@ -1,11 +1,12 @@
 //! Host command, polling and timeout helpers shared by every part of the QEMU backend.
+pub(super) mod qemu_img;
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, ensure};
 use std::{future::Future, path::Path, time::Duration};
 
-use super::control::quote;
+use super::process::guest::quote;
 use tokio::{
     process::Command,
     time::{sleep, timeout},

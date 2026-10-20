@@ -7,7 +7,7 @@ use tokio::process::Command;
 use tracing::{Instrument, info_span, instrument};
 
 use super::{Capability, ResumeFrom};
-use crate::workspace::qemu::{Guest, GuestAgent, SnapshotPurpose};
+use crate::workspace::qemu::{Guest, Qga, SnapshotPurpose};
 
 /// Flushes and freezes the guest's filesystems before a hibernation, and thaws them when a
 /// restore resumes the guest from it.
@@ -57,11 +57,11 @@ impl Capability for Hibernation {
         _live: &mut (),
         _from: ResumeFrom,
         state: HibernationState,
-        guest_agent: &GuestAgent,
+        qga: &Qga,
         _guest: &Guest,
     ) -> Result<()> {
         if state.frozen {
-            guest_agent.thaw().instrument(info_span!("thaw")).await?;
+            qga.thaw().instrument(info_span!("thaw")).await?;
         }
 
         Ok(())
@@ -82,7 +82,7 @@ impl Capability for Hibernation {
         &self,
         _live: &mut (),
         purpose: SnapshotPurpose,
-        guest_agent: &GuestAgent,
+        qga: &Qga,
         guest: &Guest,
     ) -> Result<HibernationState> {
         if purpose == SnapshotPurpose::Checkpoint {
@@ -94,10 +94,7 @@ impl Capability for Hibernation {
             .instrument(info_span!("guest_sync"))
             .await?;
         ensure!(synced.success(), "guest sync failed: {}", synced.stderr);
-        guest_agent
-            .freeze()
-            .instrument(info_span!("fsfreeze"))
-            .await?;
+        qga.freeze().instrument(info_span!("fsfreeze")).await?;
 
         Ok(HibernationState { frozen: true })
     }

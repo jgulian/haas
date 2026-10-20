@@ -1,3 +1,5 @@
+mod workspace_disk;
+
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use tracing::instrument;
@@ -9,12 +11,13 @@ use crate::{
 
 use super::{
     Accelerator, ImageMetadata, Qemu,
+    checkpoint::{
+        Chains,
+        layout::{DiskChains, DiskFiles, ImageFiles},
+    },
     config::Config,
-    disk,
-    host::{copy_sync, sync_file},
-    layout::{DiskChains, DiskFiles, ImageFiles, Runtime},
-    machine::Machine,
-    memory::GuestRam,
+    host::{copy_sync, qemu_img, sync_file},
+    process::{Process, layout::Runtime, ram::GuestRam},
 };
 
 /// Configuration for a first spawn from a base image.
@@ -102,13 +105,15 @@ impl QemuBuilder {
         let directory = tokio::fs::canonicalize(directory)
             .await
             .context("VM directory must exist")?;
-        let (chains, platform) = self.prepare(archive, &directory, token).await?;
+        let (disks, platform) = self.prepare(archive, &directory, token).await?;
         let ram = GuestRam::create(self.config.ram_bytes())?;
+        let drives = disks.drives(&directory);
+        let chains = Chains::boot(disks, &ram);
 
-        let (machine, guest) = Machine::launch(
+        let (process, guest) = Process::launch(
             self.config,
             directory,
-            chains,
+            drives,
             ram,
             None,
             token,
@@ -118,7 +123,11 @@ impl QemuBuilder {
         )
         .await?;
 
-        Ok(Qemu { machine, guest })
+        Ok(Qemu {
+            process,
+            guest,
+            chains,
+        })
     }
 
     /// Creates a new VM's disks, named with `token`, its image files and runtime in
@@ -152,12 +161,12 @@ impl QemuBuilder {
         if self.overlay {
             let input = tokio::fs::canonicalize(&self.disk).await?;
             let input = input.to_str().context("Disk paths are UTF-8")?;
-            disk::create_overlay(input, "qcow2", &os).await?;
+            qemu_img::create_overlay(input, "qcow2", &os).await?;
         } else {
-            disk::convert(&self.disk, Some("qcow2"), "qcow2", &os).await?;
+            qemu_img::convert(&self.disk, Some("qcow2"), "qcow2", &os).await?;
         }
 
-        disk::create_workspace(archive, &disks.file(&chains.workspace[0])).await?;
+        workspace_disk::create(archive, &disks.file(&chains.workspace[0])).await?;
 
         let image = ImageFiles::of(directory);
         tokio::fs::create_dir(image.path()).await?;

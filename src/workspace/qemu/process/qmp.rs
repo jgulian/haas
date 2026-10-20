@@ -3,7 +3,7 @@ mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{path::Path, sync::Arc};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     net::{
@@ -13,23 +13,26 @@ use tokio::{
     time::timeout,
 };
 
-use super::super::host::CONTROL_TIMEOUT;
+use super::{super::host::CONTROL_TIMEOUT, Sockets};
 
 /// The QMP socket of one running QEMU process.
 ///
 /// Hides the QMP handshake: each request opens its own connection, so callers
 /// never hold connection state.
-pub(crate) struct Qmp {
-    socket: PathBuf,
+pub(in super::super) struct Qmp {
+    /// Shared with [`super::Qga`], so the socket's directory lasts as long as either client.
+    sockets: Arc<Sockets>,
 }
 
 impl Qmp {
-    pub(crate) fn new(socket: PathBuf) -> Self {
-        Self { socket }
+    pub(super) fn new(sockets: &Arc<Sockets>) -> Self {
+        Self {
+            sockets: Arc::clone(sockets),
+        }
     }
 
-    pub(crate) fn socket(&self) -> &Path {
-        &self.socket
+    pub(in super::super) fn socket(&self) -> &Path {
+        self.sockets.qmp()
     }
 
     /// Runs one QMP command and returns its `return` value.
@@ -37,10 +40,10 @@ impl Qmp {
     /// # Errors
     /// - Connection failures, a malformed reply, a QMP error reply, or no reply within
     ///   [`CONTROL_TIMEOUT`].
-    pub(crate) async fn execute(&self, command: &str, arguments: Value) -> Result<Value> {
+    pub(in super::super) async fn execute(&self, command: &str, arguments: Value) -> Result<Value> {
         timeout(
             CONTROL_TIMEOUT,
-            qmp_request(&self.socket, command, arguments),
+            qmp_request(self.sockets.qmp(), command, arguments),
         )
         .await
         .context("QMP timeout")?
@@ -49,7 +52,7 @@ impl Qmp {
 
 // Connecting per command keeps QMP stateless: QEMU serves one QMP client at a
 // time, so a held connection would lock out external clients.
-pub(crate) async fn qmp_request(path: &Path, command: &str, arguments: Value) -> Result<Value> {
+pub(super) async fn qmp_request(path: &Path, command: &str, arguments: Value) -> Result<Value> {
     let (reader, mut writer) = UnixStream::connect(path).await?.into_split();
     let mut lines = BufReader::new(reader).lines();
     let greeting: Value =

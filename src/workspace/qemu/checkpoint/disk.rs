@@ -1,10 +1,16 @@
+//! Host-side disk files; nothing here touches a running VM.
+//!
+//! A disk chain is a list of file names in `disks/`, base first. Every chain is
+//! non-empty, and every file after the first is a qcow2 overlay backed by the one
+//! before it.
+//!
 //! Growing and flattening the qcow2/raw disk chains of a VM directory.
 use anyhow::{Context, Result};
 use tracing::instrument;
 
 use super::{
-    super::layout::{DiskChains, DiskFiles, disk_format},
-    qemu_img,
+    super::host::qemu_img,
+    layout::{DiskChains, DiskFiles, disk_format},
 };
 
 /// Creates an empty qcow2 overlay named with `token` and `number` on each chain and returns the
@@ -16,7 +22,7 @@ use super::{
 /// # Errors
 /// - `qemu-img` fails or times out.
 #[instrument(skip_all)]
-pub(crate) async fn overlays(
+pub(super) async fn overlays(
     disks: &DiskFiles,
     chains: &DiskChains,
     token: i64,
@@ -44,7 +50,7 @@ pub(crate) async fn overlays(
 /// # Errors
 /// - `qemu-img` fails or times out.
 #[instrument(skip_all)]
-pub(crate) async fn flatten(
+pub(super) async fn flatten(
     disks: &DiskFiles,
     chains: &DiskChains,
     token: i64,

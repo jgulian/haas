@@ -10,15 +10,18 @@
 //! which these operations launch, run before each snapshot and after each resume, and close at
 //! the points [`Capability`](crate::workspace::capabilities) describes.
 //!
-//! Start with [`Qemu`], which ties a running [`machine::Machine`] to its guest channel:
-//! - [`machine`]: the running QEMU process, its control clients, and the primitives saves use.
+//! Start with [`Qemu`], which ties a running [`process::Process`] to its guest channel:
+//! - [`process`]: the running QEMU process, its control clients, and the primitives saves use;
+//!   the child process and its command line.
 //! - [`checkpoint`]: snapshotting and restoring a machine, and save manifests.
-//! - [`process`]: the child process and its command line.
-//! - [`control`]: QMP and guest agent clients for a running VM, and the guest it runs
-//!   commands in through the `exec` guest channel.
-//! - [`disk`]: host disk files, from `qemu-img` chains to the ext4 workspace disk.
-//! - [`memory`]: the guest's RAM, shared with QEMU, and the layers saves keep of it.
-//! - [`layout`]: where QEMU's files live inside a VM directory.
+//! - [`process::qmp`], [`process::qga`] and [`process::guest`]: QMP and guest agent
+//!   clients for a running VM, and the guest it runs commands in through the `exec` guest
+//!   channel.
+//! - `checkpoint::disk`, [`host::qemu_img`] and [`builder`]: host disk files, from
+//!   `qemu-img` chains to the ext4 workspace disk.
+//! - [`checkpoint::memory`]: the guest's RAM, shared with QEMU, and the layers saves keep of it.
+//! - [`process::layout`] and [`checkpoint::layout`]: where QEMU's files live inside a VM
+//!   directory.
 //! - [`image`]: guest images, built on demand from recipes and named by their content.
 //! - [`host`] and [`config`]: shared helpers, timeouts and configuration.
 //!
@@ -31,7 +34,7 @@
 //! file and layers on top of it, each holding only what changed since the layer below. QEMU
 //! writes only to the top layer. A save keeps the current files unchanged by putting a new,
 //! empty layer on top for later writes. A save also includes the guest's memory: its RAM as a
-//! chain of layers that each hold the pages changed since the one before, as [`memory`]
+//! chain of layers that each hold the pages changed since the one before, as [`checkpoint::memory`]
 //! explains, and its device state, written to a `memory.bin` file. QEMU calls writing and
 //! reading that file "migration", but nothing moves between machines.
 //!
@@ -50,13 +53,8 @@
 mod builder;
 mod checkpoint;
 mod config;
-mod control;
-mod disk;
 mod host;
 mod image;
-mod layout;
-mod machine;
-mod memory;
 mod process;
 
 use anyhow::Result;
@@ -75,13 +73,12 @@ use crate::{
 pub use builder::QemuBuilder;
 pub use checkpoint::{Manifest, SnapshotPurpose};
 pub use config::Accelerator;
-pub(crate) use config::Nic;
-pub use control::{CommandOutput, Guest};
-pub(crate) use control::{GuestAgent, quote};
+pub(crate) use config::{GUEST_WORKSPACE, Nic};
 pub use image::{Base, ImageMetadata, Recipe, VmImage, VmImageCache};
-pub(crate) use layout::GUEST_WORKSPACE;
+pub use process::guest::{CommandOutput, Guest};
+pub(crate) use process::{guest::quote, qga::Qga};
 
-use self::machine::Machine;
+use self::{checkpoint::Chains, process::Process};
 
 /// One running VM.
 ///
@@ -89,8 +86,9 @@ use self::machine::Machine;
 /// while a save has the guest's CPUs stopped. Dropping it kills a still-running child as a
 /// fallback; call `kill` to await and reap termination.
 pub struct Qemu {
-    machine: Machine,
+    process: Process,
     guest: Guest,
+    chains: Chains,
 }
 
 impl Qemu {
@@ -99,7 +97,7 @@ impl Qemu {
     }
 
     pub fn qmp_socket_path(&self) -> &Path {
-        self.machine.qmp.socket()
+        self.process.qmp.socket()
     }
 
     /// Takes a crash-consistent save for `purpose`, as [`checkpoint::snapshot`] describes:
@@ -114,7 +112,8 @@ impl Qemu {
         capability_provider: &CapabilityProvider,
     ) -> Manifest {
         checkpoint::snapshot(
-            &mut self.machine,
+            &mut self.process,
+            &mut self.chains,
             &self.guest,
             capability_provider,
             save,
@@ -147,7 +146,7 @@ impl Qemu {
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
     ) -> Result<Self> {
-        let (machine, guest) = checkpoint::restore(
+        let (process, guest, chains) = checkpoint::restore(
             &manifest,
             directory,
             token,
@@ -155,19 +154,22 @@ impl Qemu {
             capability_handles,
         )
         .await?;
-        let mut vm = Self { machine, guest };
-        vm.machine
-            .process
+        let mut vm = Self {
+            process,
+            guest,
+            chains,
+        };
+        vm.process
             .lives
             .after_resume(
                 capability_provider,
                 ResumeFrom::Restore,
                 manifest.capabilities,
-                &vm.machine.guest_agent,
+                &vm.process.qga,
                 &vm.guest,
             )
             .await?;
-        vm.machine.set_clock().await?;
+        vm.process.set_clock().await?;
 
         Ok(vm)
     }
@@ -183,36 +185,35 @@ impl Qemu {
     /// # Panics
     /// - `name` was declared already on this VM, as `exec` is.
     pub fn channel(&self, name: &'static str) -> ChannelEnd {
-        self.machine.channels.declare(name)
+        self.process.channels.declare(name)
     }
 
-    /// Waits until the guest is ready, as [`Machine::wait_until_ready`] describes, within
+    /// Waits until the guest is ready, as [`Process::wait_until_ready`] describes, within
     /// [`GUEST_BOOT_LIMIT`] of a boot or [`GUEST_RESUME_LIMIT`] of a restore. Then, for a
     /// spawned VM, resumes its capabilities from `capability_provider`, as each must be once its
     /// guest first answers. A restored VM's capabilities already resumed in [`Qemu::restore`].
     ///
     /// # Errors
-    /// - The guest isn't ready in time, as [`Machine::wait_until_ready`] lists, or a capability
+    /// - The guest isn't ready in time, as [`Process::wait_until_ready`] lists, or a capability
     ///   fails to resume.
     #[instrument(skip_all)]
     pub async fn wait_until_ready(
         &mut self,
         capability_provider: &CapabilityProvider,
     ) -> Result<()> {
-        if self.machine.process.lives.first_resume() == ResumeFrom::Restore {
-            return self.machine.wait_until_ready(GUEST_RESUME_LIMIT).await;
+        if self.process.lives.first_resume() == ResumeFrom::Restore {
+            return self.process.wait_until_ready(GUEST_RESUME_LIMIT).await;
         }
 
-        self.machine.wait_until_ready(GUEST_BOOT_LIMIT).await?;
+        self.process.wait_until_ready(GUEST_BOOT_LIMIT).await?;
 
-        self.machine
-            .process
+        self.process
             .lives
             .after_resume(
                 capability_provider,
                 ResumeFrom::Boot,
                 CapabilityStates::default(),
-                &self.machine.guest_agent,
+                &self.process.qga,
                 &self.guest,
             )
             .await
@@ -223,7 +224,7 @@ impl Qemu {
     /// # Errors
     /// - The guest agent fails.
     pub async fn time(&self) -> Result<SystemTime> {
-        self.machine.time().await
+        self.process.time().await
     }
 
     /// What this VM's QEMU process has used on the host since it started; a restored VM starts
@@ -232,11 +233,11 @@ impl Qemu {
     /// # Errors
     /// - The process's cgroup or `/proc` files can't be read.
     pub fn usage(&self) -> Result<Usage> {
-        self.machine.usage()
+        self.process.usage()
     }
 
     #[instrument(skip_all)]
     pub async fn kill(mut self) -> Result<()> {
-        self.machine.kill().await
+        self.process.kill().await
     }
 }

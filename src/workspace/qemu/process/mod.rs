@@ -2,148 +2,257 @@
 //!
 //! Starts QEMU and owns what must live as long as it does, including the host cgroup that
 //! measures it and what its capabilities' launch started; talking to the running process
-//! belongs to [`super::control`].
+//! belongs to [`qmp`], [`qga`] and [`guest`].
+//!
+//! One running QEMU process and the control channels into it: launching it, the primitives
+//! saves are built from, and stopping it. Saves themselves live in [`super::checkpoint`].
+//!
+//! Clients for the channels into a running VM, one per channel.
+//!
+//! Each client wraps one protocol and treats every reply as untrusted. None of them track VM
+//! state; [`Process`] and [`super::checkpoint`] decide when they may be used. [`guest`]
+//! runs commands on the `exec` guest channel, which [`crate::workspace::channel`] carries.
 mod cgroup;
 mod command;
+pub(super) mod guest;
+pub(super) mod layout;
+pub(super) mod qga;
+pub(super) mod qmp;
+pub(super) mod ram;
 #[cfg(test)]
 mod tests;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::TempDir;
-use tokio::process::Child;
+use tokio::{process::Child, time::timeout};
+use tracing::{Instrument, info_span, instrument};
 
 use crate::{
     database::Usage,
     workspace::{
         capabilities::{CapabilityHandles, CapabilityProvider, Lives},
-        channel::VsockDevice,
+        channel::{Connection, VsockDevice},
     },
 };
 
-use self::cgroup::Cgroup;
+pub(super) use self::command::{Drive, Drives};
+use self::{
+    cgroup::Cgroup,
+    guest::{EXEC, Guest},
+    layout::Logs,
+    qga::Qga,
+    qmp::{Qmp, qmp_request},
+    ram::GuestRam,
+};
 use super::{
     config::Config,
-    layout::{DiskChains, Logs},
-    memory::GuestRam,
+    host::{QMP_PROBE_TIMEOUT, QMP_STARTUP_TIMEOUT, poll},
 };
 
 /// Longest byte length (including the NUL terminator) `sockaddr_un.sun_path` holds on Linux.
 const SUN_PATH_LIMIT: usize = 108;
 
 /// The temporary directory holding a QEMU process's QMP and guest agent sockets, kept short so
-/// their paths fit in a Unix socket address wherever the VM directory is. Removed when dropped.
-pub(super) struct Sockets {
-    directory: TempDir,
+/// their paths fit in a Unix socket address wherever the VM directory is. Removed once both
+/// [`Qmp`] and [`Qga`], which share it, are dropped.
+struct Sockets {
+    qmp: PathBuf,
+    qga: PathBuf,
+    /// Holds the directory `qmp` and `qga` are in until this is dropped.
+    _directory: TempDir,
 }
 
 impl Sockets {
     /// # Errors
     /// - The directory cannot be created, or a socket path exceeds the Unix socket limit.
     fn create() -> Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("haas-qmp-")
+            .tempdir()
+            .context("create QMP socket directory")?;
         let sockets = Self {
-            directory: tempfile::Builder::new()
-                .prefix("haas-qmp-")
-                .tempdir()
-                .context("create QMP socket directory")?,
+            qmp: directory.path().join("qmp.sock"),
+            qga: directory.path().join("qga.sock"),
+            _directory: directory,
         };
-        ensure_socket_path_fits(&sockets.qmp())?;
-        ensure_socket_path_fits(&sockets.guest_agent())?;
+        ensure_socket_path_fits(&sockets.qmp)?;
+        ensure_socket_path_fits(&sockets.qga)?;
 
         Ok(sockets)
     }
 
-    pub(super) fn qmp(&self) -> PathBuf {
-        self.directory.path().join("qmp.sock")
+    fn qmp(&self) -> &Path {
+        &self.qmp
     }
 
-    pub(super) fn guest_agent(&self) -> PathBuf {
-        self.directory.path().join("qga.sock")
+    fn qga(&self) -> &Path {
+        &self.qga
     }
 }
 
-/// A running QEMU child, the disk chains whose tops it writes, the guest RAM it maps, and what
-/// its capabilities' launch started.
+/// A running QEMU child, the guest RAM it maps, and what its capabilities' launch started.
 ///
-/// Owns the child (killed on drop), the cgroup it runs in, its control sockets, the guest's
-/// RAM, and its capabilities' live state.
+/// Owns the child (killed on drop), the cgroup it runs in, the guest's RAM, and its
+/// capabilities' live state.
 ///
-/// # Assumptions
-/// - `disks` always names the chains QEMU is currently writing to.
+/// The running VM behind a `Qemu` handle: the QEMU child, the clients for its QMP and guest
+/// agent channels, its guest channels, and what every save of it records.
 pub(super) struct Process {
-    pub(super) child: Child,
-    pub(super) disks: DiskChains,
+    child: Child,
     pub(super) ram: GuestRam,
     /// Empty once closed.
     pub(super) lives: Lives,
     cgroup: Cgroup,
-    pub(super) sockets: Sockets,
     /// QEMU's stderr, in the VM directory's logs.
-    pub(super) log: PathBuf,
+    log: PathBuf,
+    pub(super) qmp: Qmp,
+    pub(super) qga: Qga,
+    pub(super) channels: Connection,
+    pub(super) config: Config,
+    /// The running QEMU's version, which a restore must match.
+    pub(super) version: Value,
+    pub(super) directory: PathBuf,
+    /// Part of the name of every disk file this VM creates.
+    pub(super) token: i64,
+    pub(super) platform: String,
 }
 
 impl Process {
-    /// Starts QEMU on the tops of `disks` with `ram` as the guest's RAM, with the guest
+    /// Starts QEMU on `drives` with `ram` as the guest's RAM, with the capabilities `config`
+    /// selects launched from `capability_provider`, and waits until QMP answers. Returns the
+    /// process and its guest, reached through the `exec` guest channel on the CID a new
+    /// [`VsockDevice`] draws.
+    ///
+    /// With `restore_version`, QEMU waits paused for incoming migration instead of booting.
+    ///
+    /// Starts QEMU on `drives` with `ram` as the guest's RAM, with the guest
     /// channels' `vsock` device and the capabilities `config` selects launched from
     /// `capability_provider` and bound to `capability_handles`; with `incoming`, it waits
     /// paused for migration. Its logs take the
     /// next number in the VM directory's logs.
     ///
+    /// # Assumptions
+    /// - The runtime directory exists and is empty; `drives` exist.
+    ///
     /// # Errors
+    /// - Invalid `config`, the host has no vsock, a capability fails to launch, or the RAM
+    ///   can't be shared.
+    /// - QEMU fails to start, exits, or does not answer QMP in time; the error includes its log.
+    /// - The running QEMU's version differs from `restore_version`.
     /// - The socket directory cannot be created, or its paths exceed the Unix socket limit.
     /// - The logs can't be listed, paths are not UTF-8, the log file cannot be created, a
     ///   capability fails to launch, the RAM's file descriptor can't be copied, or QEMU cannot
     ///   be spawned.
     /// - QEMU's cgroup can't be created; QEMU is killed.
+    #[instrument(skip_all)]
     #[expect(
         clippy::too_many_arguments,
         reason = "Each service is passed on its own"
     )]
-    pub(super) fn spawn(
-        config: &Config,
-        directory: &Path,
-        disks: DiskChains,
+    pub(super) async fn launch(
+        config: Config,
+        directory: PathBuf,
+        drives: Drives,
         ram: GuestRam,
-        vsock: &VsockDevice,
-        incoming: bool,
+        restore_version: Option<&Value>,
+        token: i64,
+        platform: String,
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
-    ) -> Result<Self> {
-        let sockets = Sockets::create()?;
-        let logs = Logs::of(directory);
+    ) -> Result<(Self, Guest)> {
+        let (vsock, accepted) = VsockDevice::listen()?;
+        let channels = Connection::start(accepted);
+        let guest = Guest::new(channels.declare(EXEC));
+        let sockets = Arc::new(Sockets::create()?);
+        let logs = Logs::of(&directory);
         let number = logs.next_number()?;
         let (mut cmd, lives) = command::build(
-            config,
-            directory,
-            &disks,
+            &config,
+            &directory,
+            &drives,
             &ram,
             &sockets,
-            vsock,
+            &vsock,
             capability_provider,
             capability_handles,
-            incoming,
+            restore_version.is_some(),
             number,
         )?;
 
-        let child = cmd.spawn().context("launch qemu-system-x86_64")?;
+        let mut child = cmd.spawn().context("launch qemu-system-x86_64")?;
         let cgroup = Cgroup::create(
             child
                 .id()
                 .expect("A child that was never waited on has a PID"),
         )?;
+        let log = logs.qemu(number);
 
-        Ok(Self {
+        let version = wait_for_qmp(&mut child, sockets.qmp(), &log).await?;
+        if let Some(expected) = restore_version {
+            ensure!(
+                &version == expected,
+                "checkpoint requires matching QEMU version: {expected}, got {version}"
+            );
+        }
+
+        let qmp = Qmp::new(&sockets);
+        let qga = Qga::new(&sockets);
+
+        let process = Self {
             child,
-            disks,
             ram,
             lives,
             cgroup,
-            sockets,
-            log: logs.qemu(number),
-        })
+            log,
+            qmp,
+            qga,
+            channels,
+            config,
+            version,
+            directory,
+            token,
+            platform,
+        };
+
+        Ok((process, guest))
+    }
+
+    /// Waits until the guest is ready, for at most `limit`: until haas-agent's end of the
+    /// `exec` channel has connected to this process's channels. On a boot it starts once
+    /// qemu-guest-agent and the guest contract are up; on a restore it reconnects as soon as
+    /// the restore resets its old connection.
+    ///
+    /// # Errors
+    /// - QEMU exits, the guest breaks its channels' protocol, or `limit` passes.
+    pub(super) async fn wait_until_ready(&mut self, limit: Duration) -> Result<()> {
+        let connected = self.channels.connected(EXEC);
+        let child = &mut self.child;
+        let ready = self.channels.unless_ended(async {
+            tokio::select! {
+                connected = connected => connected,
+                status = child.wait() => Err(anyhow!("QEMU exited: {status:?}")),
+            }
+        });
+
+        timeout(limit, ready)
+            .await
+            .with_context(|| format!("The guest wasn't ready within {limit:?}"))??
+    }
+
+    /// The guest's clock, read through the guest agent.
+    ///
+    /// # Errors
+    /// - The guest agent fails.
+    pub(super) async fn time(&self) -> Result<SystemTime> {
+        let nanos = self.qga.time().await?;
+
+        Ok(UNIX_EPOCH + Duration::from_nanos(nanos))
     }
 
     /// What QEMU has used so far: its cgroup's CPU and stall times, and its peak resident
@@ -181,7 +290,7 @@ impl Process {
     /// # Errors
     /// - A capability fails to close, QEMU can't be killed, or its cgroup can't be removed.
     ///   QEMU is killed even when a capability failed.
-    pub(super) async fn terminate(&mut self) -> Result<()> {
+    pub(super) async fn kill(&mut self) -> Result<()> {
         let closed = std::mem::take(&mut self.lives).close().await;
         match self.child.try_wait().context("check QEMU")? {
             Some(status) => tracing::error!(
@@ -194,6 +303,70 @@ impl Process {
 
         closed
     }
+
+    /// Stops the guest's CPUs.
+    ///
+    /// # Errors
+    /// - QMP fails.
+    pub(super) async fn stop(&self) -> Result<()> {
+        self.qmp
+            .execute("stop", json!({}))
+            .instrument(info_span!("stop"))
+            .await?;
+
+        Ok(())
+    }
+
+    /// Restarts the guest's CPUs and sets its clock.
+    ///
+    /// # Errors
+    /// - QMP or the guest agent fails.
+    pub(super) async fn resume(&self) -> Result<()> {
+        self.qmp
+            .execute("cont", json!({}))
+            .instrument(info_span!("cont"))
+            .await?;
+
+        self.set_clock().await
+    }
+
+    /// Sets the guest's clock to this host's. A guest's clock stands still while its CPUs are
+    /// stopped, so it falls behind by every pause and resumes a save at the time it was taken.
+    ///
+    /// # Errors
+    /// - The guest agent fails.
+    pub(super) async fn set_clock(&self) -> Result<()> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        self.qga
+            .set_time(now.as_nanos() as u64)
+            .instrument(info_span!("set_clock"))
+            .await
+    }
+}
+
+/// Waits for the QMP socket to answer and returns the QEMU version.
+async fn wait_for_qmp(child: &mut Child, socket: &Path, log: &Path) -> Result<Value> {
+    poll(QMP_STARTUP_TIMEOUT, "QMP startup timed out", || {
+        let exited = child.try_wait();
+
+        async move {
+            if let Some(status) = exited? {
+                bail!(
+                    "QEMU exited {status}: {}",
+                    tokio::fs::read_to_string(log).await?
+                );
+            }
+
+            let version = timeout(
+                QMP_PROBE_TIMEOUT,
+                qmp_request(socket, "query-version", json!({})),
+            )
+            .await;
+
+            Ok(version.ok().and_then(Result::ok))
+        }
+    })
+    .await
 }
 
 fn ensure_socket_path_fits(path: &Path) -> Result<()> {

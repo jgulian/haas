@@ -6,9 +6,11 @@ use std::{path::Path, time::Duration};
 use tokio::time::{sleep, timeout};
 use tracing::instrument;
 
-use super::super::{
-    control::Qmp,
-    host::{OP_TIMEOUT, poll, shell_path},
+use super::{
+    super::{
+        host::{OP_TIMEOUT, poll, shell_path},
+        process::qmp::Qmp,
+    },
     layout::{DiskChains, DiskFiles, OS_DISK, WORKSPACE_DISK},
 };
 
@@ -20,7 +22,7 @@ use super::super::{
 /// # Errors
 /// - Paths are not UTF-8, or QMP rejects the transaction.
 #[instrument(skip_all)]
-pub(crate) async fn snapshot(qmp: &Qmp, disks: &DiskFiles, overlays: &DiskChains) -> Result<()> {
+pub(super) async fn snapshot(qmp: &Qmp, disks: &DiskFiles, overlays: &DiskChains) -> Result<()> {
     let action = |device: &str, chain: &[String]| -> Result<Value> {
         let file = disks.file(chain.last().expect("disk chains are never empty"));
         let file = file.to_str().context("Disk paths must be UTF-8")?;
@@ -51,7 +53,7 @@ pub(crate) async fn snapshot(qmp: &Qmp, disks: &DiskFiles, overlays: &DiskChains
 /// # Errors
 /// - QMP or migration failures, or the migration or its writer exceeding the timeout.
 ///   The migration is cancelled and awaited first, so CPUs may be safely resumed.
-pub(crate) async fn save_memory(qmp: &Qmp, memory: &Path) -> Result<()> {
+pub(super) async fn save_memory(qmp: &Qmp, memory: &Path) -> Result<()> {
     let migrated = migrate(qmp, memory).await;
     if migrated.is_err() {
         cancel_migration(qmp).await?;
@@ -65,7 +67,7 @@ pub(crate) async fn save_memory(qmp: &Qmp, memory: &Path) -> Result<()> {
 /// # Errors
 /// - QMP failures, QEMU entering an error state, or the load exceeding the timeout.
 #[instrument(skip_all)]
-pub(crate) async fn load(qmp: &Qmp, memory: &Path) -> Result<()> {
+pub(super) async fn load(qmp: &Qmp, memory: &Path) -> Result<()> {
     let uri = format!("exec:cat {}", shell_path(memory)?);
     ignore_shared_ram(qmp).await?;
     qmp.execute("migrate-incoming", json!({ "uri": uri }))

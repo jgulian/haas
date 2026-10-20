@@ -18,20 +18,20 @@ sequenceDiagram
             WS->>G: prepare each selected capability for the snapshot while the guest still runs [takes {{capabilities::before_snapshot}}]
             %% span: checkpoint::snapshot > checkpoint::begin
             WS->>D: delete host disk files the running VM's disks no longer use, which no committed save needs [takes {{checkpoint::begin}}]
-            %% span: checkpoint::snapshot > chain::overlays
-            WS->>D: create a new, empty layer for each disk [takes {{chain::overlays}}]
-            %% span: checkpoint::pause > machine::stop
-            WS->>Q: pause the CPUs [takes {{machine::stop}}]
+            %% span: checkpoint::snapshot > disk::overlays
+            WS->>D: create a new, empty layer for each disk [takes {{disk::overlays}}]
+            %% span: checkpoint::pause > process::stop
+            WS->>Q: pause the CPUs [takes {{process::stop}}]
             %% span: checkpoint::pause > migration::snapshot
             WS->>Q: send new writes to the new layers, which leaves the old top layers unchanged [takes {{migration::snapshot}}]
             %% span: checkpoint::pause > migration::migrate
             Q->>D: write the device state to memory.bin [takes {{migration::migrate}}]
             %% span: checkpoint::pause > memory::save
             WS->>D: write the RAM pages that changed since the last save into a new layer [takes {{memory::save}}]
-            %% span: checkpoint::pause > machine::cont
-            WS->>Q: start the CPUs again [takes {{machine::cont}}]
-            %% span: checkpoint::pause > machine::set_clock
-            WS->>G: set the clock, which stood still while paused [takes {{machine::set_clock}}]
+            %% span: checkpoint::pause > process::cont
+            WS->>Q: start the CPUs again [takes {{process::cont}}]
+            %% span: checkpoint::pause > process::set_clock
+            WS->>G: set the clock, which stood still while paused [takes {{process::set_clock}}]
             %% span: checkpoint::snapshot > capabilities::after_resume
             WS->>G: resume each selected capability again [takes {{capabilities::after_resume}}]
             opt the RAM layers after the first hold more than it

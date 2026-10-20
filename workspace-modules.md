@@ -23,26 +23,24 @@ workspace
 │   └── stream               helper
 ├── qemu
 │   ├── builder
-│   ├── machine
-│   ├── checkpoint
-│   │   └── migration
-│   ├── memory
-│   ├── disk
-│   │   ├── chain
-│   │   ├── qemu_img         helper
-│   │   └── workspace
+│   │   └── workspace_disk
 │   ├── process
 │   │   ├── command
-│   │   └── cgroup
-│   ├── control
+│   │   ├── cgroup
+│   │   ├── qmp
+│   │   ├── qga
 │   │   ├── guest
-│   │   ├── guest_agent
-│   │   └── qmp
+│   │   ├── ram
+│   │   └── layout           live files
+│   ├── checkpoint
+│   │   ├── disk
+│   │   ├── memory
+│   │   ├── migration
+│   │   └── layout           checkpointed files
 │   ├── image
 │   │   └── recipe
-│   ├── layout               helper
 │   ├── config               helper
-│   └── host                 helper (takes vm::fs)
+│   └── host                 helper
 └── capabilities
     ├── hibernation
     └── network
@@ -118,113 +116,105 @@ workspace
 
 ## `workspace::qemu`
 
-- **Responsibility:** manages the interactions with the QEMU process: starting it, controlling
-  it through QMP and the guest agent, and stopping it.
+- **Responsibility:** Provides VMs on QEMU that can be created, saved and restored.
 - **Guarantees:**
+
+> **Note:** `process` now manages the QEMU process and talking to it, so this line no longer
+> says that.
 
 ### `workspace::qemu::builder`
 
-- **Responsibility:**
+- **Responsibility:** Creates a new VM from an image and a workspace archive.
 - **Guarantees:**
 
-### `workspace::qemu::machine`
+#### `workspace::qemu::builder::workspace_disk`
 
-- **Responsibility:**
-- **Guarantees:**
-
-### `workspace::qemu::checkpoint`
-
-- **Responsibility:**
-- **Guarantees:**
-
-#### `workspace::qemu::checkpoint::migration`
-
-- **Responsibility:**
-- **Guarantees:**
-
-### `workspace::qemu::memory`
-
-- **Responsibility:**
-- **Guarantees:**
-
-### `workspace::qemu::disk`
-
-- **Responsibility:**
-- **Guarantees:**
-
-#### `workspace::qemu::disk::chain`
-
-- **Responsibility:**
-- **Guarantees:**
-
-#### `workspace::qemu::disk::qemu_img` (helper)
-
-- **Responsibility:**
-- **Guarantees:**
-
-#### `workspace::qemu::disk::workspace`
-
-- **Responsibility:**
+- **Responsibility:** Builds the workspace disk from the workspace archive.
 - **Guarantees:**
 
 ### `workspace::qemu::process`
 
-- **Responsibility:**
+- **Responsibility:** Runs the QEMU process, and communicates with it and with its guest.
 - **Guarantees:**
 
 #### `workspace::qemu::process::command`
 
-- **Responsibility:**
+- **Responsibility:** Builds QEMU's command line.
 - **Guarantees:**
 
 #### `workspace::qemu::process::cgroup`
 
-- **Responsibility:**
+- **Responsibility:** Measures the QEMU process's resource usage from the host.
 - **Guarantees:**
 
-### `workspace::qemu::control`
+#### `workspace::qemu::process::qmp`
 
-- **Responsibility:**
+- **Responsibility:** Sends commands to QEMU over QMP.
 - **Guarantees:**
 
-#### `workspace::qemu::control::guest`
+#### `workspace::qemu::process::qga`
 
-- **Responsibility:**
+- **Responsibility:** Talks to the guest agent: freezes filesystems, and reads and sets the guest's clock.
 - **Guarantees:**
 
-#### `workspace::qemu::control::guest_agent`
+#### `workspace::qemu::process::guest`
 
-- **Responsibility:**
+- **Responsibility:** Runs commands in the guest over the `exec` channel.
 - **Guarantees:**
 
-#### `workspace::qemu::control::qmp`
+#### `workspace::qemu::process::ram`
 
-- **Responsibility:**
+- **Responsibility:** Holds the guest's RAM, which QEMU maps from a memfd this process creates.
+- **Guarantees:**
+
+#### `workspace::qemu::process::layout`
+
+- **Responsibility:** Names the files a running VM uses: its sockets and logs.
+- **Guarantees:**
+
+### `workspace::qemu::checkpoint`
+
+- **Responsibility:** Snapshots a running VM into a save, and restores a VM from one.
+- **Guarantees:**
+
+#### `workspace::qemu::checkpoint::disk`
+
+- **Responsibility:** Grows a save's disk chains, and flattens them for a hibernation.
+- **Guarantees:**
+
+#### `workspace::qemu::checkpoint::memory`
+
+- **Responsibility:** Saves the guest's RAM into layers, and loads them back on a restore.
+- **Guarantees:**
+
+#### `workspace::qemu::checkpoint::migration`
+
+- **Responsibility:** Moves the VM's device state into and out of a save.
+- **Guarantees:**
+
+#### `workspace::qemu::checkpoint::layout`
+
+- **Responsibility:** Names the files a save keeps, and removes the ones no save needs.
 - **Guarantees:**
 
 ### `workspace::qemu::image`
 
-- **Responsibility:**
+- **Responsibility:** Builds and caches the images VMs boot from.
 - **Guarantees:**
 
 #### `workspace::qemu::image::recipe`
 
-- **Responsibility:**
-- **Guarantees:**
-
-### `workspace::qemu::layout` (helper)
-
-- **Responsibility:**
+- **Responsibility:** Describes what an image is built from, and renders it.
 - **Guarantees:**
 
 ### `workspace::qemu::config` (helper)
 
-- **Responsibility:**
+- **Responsibility:** Holds a VM's settings.
 - **Guarantees:**
 
 ### `workspace::qemu::host` (helper)
 
-- **Responsibility:**
+- **Responsibility:** Provides shared host helpers: commands, timeouts, `qemu-img` and durable file writes.
 - **Guarantees:**
 
 ---

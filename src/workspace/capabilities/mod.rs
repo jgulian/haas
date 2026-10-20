@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::process::Command;
 use tracing::instrument;
 
-use crate::workspace::qemu::{Guest, GuestAgent, SnapshotPurpose};
+use crate::workspace::qemu::{Guest, Qga, SnapshotPurpose};
 
 pub use hibernation::Hibernation;
 pub use network::{Network, NetworkManager, NetworkPolicy};
@@ -132,7 +132,7 @@ trait Capability {
         live: &mut Self::Live,
         from: ResumeFrom,
         state: Self::State,
-        guest_agent: &GuestAgent,
+        qga: &Qga,
         guest: &Guest,
     ) -> Result<()>;
 
@@ -149,7 +149,7 @@ trait Capability {
         &self,
         live: &mut Self::Live,
         purpose: SnapshotPurpose,
-        guest_agent: &GuestAgent,
+        qga: &Qga,
         guest: &Guest,
     ) -> Result<Self::State>;
 
@@ -308,7 +308,7 @@ impl Lives {
         capability_provider: &CapabilityProvider,
         from: ResumeFrom,
         mut capability_states: CapabilityStates,
-        guest_agent: &GuestAgent,
+        qga: &Qga,
         guest: &Guest,
     ) -> Result<()> {
         for kind in Kind::by_priority().into_iter().rev() {
@@ -321,7 +321,7 @@ impl Lives {
                                 live,
                                 from,
                                 mem::take(&mut capability_states.network),
-                                guest_agent,
+                                qga,
                                 guest,
                             )
                             .await?;
@@ -335,7 +335,7 @@ impl Lives {
                                 live,
                                 from,
                                 mem::take(&mut capability_states.hibernation),
-                                guest_agent,
+                                qga,
                                 guest,
                             )
                             .await?;
@@ -356,7 +356,7 @@ impl Lives {
     pub(crate) async fn before_snapshot(
         &mut self,
         purpose: SnapshotPurpose,
-        guest_agent: &GuestAgent,
+        qga: &Qga,
         guest: &Guest,
     ) -> Result<CapabilityStates> {
         let mut states = CapabilityStates::default();
@@ -364,15 +364,13 @@ impl Lives {
             match kind {
                 Kind::Network => {
                     if let Some((network, live)) = &mut self.network {
-                        states.network = network
-                            .before_snapshot(live, purpose, guest_agent, guest)
-                            .await?;
+                        states.network = network.before_snapshot(live, purpose, qga, guest).await?;
                     }
                 }
                 Kind::Hibernation => {
                     if let Some((hibernation, live)) = &mut self.hibernation {
                         states.hibernation = hibernation
-                            .before_snapshot(live, purpose, guest_agent, guest)
+                            .before_snapshot(live, purpose, qga, guest)
                             .await?;
                     }
                 }

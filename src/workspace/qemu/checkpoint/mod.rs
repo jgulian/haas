@@ -1,9 +1,12 @@
-//! Saves of a running [`Machine`]: snapshotting and restoring one, the manifest naming a save's
+//! Saves of a running [`Process`]: snapshotting and restoring one, the manifest naming a save's
 //! files, and making those files durable.
 //!
 //! A save is the files its [`Manifest`] lists. Each file is complete and synced before
 //! [`snapshot`] or [`Manifest::flatten`] returns the manifest, and is never modified again.
 //! Start at [`snapshot`].
+mod disk;
+pub(super) mod layout;
+pub(super) mod memory;
 mod migration;
 #[cfg(test)]
 mod tests;
@@ -19,15 +22,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{Instrument, info_span, instrument};
 
-use self::migration::{load, save_memory};
+use self::{
+    disk::overlays,
+    layout::{DiskChains, DiskFiles, ImageFiles, MemoryFiles},
+    memory::RamLayers,
+    migration::{load, save_memory},
+};
 use super::{
     config::Config,
-    control::Guest,
-    disk::{self, overlays},
     host::sync_file,
-    layout::{self, DiskChains, DiskFiles, ImageFiles, MemoryFiles, Runtime},
-    machine::Machine,
-    memory::GuestRam,
+    process::{Process, guest::Guest, layout::Runtime, ram::GuestRam},
 };
 use crate::workspace::capabilities::{
     CapabilityHandles, CapabilityProvider, CapabilityStates, ResumeFrom,
@@ -133,13 +137,15 @@ impl Manifest {
 }
 
 impl Manifest {
-    /// The manifest of a save of `machine` with `disks`, taken for `purpose`, whose memory image is
-    /// `memory`, relative to the VM directory, and whose capabilities kept `capabilities`.
+    /// The manifest of a save of `process` with `disks` and `chains`' RAM layers, taken for
+    /// `purpose`, whose memory image is `memory`, relative to the VM directory, and whose
+    /// capabilities kept `capabilities`.
     ///
     /// # Errors
     /// - The VM's image files can't be listed.
     async fn new(
-        machine: &Machine,
+        process: &Process,
+        chains: &Chains,
         purpose: SnapshotPurpose,
         disks: DiskChains,
         memory: String,
@@ -148,22 +154,42 @@ impl Manifest {
         Ok(Self {
             purpose,
             disks,
-            ram: machine.process.ram.layers().to_vec(),
-            image: ImageFiles::of(&machine.directory).relative().await?,
+            ram: chains.ram.layers().to_vec(),
+            image: ImageFiles::of(&process.directory).relative().await?,
             memory,
-            config: machine.config.clone(),
-            qemu_version: machine.version.clone(),
-            platform: machine.platform.clone(),
+            config: process.config.clone(),
+            qemu_version: process.version.clone(),
+            platform: process.platform.clone(),
             capabilities,
         })
     }
 }
 
-/// Takes a crash-consistent save of `machine` for `purpose`, switching it to new overlays. A
+/// What a running VM's next save extends: the disk chains whose tops its QEMU writes, and the
+/// layers of its RAM.
+///
+/// # Assumptions
+/// - `disks` always names the chains QEMU is currently writing to.
+pub(super) struct Chains {
+    disks: DiskChains,
+    ram: RamLayers,
+}
+
+impl Chains {
+    /// The chains of a VM that boots on `disks` with the all-zero `ram`, which no layer holds yet.
+    pub(super) fn boot(disks: DiskChains, ram: &GuestRam) -> Self {
+        Self {
+            disks,
+            ram: RamLayers::new(ram),
+        }
+    }
+}
+
+/// Takes a crash-consistent save of `process`, whose chains are `chains`, for `purpose`, switching it to new overlays. A
 /// checkpoint pauses it only while disks and RAM are captured and keeps it running; a
 /// hibernation leaves it stopped for the caller to kill, since its guest agent refuses to set
 /// the clock while the hibernation capability has the filesystems frozen. The save's own files
-/// go in `save`, a path relative to the VM directory, which it creates. `guest` is the machine's
+/// go in `save`, a path relative to the VM directory, which it creates. `guest` is the process's
 /// guest, which its capabilities prepare for the snapshot and, after a checkpoint, resume in
 /// again from `capability_provider`.
 ///
@@ -187,87 +213,81 @@ impl Manifest {
 ///    memory.
 #[instrument(name = "snapshot", skip_all)]
 pub(super) async fn snapshot(
-    machine: &mut Machine,
+    process: &mut Process,
+    chains: &mut Chains,
     guest: &Guest,
     capability_provider: &CapabilityProvider,
     save: &str,
     purpose: SnapshotPurpose,
 ) -> Manifest {
     async {
-        let capabilities = machine
-            .process
+        let capabilities = process
             .lives
-            .before_snapshot(purpose, &machine.guest_agent, guest)
+            .before_snapshot(purpose, &process.qga, guest)
             .await?;
-        let (relative, memory) = begin(machine, save).await?;
-        let disks = DiskFiles::of(&machine.directory);
-        let frozen = machine.process.disks.clone();
-        let overlays = overlays(&disks, &frozen, machine.token, disks.next_number().await?).await?;
-        let ram = MemoryFiles::of(&machine.directory);
-        let layer = MemoryFiles::layer(machine.token, ram.next_number().await?);
+        let (relative, memory) = begin(process, chains, save).await?;
+        let disks = DiskFiles::of(&process.directory);
+        let frozen = chains.disks.clone();
+        let overlays = overlays(&disks, &frozen, process.token, disks.next_number().await?).await?;
+        let ram = MemoryFiles::of(&process.directory);
+        let layer = MemoryFiles::layer(process.token, ram.next_number().await?);
 
         async {
-            capture(machine, &disks, overlays, &memory, &ram, layer).await?;
+            capture(process, chains, &disks, overlays, &memory, &ram, layer).await?;
             match purpose {
-                SnapshotPurpose::Checkpoint => machine.resume().await,
+                SnapshotPurpose::Checkpoint => process.resume().await,
                 SnapshotPurpose::Hibernate => Ok(()),
             }
         }
         .instrument(info_span!("pause"))
         .await?;
         if purpose == SnapshotPurpose::Checkpoint {
-            machine
-                .process
+            process
                 .lives
                 .after_resume(
                     capability_provider,
                     ResumeFrom::Checkpoint,
                     CapabilityStates::default(),
-                    &machine.guest_agent,
+                    &process.qga,
                     guest,
                 )
                 .await?;
         }
 
-        machine.process.ram.compact(&ram, machine.token).await?;
-        sync(
-            &machine.directory,
-            &frozen,
-            machine.process.ram.layers(),
-            &memory,
-        )
-        .await?;
-        Manifest::new(machine, purpose, frozen, relative, capabilities).await
+        chains.ram.compact(&ram, process.token).await?;
+        sync(&process.directory, &frozen, chains.ram.layers(), &memory).await?;
+        Manifest::new(process, chains, purpose, frozen, relative, capabilities).await
     }
     .await
     .unwrap_or_else(|error| panic!("Snapshotting a VM never fails: {error:#}"))
 }
 
-/// Stops `machine`'s CPUs, switches both drives to `overlays`, streams device state into
-/// `memory` and writes the RAM pages changed since the last save into the new `layer` in `ram`.
-/// The CPUs stay stopped for the caller to restart.
+/// Stops `process`'s CPUs, switches both drives to `overlays`, which become `chains`' disks,
+/// streams device state into `memory` and writes the RAM pages changed since the last save into
+/// the new `layer` in `ram`. The CPUs stay stopped for the caller to restart.
 async fn capture(
-    machine: &mut Machine,
+    process: &Process,
+    chains: &mut Chains,
     disks: &DiskFiles,
     overlays: DiskChains,
     memory: &Path,
     ram: &MemoryFiles,
     layer: String,
 ) -> Result<()> {
-    machine.stop().await?;
+    process.stop().await?;
     // With the CPUs stopped, no message moves on the guest channels, so this is where a save
     // would record each channel's positions and unacked messages for a restore to start from.
     // It doesn't yet: see the gap `crate::workspace::channel` notes.
-    migration::snapshot(&machine.qmp, disks, &overlays).await?;
-    machine.process.disks = overlays;
-    save_memory(&machine.qmp, memory).await?;
+    migration::snapshot(&process.qmp, disks, &overlays).await?;
+    chains.disks = overlays;
+    save_memory(&process.qmp, memory).await?;
 
-    machine.process.ram.save(ram, layer).await
+    chains.ram.save(&process.ram, ram, layer).await
 }
 
 /// Starts a new runtime from a save, running the guest from where it was captured, with the
 /// capabilities its configuration selects launched from `capability_provider`, and returns it
-/// with its guest. The caller resumes them and sets the clock.
+/// with its guest and chains. The caller resumes them and sets the clock.
 ///
 /// # Assumptions
 /// - `directory` holds every file `manifest` lists, and no VM runs in `directory`.
@@ -275,7 +295,7 @@ async fn capture(
 ///
 /// # Errors
 /// - File system and `qemu-img` failures while preparing overlays or reading RAM layers.
-/// - Launch errors (see [`Machine::launch`]) or migration failures. A partly started runtime
+/// - Launch errors (see [`Process::launch`]) or migration failures. A partly started runtime
 ///   is left for cleanup.
 ///
 /// # Steps
@@ -288,20 +308,17 @@ pub(super) async fn restore(
     token: i64,
     capability_provider: &CapabilityProvider,
     capability_handles: &CapabilityHandles,
-) -> Result<(Machine, Guest)> {
+) -> Result<(Process, Guest, Chains)> {
     let directory = tokio::fs::canonicalize(directory).await?;
     let memory = directory.join(&manifest.memory);
     let disks = unpack(manifest, &directory, token).await?;
-    let ram = GuestRam::load(
-        manifest.config.ram_bytes(),
-        &MemoryFiles::of(&directory),
-        manifest.ram.clone(),
-    )
-    .await?;
-    let (machine, guest) = Machine::launch(
+    let ram = GuestRam::create(manifest.config.ram_bytes())?;
+    let layers = RamLayers::load(&ram, &MemoryFiles::of(&directory), manifest.ram.clone()).await?;
+    let drives = disks.drives(&directory);
+    let (process, guest) = Process::launch(
         manifest.config.clone(),
         directory,
-        disks,
+        drives,
         ram,
         Some(&manifest.qemu_version),
         token,
@@ -310,13 +327,14 @@ pub(super) async fn restore(
         capability_handles,
     )
     .await?;
-    load(&machine.qmp, &memory).await?;
+    load(&process.qmp, &memory).await?;
+    let chains = Chains { disks, ram: layers };
 
-    Ok((machine, guest))
+    Ok((process, guest, chains))
 }
 
-/// The first steps of every save of `machine`: removes the disk files and RAM layers its
-/// chains don't name, creates `save` in the VM directory and returns the save's memory image,
+/// The first steps of every save of `process`: removes the disk files and RAM layers its
+/// `chains` don't name, creates `save` in the VM directory and returns the save's memory image,
 /// relative to the VM directory and as a full path.
 ///
 /// Removing them never touches a save the workspace still points at, so a crash during the
@@ -329,17 +347,17 @@ pub(super) async fn restore(
 /// # Errors
 /// - File system errors.
 #[instrument(skip_all)]
-async fn begin(machine: &Machine, save: &str) -> Result<(String, PathBuf)> {
-    layout::remove_unreferenced_disks(&machine.directory, &machine.process.disks)
+async fn begin(process: &Process, chains: &Chains, save: &str) -> Result<(String, PathBuf)> {
+    layout::remove_unreferenced_disks(&process.directory, &chains.disks)
         .await
         .context("Remove unreferenced disk files")?;
-    layout::remove_unreferenced_layers(&machine.directory, machine.process.ram.layers())
+    layout::remove_unreferenced_layers(&process.directory, chains.ram.layers())
         .await
         .context("Remove unreferenced RAM layers")?;
-    tokio::fs::create_dir_all(MemoryFiles::of(&machine.directory).path()).await?;
-    tokio::fs::create_dir_all(machine.directory.join(save)).await?;
+    tokio::fs::create_dir_all(MemoryFiles::of(&process.directory).path()).await?;
+    tokio::fs::create_dir_all(process.directory.join(save)).await?;
     let relative = layout::memory(save);
-    let memory = machine.directory.join(&relative);
+    let memory = process.directory.join(&relative);
 
     Ok((relative, memory))
 }

@@ -8,9 +8,8 @@ use std::{
 use tokio::process::Command;
 
 use super::super::{
-    config::{GUEST_GID, GUEST_UID},
+    config::{GUEST_GID, GUEST_UID, WORKSPACE_LABEL},
     host::checked,
-    layout::WORKSPACE_LABEL,
 };
 
 /// Logical size of each sparse workspace disk.
@@ -29,7 +28,7 @@ const SIZE_BYTES: u64 = 16 << 30;
 /// 1. Extract the archive into a staging directory beside `image`.
 /// 2. Create a sparse file and build the ext4 filesystem from the staged tree.
 /// 3. Reassign every inode to the guest user with a `debugfs` script.
-pub(crate) async fn create(archive: Option<&Path>, image: &Path) -> Result<()> {
+pub(super) async fn create(archive: Option<&Path>, image: &Path) -> Result<()> {
     let staging = tempfile::Builder::new()
         .prefix(".workspace-")
         .tempdir_in(image.parent().context("Workspace disk needs a parent")?)?;

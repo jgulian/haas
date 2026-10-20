@@ -4,7 +4,8 @@ mod tests;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -13,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::super::host::CONTROL_TIMEOUT;
+use super::{super::host::CONTROL_TIMEOUT, Sockets};
 
 /// Resets the agent's JSON parser and marks the start of a `guest-sync-delimited` reply.
 const DELIMITER: u8 = 0xFF;
@@ -22,13 +23,16 @@ const DELIMITER: u8 = 0xFF;
 ///
 /// Hides the agent's resynchronization: replies left over from abandoned requests are
 /// skipped before each command.
-pub(crate) struct GuestAgent {
-    socket: PathBuf,
+pub(crate) struct Qga {
+    /// Shared with [`super::Qmp`], so the socket's directory lasts as long as either client.
+    sockets: Arc<Sockets>,
 }
 
-impl GuestAgent {
-    pub(crate) fn new(socket: PathBuf) -> Self {
-        Self { socket }
+impl Qga {
+    pub(super) fn new(sockets: &Arc<Sockets>) -> Self {
+        Self {
+            sockets: Arc::clone(sockets),
+        }
     }
 
     pub(crate) async fn freeze(&self) -> Result<()> {
@@ -68,12 +72,12 @@ impl GuestAgent {
     async fn execute(&self, command: &str, arguments: Value) -> Result<Value> {
         timeout(
             CONTROL_TIMEOUT,
-            agent_request(&self.socket, command, &arguments),
+            agent_request(self.sockets.qga(), command, &arguments),
         )
         .await
         .context(
             "qemu-guest-agent did not answer; the QEMU backend requires a guest image \
-             running it on org.qemu.guest_agent.0 (build one with qemu-image)",
+             running it on org.qemu.qga.0 (build one with qemu-image)",
         )?
         .with_context(|| format!("guest agent {command}"))
     }

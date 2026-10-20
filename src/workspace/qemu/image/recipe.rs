@@ -12,9 +12,8 @@ use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 
 use super::super::{
-    config::{GUEST_UID, GUEST_USER},
-    control::quote,
-    layout::{GUEST_WORKSPACE, WORKSPACE_LABEL},
+    config::{GUEST_UID, GUEST_USER, GUEST_WORKSPACE, WORKSPACE_LABEL},
+    process::guest::quote,
 };
 use crate::workspace::capabilities::network::{
     DATA_NIC, GATEWAY, GATEWAY_V6, GUEST, GUEST_V6, PREFIX, PREFIX_V6,

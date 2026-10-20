@@ -30,7 +30,7 @@ pub(crate) fn quote(text: &str) -> String {
 }
 
 /// The channel commands run on.
-pub(crate) const EXEC: &str = "exec";
+pub(super) const EXEC: &str = "exec";
 
 /// The most stdin bytes one message carries; base64 makes a line of them about 64 KiB.
 const STDIN_CHUNK: usize = 48 * 1024;
@@ -90,7 +90,7 @@ struct Exit {
 
 impl Guest {
     /// The guest reached through `exec`, the host end of the `exec` channel.
-    pub(crate) fn new(exec: ChannelEnd) -> Self {
+    pub(super) fn new(exec: ChannelEnd) -> Self {
         Self {
             exec: Mutex::new(exec),
         }

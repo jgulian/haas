@@ -18,16 +18,16 @@ sequenceDiagram
     WS->>D: add a new, empty layer on top of each saved disk, so the save's files stay unchanged [takes {{checkpoint::unpack}}]
     %% span: qemu::restore > memory::load
     WS->>D: write the save's RAM layers, in order, into fresh RAM for the guest [takes {{memory::load}}]
-    %% span: qemu::restore > machine::launch
-    WS->>Q: start QEMU paused, waiting to load the saved memory [takes {{machine::launch}}]
-    %% span: machine::launch > capabilities::launch
+    %% span: qemu::restore > process::launch
+    WS->>Q: start QEMU paused, waiting to load the saved memory [takes {{process::launch}}]
+    %% span: process::launch > capabilities::launch
     WS->>Q: first adding the devices of each capability the save selects to its command line [takes {{capabilities::launch}}]
     %% span: qemu::restore > migration::load
     WS->>Q: load the device state in memory.bin into QEMU and start the CPUs [takes {{migration::load}}]
     %% span: qemu::restore > capabilities::after_resume
     WS->>G: resume each selected capability with what it kept in the save [takes {{capabilities::after_resume}}]
-    %% span: qemu::restore > machine::set_clock
-    WS->>G: set the clock, which is still at the time of the save [takes {{machine::set_clock}}]
+    %% span: qemu::restore > process::set_clock
+    WS->>G: set the clock, which is still at the time of the save [takes {{process::set_clock}}]
     %% span: claim::wake > qemu::wait_until_ready
     WS->>G: wait until the guest says it is ready [takes {{qemu::wait_until_ready}}]
     %% span: claim::wake > workspace_lease::answered_after

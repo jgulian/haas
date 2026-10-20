@@ -3,7 +3,11 @@
 mod tests;
 
 use anyhow::{Context, Result};
-use std::{fs::File, path::Path, process::Stdio};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 use tokio::process::Command;
 
 use crate::workspace::{
@@ -12,17 +16,42 @@ use crate::workspace::{
 };
 
 use super::{
-    super::{
-        config::{Config, SERIAL_SLOT},
-        layout::{
-            DiskChains, DiskFiles, ImageFiles, Logs, OS_DISK, Runtime, WORKSPACE_DISK, disk_format,
-        },
-        memory::GuestRam,
-    },
+    super::config::{Config, SERIAL_SLOT},
     Sockets,
+    layout::{Logs, Runtime},
+    ram::GuestRam,
 };
 
-/// Builds the command that starts QEMU on the tops of `disks` with `ram` as the guest's RAM,
+/// One of the guest's writable virtio disks: QEMU's drive `id` on the file `path`, in QEMU's
+/// `format`.
+pub(in super::super) struct Drive {
+    pub(in super::super) id: &'static str,
+    pub(in super::super) path: PathBuf,
+    pub(in super::super) format: &'static str,
+}
+
+impl Drive {
+    /// The `-drive` option for this disk.
+    ///
+    /// # Errors
+    /// - The path is not UTF-8.
+    fn option(&self) -> Result<String> {
+        drive(
+            &self.path,
+            &format!("format={},if=virtio,id={}", self.format, self.id),
+        )
+    }
+}
+
+/// The files QEMU runs the guest's disks on: the OS and workspace drives, and the read-only
+/// cloud-init seed when the VM has one.
+pub(in super::super) struct Drives {
+    pub(in super::super) os: Drive,
+    pub(in super::super) workspace: Drive,
+    pub(in super::super) seed: Option<PathBuf>,
+}
+
+/// Builds the command that starts QEMU on `drives` with `ram` as the guest's RAM,
 /// with its QMP and guest agent sockets in `sockets`, the guest channels' `vsock` device, and
 /// the devices of the capabilities `config` selects, launching them from `capability_provider` bound to `capability_handles`.
 /// With `incoming`, QEMU waits paused for incoming migration. Their devices come after
@@ -40,7 +69,7 @@ use super::{
 pub(super) fn build(
     config: &Config,
     directory: &Path,
-    disks: &DiskChains,
+    drives: &Drives,
     ram: &GuestRam,
     sockets: &Sockets,
     vsock: &VsockDevice,
@@ -50,15 +79,6 @@ pub(super) fn build(
     log: u64,
 ) -> Result<(Command, Lives)> {
     let logs = Logs::of(directory);
-    let seed = ImageFiles::of(directory).seed();
-    let files = DiskFiles::of(directory);
-    let drive_of = |id: &str, chain: &[String]| -> Result<String> {
-        let top = chain.last().expect("disk chains are never empty");
-        drive(
-            &files.file(top),
-            &format!("format={},if=virtio,id={id}", disk_format(top)),
-        )
-    };
     let mut cmd = Command::new("qemu-system-x86_64");
 
     cmd.current_dir(Runtime::of(directory).path())
@@ -81,7 +101,7 @@ pub(super) fn build(
             &config.resources.cpus.to_string(),
         ]);
     ram.add_to(&mut cmd)?;
-    cmd.args(["-drive", &drive_of(OS_DISK, &disks.os)?])
+    cmd.args(["-drive", &drives.os.option()?])
         .args([
             "-display",
             "none",
@@ -90,18 +110,15 @@ pub(super) fn build(
             "-serial",
             &format!("file:{}", logs.serial(log).display()),
             "-qmp",
-            &qmp_option(&sockets.qmp())?,
+            &qmp_option(sockets.qmp())?,
         ])
         .args([
             "-device",
             &format!("virtio-serial-pci,id=serial0,addr={SERIAL_SLOT:#x}"),
             "-chardev",
-            &format!(
-                "socket,id=qga0,path={}",
-                chardev_option(&sockets.guest_agent())?
-            ),
+            &format!("socket,id=qga0,path={}", chardev_option(sockets.qga())?),
             "-device",
-            "virtserialport,bus=serial0.0,chardev=qga0,name=org.qemu.guest_agent.0",
+            "virtserialport,bus=serial0.0,chardev=qga0,name=org.qemu.qga.0",
         ]);
     let first_resume = match incoming {
         true => ResumeFrom::Restore,
@@ -115,10 +132,10 @@ pub(super) fn build(
     )?;
 
     cmd.args(vsock.qemu_arguments());
-    cmd.args(["-drive", &drive_of(WORKSPACE_DISK, &disks.workspace)?]);
+    cmd.args(["-drive", &drives.workspace.option()?]);
 
-    if seed.exists() {
-        cmd.args(["-drive", &drive(&seed, "format=raw,if=virtio,readonly=on")?]);
+    if let Some(seed) = &drives.seed {
+        cmd.args(["-drive", &drive(seed, "format=raw,if=virtio,readonly=on")?]);
     }
 
     if incoming {

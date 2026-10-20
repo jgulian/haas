@@ -33,14 +33,15 @@ use tokio::{process::Command, time::timeout};
 
 use super::{
     Accelerator, Qemu,
-    control::quote,
-    disk,
-    host::{checked, publish, sync_file},
-    layout::{DiskFiles, IMAGE_DISK, IMAGE_SEED},
+    checkpoint::layout::{DiskFiles, IMAGE_SEED},
+    host::{checked, publish, qemu_img, sync_file},
+    process::guest::quote,
 };
 use crate::workspace::capabilities::{CapabilityHandles, CapabilityProvider};
 
 pub use recipe::{Base, Recipe};
+
+const IMAGE_DISK: &str = "base.qcow2";
 
 /// The name of an image's metadata file, beside its disk.
 const METADATA: &str = "metadata.json";
@@ -304,8 +305,8 @@ impl VmImageCache {
             None => {
                 let source = staging.join("source.qcow2");
                 let download = self.download(recipe.base).await?;
-                disk::convert(&download, Some("qcow2"), "qcow2", &source).await?;
-                disk::resize(&source, "qcow2", recipe::DISK_SIZE).await?;
+                qemu_img::convert(&download, Some("qcow2"), "qcow2", &source).await?;
+                qemu_img::resize(&source, "qcow2", recipe::DISK_SIZE).await?;
                 source
             }
         };
@@ -335,7 +336,7 @@ impl VmImageCache {
         if let Some(parent) = recipe.parent() {
             // The overlay names its parent by absolute path; published images name it beside
             // their own directory, so the root can move.
-            disk::rebase(&os, &format!("../{}/{IMAGE_DISK}", parent.id())).await?;
+            qemu_img::rebase(&os, &format!("../{}/{IMAGE_DISK}", parent.id())).await?;
         }
         tokio::fs::rename(&os, &image.disk).await?;
         tokio::fs::set_permissions(&image.disk, PermissionsExt::from_mode(0o444)).await?;
@@ -403,7 +404,7 @@ async fn bake(mut vm: Qemu, recipe: &Recipe) -> Result<()> {
     let baked = async {
         // cloud-init starts haas-agent on a cloud image's first boot, which can take longer
         // than a workspace's boot, so only the caller's timeout bounds it.
-        vm.machine.wait_until_ready(BAKE_TIMEOUT).await?;
+        vm.process.wait_until_ready(BAKE_TIMEOUT).await?;
         let command = format!(
             "cloud-init status --wait >/dev/null; {} -n sh -c {}",
             recipe.root(),

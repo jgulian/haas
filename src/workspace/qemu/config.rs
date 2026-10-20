@@ -12,6 +12,11 @@ pub(super) const GUEST_USER: &str = "haas";
 pub(super) const GUEST_UID: u32 = 1001;
 pub(super) const GUEST_GID: u32 = 1001;
 
+pub(super) const WORKSPACE_LABEL: &str = "workspace";
+
+/// Where the guest mounts the workspace disk.
+pub(crate) const GUEST_WORKSPACE: &str = "/workspace";
+
 /// The PCI slot on the guest's root bus of the virtio-serial controller that carries the guest
 /// agent. QEMU puts it in slot 2 by itself; pinning it keeps it out of the network card's slot,
 /// whatever order QEMU's arguments take.
