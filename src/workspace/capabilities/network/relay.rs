@@ -39,7 +39,7 @@ use tokio::{
 use self::sniff::Sniffed;
 use super::{
     GATEWAY, GATEWAY_V6, GUEST, NetworkPolicy, PREFIX, PREFIX_V6,
-    tunnel::{Caller, Inbound, RelayEnds, Routed, TunnelStream},
+    relay_handle::{Caller, Inbound, RelayEnds, Routed, TunnelStream},
 };
 
 const BUFFER_SIZE: usize = 64 * 1024;

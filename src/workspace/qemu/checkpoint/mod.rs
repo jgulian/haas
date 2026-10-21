@@ -33,8 +33,9 @@ use super::{
     host::sync_file,
     process::{Process, guest::Guest, layout::Runtime, ram::GuestRam},
 };
-use crate::workspace::capabilities::{
-    CapabilityHandles, CapabilityProvider, CapabilityStates, ResumeFrom,
+use crate::workspace::{
+    capabilities::{CapabilityHandles, CapabilityProvider, CapabilityStates, ResumeFrom},
+    channel::ChannelPositions,
 };
 
 /// What a snapshot of a VM is for, which its capabilities' `before_snapshot` is told.
@@ -66,6 +67,12 @@ pub struct Manifest {
     /// What each capability's `before_snapshot` kept for the save, which a restore gives back to
     /// its `after_resume`.
     pub(super) capabilities: CapabilityStates,
+    /// Where the guest channels stood once the save stopped the guest's CPUs, which a restore
+    /// starts them from. It is never written: a manifest read back from the file store has
+    /// none, so only the claim that took the save, holding its lease in this service, restores
+    /// the channels' messages.
+    #[serde(skip)]
+    pub(super) channels: ChannelPositions,
 }
 
 impl Manifest {
@@ -138,8 +145,8 @@ impl Manifest {
 
 impl Manifest {
     /// The manifest of a save of `process` with `disks` and `chains`' RAM layers, taken for
-    /// `purpose`, whose memory image is `memory`, relative to the VM directory, and whose
-    /// capabilities kept `capabilities`.
+    /// `purpose`, whose memory image is `memory`, relative to the VM directory, whose
+    /// capabilities kept `capabilities` and whose guest channels stood at `channels`.
     ///
     /// # Errors
     /// - The VM's image files can't be listed.
@@ -150,6 +157,7 @@ impl Manifest {
         disks: DiskChains,
         memory: String,
         capabilities: CapabilityStates,
+        channels: ChannelPositions,
     ) -> Result<Self> {
         Ok(Self {
             purpose,
@@ -161,6 +169,7 @@ impl Manifest {
             qemu_version: process.version.clone(),
             platform: process.platform.clone(),
             capabilities,
+            channels,
         })
     }
 }
@@ -232,12 +241,13 @@ pub(super) async fn snapshot(
         let ram = MemoryFiles::of(&process.directory);
         let layer = MemoryFiles::layer(process.token, ram.next_number().await?);
 
-        async {
-            capture(process, chains, &disks, overlays, &memory, &ram, layer).await?;
+        let channels = async {
+            let channels = capture(process, chains, &disks, overlays, &memory, &ram, layer).await?;
             match purpose {
-                SnapshotPurpose::Checkpoint => process.resume().await,
-                SnapshotPurpose::Hibernate => Ok(()),
+                SnapshotPurpose::Checkpoint => process.resume().await?,
+                SnapshotPurpose::Hibernate => {}
             }
+            anyhow::Ok(channels)
         }
         .instrument(info_span!("pause"))
         .await?;
@@ -256,15 +266,25 @@ pub(super) async fn snapshot(
 
         chains.ram.compact(&ram, process.token).await?;
         sync(&process.directory, &frozen, chains.ram.layers(), &memory).await?;
-        Manifest::new(process, chains, purpose, frozen, relative, capabilities).await
+        Manifest::new(
+            process,
+            chains,
+            purpose,
+            frozen,
+            relative,
+            capabilities,
+            channels,
+        )
+        .await
     }
     .await
     .unwrap_or_else(|error| panic!("Snapshotting a VM never fails: {error:#}"))
 }
 
-/// Stops `process`'s CPUs, switches both drives to `overlays`, which become `chains`' disks,
-/// streams device state into `memory` and writes the RAM pages changed since the last save into
-/// the new `layer` in `ram`. The CPUs stay stopped for the caller to restart.
+/// Stops `process`'s CPUs, captures where its guest channels stand, switches both drives to
+/// `overlays`, which become `chains`' disks, streams device state into `memory` and writes the
+/// RAM pages changed since the last save into the new `layer` in `ram`. Returns the channels'
+/// positions. The CPUs stay stopped for the caller to restart.
 async fn capture(
     process: &Process,
     chains: &mut Chains,
@@ -273,16 +293,17 @@ async fn capture(
     memory: &Path,
     ram: &MemoryFiles,
     layer: String,
-) -> Result<()> {
+) -> Result<ChannelPositions> {
     process.stop().await?;
-    // With the CPUs stopped, no message moves on the guest channels, so this is where a save
-    // would record each channel's positions and unacked messages for a restore to start from.
-    // It doesn't yet: see the gap `crate::workspace::channel` notes.
+    // With the CPUs stopped, the guest sends and takes no more, so the positions match the
+    // guest's channel state in the save.
+    let channels = process.channels.positions().await;
     migration::snapshot(&process.qmp, disks, &overlays).await?;
     chains.disks = overlays;
     save_memory(&process.qmp, memory).await?;
+    chains.ram.save(&process.ram, ram, layer).await?;
 
-    chains.ram.save(&process.ram, ram, layer).await
+    Ok(channels)
 }
 
 /// Starts a new runtime from a save, running the guest from where it was captured, with the
@@ -321,6 +342,7 @@ pub(super) async fn restore(
         drives,
         ram,
         Some(&manifest.qemu_version),
+        manifest.channels.clone(),
         token,
         manifest.platform.clone(),
         capability_provider,

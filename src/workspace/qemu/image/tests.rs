@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, net::Ipv4Addr};
 
 use super::*;
 use crate::workspace::capabilities::NetworkManager;
@@ -32,7 +32,9 @@ async fn an_image_the_root_has_is_used_without_building() {
         .ensure(
             &recipe,
             &CapabilityProvider {
-                network: NetworkManager::new().unwrap(),
+                network: NetworkManager::new((Ipv4Addr::LOCALHOST, 0).into())
+                    .await
+                    .unwrap(),
             },
             Accelerator::Tcg,
         )

@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
+    net::Ipv4Addr,
     num::{NonZeroU16, NonZeroU32},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -60,7 +61,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
             None,
             root.path(),
             1,
-            &capability_provider()?,
+            &capability_provider().await?,
             &CapabilityHandles::default(),
         )
         .await
@@ -77,7 +78,7 @@ async fn startup_requires_an_existing_directory_without_a_runtime() -> anyhow::R
             None,
             &root.path().join("missing"),
             1,
-            &capability_provider()?,
+            &capability_provider().await?,
             &CapabilityHandles::default(),
         )
         .await
@@ -115,7 +116,7 @@ async fn socket_network_guest_round_trip_and_restore() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let (image, metadata) = image().await?;
     let directory = vm_directory(root.path(), "vm")?;
-    let capability_provider = capability_provider()?;
+    let capability_provider = capability_provider().await?;
     let mut vm = boot(&image, &directory, SMALL, &capability_provider).await?;
     let boot = tokio::time::timeout(
         // The test takes about 30 seconds.
@@ -192,7 +193,7 @@ async fn socket_network_refuses_the_host() -> anyhow::Result<()> {
         &image,
         &vm_directory(root.path(), "vm")?,
         SMALL,
-        &capability_provider()?,
+        &capability_provider().await?,
     )
     .await?;
     // Wait for cloud-init to finish booting.
@@ -273,12 +274,12 @@ async fn boots_with_a_runtime_directory_path_longer_than_a_unix_socket_path() ->
     let directory = vm_directory(root.path(), &long_name)?;
     assert!(directory.join("runtime/qmp.sock").as_os_str().len() > 108);
 
-    let mut vm = boot(&image, &directory, SMALL, &capability_provider()?).await?;
+    let mut vm = boot(&image, &directory, SMALL, &capability_provider().await?).await?;
     assert!(vm.guest().exec("true").await?.success());
     vm.snapshot(
         "saves/persisted",
         SnapshotPurpose::Checkpoint,
-        &capability_provider()?,
+        &capability_provider().await?,
     )
     .await;
     vm.kill().await?;
@@ -292,7 +293,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     let root = tempfile::tempdir()?;
     let (image, _) = image().await?;
     let directory = vm_directory(root.path(), "vm")?;
-    let mut vm = boot(&image, &directory, SMALL, &capability_provider()?).await?;
+    let mut vm = boot(&image, &directory, SMALL, &capability_provider().await?).await?;
 
     // The guest boots from the host's clock, at the RTC's one-second resolution.
     let skew = clock_skew(&vm).await?;
@@ -312,7 +313,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
     vm.snapshot(
         "saves/persisted",
         SnapshotPurpose::Checkpoint,
-        &capability_provider()?,
+        &capability_provider().await?,
     )
     .await;
     let skew = clock_skew(&vm).await?;
@@ -327,7 +328,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         .snapshot(
             "saves/hibernated",
             SnapshotPurpose::Hibernate,
-            &capability_provider()?,
+            &capability_provider().await?,
         )
         .await;
     vm.kill().await?;
@@ -337,7 +338,7 @@ async fn the_guest_clock_is_current_after_a_save_and_a_restore() -> anyhow::Resu
         manifest,
         &directory,
         2,
-        &capability_provider()?,
+        &capability_provider().await?,
         &CapabilityHandles::default(),
     )
     .await?;
@@ -407,7 +408,7 @@ async fn channel_messages_cross_a_checkpoint_once_whole_and_in_order() -> anyhow
     let root = tempfile::tempdir()?;
     let (image, _) = image().await?;
     let directory = vm_directory(root.path(), "vm")?;
-    let mut vm = boot(&image, &directory, SMALL, &capability_provider()?).await?;
+    let mut vm = boot(&image, &directory, SMALL, &capability_provider().await?).await?;
     let mut relay = vm.channel("relay");
     let started = vm
         .guest()
@@ -443,7 +444,7 @@ async fn channel_messages_cross_a_checkpoint_once_whole_and_in_order() -> anyhow
     vm.snapshot(
         "saves/checkpoint",
         SnapshotPurpose::Checkpoint,
-        &capability_provider()?,
+        &capability_provider().await?,
     )
     .await;
 
@@ -533,7 +534,6 @@ fn workspace_service(
     runtime.spawn(workspace::run(
         database,
         store.clone(),
-        capability_provider()?,
         Flags::try_parse_from(flags)?.workspace,
     ));
 
@@ -622,16 +622,16 @@ async fn boot(
 }
 
 /// This host's capability provider, as the workspace service makes it.
-fn capability_provider() -> anyhow::Result<CapabilityProvider> {
+async fn capability_provider() -> anyhow::Result<CapabilityProvider> {
     Ok(CapabilityProvider {
-        network: NetworkManager::new()?,
+        network: NetworkManager::new((Ipv4Addr::LOCALHOST, 0).into()).await?,
     })
 }
 
 /// `recipe`'s image and its metadata, built first if the root lacks it.
 async fn built(recipe: &Recipe) -> anyhow::Result<(VmImage, ImageMetadata)> {
     let image = VmImageCache::new(image_root())
-        .ensure(recipe, &capability_provider()?, accelerator())
+        .ensure(recipe, &capability_provider().await?, accelerator())
         .await?;
     let metadata = ImageMetadata::read(&image.disk).await?;
 
@@ -697,7 +697,7 @@ async fn hibernation_disk_is_consistent_offline() -> anyhow::Result<()> {
         &image,
         &directory,
         Resources::default(),
-        &capability_provider()?,
+        &capability_provider().await?,
     )
     .await?;
 
@@ -716,7 +716,7 @@ async fn hibernation_disk_is_consistent_offline() -> anyhow::Result<()> {
         .snapshot(
             "saves/hibernated",
             SnapshotPurpose::Hibernate,
-            &capability_provider()?,
+            &capability_provider().await?,
         )
         .await;
     vm.kill().await?;

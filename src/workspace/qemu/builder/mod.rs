@@ -6,7 +6,10 @@ use tracing::instrument;
 
 use crate::{
     database::Resources,
-    workspace::capabilities::{Capabilities, CapabilityHandles, CapabilityProvider},
+    workspace::{
+        capabilities::{Capabilities, CapabilityHandles, CapabilityProvider},
+        channel::ChannelPositions,
+    },
 };
 
 use super::{
@@ -116,6 +119,7 @@ impl QemuBuilder {
             drives,
             ram,
             None,
+            ChannelPositions::default(),
             token,
             platform,
             capability_provider,

@@ -12,10 +12,8 @@
 //!
 //! - **Checkpoints are honest.** If the service says a workspace is checkpointed up to a
 //!   request, it is checkpointed up to that request.
-//! - **Restarts are invisible.** Whether the service is stopped and started again or keeps
-//!   running, there is no discernible difference on either end.
-//! - **Machine failures are invisible.** If the machine hosting a workspace goes down, the guest
-//!   and the harness are unaware.
+//! - **HaaS failures are invisible.** If the service restarts or the machine hosting a workspace
+//!   goes down, the guest and the harness are unaware.
 //! - **The guest can't block progress.** The guest VM can't block the service from making
 //!   progress, either toward answering a tool request or toward shutting the workspace down for
 //!   good.
@@ -49,7 +47,7 @@
 //! listener to carry the tunnels of the workspaces it holds, and drives the QEMU backend
 //! directly. Start at [`run`]; [`capacity`] tracks what this host has left to give, [`mod@claim`]
 //! serves one claim of a workspace, [`save`] names a save's objects and moves them, [`claim::guest_tools`]
-//! runs commands inside the guest, [`claim::guest_tools`] copies files in and out of it, [`tunnel`] is the tunnel listener, [`qemu`] is the VMs
+//! runs commands inside the guest, [`claim::guest_tools`] copies files in and out of it, [`network::tunnel`](capabilities::network) is the tunnel listener, [`qemu`] is the VMs
 //! behind workspaces, with QEMU as the backend, and [`capabilities`] organizes what a workspace
 //! VM is given beyond its base into units, such as relay networking.
 //!
@@ -77,7 +75,6 @@ mod channel;
 mod claim;
 pub mod qemu;
 mod save;
-pub(crate) mod tunnel;
 
 use std::{
     collections::HashMap,
@@ -97,12 +94,11 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use self::{
-    capabilities::{CapabilityHandles, CapabilityProvider},
+    capabilities::{CapabilityHandles, CapabilityProvider, NetworkManager},
     capacity::Capacity,
     claim::{ClaimEnd, WorkspaceClaim},
     qemu::{Accelerator, Base},
     save::Saves,
-    tunnel::Tunnels,
 };
 use crate::{
     database::{Database, Resources, Signal, WorkspaceLease},
@@ -168,7 +164,7 @@ pub struct WorkspaceArgs {
 /// Claims workspaces with work as they appear and serves each one on its own task. It claims
 /// only workspaces whose VMs fit in the CPUs and memory its held workspaces leave free and ask
 /// for no GPU, and frees a workspace's share when its task ends. Each VM's capabilities draw on
-/// `capability_provider`. A task that fails logs the failure, stops its VM and lets its lease expire, so
+/// one [`CapabilityProvider`]. A task that fails logs the failure, stops its VM and lets its lease expire, so
 /// the next holder restores the latest save. Meanwhile it serves the tunnels of the workspaces
 /// it holds.
 ///
@@ -178,16 +174,17 @@ pub struct WorkspaceArgs {
 pub async fn run(
     database: Database,
     file_store: Arc<dyn FileStore>,
-    capability_provider: CapabilityProvider,
     args: WorkspaceArgs,
 ) -> Result<()> {
     tokio::fs::create_dir_all(&args.workspace_root)
         .await
         .context("Create the workspace root")?;
-    let (tunnels, listener) = Tunnels::bind(args.workspace_tunnel_listen).await?;
+    let capability_provider = CapabilityProvider {
+        network: NetworkManager::new(args.workspace_tunnel_listen).await?,
+    };
     tokio::select! {
-        claimed = claim(database, file_store, capability_provider, &tunnels, args) => claimed,
-        served = tunnels.serve(listener) => served,
+        claimed = claim(database, file_store, capability_provider.clone(), args) => claimed,
+        served = capability_provider.network.serve_tunnels() => served,
     }
 }
 
@@ -199,7 +196,6 @@ async fn claim(
     database: Database,
     file_store: Arc<dyn FileStore>,
     capability_provider: CapabilityProvider,
-    tunnels: &Tunnels,
     args: WorkspaceArgs,
 ) -> Result<()> {
     let args = Arc::new(args);
@@ -230,7 +226,6 @@ async fn claim(
         let database = database.clone();
         let file_store = file_store.clone();
         let capability_provider = capability_provider.clone();
-        let tunnels = tunnels.clone();
         let args = args.clone();
         let claim = claims.spawn(async move {
             let workspace = lease.workspace().id;
@@ -238,7 +233,6 @@ async fn claim(
                 &database,
                 file_store.as_ref(),
                 &capability_provider,
-                &tunnels,
                 &args,
                 lease,
             )
@@ -269,7 +263,7 @@ fn release(
 }
 
 /// Holds one claimed workspace until it dies, hibernates, its lease is lost, or something
-/// fails, renewing the lease throughout and serving its tunnel through `tunnels`. Whatever ends it, the VM is stopped. A dead
+/// fails, renewing the lease throughout. Whatever ends it, the VM is stopped. A dead
 /// workspace's host directory is then removed and it is marked deleted, which releases it; if
 /// the removal fails, the lease expires and the next holder cleans up again; a hibernated one's keeps
 /// only its save's files and its lease is released; otherwise the directory keeps the latest
@@ -279,13 +273,10 @@ async fn serve(
     database: &Database,
     file_store: &dyn FileStore,
     capability_provider: &CapabilityProvider,
-    tunnels: &Tunnels,
     args: &WorkspaceArgs,
     lease: WorkspaceLease,
 ) -> Result<()> {
-    let capability_handles = CapabilityHandles::default();
-    let _holding = tunnels.hold(lease.workspace().id, capability_handles.network.clone());
-    lease.advertise_tunnel(tunnels.address()).await?;
+    let capability_handles = CapabilityHandles::hold(capability_provider, &lease).await?;
     let mut claim = WorkspaceClaim::new(
         &lease,
         Saves::new(

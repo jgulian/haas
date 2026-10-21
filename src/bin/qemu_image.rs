@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{net::Ipv4Addr, path::PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -46,7 +46,7 @@ async fn main() -> Result<()> {
                 .ensure(
                     &Recipe::from(base),
                     &CapabilityProvider {
-                        network: NetworkManager::new()?,
+                        network: NetworkManager::new((Ipv4Addr::LOCALHOST, 0).into()).await?,
                     },
                     accelerator,
                 )

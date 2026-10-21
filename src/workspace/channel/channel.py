@@ -11,9 +11,9 @@ CID.
 
 Messages travel asynchronously; the calls are synchronous and thread-safe. The channel holds
 its connection in a background thread and opens it again as soon as a read fails, as a
-restore's transport reset makes it, sending again whatever the host hasn't acked. A restored
-VM has a new host that has no record of the channel, so the channel then starts its numbering
-over and drops what the old host hadn't acked. A program that restarts starts its channel
+restore's transport reset makes it, sending again whatever the host hasn't acked. A VM restored
+by a new service or lease has a host with no record of the channel, so the channel then starts
+its numbering over and drops what the old host hadn't acked. A program that restarts starts its channel
 over too, which the host takes for a fault. A message counts as received once `receive`
 returns it.
 
@@ -206,7 +206,8 @@ class Channel:
             self._take(line)
 
     def _start_over(self):
-        """Forgets every position: the host is a restored VM's, which never saw this channel.
+        """Forgets every position: the host has no record of this channel, as after a restore
+        by a new service or lease.
         Nothing in flight is needed then, since no request is outstanding across a save."""
         self._acked = self._taken = self._received = self._advertised = 0
         self._unacked.clear()

@@ -8,9 +8,9 @@ const WORKSPACE: WorkspaceId = WorkspaceId(7);
 
 async fn start() -> (Tunnels, JoinHandle<Result<()>>) {
     let listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into();
-    let (tunnels, listener) = Tunnels::bind(listen).await.unwrap();
+    let tunnels = Tunnels::bind(listen).await.unwrap();
     let serving = tunnels.clone();
-    let server = tokio::spawn(async move { serving.serve(listener).await });
+    let server = tokio::spawn(async move { serving.serve().await });
 
     (tunnels, server)
 }

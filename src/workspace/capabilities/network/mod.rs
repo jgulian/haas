@@ -1,10 +1,11 @@
 //! The network capability: a workspace VM reaches the network only through a relay on its own
 //! host, attached to the guest's data card, `eth0`. Start at [`Network`]. `relay` terminates
 //! the guest's TCP and dials out from the host, as `policy` admits and never to the host
-//! itself or the networks around it, or hands it to the workspace's caller; `tunnel` is the relay's side of the caller's tunnel; `socket` carries
-//! frames between QEMU and an attachment.
+//! itself or the networks around it, or hands it to the workspace's caller; `relay_handle` is the relay's side of the caller's tunnel; `tunnel` is
+//! the tunnel listener; `socket` carries frames between QEMU and an attachment.
 mod policy;
 mod relay;
+mod relay_handle;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -24,12 +25,19 @@ use serde::{Deserialize, Serialize};
 use tokio::{process::Command, sync::mpsc};
 use tracing::instrument;
 
-use self::socket::SocketAdapter;
+use self::{
+    relay_handle::Relay,
+    socket::SocketAdapter,
+    tunnel::{TunnelRegistration, Tunnels},
+};
 use super::{Capability, ResumeFrom};
-use crate::workspace::qemu::{Guest, Nic, Qga, SnapshotPurpose};
+use crate::{
+    database::WorkspaceLease,
+    workspace::qemu::{Guest, Nic, Qga, SnapshotPurpose},
+};
 
 pub use self::policy::NetworkPolicy;
-pub(crate) use self::tunnel::{Relay, Routed, TunnelStream};
+pub(crate) use self::tunnel::{ControlEvent, TunnelHeader, TunnelOpen};
 
 /// `eth0`: the data card, through this host's relay. Its slot is the first after the guest
 /// agent's controller, as [`Nic`] requires.
@@ -86,6 +94,18 @@ pub(crate) struct NetworkState {}
 #[derive(Clone)]
 pub struct NetworkManager {
     resolver: SocketAddr,
+    /// This host's tunnel listener, shared by every lease.
+    tunnels: Tunnels,
+}
+
+/// What the network capability keeps for one lease, across every QEMU process it starts.
+#[derive(Default)]
+pub(super) struct NetworkHandle {
+    /// The workspace's relay, which each process's network launch binds.
+    relay: Relay,
+    /// The workspace's registration with this host's tunnel listener, held for the lease. A VM
+    /// started outside a lease, such as an image build's, has none.
+    _tunnel: Option<TunnelRegistration>,
 }
 
 impl Network {
@@ -108,19 +128,47 @@ impl Network {
 }
 
 impl NetworkManager {
-    /// Uses the first `nameserver` in the host's `/etc/resolv.conf` as the guests' resolver.
+    /// Uses the first `nameserver` in the host's `/etc/resolv.conf` as the guests' resolver, and
+    /// binds this host's tunnel listener on `tunnel_listen`, as [`Tunnels::bind`] does.
     ///
     /// # Errors
     /// - The file can't be read or names no nameserver.
-    pub fn new() -> Result<Self> {
+    /// - The tunnel listener can't be bound.
+    pub async fn new(tunnel_listen: SocketAddr) -> Result<Self> {
         let path = Path::new(RESOLV_CONF);
-        let contents =
-            std::fs::read_to_string(path).with_context(|| format!("Read {}", path.display()))?;
+        let contents = tokio::fs::read_to_string(path)
+            .await
+            .with_context(|| format!("Read {}", path.display()))?;
         let resolver = nameserver(&contents)
             .with_context(|| format!("{} names no nameserver", path.display()))?;
 
         Ok(Self {
             resolver: (resolver, relay::DNS_PORT).into(),
+            tunnels: Tunnels::bind(tunnel_listen).await?,
+        })
+    }
+
+    /// Serves this host's tunnel listener, as [`Tunnels::serve`] does, until it fails.
+    ///
+    /// # Errors
+    /// - Accepting a connection fails.
+    pub(crate) async fn serve_tunnels(&self) -> Result<()> {
+        self.tunnels.serve().await
+    }
+
+    /// Makes `lease`'s network handle: registers its workspace with this host's tunnel listener
+    /// for as long as the handle lives, then advertises the listener on the lease.
+    ///
+    /// # Errors
+    /// - The database fails.
+    pub(super) async fn hold(&self, lease: &WorkspaceLease) -> Result<NetworkHandle> {
+        let relay = Relay::default();
+        let tunnel = self.tunnels.hold(lease.workspace().id, relay.clone());
+        lease.advertise_tunnel(self.tunnels.address()).await?;
+
+        Ok(NetworkHandle {
+            relay,
+            _tunnel: Some(tunnel),
         })
     }
 
@@ -166,7 +214,7 @@ impl Capability for Network {
 
     type Live = NetworkLive;
 
-    type Handle = Relay;
+    type Handle = NetworkHandle;
 
     type State = NetworkState;
 
@@ -180,10 +228,10 @@ impl Capability for Network {
     fn launch(
         &self,
         provider: &NetworkManager,
-        relay: &Relay,
+        handle: &NetworkHandle,
         command: &mut Command,
     ) -> Result<NetworkLive> {
-        let attachment = provider.attach(self, relay);
+        let attachment = provider.attach(self, &handle.relay);
         let (socket, adapter) = SocketAdapter::start(attachment)?;
         attach_data_nic(command, socket);
 

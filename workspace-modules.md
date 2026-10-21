@@ -3,13 +3,26 @@
 A proposal for the top of every module doc under `src/workspace`, in the shape the workspace
 module now uses. The top-level modules have a first draft; their children are left blank.
 
+Each guarantee is stated once, where it's provided. A guarantee that rests on others names
+them, like a function calling another, instead of restating them. Terms, the threat model and
+HaaS's general guarantees, which rest on the ones here, are in
+[`haas-modules.md`](haas-modules.md).
+
 The workspace's guarantees:
 
-- **Honest checkpoints**: if the service says a workspace is checkpointed up to a request, it is.
-- **Invisible restarts**: stopping and starting the service makes no difference on either end.
-- **Invisible machine failures**: the guest and the harness are unaware a machine went down.
-- **Guest can't block**: the guest can't stop progress toward an answer or a final shutdown.
-- **Guest can't break HaaS**: nothing the guest does causes an infrastructure failure.
+- **Nothing before a checkpoint is lost**: once the service says a workspace is checkpointed up
+  to a request, no HaaS failure loses that request's answer or anything before it.
+- **Restoring is continuing**: to internal services, a workspace restored from a checkpoint
+  behaves the same as one that kept running from it.
+- **The VM is the guest's boundary**: the guest reaches outside its VM only through the devices
+  its capabilities give it and its channels, and the service treats all it gets from them as
+  untrusted input. Whatever the guest does wrong is a guest fault.
+- **The guest can't stall the service**: the guest can't stop the service from answering a
+  request or shutting the workspace down. (Gap today: no deadlines on guest calls.)
+
+> **KPI: tool call overhead.** The time a workspace request takes beyond what the guest spends
+> running it, tracked separately for warm calls (the VM is resident) and cold ones (the call
+> waits for a boot, restore or wake). We want both to be zero; we should be tracking them.
 
 ```text
 workspace
@@ -17,7 +30,6 @@ workspace
 │   ├── capacity
 │   └── guest_tools          runner + files, merged
 ├── save
-├── tunnel                   placement to revisit
 ├── channel
 │   ├── link
 │   └── stream               helper
@@ -47,6 +59,7 @@ workspace
         ├── policy
         ├── relay
         │   └── sniff
+        ├── relay_handle
         ├── socket
         └── tunnel
 ```
@@ -88,24 +101,18 @@ workspace
 
 ---
 
-## `workspace::tunnel` (placement to revisit)
-
-- **Responsibility:** carries a client's tunnel from the API to whichever VM runs the workspace
-  now.
-- **Guarantees:**
-
----
-
 ## `workspace::channel`
 
 - **Responsibility:** gives each VM named message channels between the host and its guest.
-- **Guarantees:** messages are delivered once, whole and in order. This rests on `link`.
+- **Guarantees:** **channels are independent**: one channel's messages never reach or hold up
+  another's. Each channel's delivery is `link`'s *delivered once, whole and in order*.
 
 ### `workspace::channel::link`
 
 - **Responsibility:** keeps one channel's messages reliable across the guest's reconnects.
-- **Guarantees:** within one VM's life, messages are delivered once, whole and in order.
-  Restores aren't covered yet; that's the restart-safety gap.
+- **Guarantees:** **delivered once, whole and in order**: across the guest's reconnects and
+  checkpoints, and across restores within one lease. A restore under a new lease, as after a
+  restart, clears the channel's messages.
 
 ### `workspace::channel::stream` (helper)
 
@@ -259,7 +266,13 @@ workspace
 - **Responsibility:**
 - **Guarantees:**
 
-#### `workspace::capabilities::network::tunnel`
+#### `workspace::capabilities::network::relay_handle`
 
 - **Responsibility:**
+- **Guarantees:**
+
+#### `workspace::capabilities::network::tunnel`
+
+- **Responsibility:** carries a client's tunnel from the API to whichever VM runs the workspace
+  now.
 - **Guarantees:**

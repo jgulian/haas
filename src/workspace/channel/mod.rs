@@ -27,8 +27,9 @@
 //!
 //! The guest waits for the host's ack-only line before sending its own so it can tell a host
 //! that has no record of the channel: one whose `seq` is below what the guest received, or
-//! whose `ack` is below what the guest saw acked. That is a restored VM's new host, and the
-//! guest end starts its numbering over, dropping what it hadn't had acked.
+//! whose `ack` is below what the guest saw acked. That is the host of a VM restored by a new
+//! service or lease, and the guest end starts its numbering over, dropping what it hadn't had
+//! acked.
 //!
 //! Anything malformed from the guest ends the VM's channels with an error, the guest-fault
 //! path: a line that isn't JSON of this shape or is too long, a `seq` that skips or goes back,
@@ -41,12 +42,18 @@
 //!   once, whole and in order, however often the guest program reconnects, and across
 //!   checkpoints, which keep the process and its connections.
 //!   (`tests/qemu.rs::channel_messages_cross_a_checkpoint_once_whole_and_in_order`)
+//! - A restore from a save this service took under the lease it still holds starts each
+//!   channel where it stood once the save stopped the guest's CPUs, a position kept only in
+//!   memory with the save. Each side's user then gets, once, whole and in order, every message
+//!   after the last it had taken by then, with nothing lost. Messages taken after the save
+//!   come again, possibly different under the same `seq`, since the restored guest sends again
+//!   from its saved state, so a channel's users make each message's effect idempotent by an id
+//!   the message carries, recorded where the effect is.
+//!   (`channel/tests.rs::a_restore_starts_a_channel_where_it_was_captured_and_takes_later_messages_again`)
 //!
-//! Not guaranteed yet: a restore, or a haas restart followed by one, can lose or repeat
-//! messages in flight at the save, since a save doesn't record the channels and the guest end
-//! starts over. The planned fix is to record each channel's positions and unacked messages in
-//! the save after the CPUs stop, start restored channels from them, and count a message as
-//! received only once its user commits its effect to state the save includes.
+//! Not guaranteed: a restore by a new service or under a new lease, as after a restart or a
+//! machine failure, clears every channel's messages. The save on disk doesn't record the
+//! channels, so the guest end starts over, and messages in flight at the save are lost.
 mod link;
 mod stream;
 #[cfg(test)]
@@ -70,7 +77,7 @@ use tokio::{
 };
 
 use self::{
-    link::{Link, Reader},
+    link::{Link, Position, Reader},
     stream::{LineRead, Stream, read_line},
 };
 use stream::MAX_LINE;
@@ -167,6 +174,11 @@ async fn accept(listener: AsyncFd<Socket>, cid: u32, accepted: mpsc::Sender<Sock
     }
 }
 
+/// Where each of a VM's channels stood at one instant, by name, for a restore to start them
+/// from. It lives only in memory, so only a restore by the service that captured it sees it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChannelPositions(HashMap<String, Position>);
+
 /// One VM's guest channels from the host's side: the task that routes each connection the
 /// guest opens to its channel, and each channel's link. Dropping it stops them all.
 pub(crate) struct Connection {
@@ -174,19 +186,23 @@ pub(crate) struct Connection {
     /// Taken once it has ended.
     task: Option<JoinHandle<Result<()>>>,
     faults: mpsc::Sender<anyhow::Error>,
+    /// Where each channel declared on it starts.
+    restored: ChannelPositions,
 }
 
-/// A declared channel's running link: where its connections go, and whether its guest end has
-/// connected.
+/// A declared channel's running link: where its connections go, where its position is asked
+/// for, and whether its guest end has connected.
 struct Route {
     sockets: mpsc::Sender<Reader>,
+    captures: mpsc::Sender<oneshot::Sender<Position>>,
     connected: watch::Receiver<bool>,
     task: JoinHandle<()>,
 }
 
 impl Connection {
-    /// Starts routing the connections `accepted` yields to the channels declared on it.
-    pub(crate) fn start(accepted: mpsc::Receiver<Socket>) -> Self {
+    /// Starts routing the connections `accepted` yields to the channels declared on it, each
+    /// starting from its position in `restored`, or from nothing without one.
+    pub(crate) fn start(accepted: mpsc::Receiver<Socket>, restored: ChannelPositions) -> Self {
         let (faults, faulted) = mpsc::channel(1);
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let task = tokio::spawn(route(accepted, faulted, routes.clone()));
@@ -195,6 +211,7 @@ impl Connection {
             routes,
             task: Some(task),
             faults,
+            restored,
         }
     }
 
@@ -205,13 +222,23 @@ impl Connection {
     pub(crate) fn declare(&self, name: &'static str) -> ChannelEnd {
         assert!(!name.is_empty(), "A channel has a name");
         let (sockets, sockets_receiver) = mpsc::channel(1);
+        let (captures, captures_receiver) = mpsc::channel(1);
         let (connected, connected_receiver) = watch::channel(false);
         let (outgoing, outgoing_receiver) = mpsc::channel(1);
         let (incoming, incoming_receiver) = mpsc::channel(WAITING_MESSAGES);
-        let link = Link::new(name.to_owned(), connected, outgoing_receiver, incoming);
+        let (taken, taken_receiver) = watch::channel(0);
+        let position = self.restored.0.get(name).cloned().unwrap_or_default();
+        let link = Link::new(
+            name.to_owned(),
+            position,
+            connected,
+            outgoing_receiver,
+            incoming,
+            taken_receiver,
+        );
         let faults = self.faults.clone();
         let task = tokio::spawn(async move {
-            if let Err(error) = link.run(sockets_receiver).await {
+            if let Err(error) = link.run(sockets_receiver, captures_receiver).await {
                 let error = error.context(format!("On guest channel {name}"));
                 tracing::error!("{error:#}");
                 let _ = faults.send(error).await;
@@ -219,6 +246,7 @@ impl Connection {
         });
         let route = Route {
             sockets,
+            captures,
             connected: connected_receiver,
             task,
         };
@@ -229,7 +257,34 @@ impl Connection {
             name,
             sender: ChannelSender { outgoing },
             incoming: incoming_receiver,
+            taken,
         }
+    }
+
+    /// Where each declared channel stands now, as [`ChannelPositions`] for a restore to start
+    /// from. Each comes from one answer of its link, between two of the link's steps, so the
+    /// capture is atomic per channel. A channel whose link ended on a fault is left out, so a
+    /// restore starts it from nothing.
+    pub(crate) async fn positions(&self) -> ChannelPositions {
+        let captures: Vec<_> = self
+            .routes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, route)| (name.clone(), route.captures.clone()))
+            .collect();
+        let mut positions = HashMap::new();
+        for (name, captures) in captures {
+            let (answer, position) = oneshot::channel();
+            if captures.send(answer).await.is_err() {
+                continue;
+            }
+            if let Ok(position) = position.await {
+                positions.insert(name, position);
+            }
+        }
+
+        ChannelPositions(positions)
     }
 
     /// Waits until the guest end of the declared channel `name` has connected and sent its
@@ -364,7 +419,9 @@ impl ChannelSender {
 pub struct ChannelEnd {
     name: &'static str,
     sender: ChannelSender,
-    incoming: mpsc::Receiver<Value>,
+    incoming: mpsc::Receiver<(u64, Value)>,
+    /// Tells the link the `seq` of the message taken last, which it then acks.
+    taken: watch::Sender<u64>,
 }
 
 impl ChannelEnd {
@@ -387,7 +444,8 @@ impl ChannelEnd {
     /// # Errors
     /// - The channel ended, or the message isn't a `T`.
     pub async fn receive<T: DeserializeOwned>(&mut self) -> Result<T> {
-        let body = self.incoming.recv().await.context(ENDED)?;
+        let (seq, body) = self.incoming.recv().await.context(ENDED)?;
+        self.taken.send_replace(seq);
 
         serde_json::from_value(body).with_context(|| {
             format!(

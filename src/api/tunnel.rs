@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     database::{Database, Signal, WorkspaceId},
-    workspace::tunnel::{ControlEvent, TunnelHeader, TunnelOpen},
+    workspace::capabilities::network::{ControlEvent, TunnelHeader, TunnelOpen},
 };
 
 /// The close code telling a client that its stream was reset.

@@ -48,6 +48,12 @@
 //! - **Harness:** the agent program, such as Codex or OpenCode, whose requests a workspace answers.
 //! - **Checkpoint:** a durable save of a workspace that holds every answer up to a request. A
 //!   workspace never goes back before its latest checkpoint.
+//! - **Harness log:** everything one thread's harness did and got back, in order: its requests
+//!   to the model, the workspace and the client, each request's answer, and the harness's own
+//!   records. A tree is rebuilt from its threads' harness logs. Stored as `thread_log`.
+//! - **Workspace log:** the order in which a workspace takes requests, across every thread that
+//!   uses it. Each entry points at a workspace request in some thread's harness log, and holds no
+//!   answer itself. A checkpoint covers a prefix of it. Stored as `workspace_events`.
 //! - **Infrastructure failure:** a failure of HaaS itself, a workspace's machine or a model,
 //!   rather than of anything the harness or guest did.
 //!

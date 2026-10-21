@@ -13,7 +13,7 @@ from sim.diagram import Diagram, Recorded
 from sim.process import Process
 
 ROOT = Path(__file__).resolve().parents[2]
-TUNNEL = ROOT / "src/workspace/tunnel/diagrams"
+TUNNEL = ROOT / "src/workspace/capabilities/network/tunnel/diagrams"
 
 ROUTE = "10.0.0.5:9418"
 HANDLED = "10.0.0.6:6817"

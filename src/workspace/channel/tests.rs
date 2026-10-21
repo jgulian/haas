@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 use tokio::sync::mpsc;
 
-use super::Connection;
+use super::{ChannelPositions, Connection};
 
 /// A Unix stream pair: the host's end, non-blocking, and the test's guest end, which waits at
 /// most a few seconds for each line.
@@ -37,7 +37,7 @@ fn write(guest: &mut BufReader<Socket>, line: Value) -> Result<()> {
 async fn unacked_messages_are_resent_whole_after_a_reconnect_and_each_side_gets_them_once()
 -> Result<()> {
     let (sockets, accepted) = mpsc::channel(1);
-    let connection = Connection::start(accepted);
+    let connection = Connection::start(accepted, ChannelPositions::default());
     let mut end = connection.declare("test");
 
     let (host, mut guest) = pair()?;
@@ -72,6 +72,47 @@ async fn unacked_messages_are_resent_whole_after_a_reconnect_and_each_side_gets_
     )?;
     assert_eq!(end.receive::<Value>().await?, json!({ "n": 1 }));
     assert_eq!(read(&mut guest)?, json!({ "seq": 2, "ack": 1 }));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_starts_a_channel_where_it_was_captured_and_takes_later_messages_again()
+-> Result<()> {
+    let (sockets, accepted) = mpsc::channel(1);
+    let connection = Connection::start(accepted, ChannelPositions::default());
+    let mut end = connection.declare("test");
+    let (host, mut guest) = pair()?;
+    sockets.send(host).await?;
+    write(&mut guest, json!({ "channel": "test" }))?;
+    write(&mut guest, json!({ "seq": 0, "ack": 0 }))?;
+    assert_eq!(read(&mut guest)?, json!({ "seq": 0, "ack": 0 }));
+    write(&mut guest, json!({ "seq": 1, "ack": 0, "body": "taken" }))?;
+    assert_eq!(end.receive::<Value>().await?, json!("taken"));
+    assert_eq!(read(&mut guest)?, json!({ "seq": 0, "ack": 1 }));
+    end.send(&"unacked").await?;
+    assert_eq!(
+        read(&mut guest)?,
+        json!({ "seq": 1, "ack": 1, "body": "unacked" })
+    );
+    // The user never takes this one, so the capture doesn't count it as received.
+    write(&mut guest, json!({ "seq": 2, "ack": 0, "body": "before" }))?;
+    let positions = connection.positions().await;
+
+    let (sockets, accepted) = mpsc::channel(1);
+    let restored = Connection::start(accepted, positions);
+    let mut end = restored.declare("test");
+    let (host, mut guest) = pair()?;
+    sockets.send(host).await?;
+    write(&mut guest, json!({ "channel": "test" }))?;
+    assert_eq!(read(&mut guest)?, json!({ "seq": 1, "ack": 1 }));
+    write(&mut guest, json!({ "seq": 2, "ack": 0 }))?;
+    assert_eq!(
+        read(&mut guest)?,
+        json!({ "seq": 1, "ack": 1, "body": "unacked" })
+    );
+    write(&mut guest, json!({ "seq": 2, "ack": 1, "body": "again" }))?;
+    assert_eq!(end.receive::<Value>().await?, json!("again"));
 
     Ok(())
 }

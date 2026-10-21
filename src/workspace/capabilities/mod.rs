@@ -46,14 +46,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::process::Command;
 use tracing::instrument;
 
-use crate::workspace::qemu::{Guest, Qga, SnapshotPurpose};
+use crate::{
+    database::WorkspaceLease,
+    workspace::qemu::{Guest, Qga, SnapshotPurpose},
+};
 
 pub use hibernation::Hibernation;
 pub use network::{Network, NetworkManager, NetworkPolicy};
-pub(crate) use network::{Relay, Routed, TunnelStream};
 
 use hibernation::HibernationState;
-use network::NetworkState;
+use network::{NetworkHandle, NetworkState};
 
 /// How a VM's guest came to be runnable, which a capability's `after_resume` is told.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -202,10 +204,11 @@ pub struct CapabilityProvider {
 /// Note: this exists only to carry the network capability's relay through the generic launch
 /// path. Refactoring capabilities to be cleaner is important, as is considering deleting the
 /// capabilities layer altogether now that GPU capabilities are no longer a priority.
-#[derive(Clone, Default)]
+///
+/// Its default is the handles of a VM started outside a lease, such as an image build's.
+#[derive(Default)]
 pub struct CapabilityHandles {
-    /// The workspace's relay, which each process's network launch binds.
-    pub(crate) network: Relay,
+    network: NetworkHandle,
 }
 
 /// What each selected capability's launch started, beside the selection itself, for one QEMU
@@ -246,6 +249,25 @@ impl Default for Capabilities {
             network: Some(Network::default()),
             hibernation: Some(Hibernation::default()),
         }
+    }
+}
+
+impl CapabilityHandles {
+    /// Makes the handles `lease` keeps, drawing on `capability_provider`, for the capabilities
+    /// its workspace selected; one it didn't select gets the default.
+    ///
+    /// # Errors
+    /// - A capability's provider fails to make its handle, as [`NetworkManager::hold`] says.
+    pub(crate) async fn hold(
+        capability_provider: &CapabilityProvider,
+        lease: &WorkspaceLease,
+    ) -> Result<Self> {
+        let network = match &lease.workspace().device_config.capabilities.network {
+            Some(_) => capability_provider.network.hold(lease).await?,
+            None => NetworkHandle::default(),
+        };
+
+        Ok(Self { network })
     }
 }
 

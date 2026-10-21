@@ -37,7 +37,7 @@ use crate::{
     database::Usage,
     workspace::{
         capabilities::{CapabilityHandles, CapabilityProvider, Lives},
-        channel::{Connection, VsockDevice},
+        channel::{ChannelPositions, Connection, VsockDevice},
     },
 };
 
@@ -130,6 +130,7 @@ impl Process {
     /// [`VsockDevice`] draws.
     ///
     /// With `restore_version`, QEMU waits paused for incoming migration instead of booting.
+    /// Its guest channels start from `channels`.
     ///
     /// Starts QEMU on `drives` with `ram` as the guest's RAM, with the guest
     /// channels' `vsock` device and the capabilities `config` selects launched from
@@ -161,13 +162,14 @@ impl Process {
         drives: Drives,
         ram: GuestRam,
         restore_version: Option<&Value>,
+        channels: ChannelPositions,
         token: i64,
         platform: String,
         capability_provider: &CapabilityProvider,
         capability_handles: &CapabilityHandles,
     ) -> Result<(Self, Guest)> {
         let (vsock, accepted) = VsockDevice::listen()?;
-        let channels = Connection::start(accepted);
+        let channels = Connection::start(accepted, channels);
         let guest = Guest::new(channels.declare(EXEC));
         let sockets = Arc::new(Sockets::create()?);
         let logs = Logs::of(&directory);
