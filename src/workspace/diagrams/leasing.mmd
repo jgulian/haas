@@ -1,0 +1,36 @@
+sequenceDiagram
+  box haas-workspace
+    participant RG as coordinator::registry
+    participant W as workspace::claim
+    participant L as coordinator::leasing
+    participant Q as domain::qemu
+  end
+  participant DB as Postgres
+
+  Note over RG,DB: Taking
+  Note over RG: waits for a free lease
+  RG->>W: claim the workspace, with its room reserved
+  W->>L: take the lease
+  L->>DB: take it with a higher fence, if it's free or expired
+  alt taken
+    DB-->>L: fence n
+    L-->>W: the lease, with fence n
+    Note over W,Q: runs the workspace, and every write it makes checks fence n
+  else another worker took it first
+    DB-->>L: not taken
+    L-->>W: not taken
+  end
+
+  Note over RG,DB: Renewing
+  loop every renew interval, while held
+    L->>DB: push the expiry out, if fence n still holds
+    DB-->>L: pushed out
+  end
+
+  Note over RG,DB: Ending
+  alt lost: a renewal or a fenced write finds a higher fence
+    L-)W: lost
+    W->>Q: kill, without saving
+    Note over W: writes nothing more. The next holder restores from the recovery line
+  end
+  W-->>RG: ended, so its room is free again

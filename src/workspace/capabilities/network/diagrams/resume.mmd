@@ -1,7 +1,0 @@
-sequenceDiagram
-    %% title: Resuming the network capability
-    participant WS as Workspace service
-    loop each time a guest with the network capability becomes runnable
-        %% span: capabilities::after_resume > network::after_resume
-        WS->>WS: attach nothing [takes {{network::after_resume}}]
-    end

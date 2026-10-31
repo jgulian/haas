@@ -1,7 +1,0 @@
-sequenceDiagram
-    %% title: Preparing the network capability for a snapshot
-    participant WS as Workspace service
-    loop each snapshot of a guest with the network capability
-        %% span: capabilities::before_snapshot > network::before_snapshot
-        WS->>WS: detach nothing [takes {{network::before_snapshot}}]
-    end

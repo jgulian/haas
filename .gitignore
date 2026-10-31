@@ -25,10 +25,6 @@ AGENTS.md
 /docs/autogen/
 .DS_Store
 
-# Existing benchmark source workspaces
-/benchmark/usage_data/created/sourcing/
-
-
 # Added by cargo
 
 /target
@@ -36,7 +32,5 @@ AGENTS.md
 # Local HTTP/TAP experiment
 /experiments/http-tap-cc67e2/
 
-# uv workspace and downloaded/derived benchmark artifacts
+# uv workspace
 /.venv/
-/benchmark/data/
-/benchmark/reports/

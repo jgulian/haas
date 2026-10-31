@@ -1,0 +1,19 @@
+sequenceDiagram
+  box haas-workspace
+    participant C as coordinator::checkpoint
+    participant W as workspace::claim
+    participant CAP as the capability
+    participant GT as domain::capabilities::guest_tools
+    participant Q as domain::qemu
+  end
+
+  alt its own guest program breaks the protocol or stops answering
+    CAP-)W: the guest faulted, so shut down
+  else guest tools' program does
+    GT-->>CAP: a GuestFault
+    CAP-)W: the guest faulted, so shut down
+  else QEMU exits on its own
+    Q-)W: exited, with a GuestFault
+    Note over W,Q: its disks are still on the host, so the freeze saves the file system, without memory
+  end
+  W-)C: a checkpoint with freeze

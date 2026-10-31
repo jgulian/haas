@@ -1,0 +1,35 @@
+sequenceDiagram
+  participant C as coordinator::checkpoint
+  box haas-workspace
+    participant W as workspace::claim
+    participant T as coordinator::transport
+    participant Q as domain::qemu
+    participant S as workspace::save
+  end
+  participant FS as File store
+
+  Note over C,FS: ref · A coordinated checkpoint, in the haas workbench
+  C-)W: checkpoint, with or without a freeze
+  Note over W: waits for its running requests to finish, or reach their deadlines
+  W->>T: hold back what it sends
+  opt the VM is online
+    W->>Q: checkpoint
+    Q-->>W: the save, with the VM paused
+  end
+  W->>S: upload the save, under this checkpoint
+  S->>FS: the files it doesn't hold yet
+  FS-->>S: stored
+  W->>T: read positions, and messages not yet read
+  T-->>W: both
+  W-)C: checkpoint done: the save, read positions, kept messages, and the guest clock at the pause
+  alt without a freeze
+    C-)W: committed: resume at T
+    W->>Q: resume, with the guest clock at T
+    W->>T: send what was held, and release what the recovery line shows read
+  else with a freeze
+    C-)W: committed and frozen
+    W->>Q: kill
+    Note over W: gives up its claim
+  else abandoned
+    Note over C,W: ref · Workspace restore
+  end

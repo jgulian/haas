@@ -1,0 +1,29 @@
+sequenceDiagram
+  participant C as coordinator::checkpoint
+  box haas-workspace
+    participant W as workspace::claim
+    participant T as coordinator::transport
+    participant Q as domain::qemu
+    participant S as workspace::save
+  end
+  participant FS as File store
+
+  Note over C,W: held by its holder, or by the worker that claims it
+  C-)W: restore, from its local checkpoint
+  opt a VM is running
+    W->>Q: kill
+  end
+  opt it's online, after any boot or unboot the checkpoint recorded
+    W->>S: fetch the save
+    S->>FS: the files this host doesn't hold
+    FS-->>S: the files
+    W->>Q: restore, paused
+    Q-->>W: loaded
+  end
+  W->>T: start from the recovery line's read positions
+  W-)C: loaded
+  C-)W: resume at T
+  opt it's online
+    W->>Q: resume, with the guest clock at T
+  end
+  W->>T: send the kept messages again
