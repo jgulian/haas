@@ -90,7 +90,7 @@ pub(super) async fn run(
                     if let Phase::Draining(checkpoint) = phase
                         && in_flight.is_empty()
                     {
-                        claim.local_checkpoint(checkpoint, transport, saves).await;
+                        claim.local_checkpoint(checkpoint, saves).await;
                         phase = Phase::Committing;
                     }
                 }
@@ -98,7 +98,7 @@ pub(super) async fn run(
                     Signal::Checkpoint(checkpoint) => {
                         assert!(phase == Phase::Running, "A checkpoint starts while the workspace runs");
                         if in_flight.is_empty() {
-                            claim.local_checkpoint(checkpoint, transport, saves).await;
+                            claim.local_checkpoint(checkpoint, saves).await;
                             phase = Phase::Committing;
                         } else {
                             phase = Phase::Draining(checkpoint);
@@ -107,7 +107,7 @@ pub(super) async fn run(
                     Signal::Resume(at) => {
                         claim.resume(at).await;
                         match phase {
-                            Phase::Committing => transport.release().await,
+                            Phase::Committing => {}
                             Phase::Loading => {
                                 transport.resend().await;
                                 for request in mem::take(&mut claim.retry) {
@@ -214,10 +214,8 @@ impl Claim {
     async fn local_checkpoint(
         &mut self,
         checkpoint: CheckpointId,
-        transport: &impl Transport,
         saves: &impl Saves<SaveManifest>,
     ) {
-        transport.hold_back().await;
         match &mut self.vm {
             Vm::Online(vm) => {
                 let Ok(save) = vm.checkpoint_and_pause().await else {
