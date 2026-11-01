@@ -11,7 +11,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub(crate) use self::qemu::VmFiles;
+pub(crate) use self::{
+    channel::{ChannelEnd, ChannelName},
+    qemu::VmFiles,
+};
 
 /// A VM that boots, checkpoints and restores.
 pub(crate) trait Domain: Sized {

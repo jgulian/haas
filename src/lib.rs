@@ -2,6 +2,7 @@
 
 mod coordinator;
 mod domain;
+mod harness;
 mod storage;
 #[cfg(test)]
 mod testing;

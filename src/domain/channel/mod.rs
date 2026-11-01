@@ -186,7 +186,7 @@ async fn route(
 }
 
 /// One channel's host end, in order and exactly once.
-pub(super) struct ChannelEnd {
+pub(crate) struct ChannelEnd {
     name: ChannelName,
     outgoing: mpsc::UnboundedSender<Value>,
     incoming: mpsc::Receiver<(u64, Value)>,
@@ -228,7 +228,7 @@ impl ChannelEnd {
 
 /// A channel's name, which the spec gives it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(super) struct ChannelName(pub(super) String);
+pub(crate) struct ChannelName(pub(super) String);
 
 /// Where each channel stood at a save.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
