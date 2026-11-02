@@ -5,7 +5,11 @@ use std::time::SystemTime;
 
 use tokio::sync::mpsc::Receiver;
 
-use super::{Coordinator, checkpoint::CheckpointId};
+use super::{
+    Coordinator,
+    checkpoint::CheckpointId,
+    transport::{Stream, StreamFull},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceId(pub(crate) u64);
@@ -60,6 +64,10 @@ impl Lease {
             .recv()
             .await
             .expect("A held lease's events never stop")
+    }
+
+    pub(crate) async fn open_stream(&mut self, name: &str) -> Result<Stream, StreamFull> {
+        unimplemented!("open_stream: this tree has no storage::database to store it in");
     }
 
     pub(crate) async fn request_checkpoint(&mut self, frozen: bool) {

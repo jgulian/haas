@@ -9,6 +9,7 @@
 pub(crate) mod checkpoint;
 pub(crate) mod leasing;
 pub(crate) mod registry;
+pub(crate) mod transport;
 
 use std::sync::Arc;
 
