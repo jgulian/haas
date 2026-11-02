@@ -12,6 +12,7 @@ use std::{io, os::fd::OwnedFd, path::PathBuf, time::Duration};
 use tokio::net::UnixStream;
 
 pub(crate) use self::{
+    capabilities::GuestTools,
     channel::{ChannelEnd, ChannelName},
     qemu::{QemuVm, SaveManifest},
 };

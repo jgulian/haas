@@ -5,4 +5,5 @@
 
 mod guest_tools;
 
-pub(super) use self::guest_tools::{GuestTools, GuestToolsSave};
+pub(crate) use self::guest_tools::GuestTools;
+pub(super) use self::guest_tools::GuestToolsSave;

@@ -2,14 +2,18 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::domain::GuestFault;
+use crate::domain::{GuestFault, GuestTools};
 
 pub(super) trait Harness: Sized {
     const CHANNELS: &[&str];
 
     type State: Serialize + DeserializeOwned;
 
-    async fn start(setup: &Setup, ends: ChannelEnds) -> Result<Self, GuestFault>;
+    async fn start(
+        setup: &Setup,
+        ends: ChannelEnds,
+        guest_tools: &GuestTools,
+    ) -> Result<Self, GuestFault>;
 
     fn restore(state: Self::State, ends: ChannelEnds) -> Self;
 
@@ -19,9 +23,7 @@ pub(super) trait Harness: Sized {
         requests: &UnboundedSender<FromHarness>,
     ) -> Result<(), GuestFault>;
 
-    async fn checkpoint(&self) -> Result<(), GuestFault>;
-
-    fn save(&self) -> (Self::State, Vec<ThreadEvent>);
+    async fn checkpoint(&self) -> Result<(Self::State, Vec<ThreadEvent>), GuestFault>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
