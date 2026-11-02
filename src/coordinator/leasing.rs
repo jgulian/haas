@@ -7,7 +7,7 @@ use tokio::sync::mpsc::Receiver;
 
 use super::{
     Coordinator,
-    checkpoint::CheckpointId,
+    checkpoint::{Checkpoint, CheckpointId},
     transport::{Stream, StreamFull},
 };
 
@@ -66,6 +66,10 @@ impl Lease {
             .expect("A held lease's events never stop")
     }
 
+    pub(crate) fn start_checkpoint(&mut self, id: CheckpointId) -> Checkpoint<'_> {
+        Checkpoint::new(self, id)
+    }
+
     pub(crate) async fn open_stream(&mut self, name: &str) -> Result<Stream, StreamFull> {
         unimplemented!("open_stream: this tree has no storage::database to store it in");
     }
@@ -74,7 +78,7 @@ impl Lease {
         unimplemented!("request_checkpoint: this tree has no storage::database to store it in");
     }
 
-    pub(crate) async fn register_checkpoint(
+    pub(super) async fn register_checkpoint(
         &mut self,
         id: CheckpointId,
     ) -> Result<Option<SystemTime>, CheckpointError> {

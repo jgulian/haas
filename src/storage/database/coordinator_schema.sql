@@ -15,6 +15,7 @@ CREATE TABLE workers (
 CREATE TABLE checkpoints (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session BIGINT NOT NULL REFERENCES sessions,
+    file_store_base_location TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'taking'
         CHECK (status IN ('taking', 'committed', 'abandoned')),
     resume_at TIMESTAMPTZ

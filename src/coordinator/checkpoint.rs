@@ -5,5 +5,28 @@
 //! new recovery line commits, it asks each participant to delete the saves the new line doesn't
 //! use. The agent, the workspace, or a capability through its workspace can ask for one.
 
+use std::time::SystemTime;
+
+use super::leasing::{CheckpointError, Lease};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct CheckpointId(pub(crate) u64);
+
+pub(crate) struct Checkpoint<'lease> {
+    lease: &'lease mut Lease,
+    id: CheckpointId,
+}
+
+impl<'lease> Checkpoint<'lease> {
+    pub(super) fn new(lease: &'lease mut Lease, id: CheckpointId) -> Self {
+        Checkpoint { lease, id }
+    }
+
+    pub(crate) fn frozen(&self) -> bool {
+        unimplemented!("frozen: this tree has no storage::database to read it from");
+    }
+
+    pub(crate) async fn finish(self) -> Result<Option<SystemTime>, CheckpointError> {
+        self.lease.register_checkpoint(self.id).await
+    }
+}
