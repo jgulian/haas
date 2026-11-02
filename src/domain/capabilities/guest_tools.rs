@@ -29,7 +29,7 @@ use tokio::{sync::Mutex, time::timeout};
 use crate::domain::{
     GuestFault,
     channel::{ChannelEnd, ChannelName},
-    qemu::{GuestCommand, GuestShell},
+    shell::{GuestCommand, GuestShell},
 };
 
 /// Where the program is in the guest. It imports `channel.py` from beside it.

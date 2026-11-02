@@ -11,6 +11,15 @@ use tempfile::TempDir;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
+/// Sends the host's first message back. It then stays connected, since the host drops a message
+/// whose sender closes before the host takes it.
+pub(crate) const ECHO: &str = r#"from channel import Channel
+
+channel = Channel.connect("echo")
+channel.send({"echo": channel.receive()})
+channel.receive()
+"#;
+
 /// A directory in `target/tmp`, removed when dropped.
 pub(crate) fn scratch() -> TempDir {
     let tmp = Path::new(ROOT).join("target/tmp");
@@ -22,11 +31,19 @@ pub(crate) fn scratch() -> TempDir {
 /// The reference Alpine image's directory, `target/images/alpine`, built the first time a test
 /// asks.
 pub(crate) fn alpine() -> PathBuf {
-    let image = Path::new(ROOT).join("target/images/alpine");
-    let built = Command::new(Path::new(ROOT).join("images/alpine/build.sh"))
+    image("alpine")
+}
+
+pub(crate) fn alpine_firecracker() -> PathBuf {
+    image("alpine-firecracker")
+}
+
+fn image(name: &str) -> PathBuf {
+    let image = Path::new(ROOT).join("target/images").join(name);
+    let built = Command::new(Path::new(ROOT).join("images").join(name).join("build.sh"))
         .arg(&image)
         .status();
-    assert!(built.unwrap().success(), "The Alpine image builds");
+    assert!(built.unwrap().success(), "The {name} image builds");
 
     image
 }

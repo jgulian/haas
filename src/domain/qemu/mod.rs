@@ -1,5 +1,5 @@
-//! A QEMU machine you boot, run commands in, checkpoint and restore. It's the only type outside
-//! this module anyone uses.
+//! A QEMU machine you boot, run commands in, checkpoint and restore. It and its save are the
+//! only types outside this module anyone uses.
 
 #[cfg(test)]
 mod tests;
@@ -11,33 +11,33 @@ mod image;
 mod qmp;
 mod ram;
 mod save;
-mod shell;
 mod spec;
 
-use std::{os::fd::OwnedFd, path::Path, time::SystemTime};
+use std::{path::Path, time::SystemTime};
 
-use tokio::{net::UnixStream, process::Child};
+use tokio::process::Child;
 
-pub(crate) use self::files::VmFiles;
-pub(super) use self::shell::{GuestCommand, GuestShell};
+pub(crate) use self::save::SaveManifest;
 use self::{
     command::QemuCommand,
     disk::Disk,
-    files::{FileKind, FileName},
+    files::{FileKind, FileName, VmFiles},
     image::Image,
     qmp::{Cont, Qmp, Stop},
     ram::{GuestRam, RamImage, RamPages},
-    save::{QemuVersion, SaveImages, SaveManifest, migration},
+    save::{QemuVersion, SaveImages, migration},
     spec::QemuSpec,
 };
 use super::{
-    Domain, Fault, GuestFault,
+    Fault, GuestFault,
     capabilities::GuestTools,
     channel::{ChannelEnd, ChannelName, ChannelPositions, Channels, vsock::VsockListener},
+    shell::GuestShell,
+    socket_pair,
 };
 
 /// A QEMU machine.
-struct QemuVm {
+pub(crate) struct QemuVm {
     child: Child,
     ram: GuestRam,
     qmp: Qmp,
@@ -56,12 +56,9 @@ struct QemuVm {
     platform: String,
 }
 
-impl Domain for QemuVm {
-    type Spec = QemuSpec;
-    type Image = Image;
-    type Save = SaveManifest;
-
-    /// Ready means the guest's shell answers.
+impl QemuVm {
+    /// Returns once the guest's shell answers, with its clock at `at` and a workspace holding
+    /// `archive`.
     async fn boot(
         spec: &QemuSpec,
         image: &Image,
@@ -126,6 +123,7 @@ impl Domain for QemuVm {
         })
     }
 
+    /// Loads the save, with the VM paused until `resume`.
     async fn restore(save: &SaveManifest, mut files: VmFiles) -> Result<QemuVm, Fault> {
         let ram = GuestRam::create(save.spec.ram_bytes()).map_err(Fault::Haas)?;
         save.ram.load(&ram, &files).await.map_err(Fault::Haas)?;
@@ -188,7 +186,8 @@ impl Domain for QemuVm {
         })
     }
 
-    async fn checkpoint(&mut self) -> Result<SaveManifest, Fault> {
+    /// Pauses the VM and returns its save. The VM stays paused until `resume`.
+    pub(crate) async fn checkpoint(&mut self) -> Result<SaveManifest, Fault> {
         // Copying the last save's images first leaves the pause only what changed since.
         let mut copies = [None, None];
         if let Some(previous) = &self.previous {
@@ -237,34 +236,24 @@ impl Domain for QemuVm {
         })
     }
 
-    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
+    /// Resumes the paused VM, with the guest's clock set to `at`.
+    pub(crate) async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
         self.qmp.execute(Cont {}).await?;
 
         self.shell.set_clock(at).await.map_err(Fault::Guest)
     }
 
-    async fn exited(&mut self) -> GuestFault {
+    /// Resolves if the guest stops on its own.
+    pub(crate) async fn exited(&mut self) -> GuestFault {
         unimplemented!()
     }
 
-    async fn kill(mut self) {
+    pub(crate) async fn kill(mut self) {
         self.child.kill().await.expect("QEMU can be killed");
     }
-}
 
-impl QemuVm {
     /// A channel the spec names.
     fn channel(&self, name: ChannelName) -> ChannelEnd {
         self.channels.end(name)
     }
-}
-
-/// Our end of a socket pair, and QEMU's as an fd for it to inherit.
-fn socket_pair() -> (UnixStream, OwnedFd) {
-    let (ours, qemus) = UnixStream::pair().expect("A socket pair can be made");
-    let qemus = qemus
-        .into_std()
-        .expect("A socket pair's end can be handed on");
-
-    (ours, OwnedFd::from(qemus))
 }

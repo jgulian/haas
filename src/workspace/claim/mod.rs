@@ -23,7 +23,7 @@ use crate::{
         messages::{Messages, Request},
         transport::Transport,
     },
-    domain::{Domain, GuestFault},
+    domain::{GuestFault, QemuVm, SaveManifest},
 };
 
 /// How a claim ended.
@@ -49,19 +49,19 @@ pub(super) struct WorkspaceState<S> {
 
 /// Takes the workspace's lease and runs it until it's frozen or the lease is lost. Whatever ends
 /// it, the VM is killed.
-pub(super) async fn run<D: Domain>(
+pub(super) async fn run(
     workspace: WorkspaceId,
     leasing: &impl Leasing,
     messages: &impl Messages,
-    checkpoints: &impl Checkpoints<WorkspaceState<D::Save>>,
+    checkpoints: &impl Checkpoints<WorkspaceState<SaveManifest>>,
     transport: &impl Transport,
-    saves: &impl Saves<D::Save>,
+    saves: &impl Saves<SaveManifest>,
     capabilities: &impl Capabilities,
 ) -> Ended {
     let Some(lease) = leasing.take(workspace).await else {
         return Ended::NotTaken;
     };
-    let mut claim = Claim::<D> {
+    let mut claim = Claim {
         vm: Vm::None,
         boot: false,
         retry: Vec::new(),
@@ -73,7 +73,7 @@ pub(super) async fn run<D: Domain>(
         if !lease.workspace.recovery_line {
             unimplemented!(
                 "booting: claim has no directory to fetch the source into, nor a way to make the \
-                 VmFiles Domain::boot takes"
+                 VmFiles QemuVm::boot takes"
             );
         }
 
@@ -131,7 +131,7 @@ pub(super) async fn run<D: Domain>(
                     }
                     Signal::Delete(checkpoint) => {
                         saves.delete_up_to(checkpoint).await;
-                        unimplemented!("deleting host files: Domain has no way to remove them");
+                        unimplemented!("deleting host files: QemuVm has no way to remove them");
                     }
                 },
                 _ = claim.exited(), if !claim.faulted => claim.guest_failed(checkpoints).await,
@@ -157,8 +157,8 @@ enum Phase {
 }
 
 /// What a claim keeps between its inputs.
-struct Claim<D: Domain> {
-    vm: Vm<D>,
+struct Claim {
+    vm: Vm,
     /// A capability asked to boot the VM, so the next restore brings it online.
     boot: bool,
     /// Requests to hand over again once the VM is back.
@@ -168,15 +168,15 @@ struct Claim<D: Domain> {
 }
 
 /// Where the workspace's VM is.
-enum Vm<D: Domain> {
+enum Vm {
     /// Before its first boot or restore.
     None,
-    Online(D),
+    Online(QemuVm),
     /// Only its save.
-    Offline(D::Save),
+    Offline(SaveManifest),
 }
 
-impl<D: Domain> Claim<D> {
+impl Claim {
     /// Resolves if the online guest stops on its own.
     async fn exited(&mut self) -> GuestFault {
         match &mut self.vm {
@@ -189,7 +189,7 @@ impl<D: Domain> Claim<D> {
         &mut self,
         request: Request,
         handled: Handled,
-        checkpoints: &impl Checkpoints<WorkspaceState<D::Save>>,
+        checkpoints: &impl Checkpoints<WorkspaceState<SaveManifest>>,
     ) {
         match handled {
             Handled::Answered => {}
@@ -203,7 +203,7 @@ impl<D: Domain> Claim<D> {
     }
 
     /// Asks for a freeze, once.
-    async fn guest_failed(&mut self, checkpoints: &impl Checkpoints<WorkspaceState<D::Save>>) {
+    async fn guest_failed(&mut self, checkpoints: &impl Checkpoints<WorkspaceState<SaveManifest>>) {
         if !self.faulted {
             self.faulted = true;
             checkpoints.ask(Ask::Freeze).await;
@@ -215,13 +215,13 @@ impl<D: Domain> Claim<D> {
         &mut self,
         checkpoint: CheckpointId,
         transport: &impl Transport,
-        saves: &impl Saves<D::Save>,
+        saves: &impl Saves<SaveManifest>,
     ) {
         transport.hold_back().await;
         match &mut self.vm {
             Vm::Online(vm) => {
                 let Ok(save) = vm.checkpoint().await else {
-                    unimplemented!("what claim does when Domain::checkpoint fails");
+                    unimplemented!("what claim does when QemuVm::checkpoint fails");
                 };
                 saves.upload(&save, checkpoint).await;
             }
@@ -238,7 +238,7 @@ impl<D: Domain> Claim<D> {
         match &mut self.vm {
             Vm::Online(vm) => {
                 if vm.resume(at).await.is_err() {
-                    unimplemented!("what claim does when Domain::resume fails");
+                    unimplemented!("what claim does when QemuVm::resume fails");
                 }
             }
             Vm::Offline(_) => {}
@@ -249,10 +249,10 @@ impl<D: Domain> Claim<D> {
     /// Kills any running VM, and loads the local checkpoint, online or offline as it says.
     async fn restore(
         &mut self,
-        local: LocalCheckpoint<WorkspaceState<D::Save>>,
+        local: LocalCheckpoint<WorkspaceState<SaveManifest>>,
         transport: &impl Transport,
-        saves: &impl Saves<D::Save>,
-        checkpoints: &impl Checkpoints<WorkspaceState<D::Save>>,
+        saves: &impl Saves<SaveManifest>,
+        checkpoints: &impl Checkpoints<WorkspaceState<SaveManifest>>,
     ) {
         self.stop().await;
         let LocalCheckpoint {
@@ -263,7 +263,7 @@ impl<D: Domain> Claim<D> {
         if participant.online {
             saves.fetch(&participant.save).await;
             unimplemented!(
-                "restoring online: claim has no way to make the VmFiles Domain::restore takes"
+                "restoring online: claim has no way to make the VmFiles QemuVm::restore takes"
             );
         }
         self.vm = Vm::Offline(participant.save);

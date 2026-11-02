@@ -10,6 +10,7 @@
 
 mod link;
 mod stream;
+pub(super) mod unix;
 pub(super) mod vsock;
 
 use std::{collections::HashMap, future::Future, sync::Mutex};

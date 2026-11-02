@@ -8,12 +8,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    super::{Domain, channel::ChannelName},
+    super::{channel::ChannelName, shell::GuestCommand},
     QemuVm,
     files::VmFiles,
     image::Image,
     qmp::QueryStatus,
-    shell::GuestCommand,
     spec::{QemuSpec, Resources},
 };
 use crate::testing;
@@ -104,7 +103,10 @@ async fn a_guest_program_and_the_host_send_each_other_a_message() {
     let echo = ChannelName("echo".into());
     spec.add(Vec::new(), vec![echo.clone()]);
     let channel = include_str!("../channel/channel.py");
-    let archive = testing::archive(root.path(), &[("channel.py", channel), ("echo.py", ECHO)]);
+    let archive = testing::archive(
+        root.path(),
+        &[("channel.py", channel), ("echo.py", testing::ECHO)],
+    );
 
     let mut vm = QemuVm::boot(&spec, &image, Some(&archive), files, SystemTime::now())
         .await
@@ -194,18 +196,6 @@ async fn a_restored_guest_finds_its_files_where_it_left_them() {
         ("disk\nmemory\n", 0)
     );
 }
-
-/// Sends the host's first message back. It then stays connected, since the host drops a message
-/// whose sender closes before the host takes it.
-const ECHO: &str = r#"import sys
-
-sys.path.insert(0, "/workspace")
-from channel import Channel
-
-channel = Channel.connect("echo")
-channel.send({"echo": channel.receive()})
-channel.receive()
-"#;
 
 /// A scratch directory holding an empty VM directory, the reference Alpine image, and a small
 /// spec.

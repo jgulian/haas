@@ -1,51 +1,20 @@
-//! How a VM is run, checkpointed and restored. The workspace picks a kind of domain, and doesn't
-//! know how it works.
+//! How a VM is run, checkpointed and restored: QEMU's for workspaces, and Firecracker's for
+//! harnesses.
 
 mod capabilities;
 mod channel;
+mod firecracker;
 mod qemu;
+mod shell;
 
-use std::{
-    io,
-    path::{Path, PathBuf},
-    time::{Duration, SystemTime},
-};
+use std::{io, os::fd::OwnedFd, path::PathBuf, time::Duration};
+
+use tokio::net::UnixStream;
 
 pub(crate) use self::{
     channel::{ChannelEnd, ChannelName},
-    qemu::VmFiles,
+    qemu::{QemuVm, SaveManifest},
 };
-
-/// A VM that boots, checkpoints and restores.
-pub(crate) trait Domain: Sized {
-    type Spec;
-    type Image;
-    type Save;
-
-    /// Returns once the guest is ready, with its clock at `at` and a workspace holding
-    /// `archive`.
-    async fn boot(
-        spec: &Self::Spec,
-        image: &Self::Image,
-        archive: Option<&Path>,
-        files: VmFiles,
-        at: SystemTime,
-    ) -> Result<Self, Fault>;
-
-    /// Loads the save, with the VM paused until `resume`.
-    async fn restore(save: &Self::Save, files: VmFiles) -> Result<Self, Fault>;
-
-    /// Pauses the VM and returns its save. The VM stays paused until `resume`.
-    async fn checkpoint(&mut self) -> Result<Self::Save, Fault>;
-
-    /// Resumes the paused VM, with the guest's clock set to `at`.
-    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault>;
-
-    /// Resolves if the guest stops on its own.
-    async fn exited(&mut self) -> GuestFault;
-
-    async fn kill(self);
-}
 
 /// One of the two failures. Bugs still panic.
 #[derive(Debug)]
@@ -60,6 +29,7 @@ pub(crate) enum HaasDomainFault {
     Files { path: PathBuf, error: io::Error },
     Tool { command: String, stderr: String },
     Qemu { command: String, error: String },
+    Firecracker { request: String, error: String },
     Spawn(io::Error),
 }
 
@@ -87,4 +57,14 @@ pub(crate) enum GuestFault {
     },
     /// A workspace archive that won't extract.
     Archive(String),
+}
+
+/// Our end of a socket pair, and the VM process's as an fd for it to inherit.
+fn socket_pair() -> (UnixStream, OwnedFd) {
+    let (ours, theirs) = UnixStream::pair().expect("A socket pair can be made");
+    let theirs = theirs
+        .into_std()
+        .expect("A socket pair's end can be handed on");
+
+    (ours, OwnedFd::from(theirs))
 }

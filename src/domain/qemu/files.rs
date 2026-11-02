@@ -20,7 +20,7 @@ use crate::domain::HaasDomainFault;
 /// Where a VM's files live, and names for new ones.
 ///
 /// Note: Every new name carries the holder's fence, so holders sharing a directory never collide.
-pub(crate) struct VmFiles {
+pub(super) struct VmFiles {
     root: PathBuf,
     fence: u64,
     next: u64,

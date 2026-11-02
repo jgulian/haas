@@ -14,7 +14,7 @@ use crate::domain::{capabilities::GuestToolsSave, channel::ChannelPositions};
 ///
 /// Note: A restore needs the same `QemuVersion`, and workers register theirs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct SaveManifest {
+pub(crate) struct SaveManifest {
     pub(super) disks: [DiskImage; 2],
     pub(super) ram: RamImage,
     /// The device state migration wrote.

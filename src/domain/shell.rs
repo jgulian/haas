@@ -30,7 +30,7 @@ const MAX_STDIN: usize = 32 * 1024;
 /// Note: The image puts a root shell on the console, and one command runs at a time. Only
 /// `domain` reaches it. The rest of the crate runs commands through guest tools.
 pub(crate) struct GuestShell {
-    /// Our end of a socket pair QEMU got as the console's fd.
+    /// Our end of a socket pair the VM process got as the console's fd.
     console: UnixStream,
     next_id: u64,
 }
@@ -138,7 +138,7 @@ impl GuestShell {
     }
 }
 
-/// The console closed, which means QEMU exited.
+/// The console closed, which means the VM's process exited.
 fn console_closed() -> GuestFault {
     GuestFault::Exited {
         status: "its console closed".into(),
