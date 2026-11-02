@@ -1,10 +1,42 @@
-//! The workspace service: hosting each workspace it holds a lease on, and answering the requests
-//! sent to it.
-//!
-//! Diagrams, in `diagrams/`: the general model (`general_model.svg`), and a sequence diagram each
-//! for leasing, a new workspace, a capability request, a guest failure, a workspace checkpoint, a
-//! workspace restore and deleting files.
+use crate::coordinator::{
+    Coordinator,
+    leasing::{CheckpointError, EndReason, Lease, LeaseEvent},
+    registry::WorkerKind,
+};
 
-mod capabilities;
-mod claim;
-mod save;
+pub(crate) async fn serve(memory_gbs: u64, cpus: u64) {
+    let coordinator = Coordinator::register(WorkerKind::Workspace { memory_gbs, cpus }).await;
+
+    loop {
+        let lease = coordinator.next().await;
+        tokio::spawn(serve_lease(lease));
+    }
+}
+
+async fn serve_lease(mut lease: Lease) {
+    loop {
+        match lease.next().await {
+            LeaseEvent::Checkpoint { id, .. } => match lease.register_checkpoint(id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    lease.end(EndReason::Frozen).await;
+                    return;
+                }
+                Err(CheckpointError::LeaseLost) => {
+                    lease.end(EndReason::Lost).await;
+                    return;
+                }
+                Err(CheckpointError::Abandoned) => {
+                    unimplemented!("abandoned checkpoint: the lease has no restore event yet");
+                }
+            },
+            LeaseEvent::DeleteSaves(_) => {
+                unimplemented!("deleting saves: the workspace has no saves yet");
+            }
+            LeaseEvent::Lost => {
+                lease.end(EndReason::Lost).await;
+                return;
+            }
+        }
+    }
+}

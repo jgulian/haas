@@ -1,7 +1,11 @@
 //! Taking, renewing and losing a worker's lease on one agent or one workspace, and which leases are
 //! free to take.
 
-use super::Coordinator;
+use std::time::SystemTime;
+
+use tokio::sync::mpsc::Receiver;
+
+use super::{Coordinator, checkpoint::CheckpointId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceId(pub(crate) u64);
@@ -16,8 +20,14 @@ pub(crate) enum LeaseTarget {
 }
 
 pub(crate) enum LeaseEvent {
-    Claim(Lease),
-    Lost(LeaseTarget),
+    /// Take a local checkpoint. Every message before this event is already in the checkpoint state.
+    Checkpoint {
+        id: CheckpointId,
+        frozen: bool,
+    },
+    /// Delete every save up to and including this checkpoint.
+    DeleteSaves(CheckpointId),
+    Lost,
 }
 
 #[derive(Debug, PartialEq)]
@@ -27,15 +37,40 @@ pub(crate) enum EndReason {
     Lost,
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum CheckpointError {
+    LeaseLost,
+    Abandoned,
+}
+
 pub(crate) struct Lease {
     coordinator: Coordinator,
     target: LeaseTarget,
     fence: u64,
+    events: Receiver<LeaseEvent>,
 }
 
 impl Lease {
-    pub(crate) async fn checkpoint(&mut self, frozen: bool) {
-        unimplemented!("checkpoint: this tree has no storage::database to store it in");
+    pub(crate) fn target(&self) -> LeaseTarget {
+        self.target
+    }
+
+    pub(crate) async fn next(&mut self) -> LeaseEvent {
+        self.events
+            .recv()
+            .await
+            .expect("A held lease's events never stop")
+    }
+
+    pub(crate) async fn request_checkpoint(&mut self, frozen: bool) {
+        unimplemented!("request_checkpoint: this tree has no storage::database to store it in");
+    }
+
+    pub(crate) async fn register_checkpoint(
+        &mut self,
+        id: CheckpointId,
+    ) -> Result<Option<SystemTime>, CheckpointError> {
+        unimplemented!("register_checkpoint: this tree has no storage::database to store it in");
     }
 
     pub(crate) async fn end(self, reason: EndReason) {

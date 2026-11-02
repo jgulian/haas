@@ -6,6 +6,7 @@
 //! Note: Every service uses it the same way. How each fits it into its own loop is left to that
 //! service.
 
+pub(crate) mod checkpoint;
 pub(crate) mod leasing;
 pub(crate) mod registry;
 
@@ -13,13 +14,13 @@ use std::sync::Arc;
 
 use tokio::sync::{Mutex, mpsc::Receiver};
 
-use leasing::LeaseEvent;
+use leasing::Lease;
 use registry::WorkerKind;
 
 #[derive(Clone)]
 pub(crate) struct Coordinator {
     room: Arc<Mutex<WorkerKind>>,
-    events: Arc<Mutex<Receiver<LeaseEvent>>>,
+    leases: Arc<Mutex<Receiver<Lease>>>,
 }
 
 impl Coordinator {
@@ -27,12 +28,12 @@ impl Coordinator {
         unimplemented!("registering: this tree has no storage::database to store it in");
     }
 
-    pub(crate) async fn next(&self) -> LeaseEvent {
-        let mut events = self.events.lock().await;
+    pub(crate) async fn next(&self) -> Lease {
+        let mut leases = self.leases.lock().await;
 
-        events
+        leases
             .recv()
             .await
-            .expect("A registered worker's events never stop")
+            .expect("A registered worker's leases never stop")
     }
 }
