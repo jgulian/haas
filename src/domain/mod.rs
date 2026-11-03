@@ -4,6 +4,7 @@
 mod capabilities;
 mod channel;
 mod firecracker;
+mod http_relay;
 mod qemu;
 mod shell;
 
