@@ -1,0 +1,217 @@
+use std::time::Duration;
+
+use sqlx::{Type, query, query_as, query_scalar};
+
+use super::Database;
+use crate::coordinator::leasing::{AgentId, EndReason, LeaseTarget, WorkspaceId};
+
+const NOTIFY_FREE_LEASE: &str = "SELECT pg_notify('free_lease', '')";
+pub(super) const NOTIFY_SESSION_CHANGED: &str = "SELECT pg_notify('session_changed', $1)";
+
+const LEASE_DURATION: Duration = Duration::from_secs(3 * 60);
+
+const TAKEABLE_INSTANCE: &str = "
+    SELECT
+        instance.id,
+        instance.session,
+        instance.kind
+    FROM instances AS instance
+    JOIN sessions AS session ON session.id = instance.session
+    JOIN workers AS worker ON worker.id = $1
+    WHERE instance.ended_reason IS NULL
+        AND (instance.worker IS NULL OR instance.lease_expires_at <= now())
+        AND (worker.kind = 'workspace') = (instance.kind = 'workspace')
+        AND (NOT session.frozen OR EXISTS (
+            SELECT FROM checkpoints
+            WHERE checkpoints.session = session.id AND checkpoints.status = 'taking'
+        ))
+        AND instance.memory_gbs + (
+            SELECT COALESCE(SUM(held.memory_gbs), 0)
+            FROM instances AS held
+            WHERE held.worker = worker.id AND held.id <> instance.id
+        ) <= worker.memory_gbs
+        AND instance.cpus + (
+            SELECT COALESCE(SUM(held.cpus), 0)
+            FROM instances AS held
+            WHERE held.worker = worker.id AND held.id <> instance.id
+        ) <= worker.cpus
+    ORDER BY instance.id
+    LIMIT 1
+    FOR UPDATE OF instance SKIP LOCKED";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Type)]
+#[sqlx(type_name = "instance_kind", rename_all = "lowercase")]
+pub(crate) enum InstanceKind {
+    Workspace,
+    Agent,
+}
+
+pub(crate) struct AddedInstance {
+    pub(crate) session: i64,
+    pub(crate) instance: i64,
+}
+
+pub(crate) struct TakenLease {
+    pub(crate) session: i64,
+    pub(crate) target: LeaseTarget,
+    pub(crate) fence: i64,
+}
+
+impl Database {
+    pub(crate) async fn add_instance(
+        &self,
+        session: Option<i64>,
+        kind: InstanceKind,
+        memory_gbs: u64,
+        cpus: u64,
+    ) -> Option<AddedInstance> {
+        let mut transaction = self.pool.begin().await.expect("Postgres is reachable");
+
+        let (session, instance) = query_as(
+            "WITH new_session AS (
+                 INSERT INTO sessions (frozen)
+                 SELECT FALSE
+                 WHERE $1::BIGINT IS NULL
+                 RETURNING id
+             ),
+             live_session AS (
+                 SELECT session AS id
+                 FROM instances
+                 WHERE session = $1 AND kind = 'workspace' AND ended_reason IS NULL
+                 LIMIT 1
+                 FOR SHARE
+             )
+             INSERT INTO instances (session, kind, memory_gbs, cpus)
+             SELECT id, $2, $3, $4
+             FROM (SELECT id FROM new_session UNION ALL SELECT id FROM live_session) AS added_to
+             RETURNING session, id",
+        )
+        .bind(session)
+        .bind(kind)
+        .bind(memory_gbs as i64)
+        .bind(cpus as i64)
+        .fetch_optional(&mut *transaction)
+        .await
+        .expect("Postgres is reachable")?;
+
+        query(NOTIFY_FREE_LEASE)
+            .execute(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+
+        transaction.commit().await.expect("Postgres is reachable");
+
+        Some(AddedInstance { session, instance })
+    }
+
+    pub(crate) async fn take_lease(&self, worker: i64) -> Option<TakenLease> {
+        let mut transaction = self.pool.begin().await.expect("Postgres is reachable");
+
+        query("SELECT FROM workers WHERE id = $1 FOR UPDATE")
+            .bind(worker)
+            .execute(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+
+        let (instance, session, kind): (i64, i64, InstanceKind) = query_as(TAKEABLE_INSTANCE)
+            .bind(worker)
+            .fetch_optional(&mut *transaction)
+            .await
+            .expect("Postgres is reachable")?;
+
+        let fence = query_scalar(
+            "UPDATE instances
+             SET worker = $2, fence = fence + 1, lease_expires_at = now() + make_interval(secs => $3)
+             WHERE id = $1
+             RETURNING fence",
+        )
+        .bind(instance)
+        .bind(worker)
+        .bind(LEASE_DURATION.as_secs_f64())
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("Postgres is reachable");
+
+        query(NOTIFY_SESSION_CHANGED)
+            .bind(session.to_string())
+            .execute(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+
+        transaction.commit().await.expect("Postgres is reachable");
+
+        let target = match kind {
+            InstanceKind::Workspace => LeaseTarget::Workspace(WorkspaceId(instance as u64)),
+            InstanceKind::Agent => LeaseTarget::Agent(AgentId(instance as u64)),
+        };
+
+        Some(TakenLease {
+            session,
+            target,
+            fence,
+        })
+    }
+
+    pub(crate) async fn renew_lease(&self, instance: i64, fence: i64) -> bool {
+        let renewed = query(
+            "UPDATE instances
+             SET lease_expires_at = now() + make_interval(secs => $3)
+             WHERE id = $1 AND fence = $2",
+        )
+        .bind(instance)
+        .bind(fence)
+        .bind(LEASE_DURATION.as_secs_f64())
+        .execute(&self.pool)
+        .await
+        .expect("Postgres is reachable");
+
+        renewed.rows_affected() == 1
+    }
+
+    pub(crate) async fn end_lease(&self, instance: i64, fence: i64, reason: &EndReason) {
+        let ended_reason = match reason {
+            EndReason::CouldNotStart(error) => Some(error.as_str()),
+            EndReason::Frozen | EndReason::Lost => None,
+        };
+
+        let mut transaction = self.pool.begin().await.expect("Postgres is reachable");
+
+        let session: Option<i64> = query_scalar(
+            "UPDATE instances
+             SET worker = NULL, lease_expires_at = NULL, ended_reason = $3
+             WHERE id = $1 AND fence = $2
+             RETURNING session",
+        )
+        .bind(instance)
+        .bind(fence)
+        .bind(ended_reason)
+        .fetch_optional(&mut *transaction)
+        .await
+        .expect("Postgres is reachable");
+
+        let Some(session) = session else {
+            return;
+        };
+
+        if ended_reason.is_some() {
+            query("DELETE FROM stream_ends WHERE instance = $1")
+                .bind(instance)
+                .execute(&mut *transaction)
+                .await
+                .expect("Postgres is reachable");
+        }
+
+        query(NOTIFY_FREE_LEASE)
+            .execute(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+
+        query(NOTIFY_SESSION_CHANGED)
+            .bind(session.to_string())
+            .execute(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+
+        transaction.commit().await.expect("Postgres is reachable");
+    }
+}

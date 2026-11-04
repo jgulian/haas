@@ -1,15 +1,77 @@
 //! What tests share: scratch directories in the worktree's `target/tmp` instead of `/tmp`, the
-//! reference Alpine image `images/alpine-ubuntu/build.sh` builds, and workspace archives.
+//! reference Alpine image `images/alpine-ubuntu/build.sh` builds, workspace archives, and Postgres
+//! databases.
 
 use std::{
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     process::Command,
+    str::FromStr,
+    thread,
 };
 
+use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgConnectOptions, raw_sql};
 use tempfile::TempDir;
+use tokio::runtime::Builder;
+use uuid::Uuid;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+/// A new database on the Postgres server `HAAS_TEST_POSTGRES_URL` names, with
+/// `coordinator_schema.sql` applied. It's dropped when this is.
+pub(crate) struct TestDatabase {
+    server: String,
+    name: String,
+    pub(crate) connect_options: PgConnectOptions,
+}
+
+impl TestDatabase {
+    pub(crate) async fn create() -> TestDatabase {
+        let server = env::var("HAAS_TEST_POSTGRES_URL")
+            .expect("HAAS_TEST_POSTGRES_URL names a Postgres server for the tests");
+        let name = format!("haas_test_{}", Uuid::new_v4().simple());
+
+        let mut admin = PgConnection::connect(&server).await.unwrap();
+        raw_sql(AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+
+        let connect_options = PgConnectOptions::from_str(&server).unwrap().database(&name);
+        let mut connection = PgConnection::connect_with(&connect_options).await.unwrap();
+        raw_sql(include_str!("storage/database/coordinator_schema.sql"))
+            .execute(&mut connection)
+            .await
+            .unwrap();
+
+        TestDatabase {
+            server,
+            name,
+            connect_options,
+        }
+    }
+}
+
+impl Drop for TestDatabase {
+    fn drop(&mut self) {
+        let server = self.server.clone();
+        let name = self.name.clone();
+
+        let dropped = thread::spawn(move || {
+            let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+
+            runtime.block_on(async {
+                let mut admin = PgConnection::connect(&server).await.unwrap();
+                raw_sql(AssertSqlSafe(format!("DROP DATABASE {name} WITH (FORCE)")))
+                    .execute(&mut admin)
+                    .await
+                    .unwrap();
+            });
+        });
+
+        dropped.join().unwrap();
+    }
+}
 
 /// A directory in `target/tmp`, removed when dropped.
 pub(crate) fn scratch() -> TempDir {
