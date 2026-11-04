@@ -1,5 +1,5 @@
 //! The tools every guest has, which the rest of the crate runs commands in the guest through. Its
-//! program is put on the guest's OS disk when the VM is made, and started after each boot.
+//! program is put in the guest when the VM is made, and started after each boot.
 //!
 //! Note: The program is `guest_tools.py`, beside this file, and `HostMessage` and the answers are
 //! its messages on the `guest_tools` channel. The host sends one request at a time, and waits for
@@ -15,6 +15,9 @@
 //!
 //! Its requests are its own types and have nothing to do with Codex.
 
+#[cfg(test)]
+mod tests;
+
 use std::{
     mem,
     sync::atomic::{AtomicU64, Ordering},
@@ -22,19 +25,18 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use tokio::{sync::Mutex, time::timeout};
 
+use super::Capability;
 use crate::domain::{
-    GuestFault,
+    GuestFault, PROGRAMS,
     channel::{ChannelEnd, ChannelName},
     shell::{GuestCommand, GuestShell},
 };
-
-/// Where the program is in the guest. It imports `channel.py` from beside it.
-const PROGRAM: &str = "/opt/haas/guest_tools.py";
-const CHANNEL: &str = "/opt/haas/channel.py";
 
 /// The most bytes of input one `io` carries. Base64 makes a line of them about 683 KiB, under the
 /// channel's 1 MiB.
@@ -53,62 +55,6 @@ pub(crate) struct GuestTools {
 }
 
 impl GuestTools {
-    /// The channel it runs on, which every VM has.
-    pub(crate) fn channel() -> ChannelName {
-        ChannelName("guest_tools".into())
-    }
-
-    /// Puts the program on the guest's OS disk, once, when the VM is made.
-    pub(crate) async fn install(shell: &mut GuestShell) -> Result<(), GuestFault> {
-        let files = [
-            (PROGRAM, include_str!("guest_tools.py")),
-            (CHANNEL, include_str!("../channel/channel.py")),
-        ];
-        for (path, contents) in files {
-            let write = GuestCommand::new(&[
-                "sh",
-                "-c",
-                r#"mkdir -p "$(dirname "$0")" && cat > "$0""#,
-                path,
-            ])
-            .stdin(contents.as_bytes());
-            shell.run_checked(&write).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Starts the program as root, after a boot. It logs to the serial port.
-    pub(crate) async fn start(
-        shell: &mut GuestShell,
-        channel: ChannelEnd,
-    ) -> Result<GuestTools, GuestFault> {
-        let start = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"setsid python3 -B "$0" </dev/null >/dev/ttyS0 2>&1 &"#,
-            PROGRAM,
-        ]);
-        shell.run_checked(&start).await?;
-
-        Ok(GuestTools::attach(channel, GuestToolsSave::default()))
-    }
-
-    /// A program that's already running, as a restored guest's is, with what its save kept.
-    pub(crate) fn attach(channel: ChannelEnd, save: GuestToolsSave) -> GuestTools {
-        GuestTools {
-            channel: Mutex::new(channel),
-            next_id: AtomicU64::new(save.next_id),
-        }
-    }
-
-    /// What a save keeps. Only a checkpoint calls it, when no call runs.
-    pub(crate) fn save(&self) -> GuestToolsSave {
-        GuestToolsSave {
-            next_id: self.next_id.load(Ordering::Relaxed),
-        }
-    }
-
     /// Starts `argv` as root, without waiting on it, and answers with its ID, or why it wasn't
     /// started.
     pub(crate) async fn shell(&self, argv: &[&str]) -> Result<Result<u64, Refused>, GuestFault> {
@@ -168,10 +114,62 @@ impl GuestTools {
     }
 }
 
+#[async_trait]
+impl Capability for GuestTools {
+    /// The channel it runs on, which every VM has.
+    fn channel() -> ChannelName {
+        ChannelName("guest_tools".into())
+    }
+
+    /// A program that's already running, with what its save kept, or the default save for one
+    /// that just started.
+    fn attach(channel: ChannelEnd, save: Option<Value>) -> GuestTools {
+        let save: GuestToolsSave = save.map_or_else(GuestToolsSave::default, |save| {
+            serde_json::from_value(save).expect("A guest tools save is one we made")
+        });
+
+        GuestTools {
+            channel: Mutex::new(channel),
+            next_id: AtomicU64::new(save.next_id),
+        }
+    }
+
+    async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
+        let program = include_str!("guest_tools.py");
+        shell
+            .write(&format!("{PROGRAMS}/guest_tools.py"), program.as_bytes())
+            .await
+    }
+
+    /// Starts the program as root, after a boot.
+    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {
+        let start = GuestCommand::new(&[
+            "sh",
+            "-c",
+            r#"setsid python3 -B "$0/guest_tools.py" </dev/null >"$1" 2>&1 &"#,
+            PROGRAMS,
+            log,
+        ]);
+
+        shell.run(&start).await?.succeeded(&start)?;
+
+        Ok(())
+    }
+
+    /// What a save keeps. Only a checkpoint calls it, when no call runs.
+    fn save(&self) -> Value {
+        let save = GuestToolsSave {
+            next_id: self.next_id.load(Ordering::Relaxed),
+        };
+
+        serde_json::to_value(save).expect("A guest tools save is JSON")
+    }
+}
+
 /// What a save keeps of guest tools: the ID the next command gets, so IDs keep counting after a
 /// restore.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct GuestToolsSave {
+struct GuestToolsSave {
     next_id: u64,
 }
 

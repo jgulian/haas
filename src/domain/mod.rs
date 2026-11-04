@@ -8,15 +8,42 @@ mod http_relay;
 mod qemu;
 mod shell;
 
-use std::{io, os::fd::OwnedFd, path::PathBuf, time::Duration};
+use std::{
+    io,
+    os::fd::OwnedFd,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use tokio::net::UnixStream;
+use tokio::{net::UnixStream, sync::Mutex};
 
+use self::{
+    capabilities::Capabilities,
+    shell::{GuestCommand, GuestShell},
+};
 pub(crate) use self::{
     capabilities::GuestTools,
     channel::{ChannelEnd, ChannelName},
     qemu::{QemuVm, SaveManifest},
 };
+
+trait Domain: Sized {
+    type Specification;
+    type Shell: GuestShell;
+
+    async fn boot(
+        specification: &Self::Specification,
+        directory: &Path,
+        at: SystemTime,
+    ) -> Result<Self, Fault>;
+
+    fn shell(&self) -> Arc<Mutex<Self::Shell>>;
+
+    fn capabilities(&self) -> &Capabilities;
+
+    async fn kill(self);
+}
 
 /// One of the two failures. Bugs still panic.
 #[derive(Debug)]
@@ -59,6 +86,19 @@ pub(crate) enum GuestFault {
     },
     /// A workspace archive that won't extract.
     Archive(String),
+}
+
+const PROGRAMS: &str = "/opt/haas";
+
+async fn set_clock(shell: &mut dyn GuestShell, at: SystemTime) -> Result<(), GuestFault> {
+    let seconds = at
+        .duration_since(UNIX_EPOCH)
+        .expect("The session clock is after 1970")
+        .as_secs();
+    let date = GuestCommand::new(&["date", "-s", &format!("@{seconds}")]);
+    shell.run(&date).await?.succeeded(&date)?;
+
+    Ok(())
 }
 
 /// Our end of a socket pair, and the VM process's as an fd for it to inherit.

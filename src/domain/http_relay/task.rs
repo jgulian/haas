@@ -10,7 +10,7 @@ use super::{
     route::{Destination, Route},
     stream::RelayStream,
 };
-use crate::domain::{GuestFault, channel::ChannelEnd};
+use crate::domain::{GuestFault, capabilities::Capability, channel::ChannelEnd};
 
 const MAX_REQUEST: usize = 64 * 1024 * 1024;
 

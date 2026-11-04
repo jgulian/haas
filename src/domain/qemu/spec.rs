@@ -5,17 +5,20 @@ use std::{
     collections::HashMap,
     num::{NonZeroU16, NonZeroU32},
     os::fd::OwnedFd,
+    path::PathBuf,
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{capabilities::GuestTools, channel::ChannelName};
+use crate::domain::{capabilities::Capabilities, channel::ChannelName};
 
 /// What a VM is given. It's saved with every save.
 ///
 /// Note: The base devices and guest tools' channel aren't in it, since every VM has them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct QemuSpec {
+pub(crate) struct QemuSpecification {
+    pub(super) image: PathBuf,
+    pub(super) archive: Option<PathBuf>,
     pub(super) resources: Resources,
     pub(super) accelerator: String,
     pub(super) machine: String,
@@ -26,10 +29,16 @@ pub(super) struct QemuSpec {
     pub(super) channels: Vec<ChannelName>,
 }
 
-impl QemuSpec {
+impl QemuSpecification {
     /// q35 on KVM.
-    pub(super) fn new(resources: Resources) -> QemuSpec {
-        QemuSpec {
+    pub(super) fn new(
+        image: PathBuf,
+        archive: Option<PathBuf>,
+        resources: Resources,
+    ) -> QemuSpecification {
+        QemuSpecification {
+            image,
+            archive,
             resources,
             accelerator: "kvm".into(),
             machine: "q35".into(),
@@ -45,9 +54,9 @@ impl QemuSpec {
         self.channels.extend(channels);
     }
 
-    /// The caller's channels, and guest tools'.
+    /// The caller's channels, and the capabilities'.
     pub(super) fn every_channel(&self) -> Vec<ChannelName> {
-        let mut channels = vec![GuestTools::channel()];
+        let mut channels = Capabilities::channels().to_vec();
         channels.extend(self.channels.iter().cloned());
 
         channels

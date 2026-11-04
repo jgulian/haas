@@ -28,7 +28,7 @@ use self::{
     link::{Link, Position, Reader, line_size},
     stream::{LineRead, MAX_LINE, Stream, read_line},
 };
-use super::GuestFault;
+use super::{GuestFault, PROGRAMS, shell::GuestShell};
 
 /// How many of the guest's messages wait for a channel's user before the host stops taking more.
 const WAITING_MESSAGES: usize = 16;
@@ -46,6 +46,13 @@ pub(super) struct Channels {
 }
 
 impl Channels {
+    pub(super) async fn install(shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
+        let channel = include_str!("channel.py");
+        shell
+            .write(&format!("{PROGRAMS}/channel.py"), channel.as_bytes())
+            .await
+    }
+
     /// Starts every channel in `names`, before the guest can open one, each from its position
     /// in `positions`, or from nothing without one.
     pub(super) fn start(

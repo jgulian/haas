@@ -13,9 +13,9 @@ mod ram;
 mod save;
 mod spec;
 
-use std::{path::Path, time::SystemTime};
+use std::{path::Path, sync::Arc, time::SystemTime};
 
-use tokio::process::Child;
+use tokio::{process::Child, sync::Mutex};
 
 pub(crate) use self::save::SaveManifest;
 use self::{
@@ -26,15 +26,19 @@ use self::{
     qmp::{Cont, Qmp, Stop},
     ram::{GuestRam, RamImage, RamPages},
     save::{QemuVersion, SaveImages, migration},
-    spec::QemuSpec,
+    spec::QemuSpecification,
 };
 use super::{
-    Fault, GuestFault,
-    capabilities::GuestTools,
+    Domain, Fault, GuestFault,
+    capabilities::{Capabilities, Capability, GuestTools},
     channel::{ChannelEnd, ChannelName, ChannelPositions, Channels, vsock::VsockListener},
-    shell::GuestShell,
+    http_relay::HttpRelay,
+    set_clock,
+    shell::ConsoleShell,
     socket_pair,
 };
+
+const GUEST_LOG: &str = "/dev/ttyS0";
 
 /// A QEMU machine.
 pub(crate) struct QemuVm {
@@ -42,87 +46,21 @@ pub(crate) struct QemuVm {
     ram: GuestRam,
     qmp: Qmp,
     channels: Channels,
-    shell: GuestShell,
-    guest_tools: GuestTools,
+    shell: Arc<Mutex<ConsoleShell>>,
+    capabilities: Capabilities,
     disks: [Disk; 2],
     /// The image's seed, copied in at boot.
     seed: FileName,
     pages: RamPages,
     /// The last save's images, which the next save starts from.
     previous: Option<SaveImages>,
-    spec: QemuSpec,
+    spec: QemuSpecification,
     files: VmFiles,
     qemu: QemuVersion,
     platform: String,
 }
 
 impl QemuVm {
-    /// Returns once the guest's shell answers, with its clock at `at` and a workspace holding
-    /// `archive`.
-    async fn boot(
-        spec: &QemuSpec,
-        image: &Image,
-        archive: Option<&Path>,
-        mut files: VmFiles,
-        at: SystemTime,
-    ) -> Result<QemuVm, Fault> {
-        let ram = GuestRam::create(spec.ram_bytes()).map_err(Fault::Haas)?;
-        let disks = Disk::create(image, archive, spec.disk_bytes(), &mut files).await?;
-        let seed = files
-            .copy(&image.seed, FileKind::Seed)
-            .await
-            .map_err(Fault::Haas)?;
-        let (vsock, connections) = VsockListener::listen().map_err(Fault::Haas)?;
-        let channels = Channels::start(
-            connections,
-            &spec.every_channel(),
-            &ChannelPositions::default(),
-        );
-        let (qmp, qemus_qmp) = socket_pair();
-        let (console, qemus_console) = socket_pair();
-        let child = QemuCommand::boot(
-            spec,
-            &disks,
-            &files.path(&seed),
-            &ram,
-            vsock.cid,
-            qemus_qmp,
-            qemus_console,
-            &mut files,
-        )
-        .spawn()
-        .map_err(Fault::Haas)?;
-        let (qmp, qemu) = Qmp::start(qmp).await?;
-        for disk in &disks {
-            disk.track(&qmp).await?;
-        }
-        let mut shell = GuestShell::start(console).await.map_err(Fault::Guest)?;
-        shell.set_clock(at).await.map_err(Fault::Guest)?;
-        GuestTools::install(&mut shell)
-            .await
-            .map_err(Fault::Guest)?;
-        let guest_tools = GuestTools::start(&mut shell, channels.end(GuestTools::channel()))
-            .await
-            .map_err(Fault::Guest)?;
-
-        Ok(QemuVm {
-            child,
-            pages: RamPages::zero(&ram),
-            ram,
-            qmp,
-            channels,
-            shell,
-            guest_tools,
-            disks,
-            seed,
-            previous: None,
-            spec: spec.clone(),
-            files,
-            qemu,
-            platform: image.metadata.platform.clone(),
-        })
-    }
-
     /// Loads the save, with the VM paused until `resume`.
     async fn restore(save: &SaveManifest, mut files: VmFiles) -> Result<QemuVm, Fault> {
         let ram = GuestRam::create(save.spec.ram_bytes()).map_err(Fault::Haas)?;
@@ -160,10 +98,7 @@ impl QemuVm {
         for disk in &disks {
             disk.track(&qmp).await?;
         }
-        let guest_tools = GuestTools::attach(
-            channels.end(GuestTools::channel()),
-            save.guest_tools.clone(),
-        );
+        let capabilities = Capabilities::restore(&channels, save.capabilities.clone());
 
         Ok(QemuVm {
             child,
@@ -171,8 +106,8 @@ impl QemuVm {
             ram,
             qmp,
             channels,
-            shell: GuestShell::attach(console),
-            guest_tools,
+            shell: Arc::new(Mutex::new(ConsoleShell::attach(console))),
+            capabilities,
             disks,
             seed: save.seed.clone(),
             previous: Some(SaveImages {
@@ -232,7 +167,7 @@ impl QemuVm {
             qemu: self.qemu,
             platform: self.platform.clone(),
             channels,
-            guest_tools: self.guest_tools.save(),
+            capabilities: self.capabilities.save(),
         })
     }
 
@@ -240,7 +175,9 @@ impl QemuVm {
     pub(crate) async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
         self.qmp.execute(Cont {}).await?;
 
-        self.shell.set_clock(at).await.map_err(Fault::Guest)
+        let mut shell = self.shell.lock().await;
+
+        set_clock(&mut *shell, at).await.map_err(Fault::Guest)
     }
 
     /// Resolves if the guest stops on its own.
@@ -255,5 +192,103 @@ impl QemuVm {
     /// A channel the spec names.
     fn channel(&self, name: ChannelName) -> ChannelEnd {
         self.channels.end(name)
+    }
+}
+
+impl Domain for QemuVm {
+    type Specification = QemuSpecification;
+    type Shell = ConsoleShell;
+
+    /// Returns once the guest's shell answers, with its clock at `at` and a workspace holding
+    /// the specification's archive.
+    async fn boot(
+        spec: &QemuSpecification,
+        directory: &Path,
+        at: SystemTime,
+    ) -> Result<QemuVm, Fault> {
+        let image = Image::open(&spec.image).await.map_err(Fault::Haas)?;
+        let mut files = VmFiles::open(directory.to_path_buf(), 0);
+        let ram = GuestRam::create(spec.ram_bytes()).map_err(Fault::Haas)?;
+        let disks = Disk::create(
+            &image,
+            spec.archive.as_deref(),
+            spec.disk_bytes(),
+            &mut files,
+        )
+        .await?;
+        let seed = files
+            .copy(&image.seed, FileKind::Seed)
+            .await
+            .map_err(Fault::Haas)?;
+        let (vsock, connections) = VsockListener::listen().map_err(Fault::Haas)?;
+        let channels = Channels::start(
+            connections,
+            &spec.every_channel(),
+            &ChannelPositions::default(),
+        );
+        let (qmp, qemus_qmp) = socket_pair();
+        let (console, qemus_console) = socket_pair();
+        let child = QemuCommand::boot(
+            spec,
+            &disks,
+            &files.path(&seed),
+            &ram,
+            vsock.cid,
+            qemus_qmp,
+            qemus_console,
+            &mut files,
+        )
+        .spawn()
+        .map_err(Fault::Haas)?;
+        let (qmp, qemu) = Qmp::start(qmp).await?;
+        for disk in &disks {
+            disk.track(&qmp).await?;
+        }
+        let mut shell = ConsoleShell::start(console).await.map_err(Fault::Guest)?;
+        set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
+        Channels::install(&mut shell).await.map_err(Fault::Guest)?;
+        let mut capabilities = Capabilities::default();
+        capabilities.add_guest_tools(GuestTools::attach(
+            channels.end(GuestTools::channel()),
+            None,
+        ));
+        capabilities.add_http_relay(HttpRelay::attach(channels.end(HttpRelay::channel()), None));
+        capabilities
+            .install(&mut shell)
+            .await
+            .map_err(Fault::Guest)?;
+        capabilities
+            .start(&mut shell, GUEST_LOG)
+            .await
+            .map_err(Fault::Guest)?;
+
+        Ok(QemuVm {
+            child,
+            pages: RamPages::zero(&ram),
+            ram,
+            qmp,
+            channels,
+            shell: Arc::new(Mutex::new(shell)),
+            capabilities,
+            disks,
+            seed,
+            previous: None,
+            spec: spec.clone(),
+            files,
+            qemu,
+            platform: image.metadata.platform.clone(),
+        })
+    }
+
+    fn shell(&self) -> Arc<Mutex<ConsoleShell>> {
+        self.shell.clone()
+    }
+
+    fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    async fn kill(self) {
+        QemuVm::kill(self).await;
     }
 }

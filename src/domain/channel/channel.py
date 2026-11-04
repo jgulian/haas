@@ -29,19 +29,12 @@ MAX_LINE = 1024 * 1024
 # The most messages, and bytes of lines, sent and not acked per direction.
 WINDOW_MESSAGES = 64
 WINDOW_BYTES = 4 * 1024 * 1024
-# The serial port QEMU writes to the VM's serial log; /dev/console is the screen, since the
-# images' kernels name tty0 last.
-SERIAL = "/dev/ttyS0"
 
 
 def log(message):
-    """Writes `message` to the serial log, or to stderr for a program that can't open it."""
-    line = f"{os.path.basename(sys.argv[0]) or 'python'}: {message}\n"
-    try:
-        with open(SERIAL, "w") as serial:
-            serial.write(line)
-    except OSError:
-        sys.stderr.write(line)
+    """Writes `message` to stderr, which whoever starts the program points at the VM's log."""
+    sys.stderr.write(f"{os.path.basename(sys.argv[0]) or 'python'}: {message}\n")
+    sys.stderr.flush()
 
 
 def local_cid():

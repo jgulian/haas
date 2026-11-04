@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 mod head;
 mod messages;
 mod route;
@@ -6,13 +9,17 @@ mod task;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use async_trait::async_trait;
+use serde_json::Value;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 pub(super) use self::route::{Destination, HostPattern, Match, Route};
 use self::{route::Routed, task::RelayTask};
 use super::{
-    GuestFault,
+    GuestFault, PROGRAMS,
+    capabilities::Capability,
     channel::{ChannelEnd, ChannelName},
+    shell::{GuestCommand, GuestShell},
 };
 
 const PIECE: usize = 512 * 1024;
@@ -39,20 +46,6 @@ enum Command {
 }
 
 impl HttpRelay {
-    pub(super) fn channel() -> ChannelName {
-        ChannelName("http".into())
-    }
-
-    pub(super) fn start(channel: ChannelEnd) -> HttpRelay {
-        let (commands, task) = RelayTask::spawn(channel);
-
-        HttpRelay {
-            commands,
-            next_route: AtomicU64::new(0),
-            task,
-        }
-    }
-
     pub(super) fn add(&self, route: Route) -> Routed {
         let id = self.next_route.fetch_add(1, Ordering::Relaxed);
         let _ = self.commands.send(Command::Add { id, route });
@@ -94,6 +87,48 @@ impl HttpRelay {
 
     fn write(&self, connection: u64, bytes: Vec<u8>) {
         let _ = self.commands.send(Command::Data { connection, bytes });
+    }
+}
+
+#[async_trait]
+impl Capability for HttpRelay {
+    fn channel() -> ChannelName {
+        ChannelName("http".into())
+    }
+
+    fn attach(channel: ChannelEnd, _save: Option<Value>) -> HttpRelay {
+        let (commands, task) = RelayTask::spawn(channel);
+
+        HttpRelay {
+            commands,
+            next_route: AtomicU64::new(0),
+            task,
+        }
+    }
+
+    async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
+        let program = include_str!("relay.py");
+        shell
+            .write(&format!("{PROGRAMS}/relay.py"), program.as_bytes())
+            .await
+    }
+
+    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {
+        let start = GuestCommand::new(&[
+            "sh",
+            "-c",
+            r#"python3 -B "$0/relay.py" </dev/null >"$1" 2>&1"#,
+            PROGRAMS,
+            log,
+        ]);
+
+        shell.run(&start).await?.succeeded(&start)?;
+
+        Ok(())
+    }
+
+    fn save(&self) -> Value {
+        Value::Null
     }
 }
 

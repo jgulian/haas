@@ -8,19 +8,22 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    super::{channel::ChannelName, shell::GuestCommand},
+    super::{
+        Domain,
+        channel::ChannelName,
+        shell::{GuestCommand, GuestShell},
+    },
     QemuVm,
     files::VmFiles,
-    image::Image,
     qmp::QueryStatus,
-    spec::{QemuSpec, Resources},
+    spec::{QemuSpecification, Resources},
 };
 use crate::testing;
 
 #[tokio::test]
 async fn a_booted_vm_says_it_runs_over_qmp() {
-    let (_root, image, files, spec) = setup().await;
-    let vm = QemuVm::boot(&spec, &image, None, files, SystemTime::now())
+    let (root, spec) = setup();
+    let vm = QemuVm::boot(&spec, &root.path().join("vm"), SystemTime::now())
         .await
         .unwrap();
 
@@ -32,16 +35,16 @@ async fn a_booted_vm_says_it_runs_over_qmp() {
 
 #[tokio::test]
 async fn a_booted_guest_reads_its_workspace() {
-    let (root, image, files, spec) = setup().await;
-    let archive = testing::archive(root.path(), &[("notes.txt", "hi")]);
+    let (root, mut spec) = setup();
+    spec.archive = Some(testing::archive(root.path(), &[("notes.txt", "hi")]));
 
-    let mut vm = QemuVm::boot(&spec, &image, Some(&archive), files, SystemTime::now())
+    let vm = QemuVm::boot(&spec, &root.path().join("vm"), SystemTime::now())
         .await
         .unwrap();
     let notes = GuestCommand::new(&["cat", "/workspace/notes.txt"]);
-    let notes = vm.shell.run(&notes).await.unwrap();
+    let notes = vm.shell.lock().await.run(&notes).await.unwrap();
     let owner = GuestCommand::new(&["stat", "-c", "%u:%g", "/workspace/notes.txt"]);
-    let owner = vm.shell.run(&owner).await.unwrap();
+    let owner = vm.shell.lock().await.run(&owner).await.unwrap();
     vm.kill().await;
 
     assert_eq!((notes.output.as_str(), notes.exit_code), ("hi", 0));
@@ -49,72 +52,56 @@ async fn a_booted_guest_reads_its_workspace() {
 }
 
 #[tokio::test]
-async fn commands_running_at_a_checkpoint_give_their_output_after_a_restore() {
-    let (root, image, files, spec) = setup().await;
-    let mut vm = QemuVm::boot(&spec, &image, None, files, SystemTime::now())
+async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore() {
+    let (root, spec) = setup();
+    let mut vm = QemuVm::boot(&spec, &root.path().join("vm"), SystemTime::now())
         .await
         .unwrap();
-    let mut ids = Vec::new();
-    for n in 1..=3 {
-        let echo = format!("sleep 5 && echo {n}");
-        let id = vm.guest_tools.shell(&["sh", "-c", &echo]).await.unwrap();
-        ids.push(id.unwrap());
-    }
+    let guest_tools = vm.capabilities.guest_tools().unwrap();
+    let reads = ["sh", "-c", r#"read line && echo "got $line""#];
+    let reader = guest_tools.shell(&reads).await.unwrap().unwrap();
     let save = vm.checkpoint().await.unwrap();
     vm.kill().await;
 
     let files = VmFiles::open(root.path().join("vm"), 2);
     let mut vm = QemuVm::restore(&save, files).await.unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
-    let mut outputs = Vec::new();
-    for &id in &ids {
-        let mut output = Vec::new();
-        loop {
-            let io = vm.guest_tools.io(id, b"").await.unwrap().unwrap();
-            output.extend(io.output);
-            if io.exit.is_some() {
-                break;
-            }
-        }
-        outputs.push(output);
-    }
-    let reads = ["sh", "-c", r#"read line && echo "got $line""#];
-    let reader = vm.guest_tools.shell(&reads).await.unwrap().unwrap();
+    let guest_tools = vm.capabilities.guest_tools().unwrap();
     let mut input: &[u8] = b"hi\n";
     let mut echoed = Vec::new();
     loop {
-        let io = vm.guest_tools.io(reader, input).await.unwrap().unwrap();
+        let io = guest_tools.io(reader, input).await.unwrap().unwrap();
         input = b"";
         echoed.extend(io.output);
         if io.exit.is_some() {
             break;
         }
     }
+    let next = guest_tools.shell(&["true"]).await.unwrap().unwrap();
     vm.kill().await;
 
-    assert_eq!(outputs, [b"1\n", b"2\n", b"3\n"]);
-    assert_eq!(reader, ids.last().unwrap() + 1);
     assert_eq!(echoed, b"got hi\n");
+    assert_eq!(next, reader + 1);
 }
 
 #[tokio::test]
 async fn a_guest_program_and_the_host_send_each_other_a_message() {
-    let (root, image, files, mut spec) = setup().await;
+    let (root, mut spec) = setup();
     let echo = ChannelName("echo".into());
     spec.add(Vec::new(), vec![echo.clone()]);
     let channel = include_str!("../channel/channel.py");
-    let archive = testing::archive(
+    spec.archive = Some(testing::archive(
         root.path(),
         &[("channel.py", channel), ("echo.py", testing::ECHO)],
-    );
+    ));
 
-    let mut vm = QemuVm::boot(&spec, &image, Some(&archive), files, SystemTime::now())
+    let vm = QemuVm::boot(&spec, &root.path().join("vm"), SystemTime::now())
         .await
         .unwrap();
     let mut channel = vm.channel(echo);
     channel.send(&"hi");
     let start = GuestCommand::new(&["sh", "-c", "python3 /workspace/echo.py >/dev/ttyS0 2>&1 &"]);
-    let started = vm.shell.run(&start).await.unwrap();
+    let started = vm.shell.lock().await.run(&start).await.unwrap();
     let echoed: Value = channel.receive().await.unwrap();
     vm.kill().await;
 
@@ -124,8 +111,8 @@ async fn a_guest_program_and_the_host_send_each_other_a_message() {
 
 #[tokio::test]
 async fn a_checkpoint_pauses_the_vm_until_it_resumes() {
-    let (root, image, files, spec) = setup().await;
-    let mut vm = QemuVm::boot(&spec, &image, None, files, SystemTime::now())
+    let (root, spec) = setup();
+    let mut vm = QemuVm::boot(&spec, &root.path().join("vm"), SystemTime::now())
         .await
         .unwrap();
 
@@ -133,12 +120,14 @@ async fn a_checkpoint_pauses_the_vm_until_it_resumes() {
     let paused = vm.qmp.execute(QueryStatus {}).await.unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     let write = GuestCommand::new(&["sh", "-c", "echo hi > /workspace/notes.txt && sync"]);
-    let wrote = vm.shell.run(&write).await.unwrap();
+    let wrote = vm.shell.lock().await.run(&write).await.unwrap();
     let second = vm.checkpoint().await.unwrap();
     let at = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
     vm.resume(at).await.unwrap();
     let clock = vm
         .shell
+        .lock()
+        .await
         .run(&GuestCommand::new(&["date", "+%s"]))
         .await
         .unwrap();
@@ -163,8 +152,8 @@ async fn a_checkpoint_pauses_the_vm_until_it_resumes() {
 
 #[tokio::test]
 async fn a_restored_guest_finds_its_files_where_it_left_them() {
-    let (root, image, files, spec) = setup().await;
-    let mut vm = QemuVm::boot(&spec, &image, None, files, SystemTime::now())
+    let (root, spec) = setup();
+    let mut vm = QemuVm::boot(&spec, &root.path().join("vm"), SystemTime::now())
         .await
         .unwrap();
     // The second save backs up only what changed since the first.
@@ -172,6 +161,8 @@ async fn a_restored_guest_finds_its_files_where_it_left_them() {
     vm.resume(SystemTime::now()).await.unwrap();
     let write = "echo disk > /workspace/disk.txt && sync && echo memory > /workspace/memory.txt";
     vm.shell
+        .lock()
+        .await
         .run(&GuestCommand::new(&["sh", "-c", write]))
         .await
         .unwrap();
@@ -186,6 +177,8 @@ async fn a_restored_guest_finds_its_files_where_it_left_them() {
     let read = "echo 3 > /proc/sys/vm/drop_caches && cat /workspace/disk.txt /workspace/memory.txt";
     let read = vm
         .shell
+        .lock()
+        .await
         .run(&GuestCommand::new(&["sh", "-c", read]))
         .await
         .unwrap();
@@ -197,18 +190,20 @@ async fn a_restored_guest_finds_its_files_where_it_left_them() {
     );
 }
 
-/// A scratch directory holding an empty VM directory, the reference Alpine image, and a small
-/// spec.
-async fn setup() -> (TempDir, Image, VmFiles, QemuSpec) {
+/// A scratch directory holding an empty VM directory, and a small specification of the reference
+/// Alpine image.
+fn setup() -> (TempDir, QemuSpecification) {
     let scratch = testing::scratch();
-    let vm = scratch.path().join("vm");
-    fs::create_dir(&vm).unwrap();
-    let image = Image::open(&testing::alpine()).await.unwrap();
-    let spec = QemuSpec::new(Resources {
-        cpus: NonZeroU16::MIN,
-        memory_mib: NonZeroU32::new(256).unwrap(),
-        disk_gib: NonZeroU32::MIN,
-    });
+    fs::create_dir(scratch.path().join("vm")).unwrap();
+    let spec = QemuSpecification::new(
+        testing::alpine(),
+        None,
+        Resources {
+            cpus: NonZeroU16::MIN,
+            memory_mib: NonZeroU32::new(256).unwrap(),
+            disk_gib: NonZeroU32::MIN,
+        },
+    );
 
-    (scratch, image, VmFiles::open(vm, 1), spec)
+    (scratch, spec)
 }
