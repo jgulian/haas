@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 pub(super) use self::route::{Destination, HostPattern, Match, Route};
-use self::{route::Routed, task::RelayTask};
+use self::{route::Routed, stream::RelayStream, task::RelayTask};
 use super::{
     GuestFault, PROGRAMS,
     capabilities::Capability,
@@ -24,9 +24,10 @@ use super::{
 
 const PIECE: usize = 512 * 1024;
 
-pub(super) struct HttpRelay {
+pub(super) struct NetworkRelay {
     commands: mpsc::UnboundedSender<Command>,
     next_route: AtomicU64,
+    next_connection: AtomicU64,
     task: JoinHandle<GuestFault>,
 }
 
@@ -39,13 +40,28 @@ pub(super) struct HttpRequest {
 }
 
 enum Command {
-    Add { id: u64, route: Route },
-    Remove { id: u64 },
-    Data { connection: u64, bytes: Vec<u8> },
-    Close { connection: u64 },
+    Add {
+        id: u64,
+        route: Route,
+    },
+    Remove {
+        id: u64,
+    },
+    Data {
+        connection: u64,
+        bytes: Vec<u8>,
+    },
+    Close {
+        connection: u64,
+    },
+    Connect {
+        connection: u64,
+        port: u16,
+        incoming: mpsc::UnboundedSender<Vec<u8>>,
+    },
 }
 
-impl HttpRelay {
+impl NetworkRelay {
     pub(super) fn add(&self, route: Route) -> Routed {
         let id = self.next_route.fetch_add(1, Ordering::Relaxed);
         let _ = self.commands.send(Command::Add { id, route });
@@ -54,6 +70,18 @@ impl HttpRelay {
             id,
             commands: self.commands.clone(),
         }
+    }
+
+    pub(super) fn connect(&self, port: u16) -> RelayStream {
+        let connection = self.next_connection.fetch_add(2, Ordering::Relaxed);
+        let (stream, incoming) = RelayStream::new(connection, self.commands.clone());
+        let _ = self.commands.send(Command::Connect {
+            connection,
+            port,
+            incoming,
+        });
+
+        stream
     }
 
     pub(super) fn respond(&self, id: u64, status: u16, headers: &[(&str, &str)]) {
@@ -91,17 +119,18 @@ impl HttpRelay {
 }
 
 #[async_trait]
-impl Capability for HttpRelay {
+impl Capability for NetworkRelay {
     fn channel() -> ChannelName {
-        ChannelName("http".into())
+        ChannelName("network".into())
     }
 
-    fn attach(channel: ChannelEnd, _save: Option<Value>) -> HttpRelay {
+    fn attach(channel: ChannelEnd, _save: Option<Value>) -> NetworkRelay {
         let (commands, task) = RelayTask::spawn(channel);
 
-        HttpRelay {
+        NetworkRelay {
             commands,
             next_route: AtomicU64::new(0),
+            next_connection: AtomicU64::new(1),
             task,
         }
     }
@@ -132,7 +161,7 @@ impl Capability for HttpRelay {
     }
 }
 
-impl Drop for HttpRelay {
+impl Drop for NetworkRelay {
     fn drop(&mut self) {
         self.task.abort();
     }

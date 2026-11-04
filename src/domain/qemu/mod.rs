@@ -32,7 +32,7 @@ use super::{
     Domain, Fault, GuestFault,
     capabilities::{Capabilities, Capability, GuestTools},
     channel::{ChannelEnd, ChannelName, ChannelPositions, Channels, vsock::VsockListener},
-    http_relay::HttpRelay,
+    network_relay::NetworkRelay,
     set_clock,
     shell::ConsoleShell,
     socket_pair,
@@ -252,7 +252,10 @@ impl Domain for QemuVm {
             channels.end(GuestTools::channel()),
             None,
         ));
-        capabilities.add_http_relay(HttpRelay::attach(channels.end(HttpRelay::channel()), None));
+        capabilities.add_network_relay(NetworkRelay::attach(
+            channels.end(NetworkRelay::channel()),
+            None,
+        ));
         capabilities
             .install(&mut shell)
             .await

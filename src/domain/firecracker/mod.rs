@@ -26,7 +26,7 @@ use super::{
     Domain, Fault, HaasDomainFault,
     capabilities::{Capabilities, Capability, GuestTools},
     channel::{ChannelEnd, ChannelName, ChannelPositions, Channels, unix},
-    http_relay::HttpRelay,
+    network_relay::NetworkRelay,
     set_clock,
     shell::ConsoleShell,
     socket_pair,
@@ -152,7 +152,10 @@ impl Domain for FirecrackerVm {
             channels.end(GuestTools::channel()),
             None,
         ));
-        capabilities.add_http_relay(HttpRelay::attach(channels.end(HttpRelay::channel()), None));
+        capabilities.add_network_relay(NetworkRelay::attach(
+            channels.end(NetworkRelay::channel()),
+            None,
+        ));
         capabilities
             .install(&mut shell)
             .await

@@ -13,7 +13,7 @@ pub(crate) use self::guest_tools::GuestTools;
 use super::{
     GuestFault,
     channel::{ChannelEnd, ChannelName, Channels},
-    http_relay::HttpRelay,
+    network_relay::NetworkRelay,
     shell::GuestShell,
 };
 
@@ -37,18 +37,18 @@ pub(super) trait Capability: Send + Sync {
 #[derive(Default)]
 pub(super) struct Capabilities {
     guest_tools: Option<GuestTools>,
-    http_relay: Option<HttpRelay>,
+    network_relay: Option<NetworkRelay>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct CapabilitiesSave {
     guest_tools: Option<Value>,
-    http_relay: Option<Value>,
+    network_relay: Option<Value>,
 }
 
 impl Capabilities {
     pub(super) fn channels() -> [ChannelName; 2] {
-        [GuestTools::channel(), HttpRelay::channel()]
+        [GuestTools::channel(), NetworkRelay::channel()]
     }
 
     pub(super) fn restore(channels: &Channels, save: CapabilitiesSave) -> Capabilities {
@@ -56,9 +56,9 @@ impl Capabilities {
             guest_tools: save
                 .guest_tools
                 .map(|save| GuestTools::attach(channels.end(GuestTools::channel()), Some(save))),
-            http_relay: save
-                .http_relay
-                .map(|save| HttpRelay::attach(channels.end(HttpRelay::channel()), Some(save))),
+            network_relay: save.network_relay.map(|save| {
+                NetworkRelay::attach(channels.end(NetworkRelay::channel()), Some(save))
+            }),
         }
     }
 
@@ -67,9 +67,12 @@ impl Capabilities {
         self.guest_tools = Some(guest_tools);
     }
 
-    pub(super) fn add_http_relay(&mut self, http_relay: HttpRelay) {
-        assert!(self.http_relay.is_none(), "The HTTP relay is added once");
-        self.http_relay = Some(http_relay);
+    pub(super) fn add_network_relay(&mut self, network_relay: NetworkRelay) {
+        assert!(
+            self.network_relay.is_none(),
+            "The network relay is added once"
+        );
+        self.network_relay = Some(network_relay);
     }
 
     pub(super) fn guest_tools(&self) -> Option<&GuestTools> {
@@ -80,20 +83,20 @@ impl Capabilities {
         self.guest_tools.as_mut()
     }
 
-    pub(super) fn http_relay(&self) -> Option<&HttpRelay> {
-        self.http_relay.as_ref()
+    pub(super) fn network_relay(&self) -> Option<&NetworkRelay> {
+        self.network_relay.as_ref()
     }
 
-    pub(super) fn http_relay_mut(&mut self) -> Option<&mut HttpRelay> {
-        self.http_relay.as_mut()
+    pub(super) fn network_relay_mut(&mut self) -> Option<&mut NetworkRelay> {
+        self.network_relay.as_mut()
     }
 
     pub(super) async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
         if let Some(guest_tools) = &self.guest_tools {
             guest_tools.install(shell).await?;
         }
-        if let Some(http_relay) = &self.http_relay {
-            http_relay.install(shell).await?;
+        if let Some(network_relay) = &self.network_relay {
+            network_relay.install(shell).await?;
         }
 
         Ok(())
@@ -107,8 +110,8 @@ impl Capabilities {
         if let Some(guest_tools) = &self.guest_tools {
             guest_tools.start(shell, log).await?;
         }
-        if let Some(http_relay) = &self.http_relay {
-            http_relay.start(shell, log).await?;
+        if let Some(network_relay) = &self.network_relay {
+            network_relay.start(shell, log).await?;
         }
 
         Ok(())
@@ -117,7 +120,7 @@ impl Capabilities {
     pub(super) fn save(&self) -> CapabilitiesSave {
         CapabilitiesSave {
             guest_tools: self.guest_tools.as_ref().map(Capability::save),
-            http_relay: self.http_relay.as_ref().map(Capability::save),
+            network_relay: self.network_relay.as_ref().map(Capability::save),
         }
     }
 }

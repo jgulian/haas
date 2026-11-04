@@ -21,18 +21,29 @@ def main():
 class Relay:
     def __init__(self, listener):
         self._listener = listener
-        self._channel = Channel.connect("http")
+        self._channel = Channel.connect("network")
         self._lock = threading.Lock()
         self._connections = {}
 
     def serve(self):
         threading.Thread(target=self._route, daemon=True).start()
-        for number in itertools.count():
+        for number in itertools.count(0, 2):
             sock, _ = self._listener.accept()
-            with self._lock:
-                self._connections[number] = Connection(sock)
             self._channel.send({"open": {"id": number}})
-            threading.Thread(target=self._forward, args=(number, sock), daemon=True).start()
+            self._start(number, sock)
+
+    def _start(self, number, sock):
+        with self._lock:
+            self._connections[number] = Connection(sock)
+        threading.Thread(target=self._forward, args=(number, sock), daemon=True).start()
+
+    def _dial(self, number, port):
+        try:
+            sock = socket.create_connection(("127.0.0.1", port))
+        except OSError:
+            self._channel.send({"close": {"id": number}})
+            return
+        self._start(number, sock)
 
     def _forward(self, number, sock):
         try:
@@ -46,6 +57,9 @@ class Relay:
     def _route(self):
         while True:
             ((kind, part),) = self._channel.receive().items()
+            if kind == "open":
+                self._dial(part["id"], part["port"])
+                continue
             with self._lock:
                 connection = self._connections.get(part["id"])
             if connection is None:

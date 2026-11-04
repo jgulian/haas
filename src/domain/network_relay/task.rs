@@ -4,7 +4,7 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    Command, HttpRelay, HttpRequest, PIECE,
+    Command, HttpRequest, NetworkRelay, PIECE,
     head::Head,
     messages::{GuestMessage, HostMessage},
     route::{Destination, Route},
@@ -23,8 +23,14 @@ pub(super) struct RelayTask {
 
 struct Connection {
     reading: Reading,
-    route: Option<u64>,
+    owner: Owner,
     writable: bool,
+}
+
+enum Owner {
+    Unrouted,
+    Route(u64),
+    Host,
 }
 
 enum Reading {
@@ -83,7 +89,7 @@ impl RelayTask {
                 let opened: Vec<u64> = self
                     .connections
                     .iter()
-                    .filter(|(_, connection)| connection.route == Some(id))
+                    .filter(|(_, connection)| matches!(connection.owner, Owner::Route(route) if route == id))
                     .map(|(connection, _)| *connection)
                     .collect();
                 for connection in opened {
@@ -95,36 +101,54 @@ impl RelayTask {
                 }
             }
             Command::Data { connection, bytes } => {
-                let routed = self
-                    .connections
-                    .get(&connection)
-                    .is_some_and(|connection| connection.writable && connection.route.is_some());
-                if routed {
+                let owned = self.connections.get(&connection).is_some_and(|connection| {
+                    connection.writable && !matches!(connection.owner, Owner::Unrouted)
+                });
+                if owned {
                     self.send(connection, &bytes);
                 }
             }
             Command::Close { connection } => {
-                let routed = self
+                let owned = self
                     .connections
                     .get(&connection)
-                    .is_some_and(|connection| connection.route.is_some());
-                if routed {
+                    .is_some_and(|connection| !matches!(connection.owner, Owner::Unrouted));
+                if owned {
                     self.close(connection);
                 }
+            }
+            Command::Connect {
+                connection,
+                port,
+                incoming,
+            } => {
+                let opened = Connection {
+                    reading: Reading::Stream(incoming),
+                    owner: Owner::Host,
+                    writable: true,
+                };
+                self.connections.insert(connection, opened);
+                self.channel.send(&HostMessage::Open {
+                    id: connection,
+                    port,
+                });
             }
         }
     }
 
     fn guest(&mut self, message: GuestMessage) -> Result<(), GuestFault> {
         let broke = |detail: String| GuestFault::Protocol {
-            channel: HttpRelay::channel().0,
+            channel: NetworkRelay::channel().0,
             detail,
         };
         match message {
             GuestMessage::Open { id } => {
+                if id % 2 == 1 {
+                    return Err(broke(format!("Connection {id} is one the host opens")));
+                }
                 let opened = Connection {
                     reading: Reading::Head(Vec::new()),
-                    route: None,
+                    owner: Owner::Unrouted,
                     writable: true,
                 };
                 if self.connections.insert(id, opened).is_some() {
@@ -181,12 +205,12 @@ impl RelayTask {
             Decision::Refused(status) => self.refuse(id, status),
             Decision::Requested(route) => {
                 let connection = self.connections.get_mut(&id).unwrap();
-                connection.route = Some(route);
+                connection.owner = Owner::Route(route);
                 connection.reading = Reading::Ignored;
             }
             Decision::Streaming(route, incoming) => {
                 let connection = self.connections.get_mut(&id).unwrap();
-                connection.route = Some(route);
+                connection.owner = Owner::Route(route);
                 connection.reading = Reading::Stream(incoming);
             }
         }
