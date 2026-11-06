@@ -13,30 +13,33 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::{sync::mpsc, task::JoinHandle};
 
-pub(super) use self::route::{Destination, HostPattern, Match, Route};
-use self::{route::Routed, stream::RelayStream, task::RelayTask};
+use self::task::RelayTask;
+pub(crate) use self::{
+    route::{Destination, HostPattern, Match, Route, Routed},
+    stream::RelayStream,
+};
 use super::{
     GuestFault, PROGRAMS,
     capabilities::Capability,
-    channel::{ChannelEnd, ChannelName},
+    channel::{CheckpointedReceiver, CheckpointedSender},
     shell::{GuestCommand, GuestShell},
 };
 
 const PIECE: usize = 512 * 1024;
 
-pub(super) struct NetworkRelay {
+pub(crate) struct NetworkRelay {
     commands: mpsc::UnboundedSender<Command>,
     next_route: AtomicU64,
     next_connection: AtomicU64,
     task: JoinHandle<GuestFault>,
 }
 
-pub(super) struct HttpRequest {
-    pub(super) id: u64,
-    pub(super) method: String,
-    pub(super) path: String,
-    pub(super) headers: Vec<(String, String)>,
-    pub(super) body: Vec<u8>,
+pub(crate) struct HttpRequest {
+    pub(crate) id: u64,
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 enum Command {
@@ -62,7 +65,7 @@ enum Command {
 }
 
 impl NetworkRelay {
-    pub(super) fn add(&self, route: Route) -> Routed {
+    pub(crate) fn add(&self, route: Route) -> Routed {
         let id = self.next_route.fetch_add(1, Ordering::Relaxed);
         let _ = self.commands.send(Command::Add { id, route });
 
@@ -72,7 +75,7 @@ impl NetworkRelay {
         }
     }
 
-    pub(super) fn connect(&self, port: u16) -> RelayStream {
+    pub(crate) fn connect(&self, port: u16) -> RelayStream {
         let connection = self.next_connection.fetch_add(2, Ordering::Relaxed);
         let (stream, incoming) = RelayStream::new(connection, self.commands.clone());
         let _ = self.commands.send(Command::Connect {
@@ -120,12 +123,16 @@ impl NetworkRelay {
 
 #[async_trait]
 impl Capability for NetworkRelay {
-    fn channel() -> ChannelName {
-        ChannelName("network".into())
+    fn channel() -> &'static str {
+        "network"
     }
 
-    fn attach(channel: ChannelEnd, _save: Option<Value>) -> NetworkRelay {
-        let (commands, task) = RelayTask::spawn(channel);
+    fn attach(
+        to_guest: CheckpointedSender<Value>,
+        from_guest: CheckpointedReceiver<Value>,
+        _save: Option<Value>,
+    ) -> NetworkRelay {
+        let (commands, task) = RelayTask::spawn(to_guest, from_guest);
 
         NetworkRelay {
             commands,

@@ -9,7 +9,6 @@ use tokio::{
     sync::mpsc,
 };
 
-use super::GuestConnections;
 use crate::domain::HaasDomainFault;
 
 /// The vsock address that listens on every CID of the host.
@@ -27,7 +26,7 @@ pub(crate) struct VsockListener {
 impl VsockListener {
     /// Before QEMU starts. It draws a CID whose port is free on this host, and listens on it
     /// until the connections it returns are dropped.
-    pub(crate) fn listen() -> Result<(VsockListener, GuestConnections), HaasDomainFault> {
+    pub(crate) fn listen() -> Result<(VsockListener, mpsc::Receiver<Socket>), HaasDomainFault> {
         let failed = |error| HaasDomainFault::Files {
             path: "/dev/vhost-vsock".into(),
             error,
@@ -47,12 +46,7 @@ impl VsockListener {
         let (accepted, connections) = mpsc::channel(1);
         tokio::spawn(accept(listener, cid, accepted));
 
-        Ok((
-            VsockListener { cid },
-            GuestConnections {
-                accepted: connections,
-            },
-        ))
+        Ok((VsockListener { cid }, connections))
     }
 }
 

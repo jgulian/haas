@@ -14,7 +14,7 @@ const MAX_LINE: usize = 2047;
 const WRITE_PIECE: usize = 768;
 
 #[async_trait]
-pub(super) trait GuestShell: Send {
+pub(crate) trait GuestShell: Send {
     async fn run(&mut self, command: &GuestCommand) -> Result<CommandOutput, GuestFault>;
 
     async fn read(&mut self, path: &str) -> Result<Vec<u8>, GuestFault> {
@@ -46,7 +46,7 @@ pub(super) trait GuestShell: Send {
     }
 }
 
-pub(super) struct ConsoleShell {
+pub(crate) struct ConsoleShell {
     console: UnixStream,
     next_id: u64,
 }
@@ -56,7 +56,7 @@ pub(crate) struct GuestCommand {
     stdin: Option<Vec<u8>>,
 }
 
-pub(super) struct CommandOutput {
+pub(crate) struct CommandOutput {
     pub(super) output: String,
     pub(super) exit_code: i32,
 }
@@ -179,7 +179,7 @@ impl GuestCommand {
 }
 
 impl CommandOutput {
-    pub(super) fn succeeded(self, command: &GuestCommand) -> Result<CommandOutput, GuestFault> {
+    pub(crate) fn succeeded(self, command: &GuestCommand) -> Result<CommandOutput, GuestFault> {
         if self.exit_code != 0 {
             return Err(GuestFault::Command {
                 line: command.line(),

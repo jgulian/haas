@@ -10,11 +10,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{capabilities::Capabilities, channel::ChannelName};
-
 /// What a VM is given. It's saved with every save.
 ///
-/// Note: The base devices and guest tools' channel aren't in it, since every VM has them.
+/// Note: The base devices aren't in it, since every VM has them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct QemuSpecification {
     pub(super) image: PathBuf,
@@ -25,8 +23,6 @@ pub(crate) struct QemuSpecification {
     pub(super) cpu: String,
     /// For the caller's capabilities.
     devices: Vec<Device>,
-    /// For the caller's capabilities.
-    pub(super) channels: Vec<ChannelName>,
 }
 
 impl QemuSpecification {
@@ -44,22 +40,12 @@ impl QemuSpecification {
             machine: "q35".into(),
             cpu: "host".into(),
             devices: Vec::new(),
-            channels: Vec::new(),
         }
     }
 
-    /// The one place devices and channels are added.
-    pub(super) fn add(&mut self, devices: Vec<Device>, channels: Vec<ChannelName>) {
+    /// The one place devices are added.
+    pub(super) fn add(&mut self, devices: Vec<Device>) {
         self.devices.extend(devices);
-        self.channels.extend(channels);
-    }
-
-    /// The caller's channels, and the capabilities'.
-    pub(super) fn every_channel(&self) -> Vec<ChannelName> {
-        let mut channels = Capabilities::channels().to_vec();
-        channels.extend(self.channels.iter().cloned());
-
-        channels
     }
 
     pub(super) fn ram_bytes(&self) -> u64 {

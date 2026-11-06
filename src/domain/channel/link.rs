@@ -1,5 +1,4 @@
-//! One channel's host side: its positions, its unacknowledged messages, and the connection its
-//! guest end is on.
+//! One channel's host side: its unacknowledged messages, and the connection its guest end is on.
 
 use std::{collections::VecDeque, future::pending, io};
 
@@ -7,11 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     io::{AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
-    sync::{mpsc, oneshot, watch},
+    sync::mpsc,
 };
 
 use super::{
-    ChannelName,
+    checkpointed_spsc::{CheckpointedReceiver, CheckpointedSender, Sent},
     stream::{LineRead, MAX_LINE, Stream, read_line},
 };
 use crate::domain::GuestFault;
@@ -24,14 +23,6 @@ const WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
 /// A connection as the router hands it on, its first line read.
 pub(super) type Reader = BufReader<Stream>;
-
-/// Where one channel stood at a save.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(super) struct Position {
-    acked: u64,
-    unacked: VecDeque<Value>,
-    received: u64,
-}
 
 /// A line as the guest sends it. `body` is absent on an ack-only line.
 #[derive(Deserialize)]
@@ -55,7 +46,7 @@ struct Outgoing<'a> {
 /// What a link keeps across its guest end's reconnects, and what only the current connection
 /// needs.
 pub(super) struct Link {
-    name: ChannelName,
+    name: String,
     reader: Option<BufReader<ReadHalf<Reader>>>,
     writer: Option<WriteHalf<Reader>>,
     /// The part of the guest's next line read so far on this connection.
@@ -68,43 +59,24 @@ pub(super) struct Link {
     acked: u64,
     unacked: VecDeque<(Value, usize)>,
     unacked_bytes: usize,
-    /// The highest `seq` the user has taken, which is what the host acks.
+    /// The highest `seq` passed on to the user's queue, which is what the host acks.
     received: u64,
-    /// The highest `seq` passed on to the user's queue. Those after `received` wait in it.
-    delivered: u64,
     /// The guest's last `seq` read on this connection, starting from the host's ack when it
     /// connected, since the guest sends again from there.
     read: u64,
-    /// The guest's messages not yet passed on to the user's queue, and their line sizes. A new
-    /// connection drops them, since the guest sends them again.
-    pending: VecDeque<(u64, Value, usize)>,
-    pending_bytes: usize,
     /// The `ack` the guest last heard.
     advertised: u64,
-    outgoing: mpsc::UnboundedReceiver<Value>,
-    incoming: mpsc::Sender<(u64, Value)>,
-    /// The `seq` of the message the user took last.
-    taken: watch::Receiver<u64>,
+    outgoing: CheckpointedReceiver<Value>,
+    incoming: CheckpointedSender<Value>,
 }
 
 impl Link {
-    /// A link that starts from `position`, before its guest end connects.
+    /// A link before its guest end connects.
     pub(super) fn new(
-        name: ChannelName,
-        position: Position,
-        outgoing: mpsc::UnboundedReceiver<Value>,
-        incoming: mpsc::Sender<(u64, Value)>,
-        taken: watch::Receiver<u64>,
+        name: String,
+        outgoing: CheckpointedReceiver<Value>,
+        incoming: CheckpointedSender<Value>,
     ) -> Link {
-        let unacked: VecDeque<_> = position
-            .unacked
-            .into_iter()
-            .map(|body| {
-                let size = line_size(&body);
-                (body, size)
-            })
-            .collect();
-
         Link {
             name,
             reader: None,
@@ -112,34 +84,27 @@ impl Link {
             line: Vec::new(),
             outbox: Vec::new(),
             handshaken: false,
-            acked: position.acked,
-            unacked_bytes: unacked.iter().map(|(_, size)| size).sum(),
-            unacked,
-            received: position.received,
-            delivered: position.received,
-            read: position.received,
-            pending: VecDeque::new(),
-            pending_bytes: 0,
-            advertised: position.received,
+            acked: 0,
+            unacked: VecDeque::new(),
+            unacked_bytes: 0,
+            received: 0,
+            read: 0,
+            advertised: 0,
             outgoing,
             incoming,
-            taken,
         }
     }
 
     /// Moves the channel's messages until the guest breaks the protocol, or until there is
-    /// nothing left to move, and answers each request on `captures` with its `Position` between
-    /// two steps, so no message moves during a capture. Reading the guest comes first, so a
-    /// connection that ended is seen to end before its successor arrives.
+    /// nothing left to move. Reading the guest comes first, so a connection that ended is seen
+    /// to end before its successor arrives.
     pub(super) async fn run(
         mut self,
         mut sockets: mpsc::Receiver<Reader>,
-        mut captures: mpsc::Receiver<oneshot::Sender<Position>>,
     ) -> Result<(), GuestFault> {
         loop {
             let can_number = self.unacked.len() < WINDOW_MESSAGES
                 && self.unacked_bytes + MAX_LINE <= WINDOW_BYTES;
-            let route = (!self.pending.is_empty()).then(|| self.incoming.clone());
             tokio::select! {
                 biased;
                 read = read_some(self.reader.as_mut(), &mut self.line) => self.on_read(read)?,
@@ -150,13 +115,10 @@ impl Link {
                     }
                 }
                 Some(reader) = sockets.recv() => self.connect(reader)?,
-                Some(answer) = captures.recv() => {
-                    // The caller may have stopped waiting.
-                    let _ = answer.send(self.position());
-                }
-                Ok(()) = self.taken.changed() => self.received = *self.taken.borrow_and_update(),
-                permit = reserve(route), if !self.pending.is_empty() => self.deliver(permit),
-                Some(body) = self.outgoing.recv(), if can_number => self.number(body),
+                Some(sent) = self.outgoing.receive(), if can_number => match sent {
+                    Sent::Message(body) => self.number(body),
+                    Sent::Checkpoint => unreachable!("Nothing checkpoints a channel yet"),
+                },
                 else => return Ok(()),
             }
             self.ack_if_due();
@@ -167,19 +129,9 @@ impl Link {
         self.acked + self.unacked.len() as u64
     }
 
-    /// Where the link stands now. A message the guest sent that the user hasn't taken doesn't
-    /// count as received, so the guest sends it again after a restore from here.
-    fn position(&self) -> Position {
-        Position {
-            acked: self.acked,
-            unacked: self.unacked.iter().map(|(body, _)| body.clone()).collect(),
-            received: self.received,
-        }
-    }
-
     fn broke(&self, detail: String) -> GuestFault {
         GuestFault::Protocol {
-            channel: self.name.0.clone(),
+            channel: self.name.clone(),
             detail,
         }
     }
@@ -206,8 +158,6 @@ impl Link {
         self.line.clear();
         self.outbox.clear();
         self.handshaken = false;
-        self.pending.clear();
-        self.pending_bytes = 0;
     }
 
     fn on_read(&mut self, read: io::Result<LineRead>) -> Result<(), GuestFault> {
@@ -277,39 +227,23 @@ impl Link {
             )));
         }
         self.read = incoming.seq;
-        if incoming.seq <= self.delivered {
+        if incoming.seq <= self.received {
             // The user's queue has it from an earlier connection.
             return Ok(());
         }
-        self.pending_bytes += line.len();
-        self.pending.push_back((incoming.seq, body, line.len()));
-        if self.pending.len() > WINDOW_MESSAGES || self.pending_bytes > WINDOW_BYTES {
-            return Err(self.broke("Messages past the window".into()));
-        }
+        self.received = incoming.seq;
+        // Gap: the user's queue has no bound, so a guest can send messages faster than the user
+        // takes them and fill the host's memory.
+        self.incoming.send(body);
 
         Ok(())
     }
 
-    /// Passes the oldest pending message on to the user's queue through `permit`, where it
-    /// counts as received once the user takes it, or drops it as received when the user is gone.
-    fn deliver(&mut self, permit: Option<mpsc::OwnedPermit<(u64, Value)>>) {
-        let (seq, body, size) = self
-            .pending
-            .pop_front()
-            .expect("Only pending messages are delivered");
-        self.pending_bytes -= size;
-        self.delivered = seq;
-        match permit {
-            Some(permit) => {
-                permit.send((seq, body));
-            }
-            None => self.received = seq,
-        }
-    }
-
     /// Numbers `body` as the next message, and sends it if the guest is connected.
     fn number(&mut self, body: Value) {
+        assert!(!body.is_null(), "A message's body is never null");
         let size = line_size(&body);
+        assert!(size <= MAX_LINE, "A host message fits in a line");
         self.unacked_bytes += size;
         self.unacked.push_back((body.clone(), size));
         if self.handshaken {
@@ -317,12 +251,9 @@ impl Link {
         }
     }
 
-    /// Acks what the user took once nothing waits for it, or after a quarter of the window.
+    /// Acks what was received since the guest last heard an ack.
     fn ack_if_due(&mut self) {
-        let unadvertised = self.received - self.advertised;
-        let waiting = !self.pending.is_empty() || self.delivered > self.received;
-        let due = unadvertised > 0 && (!waiting || unadvertised >= WINDOW_MESSAGES as u64 / 4);
-        if self.handshaken && due {
+        if self.handshaken && self.received > self.advertised {
             self.queue(self.sent(), None);
         }
     }
@@ -344,7 +275,7 @@ impl Link {
 }
 
 /// The size a message's line takes against the window: its body and room for the rest.
-pub(super) fn line_size(body: &Value) -> usize {
+fn line_size(body: &Value) -> usize {
     body.to_string().len() + 64
 }
 
@@ -372,15 +303,4 @@ async fn write_some(
     outbox.drain(..written);
 
     Ok(())
-}
-
-/// Room in `route` for one message, or `None` when the user is gone.
-async fn reserve(
-    route: Option<mpsc::Sender<(u64, Value)>>,
-) -> Option<mpsc::OwnedPermit<(u64, Value)>> {
-    route
-        .expect("Only a pending message is reserved for")
-        .reserve_owned()
-        .await
-        .ok()
 }

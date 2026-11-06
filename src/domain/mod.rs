@@ -16,19 +16,21 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use serde_json::Value;
 use tokio::{net::UnixStream, sync::Mutex};
 
 use self::{
     capabilities::Capabilities,
-    shell::{GuestCommand, GuestShell},
+    channel::{CheckpointedReceiver, CheckpointedSender},
 };
 pub(crate) use self::{
-    capabilities::GuestTools,
-    channel::{ChannelEnd, ChannelName},
+    firecracker::{FirecrackerSpecification, FirecrackerVm},
+    network_relay::{Destination, HttpRequest, Match, NetworkRelay, RelayStream, Route, Routed},
     qemu::{QemuVm, SaveManifest},
+    shell::{GuestCommand, GuestShell},
 };
 
-trait Domain: Sized {
+pub(crate) trait Domain: Sized {
     type Specification;
     type Shell: GuestShell;
 
@@ -41,6 +43,8 @@ trait Domain: Sized {
     fn shell(&self) -> Arc<Mutex<Self::Shell>>;
 
     fn capabilities(&self) -> &Capabilities;
+
+    fn channel(&self, name: &str) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>);
 
     async fn kill(self);
 }

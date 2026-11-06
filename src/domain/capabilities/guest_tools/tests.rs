@@ -14,7 +14,6 @@ async fn guest_tools_run_a_command_and_give_its_output() {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification {
         image: testing::alpine_firecracker(),
-        channels: Vec::new(),
     };
     let vm = FirecrackerVm::boot(&specification, scratch.path(), SystemTime::now())
         .await
@@ -33,7 +32,6 @@ async fn guest_tools_run_commands_in_parallel() {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification {
         image: testing::alpine_firecracker(),
-        channels: Vec::new(),
     };
     let vm = FirecrackerVm::boot(&specification, scratch.path(), SystemTime::now())
         .await

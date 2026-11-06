@@ -1,11 +1,11 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{
     super::{
         Domain,
-        channel::ChannelName,
+        channel::Sent,
         shell::{GuestCommand, GuestShell},
     },
     FirecrackerSpecification, FirecrackerVm,
@@ -17,7 +17,6 @@ async fn a_booted_vm_says_it_runs_over_its_api() {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification {
         image: testing::alpine_firecracker(),
-        channels: Vec::new(),
     };
     let vm = FirecrackerVm::boot(&specification, scratch.path(), SystemTime::now())
         .await
@@ -34,7 +33,6 @@ async fn a_checkpoint_pauses_the_vm_until_it_resumes() {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification {
         image: testing::alpine_firecracker(),
-        channels: Vec::new(),
     };
     let mut vm = FirecrackerVm::boot(&specification, scratch.path(), SystemTime::now())
         .await
@@ -68,17 +66,15 @@ async fn a_checkpoint_pauses_the_vm_until_it_resumes() {
 #[tokio::test]
 async fn a_guest_program_and_the_host_send_each_other_a_message() {
     let scratch = testing::scratch();
-    let echo = ChannelName("echo".into());
     let specification = FirecrackerSpecification {
         image: testing::alpine_firecracker(),
-        channels: vec![echo.clone()],
     };
     let vm = FirecrackerVm::boot(&specification, scratch.path(), SystemTime::now())
         .await
         .unwrap();
 
-    let mut channel = vm.channel(echo);
-    channel.send(&"hi");
+    let (mut to_guest, mut from_guest) = vm.channel("echo");
+    to_guest.send(json!("hi"));
     vm.shell
         .lock()
         .await
@@ -87,9 +83,9 @@ async fn a_guest_program_and_the_host_send_each_other_a_message() {
         .unwrap();
     let start = GuestCommand::new(&["sh", "-c", "python3 /opt/haas/echo.py >/dev/null 2>&1 &"]);
     let started = vm.shell.lock().await.run(&start).await.unwrap();
-    let echoed: Value = channel.receive().await.unwrap();
+    let echoed = from_guest.receive().await;
     vm.kill().await;
 
     assert_eq!(started.exit_code, 0);
-    assert_eq!(echoed, json!({"echo": "hi"}));
+    assert_eq!(echoed, Some(Sent::Message(json!({"echo": "hi"}))));
 }

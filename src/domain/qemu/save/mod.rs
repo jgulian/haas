@@ -6,7 +6,7 @@ pub(super) mod migration;
 use serde::{Deserialize, Serialize};
 
 use super::{disk::DiskImage, files::FileName, ram::RamImage, spec::QemuSpecification};
-use crate::domain::{capabilities::CapabilitiesSave, channel::ChannelPositions};
+use crate::domain::capabilities::CapabilitiesSave;
 
 /// One save: its files, and what launching from them needs.
 ///
@@ -24,7 +24,6 @@ pub(crate) struct SaveManifest {
     pub(super) spec: QemuSpecification,
     pub(super) qemu: QemuVersion,
     pub(super) platform: String,
-    pub(super) channels: ChannelPositions,
     pub(super) capabilities: CapabilitiesSave,
 }
 

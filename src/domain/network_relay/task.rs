@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+use serde_json::Value;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
@@ -10,12 +11,17 @@ use super::{
     route::{Destination, Route},
     stream::RelayStream,
 };
-use crate::domain::{GuestFault, capabilities::Capability, channel::ChannelEnd};
+use crate::domain::{
+    GuestFault,
+    capabilities::Capability,
+    channel::{CheckpointedReceiver, CheckpointedSender, Sent},
+};
 
 const MAX_REQUEST: usize = 64 * 1024 * 1024;
 
 pub(super) struct RelayTask {
-    channel: ChannelEnd,
+    to_guest: CheckpointedSender<Value>,
+    from_guest: CheckpointedReceiver<Value>,
     commands: mpsc::UnboundedSender<Command>,
     routes: Vec<(u64, Route)>,
     connections: HashMap<u64, Connection>,
@@ -44,16 +50,22 @@ enum Decision {
     Waiting,
     Refused(u16),
     Requested(u64),
-    Streaming(u64, mpsc::UnboundedSender<Vec<u8>>),
+    Streaming {
+        route: u64,
+        incoming: mpsc::UnboundedSender<Vec<u8>>,
+        connect: bool,
+    },
 }
 
 impl RelayTask {
     pub(super) fn spawn(
-        channel: ChannelEnd,
+        to_guest: CheckpointedSender<Value>,
+        from_guest: CheckpointedReceiver<Value>,
     ) -> (mpsc::UnboundedSender<Command>, JoinHandle<GuestFault>) {
         let (commands, commanded) = mpsc::unbounded_channel();
         let task = RelayTask {
-            channel,
+            to_guest,
+            from_guest,
             commands: commands.clone(),
             routes: Vec::new(),
             connections: HashMap::new(),
@@ -70,10 +82,7 @@ impl RelayTask {
                     self.command(command);
                     Ok(())
                 }
-                message = self.channel.receive() => match message {
-                    Ok(message) => self.guest(message),
-                    Err(fault) => Err(fault),
-                },
+                message = self.from_guest.receive() => self.guest(message),
             };
             if let Err(fault) = handled {
                 return fault;
@@ -128,7 +137,7 @@ impl RelayTask {
                     writable: true,
                 };
                 self.connections.insert(connection, opened);
-                self.channel.send(&HostMessage::Open {
+                self.tell_guest(&HostMessage::Open {
                     id: connection,
                     port,
                 });
@@ -136,11 +145,17 @@ impl RelayTask {
         }
     }
 
-    fn guest(&mut self, message: GuestMessage) -> Result<(), GuestFault> {
+    fn guest(&mut self, message: Option<Sent<Value>>) -> Result<(), GuestFault> {
         let broke = |detail: String| GuestFault::Protocol {
-            channel: NetworkRelay::channel().0,
+            channel: NetworkRelay::channel().into(),
             detail,
         };
+        let message = message.ok_or_else(|| broke("The channel ended".into()))?;
+        let Sent::Message(message) = message else {
+            unreachable!("Nothing checkpoints a channel yet");
+        };
+        let message: GuestMessage = serde_json::from_value(message)
+            .map_err(|error| broke(format!("A message that isn't the expected one: {error}")))?;
         match message {
             GuestMessage::Open { id } => {
                 if id % 2 == 1 {
@@ -208,10 +223,17 @@ impl RelayTask {
                 connection.owner = Owner::Route(route);
                 connection.reading = Reading::Ignored;
             }
-            Decision::Streaming(route, incoming) => {
+            Decision::Streaming {
+                route,
+                incoming,
+                connect,
+            } => {
                 let connection = self.connections.get_mut(&id).unwrap();
                 connection.owner = Owner::Route(route);
                 connection.reading = Reading::Stream(incoming);
+                if connect {
+                    self.send(id, b"HTTP/1.1 200 Connection established\r\n\r\n");
+                }
             }
         }
     }
@@ -269,11 +291,12 @@ impl RelayTask {
                 if streams.send(stream).is_err() {
                     return Decision::Refused(503);
                 }
-                if connect {
-                    self.send(id, b"HTTP/1.1 200 Connection established\r\n\r\n");
-                }
 
-                Decision::Streaming(*route, incoming)
+                Decision::Streaming {
+                    route: *route,
+                    incoming,
+                    connect,
+                }
             }
         }
     }
@@ -293,7 +316,7 @@ impl RelayTask {
         let connection = self.connections.get_mut(&id).unwrap();
         if connection.writable {
             connection.writable = false;
-            self.channel.send(&HostMessage::Close { id });
+            self.tell_guest(&HostMessage::Close { id });
         }
         self.forget_if_done(id);
     }
@@ -305,10 +328,15 @@ impl RelayTask {
         }
     }
 
-    fn send(&self, id: u64, bytes: &[u8]) {
+    fn send(&mut self, id: u64, bytes: &[u8]) {
         for piece in bytes.chunks(PIECE) {
             let data = BASE64_STANDARD.encode(piece);
-            self.channel.send(&HostMessage::Data { id, data: &data });
+            self.tell_guest(&HostMessage::Data { id, data: &data });
         }
+    }
+
+    fn tell_guest(&mut self, message: &HostMessage<'_>) {
+        let message = serde_json::to_value(message).expect("A host message is JSON");
+        self.to_guest.send(message);
     }
 }

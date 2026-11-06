@@ -34,7 +34,7 @@ use tokio::{sync::Mutex, time::timeout};
 use super::Capability;
 use crate::domain::{
     GuestFault, PROGRAMS,
-    channel::{ChannelEnd, ChannelName},
+    channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     shell::{GuestCommand, GuestShell},
 };
 
@@ -49,7 +49,7 @@ const DEADLINE: Duration = Duration::from_secs(1);
 /// panics.
 pub(crate) struct GuestTools {
     /// Held from a request until its answer.
-    channel: Mutex<ChannelEnd>,
+    channel: Mutex<(CheckpointedSender<Value>, CheckpointedReceiver<Value>)>,
     /// The ID the next command gets.
     next_id: AtomicU64,
 }
@@ -87,7 +87,7 @@ impl GuestTools {
                     BASE64_STANDARD
                         .decode(output)
                         .map_err(|error| GuestFault::Protocol {
-                            channel: GuestTools::channel().0,
+                            channel: GuestTools::channel().into(),
                             detail: format!("Output that isn't base64: {error}"),
                         })?;
 
@@ -101,35 +101,52 @@ impl GuestTools {
         &self,
         request: &HostMessage<'_>,
     ) -> Result<T, GuestFault> {
+        let broke = |detail: String| GuestFault::Protocol {
+            channel: GuestTools::channel().into(),
+            detail,
+        };
         let mut channel = self.channel.lock().await;
+        let (to_guest, from_guest) = &mut *channel;
         let not_cancelled = NotCancelled;
-        channel.send(request);
-        let answer = timeout(DEADLINE, channel.receive()).await;
+        let request = serde_json::to_value(request).expect("A host message is JSON");
+        to_guest.send(request);
+        let answer = timeout(DEADLINE, from_guest.receive()).await;
         mem::forget(not_cancelled);
+        let answer = answer
+            .map_err(|_| GuestFault::Deadline {
+                waiting_for: "guest tools' answer".into(),
+                after: DEADLINE,
+            })?
+            .ok_or_else(|| broke("The channel ended".into()))?;
+        let Sent::Message(answer) = answer else {
+            unreachable!("Nothing checkpoints a channel yet");
+        };
 
-        answer.map_err(|_| GuestFault::Deadline {
-            waiting_for: "guest tools' answer".into(),
-            after: DEADLINE,
-        })?
+        serde_json::from_value(answer)
+            .map_err(|error| broke(format!("A message that isn't the expected one: {error}")))
     }
 }
 
 #[async_trait]
 impl Capability for GuestTools {
     /// The channel it runs on, which every VM has.
-    fn channel() -> ChannelName {
-        ChannelName("guest_tools".into())
+    fn channel() -> &'static str {
+        "guest_tools"
     }
 
     /// A program that's already running, with what its save kept, or the default save for one
     /// that just started.
-    fn attach(channel: ChannelEnd, save: Option<Value>) -> GuestTools {
+    fn attach(
+        to_guest: CheckpointedSender<Value>,
+        from_guest: CheckpointedReceiver<Value>,
+        save: Option<Value>,
+    ) -> GuestTools {
         let save: GuestToolsSave = save.map_or_else(GuestToolsSave::default, |save| {
             serde_json::from_value(save).expect("A guest tools save is one we made")
         });
 
         GuestTools {
-            channel: Mutex::new(channel),
+            channel: Mutex::new((to_guest, from_guest)),
             next_id: AtomicU64::new(save.next_id),
         }
     }

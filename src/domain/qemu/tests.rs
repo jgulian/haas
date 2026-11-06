@@ -4,13 +4,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
 
 use super::{
     super::{
         Domain,
-        channel::ChannelName,
+        channel::Sent,
         shell::{GuestCommand, GuestShell},
     },
     QemuVm,
@@ -87,8 +87,6 @@ async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore() {
 #[tokio::test]
 async fn a_guest_program_and_the_host_send_each_other_a_message() {
     let (root, mut spec) = setup();
-    let echo = ChannelName("echo".into());
-    spec.add(Vec::new(), vec![echo.clone()]);
     let channel = include_str!("../channel/channel.py");
     spec.archive = Some(testing::archive(
         root.path(),
@@ -98,15 +96,15 @@ async fn a_guest_program_and_the_host_send_each_other_a_message() {
     let vm = QemuVm::boot(&spec, &root.path().join("vm"), SystemTime::now())
         .await
         .unwrap();
-    let mut channel = vm.channel(echo);
-    channel.send(&"hi");
+    let (mut to_guest, mut from_guest) = vm.channel("echo");
+    to_guest.send(json!("hi"));
     let start = GuestCommand::new(&["sh", "-c", "python3 /workspace/echo.py >/dev/ttyS0 2>&1 &"]);
     let started = vm.shell.lock().await.run(&start).await.unwrap();
-    let echoed: Value = channel.receive().await.unwrap();
+    let echoed = from_guest.receive().await;
     vm.kill().await;
 
     assert_eq!(started.exit_code, 0);
-    assert_eq!(echoed, json!({"echo": "hi"}));
+    assert_eq!(echoed, Some(Sent::Message(json!({"echo": "hi"}))));
 }
 
 #[tokio::test]

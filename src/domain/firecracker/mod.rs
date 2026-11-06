@@ -12,7 +12,7 @@ use std::{
     time::SystemTime,
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     process::{Child, Command},
     sync::Mutex,
@@ -25,7 +25,7 @@ use self::{
 use super::{
     Domain, Fault, HaasDomainFault,
     capabilities::{Capabilities, Capability, GuestTools},
-    channel::{ChannelEnd, ChannelName, ChannelPositions, Channels, unix},
+    channel::{Channels, CheckpointedReceiver, CheckpointedSender, unix},
     network_relay::NetworkRelay,
     set_clock,
     shell::ConsoleShell,
@@ -36,7 +36,7 @@ const GUEST_CID: u32 = 3;
 
 const GUEST_LOG: &str = "/dev/null";
 
-pub(super) struct FirecrackerVm {
+pub(crate) struct FirecrackerVm {
     child: Child,
     api: Api,
     channels: Channels,
@@ -46,9 +46,8 @@ pub(super) struct FirecrackerVm {
     saves: u64,
 }
 
-pub(super) struct FirecrackerSpecification {
-    pub(super) image: PathBuf,
-    pub(super) channels: Vec<ChannelName>,
+pub(crate) struct FirecrackerSpecification {
+    pub(crate) image: PathBuf,
 }
 
 struct FirecrackerSave {
@@ -87,10 +86,6 @@ impl FirecrackerVm {
 
         set_clock(&mut *shell, at).await.map_err(Fault::Guest)
     }
-
-    fn channel(&self, name: ChannelName) -> ChannelEnd {
-        self.channels.end(name)
-    }
 }
 
 impl Domain for FirecrackerVm {
@@ -113,9 +108,7 @@ impl Domain for FirecrackerVm {
         };
         let connections = unix::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))
             .map_err(Fault::Haas)?;
-        let mut every_channel = Capabilities::channels().to_vec();
-        every_channel.extend_from_slice(&specification.channels);
-        let channels = Channels::start(connections, &every_channel, &ChannelPositions::default());
+        let channels = Channels::start(connections);
         let mut json = image.config();
         json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": vsock });
         let json = serde_json::to_vec(&json).expect("A config is JSON");
@@ -148,14 +141,10 @@ impl Domain for FirecrackerVm {
         set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
         Channels::install(&mut shell).await.map_err(Fault::Guest)?;
         let mut capabilities = Capabilities::default();
-        capabilities.add_guest_tools(GuestTools::attach(
-            channels.end(GuestTools::channel()),
-            None,
-        ));
-        capabilities.add_network_relay(NetworkRelay::attach(
-            channels.end(NetworkRelay::channel()),
-            None,
-        ));
+        let (to_guest, from_guest) = channels.open(GuestTools::channel());
+        capabilities.add_guest_tools(GuestTools::attach(to_guest, from_guest, None));
+        let (to_guest, from_guest) = channels.open(NetworkRelay::channel());
+        capabilities.add_network_relay(NetworkRelay::attach(to_guest, from_guest, None));
         capabilities
             .install(&mut shell)
             .await
@@ -182,6 +171,10 @@ impl Domain for FirecrackerVm {
 
     fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    fn channel(&self, name: &str) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>) {
+        self.channels.open(name)
     }
 
     async fn kill(mut self) {

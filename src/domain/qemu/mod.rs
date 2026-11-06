@@ -15,6 +15,7 @@ mod spec;
 
 use std::{path::Path, sync::Arc, time::SystemTime};
 
+use serde_json::Value;
 use tokio::{process::Child, sync::Mutex};
 
 pub(crate) use self::save::SaveManifest;
@@ -31,7 +32,7 @@ use self::{
 use super::{
     Domain, Fault, GuestFault,
     capabilities::{Capabilities, Capability, GuestTools},
-    channel::{ChannelEnd, ChannelName, ChannelPositions, Channels, vsock::VsockListener},
+    channel::{Channels, CheckpointedReceiver, CheckpointedSender, vsock::VsockListener},
     network_relay::NetworkRelay,
     set_clock,
     shell::ConsoleShell,
@@ -74,7 +75,7 @@ impl QemuVm {
                 .map_err(Fault::Haas)?,
         ];
         let (vsock, connections) = VsockListener::listen().map_err(Fault::Haas)?;
-        let channels = Channels::start(connections, &save.spec.every_channel(), &save.channels);
+        let channels = Channels::start(connections);
         let (qmp, qemus_qmp) = socket_pair();
         let (console, qemus_console) = socket_pair();
         let child = QemuCommand::restore(
@@ -136,7 +137,6 @@ impl QemuVm {
             .map_err(Fault::Haas)?;
 
         self.qmp.execute(Stop {}).await?;
-        let channels = self.channels.positions().await;
         let [os_copy, workspace_copy] = copies;
         let disks = [
             self.disks[0]
@@ -166,7 +166,6 @@ impl QemuVm {
             spec: self.spec.clone(),
             qemu: self.qemu,
             platform: self.platform.clone(),
-            channels,
             capabilities: self.capabilities.save(),
         })
     }
@@ -187,11 +186,6 @@ impl QemuVm {
 
     pub(crate) async fn kill(mut self) {
         self.child.kill().await.expect("QEMU can be killed");
-    }
-
-    /// A channel the spec names.
-    fn channel(&self, name: ChannelName) -> ChannelEnd {
-        self.channels.end(name)
     }
 }
 
@@ -221,11 +215,7 @@ impl Domain for QemuVm {
             .await
             .map_err(Fault::Haas)?;
         let (vsock, connections) = VsockListener::listen().map_err(Fault::Haas)?;
-        let channels = Channels::start(
-            connections,
-            &spec.every_channel(),
-            &ChannelPositions::default(),
-        );
+        let channels = Channels::start(connections);
         let (qmp, qemus_qmp) = socket_pair();
         let (console, qemus_console) = socket_pair();
         let child = QemuCommand::boot(
@@ -248,14 +238,10 @@ impl Domain for QemuVm {
         set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
         Channels::install(&mut shell).await.map_err(Fault::Guest)?;
         let mut capabilities = Capabilities::default();
-        capabilities.add_guest_tools(GuestTools::attach(
-            channels.end(GuestTools::channel()),
-            None,
-        ));
-        capabilities.add_network_relay(NetworkRelay::attach(
-            channels.end(NetworkRelay::channel()),
-            None,
-        ));
+        let (to_guest, from_guest) = channels.open(GuestTools::channel());
+        capabilities.add_guest_tools(GuestTools::attach(to_guest, from_guest, None));
+        let (to_guest, from_guest) = channels.open(NetworkRelay::channel());
+        capabilities.add_network_relay(NetworkRelay::attach(to_guest, from_guest, None));
         capabilities
             .install(&mut shell)
             .await
@@ -289,6 +275,10 @@ impl Domain for QemuVm {
 
     fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    fn channel(&self, name: &str) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>) {
+        self.channels.open(name)
     }
 
     async fn kill(self) {

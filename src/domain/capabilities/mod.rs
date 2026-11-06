@@ -12,18 +12,22 @@ use serde_json::Value;
 pub(crate) use self::guest_tools::GuestTools;
 use super::{
     GuestFault,
-    channel::{ChannelEnd, ChannelName, Channels},
+    channel::{Channels, CheckpointedReceiver, CheckpointedSender},
     network_relay::NetworkRelay,
     shell::GuestShell,
 };
 
 #[async_trait]
 pub(super) trait Capability: Send + Sync {
-    fn channel() -> ChannelName
+    fn channel() -> &'static str
     where
         Self: Sized;
 
-    fn attach(channel: ChannelEnd, save: Option<Value>) -> Self
+    fn attach(
+        to_guest: CheckpointedSender<Value>,
+        from_guest: CheckpointedReceiver<Value>,
+        save: Option<Value>,
+    ) -> Self
     where
         Self: Sized;
 
@@ -35,7 +39,7 @@ pub(super) trait Capability: Send + Sync {
 }
 
 #[derive(Default)]
-pub(super) struct Capabilities {
+pub(crate) struct Capabilities {
     guest_tools: Option<GuestTools>,
     network_relay: Option<NetworkRelay>,
 }
@@ -47,17 +51,15 @@ pub(super) struct CapabilitiesSave {
 }
 
 impl Capabilities {
-    pub(super) fn channels() -> [ChannelName; 2] {
-        [GuestTools::channel(), NetworkRelay::channel()]
-    }
-
     pub(super) fn restore(channels: &Channels, save: CapabilitiesSave) -> Capabilities {
         Capabilities {
-            guest_tools: save
-                .guest_tools
-                .map(|save| GuestTools::attach(channels.end(GuestTools::channel()), Some(save))),
+            guest_tools: save.guest_tools.map(|save| {
+                let (to_guest, from_guest) = channels.open(GuestTools::channel());
+                GuestTools::attach(to_guest, from_guest, Some(save))
+            }),
             network_relay: save.network_relay.map(|save| {
-                NetworkRelay::attach(channels.end(NetworkRelay::channel()), Some(save))
+                let (to_guest, from_guest) = channels.open(NetworkRelay::channel());
+                NetworkRelay::attach(to_guest, from_guest, Some(save))
             }),
         }
     }
@@ -83,7 +85,7 @@ impl Capabilities {
         self.guest_tools.as_mut()
     }
 
-    pub(super) fn network_relay(&self) -> Option<&NetworkRelay> {
+    pub(crate) fn network_relay(&self) -> Option<&NetworkRelay> {
         self.network_relay.as_ref()
     }
 
