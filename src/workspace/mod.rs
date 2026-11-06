@@ -6,10 +6,13 @@ use crate::coordinator::{
 };
 
 pub(crate) async fn serve(memory_gbs: u64, cpus: u64) {
-    let coordinator = Coordinator::register(WorkerKind::Workspace { memory_gbs, cpus }).await;
+    let coordinator = Coordinator::from_env().await;
+    let worker = coordinator
+        .register(WorkerKind::Workspace { memory_gbs, cpus })
+        .await;
 
     loop {
-        let lease = coordinator.next().await;
+        let lease = worker.next().await;
         tokio::spawn(serve_lease(lease));
     }
 }

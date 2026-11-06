@@ -46,6 +46,15 @@ pub(crate) enum InstanceKind {
     Agent,
 }
 
+impl InstanceKind {
+    pub(crate) fn lease_target(self, instance: i64) -> LeaseTarget {
+        match self {
+            InstanceKind::Workspace => LeaseTarget::Workspace(WorkspaceId(instance as u64)),
+            InstanceKind::Agent => LeaseTarget::Agent(AgentId(instance as u64)),
+        }
+    }
+}
+
 pub(crate) struct AddedInstance {
     pub(crate) session: i64,
     pub(crate) instance: i64,
@@ -140,14 +149,9 @@ impl Database {
 
         transaction.commit().await.expect("Postgres is reachable");
 
-        let target = match kind {
-            InstanceKind::Workspace => LeaseTarget::Workspace(WorkspaceId(instance as u64)),
-            InstanceKind::Agent => LeaseTarget::Agent(AgentId(instance as u64)),
-        };
-
         Some(TakenLease {
             session,
-            target,
+            target: kind.lease_target(instance),
             fence,
         })
     }

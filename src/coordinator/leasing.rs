@@ -6,8 +6,8 @@ use std::time::SystemTime;
 use tokio::sync::mpsc::Receiver;
 
 use super::{
-    Coordinator,
     checkpoint::{Checkpoint, CheckpointId},
+    registry::WorkerHandle,
     transport::{Stream, StreamFull},
 };
 
@@ -48,7 +48,7 @@ pub(crate) enum CheckpointError {
 }
 
 pub(crate) struct Lease {
-    coordinator: Coordinator,
+    worker: WorkerHandle,
     target: LeaseTarget,
     fence: u64,
     events: Receiver<LeaseEvent>,
