@@ -11,7 +11,17 @@ mod restores;
 pub(crate) mod streams;
 mod workers;
 
+use std::{env, str::FromStr};
+
 use sqlx::{PgPool, postgres::PgConnectOptions};
+
+/// The Postgres server `HAAS_POSTGRES_URL` names, which holds the coordinator's tables and the
+/// API's.
+pub(crate) fn connect_options_from_env() -> PgConnectOptions {
+    let url = env::var("HAAS_POSTGRES_URL").expect("HAAS_POSTGRES_URL names the Postgres server");
+
+    PgConnectOptions::from_str(&url).expect("HAAS_POSTGRES_URL is a Postgres URL")
+}
 
 pub(crate) struct Database {
     pool: PgPool,

@@ -1,0 +1,6 @@
+CREATE TABLE user_messages (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session BIGINT NOT NULL REFERENCES sessions,
+    text TEXT,
+    interrupt BOOLEAN NOT NULL
+);

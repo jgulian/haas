@@ -1,41 +1,60 @@
 //! The HTTP API that users reach HaaS through.
 
+mod create_session;
+mod send_message;
+
 use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
-    Json, Router,
-    extract::State,
-    http::StatusCode,
+    Router,
+    extract::FromRef,
     routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use tokio::net::TcpListener;
 
-use crate::coordinator::{Coordinator, Instance};
+use create_session::create_session;
+use send_message::send_message;
 
-/// The room a new session's workspace needs. They're `u32` so any room a request sends fits in the
-/// database's `BIGINT` columns.
-#[derive(Deserialize)]
-struct CreateSessionRequest {
-    memory_gbs: u32,
-    cpus: u32,
+use crate::storage::database::{self, Database};
+
+/// What every request shares: the coordinator's tables through `database`, and the API's own
+/// tables, from `api_schema.sql`, through `pool`. A handler takes only the one it uses.
+#[derive(Clone)]
+struct ApiState {
+    database: Arc<Database>,
+    pool: PgPool,
 }
 
-#[derive(Serialize)]
-struct CreateSessionResponse {
-    session: u64,
+impl FromRef<ApiState> for Arc<Database> {
+    fn from_ref(state: &ApiState) -> Arc<Database> {
+        state.database.clone()
+    }
 }
 
-/// Serves the API on `address`, with one coordinator that every request shares. It never returns.
+impl FromRef<ApiState> for PgPool {
+    fn from_ref(state: &ApiState) -> PgPool {
+        state.pool.clone()
+    }
+}
+
+/// Serves the API on `address`. It never returns.
 pub(crate) async fn serve(address: SocketAddr) {
-    let coordinator = Arc::new(Coordinator::from_env().await);
+    let connect_options = database::connect_options_from_env();
+    let state = ApiState {
+        database: Arc::new(Database::connect(connect_options.clone()).await),
+        pool: PgPool::connect_with(connect_options)
+            .await
+            .expect("Postgres is reachable"),
+    };
     let listener = TcpListener::bind(address)
         .await
         .expect("The API address is free");
     let router = Router::new()
         .route("/", get(hello))
         .route("/sessions", post(create_session))
-        .with_state(coordinator);
+        .route("/sessions/{session}/messages", post(send_message))
+        .with_state(state);
 
     axum::serve(listener, router)
         .await
@@ -44,29 +63,4 @@ pub(crate) async fn serve(address: SocketAddr) {
 
 async fn hello() -> &'static str {
     "Hello, world!"
-}
-
-/// Creates a session with its workspace and one agent. It's a 500 when the workspace ends before
-/// the agent attaches, which happens when a workspace worker takes it and it can't start.
-async fn create_session(
-    State(coordinator): State<Arc<Coordinator>>,
-    Json(request): Json<CreateSessionRequest>,
-) -> Result<Json<CreateSessionResponse>, StatusCode> {
-    let workspace = Instance::Workspace {
-        memory_gbs: request.memory_gbs.into(),
-        cpus: request.cpus.into(),
-    };
-    let session = coordinator
-        .attach_instance(None, workspace)
-        .await
-        .expect("A new session always takes its first instance");
-
-    let agent = coordinator
-        .attach_instance(Some(session), Instance::Agent)
-        .await;
-    if agent.is_none() {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    Ok(Json(CreateSessionResponse { session }))
 }
