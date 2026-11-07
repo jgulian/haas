@@ -87,7 +87,7 @@ impl NetworkRelay {
         stream
     }
 
-    pub(super) fn respond(&self, id: u64, status: u16, headers: &[(&str, &str)]) {
+    pub(crate) fn respond(&self, id: u64, status: u16, headers: &[(&str, &str)]) {
         let mut head = format!("HTTP/1.1 {status} \r\n");
         for (name, value) in headers {
             head.push_str(&format!("{name}: {value}\r\n"));
@@ -96,7 +96,7 @@ impl NetworkRelay {
         self.write(id, head.into_bytes());
     }
 
-    pub(super) fn body(&self, id: u64, bytes: &[u8]) {
+    pub(crate) fn body(&self, id: u64, bytes: &[u8]) {
         for piece in bytes.chunks(PIECE) {
             let mut chunk = format!("{:x}\r\n", piece.len()).into_bytes();
             chunk.extend_from_slice(piece);
@@ -105,7 +105,7 @@ impl NetworkRelay {
         }
     }
 
-    pub(super) fn end(&self, id: u64) {
+    pub(crate) fn end(&self, id: u64) {
         self.write(id, b"0\r\n\r\n".to_vec());
         let _ = self.commands.send(Command::Close { connection: id });
     }

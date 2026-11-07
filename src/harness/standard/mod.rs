@@ -1,56 +1,88 @@
+#[cfg(test)]
+mod tests;
+
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::domain::{GuestFault, GuestTools};
+use super::open_responses;
+use crate::domain::{Domain, GuestFault};
+
+pub(super) const ROOT_AGENT_THREAD: u64 = 0;
 
 pub(super) trait Harness: Sized {
-    const CHANNELS: &[&str];
-
     type State: Serialize + DeserializeOwned;
 
-    async fn start(
-        setup: &Setup,
-        ends: ChannelEnds,
-        guest_tools: &GuestTools,
-    ) -> Result<Self, GuestFault>;
+    async fn start(setup: &HarnessConfiguration, vm: &impl Domain) -> Result<Self, HarnessFault>;
 
-    fn restore(state: Self::State, ends: ChannelEnds) -> Self;
+    fn restore(state: Self::State, vm: &impl Domain) -> Self;
 
     async fn run(
-        &self,
+        &mut self,
+        vm: &impl Domain,
         inbox: &mut UnboundedReceiver<ToHarness>,
         requests: &UnboundedSender<FromHarness>,
-    ) -> Result<(), GuestFault>;
+    ) -> Result<(), HarnessFault>;
 
-    async fn checkpoint(&self) -> Result<(Self::State, Vec<ThreadEvent>), GuestFault>;
+    async fn checkpoint(&self) -> Result<Self::State, HarnessFault>;
+}
+
+#[derive(Debug)]
+pub(super) enum HarnessFault {
+    GuestFault(GuestFault),
+    Unsupported(String),
+}
+
+impl From<GuestFault> for HarnessFault {
+    fn from(fault: GuestFault) -> HarnessFault {
+        HarnessFault::GuestFault(fault)
+    }
+}
+
+pub(super) struct HarnessConfiguration {
+    pub(super) model: String,
+    pub(super) tools: Vec<open_responses::FunctionTool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum FromHarness {
     ModelCall {
-        call: CallId,
-        thread: Thread,
-        request: Value,
+        call: u64,
+        thread: u64,
+        request: open_responses::Request,
     },
     ClientToolCall {
-        call: CallId,
-        thread: Thread,
-        tool_call: ToolCall,
+        call: u64,
+        thread: u64,
+        tool_call: open_responses::FunctionCall,
     },
     ToCapability {
         capability: String,
         message: Value,
     },
-    NewSubagent(Subagent),
-    TurnEnded,
+    Metadata(MetadataUpdate),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum MetadataUpdate {
+    NewThread(u64),
+    ThreadEnded(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum ToHarness {
     Message(String),
     Interrupt,
-    ModelAnswer { call: CallId, events: Vec<Value> },
-    ToolAnswer { call: CallId, result: ToolResult },
-    FromCapability { capability: String, message: Value },
+    ModelAnswer {
+        call: u64,
+        response: open_responses::Response,
+    },
+    ToolAnswer {
+        call: u64,
+        result: open_responses::FunctionCallOutput,
+    },
+    FromCapability {
+        capability: String,
+        message: Value,
+    },
 }
