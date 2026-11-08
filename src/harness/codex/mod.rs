@@ -2,6 +2,7 @@
 pub(super) mod tests;
 
 mod app_server;
+mod capability;
 mod json_socket;
 mod messages;
 
@@ -11,6 +12,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use self::{
     app_server::AppServer,
+    capability::AppServerProgram,
     json_socket::JsonSocket,
     messages::{RequestId, ServerMessage},
 };
@@ -22,7 +24,8 @@ use super::{
     },
 };
 use crate::domain::{
-    Destination, Domain, GuestFault, HttpRequest, Match, NetworkRelay, RelayStream, Route, Routed,
+    Destination, Domain, DomainSpecification, GuestFault, HttpRequest, Match, NetworkRelay,
+    RelayStream, Route, Routed,
 };
 
 const EXEC_SERVER: &str = "codex_exec_server";
@@ -105,6 +108,10 @@ impl Codex {
 impl Harness for Codex {
     type State = ();
 
+    fn setup_vm(specification: &mut impl DomainSpecification) {
+        specification.add_capability(AppServerProgram);
+    }
+
     async fn start(setup: &HarnessConfiguration, vm: &impl Domain) -> Result<Codex, HarnessFault> {
         let relay = network_relay(vm);
         let (model_requests, model_calls) = mpsc::unbounded_channel();
@@ -118,8 +125,7 @@ impl Harness for Codex {
             to: Destination::Streams(exec_server_streams),
         });
 
-        let shell = vm.shell();
-        let app_server = AppServer::start(&mut *shell.lock().await, relay).await?;
+        let app_server = AppServer::connect(relay).await?;
 
         Ok(Codex {
             app_server,
@@ -239,7 +245,6 @@ impl Harness for Codex {
 }
 
 fn network_relay(vm: &impl Domain) -> &NetworkRelay {
-    vm.capabilities()
-        .network_relay()
+    vm.get_capability::<NetworkRelay>()
         .expect("A harness VM has the network relay")
 }

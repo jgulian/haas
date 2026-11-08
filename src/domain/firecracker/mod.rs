@@ -12,7 +12,7 @@ use std::{
     time::SystemTime,
 };
 
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::{
     process::{Child, Command},
     sync::Mutex,
@@ -23,10 +23,9 @@ use self::{
     image::Image,
 };
 use super::{
-    Domain, Fault, HaasDomainFault,
-    capabilities::{Capabilities, Capability, GuestTools},
-    channel::{Channels, CheckpointedReceiver, CheckpointedSender, unix},
-    network_relay::NetworkRelay,
+    Domain, DomainSpecification, Fault, HaasDomainFault,
+    capabilities::{Capabilities, Capability},
+    channel::{Channels, unix},
     set_clock,
     shell::ConsoleShell,
     socket_pair,
@@ -39,7 +38,7 @@ const GUEST_LOG: &str = "/dev/null";
 pub(crate) struct FirecrackerVm {
     child: Child,
     api: Api,
-    channels: Channels,
+    _channels: Channels,
     shell: Arc<Mutex<ConsoleShell>>,
     capabilities: Capabilities,
     directory: PathBuf,
@@ -47,12 +46,34 @@ pub(crate) struct FirecrackerVm {
 }
 
 pub(crate) struct FirecrackerSpecification {
-    pub(crate) image: PathBuf,
+    image: PathBuf,
+    at: Option<SystemTime>,
+    capabilities: Capabilities,
 }
 
-struct FirecrackerSave {
+pub(crate) struct FirecrackerSave {
     snapshot: PathBuf,
     memory: PathBuf,
+}
+
+impl FirecrackerSpecification {
+    pub(crate) fn new(image: PathBuf) -> FirecrackerSpecification {
+        FirecrackerSpecification {
+            image,
+            at: None,
+            capabilities: Capabilities::new(),
+        }
+    }
+}
+
+impl DomainSpecification for FirecrackerSpecification {
+    fn set_time(&mut self, at: SystemTime) {
+        self.at = Some(at);
+    }
+
+    fn add_capability(&mut self, capability: impl Capability) {
+        self.capabilities.add(capability);
+    }
 }
 
 impl FirecrackerVm {
@@ -90,14 +111,19 @@ impl FirecrackerVm {
 
 impl Domain for FirecrackerVm {
     type Specification = FirecrackerSpecification;
-    type Shell = ConsoleShell;
+    type State = FirecrackerSave;
 
     async fn boot(
-        specification: &FirecrackerSpecification,
+        specification: FirecrackerSpecification,
         directory: &Path,
-        at: SystemTime,
     ) -> Result<FirecrackerVm, Fault> {
-        let image = Image::open(&specification.image);
+        let FirecrackerSpecification {
+            image,
+            at,
+            mut capabilities,
+        } = specification;
+        let at = at.expect("A specification's time is set before boot");
+        let image = Image::open(&image);
         let socket = directory.join("firecracker.socket");
         let config = directory.join("firecracker.json");
         let log = directory.join("firecracker.log");
@@ -140,24 +166,15 @@ impl Domain for FirecrackerVm {
         let mut shell = ConsoleShell::start(console).await.map_err(Fault::Guest)?;
         set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
         Channels::install(&mut shell).await.map_err(Fault::Guest)?;
-        let mut capabilities = Capabilities::default();
-        let (to_guest, from_guest) = channels.open(GuestTools::channel());
-        capabilities.add_guest_tools(GuestTools::attach(to_guest, from_guest, None));
-        let (to_guest, from_guest) = channels.open(NetworkRelay::channel());
-        capabilities.add_network_relay(NetworkRelay::attach(to_guest, from_guest, None));
         capabilities
-            .install(&mut shell)
-            .await
-            .map_err(Fault::Guest)?;
-        capabilities
-            .start(&mut shell, GUEST_LOG)
+            .start(&channels, &mut shell, GUEST_LOG)
             .await
             .map_err(Fault::Guest)?;
 
         Ok(FirecrackerVm {
             child,
             api: Api::new(&socket),
-            channels,
+            _channels: channels,
             shell: Arc::new(Mutex::new(shell)),
             capabilities,
             directory: directory.to_path_buf(),
@@ -165,16 +182,24 @@ impl Domain for FirecrackerVm {
         })
     }
 
-    fn shell(&self) -> Arc<Mutex<ConsoleShell>> {
-        self.shell.clone()
+    async fn restore(
+        _specification: FirecrackerSpecification,
+        _state: &FirecrackerSave,
+        _directory: &Path,
+    ) -> Result<FirecrackerVm, Fault> {
+        unimplemented!("Restoring a Firecracker VM")
     }
 
-    fn capabilities(&self) -> &Capabilities {
-        &self.capabilities
+    async fn checkpoint_and_pause(&mut self) -> Result<FirecrackerSave, Fault> {
+        unimplemented!("Checkpointing a Firecracker VM")
     }
 
-    fn channel(&self, name: &str) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>) {
-        self.channels.open(name)
+    async fn resume(&mut self, _at: SystemTime) -> Result<(), Fault> {
+        unimplemented!("Resuming a Firecracker VM")
+    }
+
+    fn get_capability<C: Capability>(&self) -> Option<&C> {
+        self.capabilities.get()
     }
 
     async fn kill(mut self) {

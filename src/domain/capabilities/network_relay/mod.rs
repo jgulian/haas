@@ -18,20 +18,23 @@ pub(crate) use self::{
     route::{Destination, HostPattern, Match, Route, Routed},
     stream::RelayStream,
 };
-use super::{
+use super::Capability;
+use crate::domain::{
     GuestFault, PROGRAMS,
-    capabilities::Capability,
     channel::{CheckpointedReceiver, CheckpointedSender},
     shell::{GuestCommand, GuestShell},
 };
 
 const PIECE: usize = 512 * 1024;
 
+const CHANNEL: &str = "network";
+
 pub(crate) struct NetworkRelay {
     commands: mpsc::UnboundedSender<Command>,
+    unattached_commands: Option<mpsc::UnboundedReceiver<Command>>,
     next_route: AtomicU64,
     next_connection: AtomicU64,
-    task: JoinHandle<GuestFault>,
+    task: Option<JoinHandle<GuestFault>>,
 }
 
 pub(crate) struct HttpRequest {
@@ -65,6 +68,18 @@ enum Command {
 }
 
 impl NetworkRelay {
+    pub(super) fn new() -> NetworkRelay {
+        let (commands, unattached_commands) = mpsc::unbounded_channel();
+
+        NetworkRelay {
+            commands,
+            unattached_commands: Some(unattached_commands),
+            next_route: AtomicU64::new(0),
+            next_connection: AtomicU64::new(1),
+            task: None,
+        }
+    }
+
     pub(crate) fn add(&self, route: Route) -> Routed {
         let id = self.next_route.fetch_add(1, Ordering::Relaxed);
         let _ = self.commands.send(Command::Add { id, route });
@@ -111,7 +126,9 @@ impl NetworkRelay {
     }
 
     pub(super) async fn ended(&mut self) -> GuestFault {
-        (&mut self.task)
+        self.task
+            .as_mut()
+            .expect("The relay is attached at boot")
             .await
             .expect("The relay's task doesn't panic")
     }
@@ -123,23 +140,25 @@ impl NetworkRelay {
 
 #[async_trait]
 impl Capability for NetworkRelay {
-    fn channel() -> &'static str {
-        "network"
+    fn channel(&self) -> &'static str {
+        CHANNEL
     }
 
     fn attach(
+        &mut self,
         to_guest: CheckpointedSender<Value>,
         from_guest: CheckpointedReceiver<Value>,
-        _save: Option<Value>,
-    ) -> NetworkRelay {
-        let (commands, task) = RelayTask::spawn(to_guest, from_guest);
-
-        NetworkRelay {
-            commands,
-            next_route: AtomicU64::new(0),
-            next_connection: AtomicU64::new(1),
-            task,
-        }
+    ) {
+        let commanded = self
+            .unattached_commands
+            .take()
+            .expect("The relay is attached once");
+        self.task = Some(RelayTask::spawn(
+            to_guest,
+            from_guest,
+            self.commands.clone(),
+            commanded,
+        ));
     }
 
     async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
@@ -170,6 +189,8 @@ impl Capability for NetworkRelay {
 
 impl Drop for NetworkRelay {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }

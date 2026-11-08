@@ -15,7 +15,7 @@ use super::{
     disk::Disk,
     files::{Logs, VmFiles},
     ram::GuestRam,
-    spec::QemuSpecification,
+    specification::QemuSettings,
 };
 use crate::domain::HaasDomainFault;
 
@@ -30,7 +30,7 @@ pub(super) struct QemuCommand {
 
 impl QemuCommand {
     pub(super) fn boot(
-        spec: &QemuSpecification,
+        spec: &QemuSettings,
         disks: &[Disk; 2],
         seed: &Path,
         ram: &GuestRam,
@@ -105,7 +105,7 @@ impl QemuCommand {
 
     /// Adds `-incoming defer -S`.
     pub(super) fn restore(
-        spec: &QemuSpecification,
+        spec: &QemuSettings,
         disks: &[Disk; 2],
         seed: &Path,
         ram: &GuestRam,

@@ -11,15 +11,6 @@ use tempfile::TempDir;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-/// Sends the host's first message back. It then stays connected, since the host drops a message
-/// whose sender closes before the host takes it.
-pub(crate) const ECHO: &str = r#"from channel import Channel
-
-channel = Channel.connect("echo")
-channel.send({"echo": channel.receive()})
-channel.receive()
-"#;
-
 /// A directory in `target/tmp`, removed when dropped.
 pub(crate) fn scratch() -> TempDir {
     let tmp = Path::new(ROOT).join("target/tmp");

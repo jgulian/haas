@@ -4,7 +4,6 @@
 mod capabilities;
 mod channel;
 mod firecracker;
-mod network_relay;
 mod qemu;
 mod shell;
 
@@ -12,41 +11,46 @@ use std::{
     io,
     os::fd::OwnedFd,
     path::{Path, PathBuf},
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::Value;
-use tokio::{net::UnixStream, sync::Mutex};
+use tokio::net::UnixStream;
 
-use self::{
-    capabilities::Capabilities,
-    channel::{CheckpointedReceiver, CheckpointedSender},
-};
 pub(crate) use self::{
+    capabilities::{
+        Capability, Destination, HttpRequest, Match, NetworkRelay, RelayStream, Route, Routed,
+    },
+    channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     firecracker::{FirecrackerSpecification, FirecrackerVm},
-    network_relay::{Destination, HttpRequest, Match, NetworkRelay, RelayStream, Route, Routed},
-    qemu::{QemuVm, SaveManifest},
+    qemu::{QemuSpecification, QemuVm, Resources, SaveManifest},
     shell::{GuestCommand, GuestShell},
 };
 
 pub(crate) trait Domain: Sized {
-    type Specification;
-    type Shell: GuestShell;
+    type Specification: DomainSpecification;
+    type State;
 
-    async fn boot(
-        specification: &Self::Specification,
+    async fn boot(specification: Self::Specification, directory: &Path) -> Result<Self, Fault>;
+
+    async fn restore(
+        specification: Self::Specification,
+        state: &Self::State,
         directory: &Path,
-        at: SystemTime,
     ) -> Result<Self, Fault>;
 
-    fn shell(&self) -> Arc<Mutex<Self::Shell>>;
+    async fn checkpoint_and_pause(&mut self) -> Result<Self::State, Fault>;
 
-    fn capabilities(&self) -> &Capabilities;
+    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault>;
 
-    fn channel(&self, name: &str) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>);
+    fn get_capability<C: Capability>(&self) -> Option<&C>;
 
     async fn kill(self);
+}
+
+pub(crate) trait DomainSpecification {
+    fn set_time(&mut self, at: SystemTime);
+
+    fn add_capability(&mut self, capability: impl Capability);
 }
 
 /// One of the two failures. Bugs still panic.
@@ -70,7 +74,7 @@ pub(crate) enum HaasDomainFault {
 #[derive(Debug)]
 pub(crate) struct GuestFault(pub(crate) String);
 
-const PROGRAMS: &str = "/opt/haas";
+pub(crate) const PROGRAMS: &str = "/opt/haas";
 
 async fn set_clock(shell: &mut dyn GuestShell, at: SystemTime) -> Result<(), GuestFault> {
     let seconds = at

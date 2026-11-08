@@ -6,15 +6,57 @@ use std::{
     num::{NonZeroU16, NonZeroU32},
     os::fd::OwnedFd,
     path::PathBuf,
+    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
+
+use crate::domain::{Capability, DomainSpecification, capabilities::Capabilities};
+
+pub(crate) struct QemuSpecification {
+    pub(super) settings: QemuSettings,
+    pub(super) at: Option<SystemTime>,
+    pub(super) capabilities: Capabilities,
+}
+
+impl QemuSpecification {
+    /// q35 on KVM.
+    pub(crate) fn new(
+        image: PathBuf,
+        archive: Option<PathBuf>,
+        resources: Resources,
+    ) -> QemuSpecification {
+        QemuSpecification {
+            settings: QemuSettings {
+                image,
+                archive,
+                resources,
+                accelerator: "kvm".into(),
+                machine: "q35".into(),
+                cpu: "host".into(),
+                devices: Vec::new(),
+            },
+            at: None,
+            capabilities: Capabilities::new(),
+        }
+    }
+}
+
+impl DomainSpecification for QemuSpecification {
+    fn set_time(&mut self, at: SystemTime) {
+        self.at = Some(at);
+    }
+
+    fn add_capability(&mut self, capability: impl Capability) {
+        self.capabilities.add(capability);
+    }
+}
 
 /// What a VM is given. It's saved with every save.
 ///
 /// Note: The base devices aren't in it, since every VM has them.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct QemuSpecification {
+pub(super) struct QemuSettings {
     pub(super) image: PathBuf,
     pub(super) archive: Option<PathBuf>,
     pub(super) resources: Resources,
@@ -25,24 +67,7 @@ pub(crate) struct QemuSpecification {
     devices: Vec<Device>,
 }
 
-impl QemuSpecification {
-    /// q35 on KVM.
-    pub(super) fn new(
-        image: PathBuf,
-        archive: Option<PathBuf>,
-        resources: Resources,
-    ) -> QemuSpecification {
-        QemuSpecification {
-            image,
-            archive,
-            resources,
-            accelerator: "kvm".into(),
-            machine: "q35".into(),
-            cpu: "host".into(),
-            devices: Vec::new(),
-        }
-    }
-
+impl QemuSettings {
     /// The one place devices are added.
     pub(super) fn add(&mut self, devices: Vec<Device>) {
         self.devices.extend(devices);
@@ -59,11 +84,11 @@ impl QemuSpecification {
 
 /// How large a VM is.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub(super) struct Resources {
-    pub(super) cpus: NonZeroU16,
-    pub(super) memory_mib: NonZeroU32,
+pub(crate) struct Resources {
+    pub(crate) cpus: NonZeroU16,
+    pub(crate) memory_mib: NonZeroU32,
     /// The workspace disk's size.
-    pub(super) disk_gib: NonZeroU32,
+    pub(crate) disk_gib: NonZeroU32,
 }
 
 /// One QEMU `-device` a capability adds, at a fixed PCI slot.

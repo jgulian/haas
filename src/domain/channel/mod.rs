@@ -15,7 +15,5 @@ mod stream;
 pub(super) mod unix;
 pub(super) mod vsock;
 
-pub(super) use self::{
-    channels::Channels,
-    checkpointed_spsc::{CheckpointedReceiver, CheckpointedSender, Sent},
-};
+pub(super) use self::channels::Channels;
+pub(crate) use self::checkpointed_spsc::{CheckpointedReceiver, CheckpointedSender, Sent};

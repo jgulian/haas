@@ -10,7 +10,7 @@ use super::{
     ToHarness,
 };
 use crate::{
-    domain::{Domain, FirecrackerSpecification, FirecrackerVm},
+    domain::{Domain, DomainSpecification, FirecrackerSpecification, FirecrackerVm},
     harness::{codex::tests::codex, open_responses},
     testing,
 };
@@ -285,10 +285,10 @@ impl RunningHarness {
         answer_capability: fn(&Value) -> Option<Value>,
     ) -> RunningHarness {
         let scratch = testing::scratch();
-        let specification = FirecrackerSpecification {
-            image: testing::alpine_firecracker(),
-        };
-        let vm = FirecrackerVm::boot(&specification, scratch.path(), SystemTime::now())
+        let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+        specification.set_time(SystemTime::now());
+        H::setup_vm(&mut specification);
+        let vm = FirecrackerVm::boot(specification, scratch.path())
             .await
             .unwrap();
         let setup = HarnessConfiguration {

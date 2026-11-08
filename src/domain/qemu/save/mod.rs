@@ -5,7 +5,7 @@ pub(super) mod migration;
 
 use serde::{Deserialize, Serialize};
 
-use super::{disk::DiskImage, files::FileName, ram::RamImage, spec::QemuSpecification};
+use super::{disk::DiskImage, files::FileName, ram::RamImage, specification::QemuSettings};
 use crate::domain::capabilities::CapabilitiesSave;
 
 /// One save: its files, and what launching from them needs.
@@ -21,7 +21,7 @@ pub(crate) struct SaveManifest {
     pub(super) devices: FileName,
     /// The image's seed, which the guest has a drive for.
     pub(super) seed: FileName,
-    pub(super) spec: QemuSpecification,
+    pub(super) spec: QemuSettings,
     pub(super) qemu: QemuVersion,
     pub(super) platform: String,
     pub(super) capabilities: CapabilitiesSave,

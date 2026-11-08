@@ -36,10 +36,10 @@ install() {
     printf 'write %s %s\nsif %s uid 0\nsif %s gid 0\nsif %s mode %s\n' "$1" "$2" "$2" "$2" "$2" "$3"
 }
 
-if [ "$alpine/base.qcow2" -nt "$image/rootfs.ext4" ] || [ "$here/inittab" -nt "$image/rootfs.ext4" ] \
+if [ "$alpine/cloud.qcow2" -nt "$image/rootfs.ext4" ] || [ "$here/inittab" -nt "$image/rootfs.ext4" ] \
     || [ "$image/codex-app-server" -nt "$image/rootfs.ext4" ] || [ "$0" -nt "$image/rootfs.ext4" ]; then
     rm -f "$image/rootfs.ext4.part"
-    qemu-img convert -O raw "$alpine/base.qcow2" "$image/rootfs.ext4.part"
+    qemu-img convert -O raw "$alpine/cloud.qcow2" "$image/rootfs.ext4.part"
     e2fsck -fy "$image/rootfs.ext4.part" >/dev/null 2>&1
     resize2fs "$image/rootfs.ext4.part" 512M >/dev/null 2>&1
     {

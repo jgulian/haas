@@ -15,13 +15,11 @@ use super::{
     },
 };
 use crate::{
-    domain::{GuestCommand, GuestFault, GuestShell, NetworkRelay},
+    domain::{GuestFault, NetworkRelay},
     harness::{open_responses, standard::HarnessFault},
 };
 
-const HOME: &str = "/opt/haas/codex";
-
-const PORT: u16 = 4500;
+pub(super) const PORT: u16 = 4500;
 
 const EXEC_SERVER_ENVIRONMENT: &str = "remote";
 
@@ -35,32 +33,7 @@ pub(super) struct AppServer {
 }
 
 impl AppServer {
-    pub(super) async fn start(
-        shell: &mut dyn GuestShell,
-        relay: &NetworkRelay,
-    ) -> Result<AppServer, GuestFault> {
-        let program = include_str!("app_server.py");
-        shell
-            .write(&format!("{HOME}/app_server.py"), program.as_bytes())
-            .await?;
-        let launch = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"python3 -B "$0/app_server.py" "$@" </dev/null"#,
-            HOME,
-            "env",
-            &format!("CODEX_HOME={HOME}"),
-            "CODEX_EXEC_SERVER_URL=ws://127.0.0.1:8080/exec",
-            "/usr/local/bin/codex-app-server",
-            "--listen",
-            &format!("ws://127.0.0.1:{PORT}"),
-            "-c",
-            r#"model_provider="haas""#,
-            "-c",
-            r#"model_providers.haas={ name = "haas", base_url = "http://127.0.0.1:8080/v1", wire_api = "responses" }"#,
-        ]);
-        shell.run(&launch).await?.succeeded(&launch)?;
-
+    pub(super) async fn connect(relay: &NetworkRelay) -> Result<AppServer, GuestFault> {
         let mut app_server = AppServer {
             socket: JsonSocket::connect(relay, PORT, "codex app server").await?,
             next_request: 0,

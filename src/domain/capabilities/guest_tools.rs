@@ -16,7 +16,7 @@
 //! Its requests are its own types and have nothing to do with Codex.
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{
     mem,
@@ -45,11 +45,14 @@ const MAX_INPUT: usize = 512 * 1024;
 /// How long the program has to answer a request before the guest has failed.
 const DEADLINE: Duration = Duration::from_secs(1);
 
+const CHANNEL: &str = "guest_tools";
+
 /// The host end of the guest's tools. Its calls are never cancelled: one dropped before its answer
 /// panics.
+#[derive(Default)]
 pub(crate) struct GuestTools {
     /// Held from a request until its answer.
-    channel: Mutex<(CheckpointedSender<Value>, CheckpointedReceiver<Value>)>,
+    channel: Option<Mutex<(CheckpointedSender<Value>, CheckpointedReceiver<Value>)>>,
     /// The ID the next command gets.
     next_id: AtomicU64,
 }
@@ -84,10 +87,7 @@ impl GuestTools {
         match self.request(&HostMessage::Io { id, input: &input }).await? {
             IoAnswer::Io(IoMessage { output, exit }) => {
                 let output = BASE64_STANDARD.decode(output).map_err(|error| {
-                    GuestFault(format!(
-                        "{}: Output that isn't base64: {error}",
-                        GuestTools::channel()
-                    ))
+                    GuestFault(format!("{}: Output that isn't base64: {error}", CHANNEL))
                 })?;
 
                 Ok(Ok(Io { output, exit }))
@@ -100,7 +100,12 @@ impl GuestTools {
         &self,
         request: &HostMessage<'_>,
     ) -> Result<T, GuestFault> {
-        let mut channel = self.channel.lock().await;
+        let mut channel = self
+            .channel
+            .as_ref()
+            .expect("Guest tools is attached at boot")
+            .lock()
+            .await;
         let (to_guest, from_guest) = &mut *channel;
         let not_cancelled = NotCancelled;
         let request = serde_json::to_value(request).expect("A host message is JSON");
@@ -109,7 +114,7 @@ impl GuestTools {
         mem::forget(not_cancelled);
         let answer = answer
             .map_err(|_| GuestFault(format!("No guest tools' answer after {DEADLINE:?}")))?
-            .ok_or_else(|| GuestFault(format!("{}: The channel ended", GuestTools::channel())))?;
+            .ok_or_else(|| GuestFault(format!("{CHANNEL}: The channel ended")))?;
         let Sent::Message(answer) = answer else {
             unreachable!("Nothing checkpoints a channel yet");
         };
@@ -117,7 +122,7 @@ impl GuestTools {
         serde_json::from_value(answer).map_err(|error| {
             GuestFault(format!(
                 "{}: A message that isn't the expected one: {error}",
-                GuestTools::channel()
+                CHANNEL
             ))
         })
     }
@@ -126,25 +131,16 @@ impl GuestTools {
 #[async_trait]
 impl Capability for GuestTools {
     /// The channel it runs on, which every VM has.
-    fn channel() -> &'static str {
-        "guest_tools"
+    fn channel(&self) -> &'static str {
+        CHANNEL
     }
 
-    /// A program that's already running, with what its save kept, or the default save for one
-    /// that just started.
     fn attach(
+        &mut self,
         to_guest: CheckpointedSender<Value>,
         from_guest: CheckpointedReceiver<Value>,
-        save: Option<Value>,
-    ) -> GuestTools {
-        let save: GuestToolsSave = save.map_or_else(GuestToolsSave::default, |save| {
-            serde_json::from_value(save).expect("A guest tools save is one we made")
-        });
-
-        GuestTools {
-            channel: Mutex::new((to_guest, from_guest)),
-            next_id: AtomicU64::new(save.next_id),
-        }
+    ) {
+        self.channel = Some(Mutex::new((to_guest, from_guest)));
     }
 
     async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
