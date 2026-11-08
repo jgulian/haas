@@ -146,20 +146,24 @@ impl RelayTask {
     }
 
     fn guest(&mut self, message: Option<Sent<Value>>) -> Result<(), GuestFault> {
-        let broke = |detail: String| GuestFault::Protocol {
-            channel: NetworkRelay::channel().into(),
-            detail,
-        };
-        let message = message.ok_or_else(|| broke("The channel ended".into()))?;
+        let message = message
+            .ok_or_else(|| GuestFault(format!("{}: The channel ended", NetworkRelay::channel())))?;
         let Sent::Message(message) = message else {
             unreachable!("Nothing checkpoints a channel yet");
         };
-        let message: GuestMessage = serde_json::from_value(message)
-            .map_err(|error| broke(format!("A message that isn't the expected one: {error}")))?;
+        let message: GuestMessage = serde_json::from_value(message).map_err(|error| {
+            GuestFault(format!(
+                "{}: A message that isn't the expected one: {error}",
+                NetworkRelay::channel()
+            ))
+        })?;
         match message {
             GuestMessage::Open { id } => {
                 if id % 2 == 1 {
-                    return Err(broke(format!("Connection {id} is one the host opens")));
+                    return Err(GuestFault(format!(
+                        "{}: Connection {id} is one the host opens",
+                        NetworkRelay::channel()
+                    )));
                 }
                 let opened = Connection {
                     reading: Reading::Head(Vec::new()),
@@ -167,17 +171,25 @@ impl RelayTask {
                     writable: true,
                 };
                 if self.connections.insert(id, opened).is_some() {
-                    return Err(broke(format!("Connection {id} opened twice")));
+                    return Err(GuestFault(format!(
+                        "{}: Connection {id} opened twice",
+                        NetworkRelay::channel()
+                    )));
                 }
             }
             GuestMessage::Data { id, data } => {
-                let data = BASE64_STANDARD
-                    .decode(data)
-                    .map_err(|error| broke(format!("Data that isn't base64: {error}")))?;
-                let connection = self
-                    .connections
-                    .get_mut(&id)
-                    .ok_or_else(|| broke(format!("Data for no connection: {id}")))?;
+                let data = BASE64_STANDARD.decode(data).map_err(|error| {
+                    GuestFault(format!(
+                        "{}: Data that isn't base64: {error}",
+                        NetworkRelay::channel()
+                    ))
+                })?;
+                let connection = self.connections.get_mut(&id).ok_or_else(|| {
+                    GuestFault(format!(
+                        "{}: Data for no connection: {id}",
+                        NetworkRelay::channel()
+                    ))
+                })?;
                 match &mut connection.reading {
                     Reading::Head(received) => {
                         received.extend(data);
@@ -188,19 +200,27 @@ impl RelayTask {
                         let _ = incoming.send(data);
                     }
                     Reading::Closed => {
-                        return Err(broke(format!("Data after connection {id} closed")));
+                        return Err(GuestFault(format!(
+                            "{}: Data after connection {id} closed",
+                            NetworkRelay::channel()
+                        )));
                     }
                 }
             }
             GuestMessage::Close { id } => {
-                let connection = self
-                    .connections
-                    .get_mut(&id)
-                    .ok_or_else(|| broke(format!("A close for no connection: {id}")))?;
+                let connection = self.connections.get_mut(&id).ok_or_else(|| {
+                    GuestFault(format!(
+                        "{}: A close for no connection: {id}",
+                        NetworkRelay::channel()
+                    ))
+                })?;
                 let reading = std::mem::replace(&mut connection.reading, Reading::Closed);
                 match reading {
                     Reading::Closed => {
-                        return Err(broke(format!("Connection {id} closed twice")));
+                        return Err(GuestFault(format!(
+                            "{}: Connection {id} closed twice",
+                            NetworkRelay::channel()
+                        )));
                     }
                     Reading::Head(_) => self.close(id),
                     Reading::Ignored | Reading::Stream(_) => self.forget_if_done(id),

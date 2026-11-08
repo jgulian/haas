@@ -83,13 +83,12 @@ impl GuestTools {
 
         match self.request(&HostMessage::Io { id, input: &input }).await? {
             IoAnswer::Io(IoMessage { output, exit }) => {
-                let output =
-                    BASE64_STANDARD
-                        .decode(output)
-                        .map_err(|error| GuestFault::Protocol {
-                            channel: GuestTools::channel().into(),
-                            detail: format!("Output that isn't base64: {error}"),
-                        })?;
+                let output = BASE64_STANDARD.decode(output).map_err(|error| {
+                    GuestFault(format!(
+                        "{}: Output that isn't base64: {error}",
+                        GuestTools::channel()
+                    ))
+                })?;
 
                 Ok(Ok(Io { output, exit }))
             }
@@ -101,10 +100,6 @@ impl GuestTools {
         &self,
         request: &HostMessage<'_>,
     ) -> Result<T, GuestFault> {
-        let broke = |detail: String| GuestFault::Protocol {
-            channel: GuestTools::channel().into(),
-            detail,
-        };
         let mut channel = self.channel.lock().await;
         let (to_guest, from_guest) = &mut *channel;
         let not_cancelled = NotCancelled;
@@ -113,17 +108,18 @@ impl GuestTools {
         let answer = timeout(DEADLINE, from_guest.receive()).await;
         mem::forget(not_cancelled);
         let answer = answer
-            .map_err(|_| GuestFault::Deadline {
-                waiting_for: "guest tools' answer".into(),
-                after: DEADLINE,
-            })?
-            .ok_or_else(|| broke("The channel ended".into()))?;
+            .map_err(|_| GuestFault(format!("No guest tools' answer after {DEADLINE:?}")))?
+            .ok_or_else(|| GuestFault(format!("{}: The channel ended", GuestTools::channel())))?;
         let Sent::Message(answer) = answer else {
             unreachable!("Nothing checkpoints a channel yet");
         };
 
-        serde_json::from_value(answer)
-            .map_err(|error| broke(format!("A message that isn't the expected one: {error}")))
+        serde_json::from_value(answer).map_err(|error| {
+            GuestFault(format!(
+                "{}: A message that isn't the expected one: {error}",
+                GuestTools::channel()
+            ))
+        })
     }
 }
 

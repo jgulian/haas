@@ -27,26 +27,29 @@ pub(super) async fn route(
     mut connections: mpsc::Receiver<Socket>,
     links: Arc<Mutex<HashMap<String, mpsc::Sender<Reader>>>>,
 ) -> Result<(), GuestFault> {
-    let broke = |detail: String| GuestFault::Protocol {
-        channel: "a first line".into(),
-        detail,
-    };
     while let Some(socket) = connections.recv().await {
         let mut reader = BufReader::new(Stream::new(socket));
         let mut line = Vec::new();
         match read_line(&mut reader, &mut line).await {
             Ok(LineRead::Line) => {}
-            Ok(LineRead::Oversize) => return Err(broke(format!("Over {MAX_LINE} bytes"))),
+            Ok(LineRead::Oversize) => {
+                return Err(GuestFault(format!("a first line: Over {MAX_LINE} bytes")));
+            }
             Ok(LineRead::Closed) | Err(_) => continue,
         }
         let hello: Hello = serde_json::from_slice(&line)
-            .map_err(|error| broke(format!("Not a hello: {error}")))?;
+            .map_err(|error| GuestFault(format!("a first line: Not a hello: {error}")))?;
         let sockets = links
             .lock()
             .unwrap()
             .get(&hello.channel)
             .cloned()
-            .ok_or_else(|| broke(format!("A channel nobody opened: {:?}", hello.channel)))?;
+            .ok_or_else(|| {
+                GuestFault(format!(
+                    "a first line: A channel nobody opened: {:?}",
+                    hello.channel
+                ))
+            })?;
         // The link may have ended on a fault, which it reported.
         let _ = sockets.send(reader).await;
     }

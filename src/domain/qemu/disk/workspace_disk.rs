@@ -30,7 +30,9 @@ pub(super) async fn create(
         let mut extract = Command::new("tar");
         extract.arg("-xpzf").arg(archive).arg("-C").arg(&tree);
         run(&mut extract).await.map_err(|fault| match fault {
-            HaasDomainFault::Tool { stderr, .. } => Fault::Guest(GuestFault::Archive(stderr)),
+            HaasDomainFault::Tool { stderr, .. } => {
+                Fault::Guest(GuestFault(format!("Archive: {stderr}")))
+            }
             fault => Fault::Haas(fault),
         })?;
     }
@@ -109,8 +111,8 @@ fn owners(
 fn quote(path: &Path) -> Result<Vec<u8>, Fault> {
     let bytes = path.as_os_str().as_bytes();
     if bytes.contains(&b'\n') {
-        return Err(Fault::Guest(GuestFault::Archive(format!(
-            "A file name has a newline: {}",
+        return Err(Fault::Guest(GuestFault(format!(
+            "Archive: A file name has a newline: {}",
             path.display()
         ))));
     }

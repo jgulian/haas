@@ -23,9 +23,10 @@ pub(crate) trait GuestShell: Send {
 
         BASE64_STANDARD
             .decode(encoded.replace('\n', ""))
-            .map_err(|error| GuestFault::Protocol {
-                channel: "shell".into(),
-                detail: format!("A read of {path} that isn't base64: {error}"),
+            .map_err(|error| {
+                GuestFault(format!(
+                    "shell: A read of {path} that isn't base64: {error}"
+                ))
             })
     }
 
@@ -86,9 +87,9 @@ impl ConsoleShell {
                 .console
                 .read(&mut chunk)
                 .await
-                .map_err(|_| console_closed())?;
+                .map_err(|_| GuestFault("Exited: its console closed".into()))?;
             if read == 0 {
-                return Err(console_closed());
+                return Err(GuestFault("Exited: its console closed".into()));
             }
             seen.extend_from_slice(&chunk[..read]);
 
@@ -115,7 +116,7 @@ impl GuestShell for ConsoleShell {
         self.console
             .write_all(line.as_bytes())
             .await
-            .map_err(|_| console_closed())?;
+            .map_err(|_| GuestFault("Exited: its console closed".into()))?;
 
         let start = format!("haas-{id}-start\n");
         let end = format!("\nhaas-{id}-end ");
@@ -127,18 +128,11 @@ impl GuestShell for ConsoleShell {
                 Some((output.to_owned(), status.to_owned()))
             })
             .await?;
-        let exit_code = status.parse().map_err(|_| GuestFault::Protocol {
-            channel: "console".into(),
-            detail: format!("An exit status of {status:?}"),
-        })?;
+        let exit_code = status
+            .parse()
+            .map_err(|_| GuestFault(format!("console: An exit status of {status:?}")))?;
 
         Ok(CommandOutput { output, exit_code })
-    }
-}
-
-fn console_closed() -> GuestFault {
-    GuestFault::Exited {
-        status: "its console closed".into(),
     }
 }
 
@@ -181,10 +175,11 @@ impl GuestCommand {
 impl CommandOutput {
     pub(crate) fn succeeded(self, command: &GuestCommand) -> Result<CommandOutput, GuestFault> {
         if self.exit_code != 0 {
-            return Err(GuestFault::Command {
-                line: command.line(),
-                output: self.output,
-            });
+            return Err(GuestFault(format!(
+                "{} failed: {}",
+                command.line(),
+                self.output
+            )));
         }
 
         Ok(self)

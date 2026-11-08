@@ -47,7 +47,9 @@ impl Qmp {
     pub(super) async fn start(socket: UnixStream) -> Result<(Qmp, QemuVersion), Fault> {
         let (reader, writer) = socket.into_split();
         let mut lines = BufReader::new(reader).lines();
-        let greeting = next_message(&mut lines).await.ok_or_else(qemu_exited)?;
+        let greeting = next_message(&mut lines)
+            .await
+            .ok_or_else(|| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
         let version = serde_json::from_value(greeting["QMP"]["version"]["qemu"].clone())
             .expect("QEMU's greeting names its version");
 
@@ -75,10 +77,12 @@ impl Qmp {
         writer
             .write_all(line.as_bytes())
             .await
-            .map_err(|_| qemu_exited())?;
+            .map_err(|_| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
         drop(writer);
 
-        let reply = reply.await.map_err(|_| qemu_exited())?;
+        let reply = reply
+            .await
+            .map_err(|_| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
         if let Some(error) = reply.get("error") {
             return Err(Fault::Haas(HaasDomainFault::Qemu {
                 command: C::NAME.into(),
@@ -137,13 +141,6 @@ async fn next_message(lines: &mut Lines<BufReader<OwnedReadHalf>>) -> Option<Val
     let line = lines.next_line().await.ok().flatten()?;
 
     Some(serde_json::from_str(&line).expect("QEMU sends JSON"))
-}
-
-/// The socket closed, which means QEMU exited.
-fn qemu_exited() -> Fault {
-    Fault::Guest(GuestFault::Exited {
-        status: "its QMP socket closed".into(),
-    })
 }
 
 /// A QMP command, and the reply it gets.
@@ -326,7 +323,11 @@ impl QmpEvents {
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     panic!("A subscriber reads QEMU's events as they come")
                 }
-                Err(broadcast::error::RecvError::Closed) => return Err(qemu_exited()),
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(Fault::Guest(GuestFault(
+                        "Exited: its QMP socket closed".into(),
+                    )));
+                }
             }
         }
     }

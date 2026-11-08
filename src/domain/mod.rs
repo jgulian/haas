@@ -13,7 +13,7 @@ use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::Value;
@@ -68,29 +68,7 @@ pub(crate) enum HaasDomainFault {
 
 /// A failure the guest caused.
 #[derive(Debug)]
-pub(crate) enum GuestFault {
-    Deadline {
-        waiting_for: String,
-        after: Duration,
-    },
-    /// Something in the guest broke a channel's protocol, or stopped answering on it.
-    Protocol {
-        channel: String,
-        detail: String,
-    },
-    Command {
-        line: String,
-        output: String,
-    },
-    /// A power-off or a panic.
-    Stopped(String),
-    /// QEMU exited on its own.
-    Exited {
-        status: String,
-    },
-    /// A workspace archive that won't extract.
-    Archive(String),
-}
+pub(crate) struct GuestFault(pub(crate) String);
 
 const PROGRAMS: &str = "/opt/haas";
 

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use self::{
-    app_server::{AppServer, broke},
+    app_server::AppServer,
     messages::{RequestId, ServerMessage},
 };
 use super::{
@@ -145,8 +145,11 @@ impl Harness for Codex {
                     None => return Ok(()),
                 },
                 Some(model_call) = self.model_calls.recv() => {
-                    let request = serde_json::from_slice(&model_call.body)
-                        .map_err(|error| broke(format!("A model call we can't read: {error}")))?;
+                    let request = serde_json::from_slice(&model_call.body).map_err(|error| {
+                        GuestFault(format!(
+                            "codex app server: A model call we can't read: {error}"
+                        ))
+                    })?;
                     let call = self.next_call();
                     self.unanswered_model_calls.insert(call, model_call.id);
                     let _ = requests.send(FromHarness::ModelCall {

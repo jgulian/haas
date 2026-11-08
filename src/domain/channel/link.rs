@@ -129,18 +129,14 @@ impl Link {
         self.acked + self.unacked.len() as u64
     }
 
-    fn broke(&self, detail: String) -> GuestFault {
-        GuestFault::Protocol {
-            channel: self.name.clone(),
-            detail,
-        }
-    }
-
     /// Takes the guest's next connection, which may only follow one that ended, and queues the
     /// host's ack-only first line on it.
     fn connect(&mut self, reader: Reader) -> Result<(), GuestFault> {
         if self.reader.is_some() {
-            return Err(self.broke("A second connection while one is open".into()));
+            return Err(GuestFault(format!(
+                "{}: A second connection while one is open",
+                self.name
+            )));
         }
         let (read, write) = tokio::io::split(reader);
         self.reader = Some(BufReader::new(read));
@@ -166,7 +162,10 @@ impl Link {
                 let line = std::mem::take(&mut self.line);
                 self.take(&line)
             }
-            Ok(LineRead::Oversize) => Err(self.broke(format!("A line over {MAX_LINE} bytes"))),
+            Ok(LineRead::Oversize) => Err(GuestFault(format!(
+                "{}: A line over {MAX_LINE} bytes",
+                self.name
+            ))),
             Ok(LineRead::Closed) | Err(_) => {
                 self.disconnect();
                 Ok(())
@@ -178,11 +177,13 @@ impl Link {
     /// first line on a connection is the guest's ack, after which every unacked message is sent
     /// again.
     fn take(&mut self, line: &[u8]) -> Result<(), GuestFault> {
-        let incoming: Incoming = serde_json::from_slice(line)
-            .map_err(|error| self.broke(format!("A line that isn't one: {error}")))?;
+        let incoming: Incoming = serde_json::from_slice(line).map_err(|error| {
+            GuestFault(format!("{}: A line that isn't one: {error}", self.name))
+        })?;
         if !(self.acked..=self.sent()).contains(&incoming.ack) {
-            return Err(self.broke(format!(
-                "An ack of {} after {} of the {} sent",
+            return Err(GuestFault(format!(
+                "{}: An ack of {} after {} of the {} sent",
+                self.name,
                 incoming.ack,
                 self.acked,
                 self.sent()
@@ -199,12 +200,15 @@ impl Link {
 
         if !self.handshaken {
             if incoming.body.is_some() {
-                return Err(self.broke("A first line that isn't ack-only".into()));
+                return Err(GuestFault(format!(
+                    "{}: A first line that isn't ack-only",
+                    self.name
+                )));
             }
             if incoming.seq < self.received {
-                return Err(self.broke(format!(
-                    "The guest's end started over at {} below the {} received",
-                    incoming.seq, self.received
+                return Err(GuestFault(format!(
+                    "{}: The guest's end started over at {} below the {} received",
+                    self.name, incoming.seq, self.received
                 )));
             }
             self.handshaken = true;
@@ -220,8 +224,9 @@ impl Link {
         };
 
         if incoming.seq != self.read + 1 {
-            return Err(self.broke(format!(
-                "Message {} where {} was next",
+            return Err(GuestFault(format!(
+                "{}: Message {} where {} was next",
+                self.name,
                 incoming.seq,
                 self.read + 1
             )));

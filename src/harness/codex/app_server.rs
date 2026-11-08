@@ -171,11 +171,16 @@ impl AppServer {
                 continue;
             }
             if let Some(error) = message.get("error") {
-                return Err(broke(format!("{method} failed: {error}")));
+                return Err(GuestFault(format!(
+                    "codex app server: {method} failed: {error}"
+                )));
             }
 
-            return serde_json::from_value(message["result"].clone())
-                .map_err(|error| broke(format!("A {method} answer we can't read: {error}")));
+            return serde_json::from_value(message["result"].clone()).map_err(|error| {
+                GuestFault(format!(
+                    "codex app server: A {method} answer we can't read: {error}"
+                ))
+            });
         }
     }
 
@@ -185,15 +190,22 @@ impl AppServer {
             None => self.receive().await?,
         };
 
-        serde_json::from_value(message)
-            .map_err(|error| broke(format!("A message we can't read: {error}")))
+        serde_json::from_value(message).map_err(|error| {
+            GuestFault(format!(
+                "codex app server: A message we can't read: {error}"
+            ))
+        })
     }
 
     async fn connect(relay: &NetworkRelay) -> Result<AppServer, GuestFault> {
         let url = format!("ws://127.0.0.1:{PORT}");
         let (socket, _) = client_async(url, relay.connect(PORT))
             .await
-            .map_err(|error| broke(format!("The WebSocket handshake failed: {error}")))?;
+            .map_err(|error| {
+                GuestFault(format!(
+                    "codex app server: The WebSocket handshake failed: {error}"
+                ))
+            })?;
 
         Ok(AppServer {
             socket,
@@ -206,7 +218,11 @@ impl AppServer {
         self.socket
             .send(Message::text(message.to_string()))
             .await
-            .map_err(|error| broke(format!("A message couldn't be sent: {error}")))
+            .map_err(|error| {
+                GuestFault(format!(
+                    "codex app server: A message couldn't be sent: {error}"
+                ))
+            })
     }
 
     async fn receive(&mut self) -> Result<Value, GuestFault> {
@@ -215,23 +231,25 @@ impl AppServer {
                 .socket
                 .next()
                 .await
-                .ok_or_else(|| broke("The connection closed".into()))?
-                .map_err(|error| broke(format!("The connection broke: {error}")))?;
+                .ok_or_else(|| GuestFault("codex app server: The connection closed".into()))?
+                .map_err(|error| {
+                    GuestFault(format!("codex app server: The connection broke: {error}"))
+                })?;
             match message {
                 Message::Text(text) => {
-                    return serde_json::from_str(&text)
-                        .map_err(|error| broke(format!("A message that isn't JSON: {error}")));
+                    return serde_json::from_str(&text).map_err(|error| {
+                        GuestFault(format!(
+                            "codex app server: A message that isn't JSON: {error}"
+                        ))
+                    });
                 }
                 Message::Ping(_) | Message::Pong(_) => {}
-                other => return Err(broke(format!("A message that isn't text: {other:?}"))),
+                other => {
+                    return Err(GuestFault(format!(
+                        "codex app server: A message that isn't text: {other:?}"
+                    )));
+                }
             }
         }
-    }
-}
-
-pub(super) fn broke(detail: String) -> GuestFault {
-    GuestFault::Protocol {
-        channel: "codex app server".into(),
-        detail,
     }
 }
