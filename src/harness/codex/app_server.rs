@@ -1,20 +1,21 @@
 use std::collections::VecDeque;
 
-use futures_util::{SinkExt, StreamExt};
 use serde::{
     Serialize,
     de::{DeserializeOwned, IgnoredAny},
 };
 use serde_json::{Value, json};
-use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
 
-use super::messages::{
-    ApprovalPolicy, Capabilities, ClientInfo, DynamicToolCallResponse, DynamicToolOutput,
-    DynamicToolSpec, Initialize, RequestId, ServerMessage, ThreadStart, ThreadStarted,
-    TurnInterrupt, TurnStart, TurnStarted, UserInput,
+use super::{
+    json_socket::JsonSocket,
+    messages::{
+        ApprovalPolicy, Capabilities, ClientInfo, DynamicToolCallResponse, DynamicToolOutput,
+        DynamicToolSpec, Initialize, RequestId, ServerMessage, ThreadStart, ThreadStarted,
+        TurnEnvironment, TurnInterrupt, TurnStart, UserInput,
+    },
 };
 use crate::{
-    domain::{GuestCommand, GuestFault, GuestShell, NetworkRelay, RelayStream},
+    domain::{GuestCommand, GuestFault, GuestShell, NetworkRelay},
     harness::{open_responses, standard::HarnessFault},
 };
 
@@ -22,8 +23,13 @@ const HOME: &str = "/opt/haas/codex";
 
 const PORT: u16 = 4500;
 
+const EXEC_SERVER_ENVIRONMENT: &str = "remote";
+
+// TODO: remove when we have official workspace
+const EXEC_SERVER_CWD: &str = "/";
+
 pub(super) struct AppServer {
-    socket: WebSocketStream<RelayStream>,
+    socket: JsonSocket,
     next_request: u64,
     unread: VecDeque<Value>,
 }
@@ -55,7 +61,11 @@ impl AppServer {
         ]);
         shell.run(&launch).await?.succeeded(&launch)?;
 
-        let mut app_server = AppServer::connect(relay).await?;
+        let mut app_server = AppServer {
+            socket: JsonSocket::connect(relay, PORT, "codex app server").await?,
+            next_request: 0,
+            unread: VecDeque::new(),
+        };
         let initialize = Initialize {
             client_info: ClientInfo {
                 name: "haas",
@@ -68,7 +78,10 @@ impl AppServer {
         app_server
             .request::<_, IgnoredAny>("initialize", initialize)
             .await?;
-        app_server.send(json!({"method": "initialized"})).await?;
+        app_server
+            .socket
+            .send(json!({"method": "initialized"}))
+            .await?;
 
         Ok(app_server)
     }
@@ -94,6 +107,7 @@ impl AppServer {
         let thread = ThreadStart {
             approval_policy: ApprovalPolicy::Never,
             dynamic_tools,
+            environments: Vec::new(),
         };
         let started: ThreadStarted = self.request("thread/start", thread).await?;
 
@@ -104,14 +118,18 @@ impl AppServer {
         &mut self,
         thread: &str,
         message: &str,
-    ) -> Result<String, GuestFault> {
+    ) -> Result<(), GuestFault> {
         let turn = TurnStart {
             thread_id: thread,
             input: vec![UserInput::Text { text: message }],
+            environments: vec![TurnEnvironment {
+                environment_id: EXEC_SERVER_ENVIRONMENT,
+                cwd: EXEC_SERVER_CWD,
+            }],
         };
-        let started: TurnStarted = self.request("turn/start", turn).await?;
+        self.send_request("turn/start", turn).await?;
 
-        Ok(started.turn.id)
+        Ok(())
     }
 
     pub(super) async fn interrupt_turn(
@@ -123,8 +141,7 @@ impl AppServer {
             thread_id: thread,
             turn_id: turn,
         };
-        self.request::<_, IgnoredAny>("turn/interrupt", interrupt)
-            .await?;
+        self.send_request("turn/interrupt", interrupt).await?;
 
         Ok(())
     }
@@ -151,7 +168,9 @@ impl AppServer {
             success: true,
         };
 
-        self.send(json!({"id": request, "result": answer})).await
+        self.socket
+            .send(json!({"id": request, "result": answer}))
+            .await
     }
 
     async fn request<P: Serialize, R: DeserializeOwned>(
@@ -159,13 +178,10 @@ impl AppServer {
         method: &str,
         params: P,
     ) -> Result<R, GuestFault> {
-        let id = self.next_request;
-        self.next_request += 1;
-        self.send(json!({"id": id, "method": method, "params": params}))
-            .await?;
+        let id = self.send_request(method, params).await?;
 
         loop {
-            let message = self.receive().await?;
+            let message = self.socket.receive().await?;
             if message.get("method").is_some() || message["id"] != json!(id) {
                 self.unread.push_back(message);
                 continue;
@@ -184,72 +200,40 @@ impl AppServer {
         }
     }
 
-    pub(super) async fn next_message(&mut self) -> Result<ServerMessage, GuestFault> {
-        let message = match self.unread.pop_front() {
-            Some(message) => message,
-            None => self.receive().await?,
-        };
-
-        serde_json::from_value(message).map_err(|error| {
-            GuestFault(format!(
-                "codex app server: A message we can't read: {error}"
-            ))
-        })
-    }
-
-    async fn connect(relay: &NetworkRelay) -> Result<AppServer, GuestFault> {
-        let url = format!("ws://127.0.0.1:{PORT}");
-        let (socket, _) = client_async(url, relay.connect(PORT))
-            .await
-            .map_err(|error| {
-                GuestFault(format!(
-                    "codex app server: The WebSocket handshake failed: {error}"
-                ))
-            })?;
-
-        Ok(AppServer {
-            socket,
-            next_request: 0,
-            unread: VecDeque::new(),
-        })
-    }
-
-    async fn send(&mut self, message: Value) -> Result<(), GuestFault> {
+    async fn send_request<P: Serialize>(
+        &mut self,
+        method: &str,
+        params: P,
+    ) -> Result<u64, GuestFault> {
+        let id = self.next_request;
+        self.next_request += 1;
         self.socket
-            .send(Message::text(message.to_string()))
-            .await
-            .map_err(|error| {
-                GuestFault(format!(
-                    "codex app server: A message couldn't be sent: {error}"
-                ))
-            })
+            .send(json!({"id": id, "method": method, "params": params}))
+            .await?;
+
+        Ok(id)
     }
 
-    async fn receive(&mut self) -> Result<Value, GuestFault> {
+    pub(super) async fn next_message(&mut self) -> Result<ServerMessage, GuestFault> {
         loop {
-            let message = self
-                .socket
-                .next()
-                .await
-                .ok_or_else(|| GuestFault("codex app server: The connection closed".into()))?
-                .map_err(|error| {
-                    GuestFault(format!("codex app server: The connection broke: {error}"))
-                })?;
-            match message {
-                Message::Text(text) => {
-                    return serde_json::from_str(&text).map_err(|error| {
-                        GuestFault(format!(
-                            "codex app server: A message that isn't JSON: {error}"
-                        ))
-                    });
-                }
-                Message::Ping(_) | Message::Pong(_) => {}
-                other => {
+            let message = match self.unread.pop_front() {
+                Some(message) => message,
+                None => self.socket.receive().await?,
+            };
+            if message.get("method").is_none() {
+                if let Some(error) = message.get("error") {
                     return Err(GuestFault(format!(
-                        "codex app server: A message that isn't text: {other:?}"
+                        "codex app server: A request failed: {error}"
                     )));
                 }
+                continue;
             }
+
+            return serde_json::from_value(message).map_err(|error| {
+                GuestFault(format!(
+                    "codex app server: A message we can't read: {error}"
+                ))
+            });
         }
     }
 }

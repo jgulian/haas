@@ -1,6 +1,6 @@
 use std::time::SystemTime;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{
@@ -12,7 +12,9 @@ use crate::{
     testing,
 };
 
-async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn<H: Harness>() {
+async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn<H: Harness>(
+    answer_capability: fn(&Value) -> Option<Value>,
+) {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification {
         image: testing::alpine_firecracker(),
@@ -32,9 +34,15 @@ async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn<H: Harness>
         .send(ToHarness::Message("Say hi".into()))
         .unwrap();
     let driving = async move {
-        let model_call = from_harness.recv().await.unwrap();
+        let model_call =
+            next_request_answering_capabilities(&mut from_harness, &to_harness, answer_capability)
+                .await
+                .unwrap();
         to_harness.send(ToHarness::Interrupt).unwrap();
-        let ended = from_harness.recv().await.unwrap();
+        let ended =
+            next_request_answering_capabilities(&mut from_harness, &to_harness, answer_capability)
+                .await
+                .unwrap();
 
         (model_call, ended)
     };
@@ -76,7 +84,9 @@ async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn<H: Harness>
     );
 }
 
-async fn a_second_model_call_carries_the_first_message_and_its_answer<H: Harness>() {
+async fn a_second_model_call_carries_the_first_message_and_its_answer<H: Harness>(
+    answer_capability: fn(&Value) -> Option<Value>,
+) {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification {
         image: testing::alpine_firecracker(),
@@ -96,7 +106,13 @@ async fn a_second_model_call_carries_the_first_message_and_its_answer<H: Harness
         let mut model_requests = Vec::new();
         for (message, answer) in [("Say hi", "hi"), ("Say bye", "bye")] {
             to_harness.send(ToHarness::Message(message.into())).unwrap();
-            let Some(FromHarness::ModelCall { call, request, .. }) = from_harness.recv().await
+            let Some(FromHarness::ModelCall { call, request, .. }) =
+                next_request_answering_capabilities(
+                    &mut from_harness,
+                    &to_harness,
+                    answer_capability,
+                )
+                .await
             else {
                 panic!("A message makes a model call");
             };
@@ -123,7 +139,12 @@ async fn a_second_model_call_carries_the_first_message_and_its_answer<H: Harness
                 .send(ToHarness::ModelAnswer { call, response })
                 .unwrap();
             assert_eq!(
-                from_harness.recv().await,
+                next_request_answering_capabilities(
+                    &mut from_harness,
+                    &to_harness,
+                    answer_capability
+                )
+                .await,
                 Some(FromHarness::Metadata(MetadataUpdate::ThreadEnded(
                     ROOT_AGENT_THREAD
                 )))
@@ -182,7 +203,9 @@ async fn a_second_model_call_carries_the_first_message_and_its_answer<H: Harness
     );
 }
 
-async fn a_client_tool_s_result_goes_back_to_the_model<H: Harness>() {
+async fn a_client_tool_s_result_goes_back_to_the_model<H: Harness>(
+    answer_capability: fn(&Value) -> Option<Value>,
+) {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification {
         image: testing::alpine_firecracker(),
@@ -250,7 +273,14 @@ async fn a_client_tool_s_result_goes_back_to_the_model<H: Harness>() {
             .send(ToHarness::Message("What's 2 + 3?".into()))
             .unwrap();
         loop {
-            match from_harness.recv().await.unwrap() {
+            match next_request_answering_capabilities(
+                &mut from_harness,
+                &to_harness,
+                answer_capability,
+            )
+            .await
+            .unwrap()
+            {
                 FromHarness::ModelCall { call, request, .. } => {
                     let response = open_responses::Response {
                         id: format!("response_{}", model_requests.len()),
@@ -306,21 +336,52 @@ async fn a_client_tool_s_result_goes_back_to_the_model<H: Harness>() {
     );
 }
 
+pub(crate) async fn next_request_answering_capabilities(
+    from_harness: &mut mpsc::UnboundedReceiver<FromHarness>,
+    to_harness: &mpsc::UnboundedSender<ToHarness>,
+    answer_capability: fn(&Value) -> Option<Value>,
+) -> Option<FromHarness> {
+    loop {
+        match from_harness.recv().await {
+            Some(FromHarness::ToCapability {
+                capability,
+                message,
+            }) => {
+                if let Some(answer) = answer_capability(&message) {
+                    to_harness
+                        .send(ToHarness::FromCapability {
+                            capability,
+                            message: answer,
+                        })
+                        .unwrap();
+                }
+            }
+            request => return request,
+        }
+    }
+}
+
 mod codex {
-    use crate::harness::codex::Codex;
+    use crate::harness::codex::{Codex, tests::answer_exec_server};
 
     #[tokio::test]
     async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn() {
-        super::a_message_makes_a_model_call_and_an_interrupt_ends_its_turn::<Codex>().await;
+        super::a_message_makes_a_model_call_and_an_interrupt_ends_its_turn::<Codex>(
+            answer_exec_server,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn a_second_model_call_carries_the_first_message_and_its_answer() {
-        super::a_second_model_call_carries_the_first_message_and_its_answer::<Codex>().await;
+        super::a_second_model_call_carries_the_first_message_and_its_answer::<Codex>(
+            answer_exec_server,
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn a_client_tool_s_result_goes_back_to_the_model() {
-        super::a_client_tool_s_result_goes_back_to_the_model::<Codex>().await;
+        super::a_client_tool_s_result_goes_back_to_the_model::<Codex>(answer_exec_server).await;
     }
 }

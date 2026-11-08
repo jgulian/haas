@@ -1,7 +1,8 @@
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 mod app_server;
+mod json_socket;
 mod messages;
 
 use std::collections::HashMap;
@@ -10,6 +11,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use self::{
     app_server::AppServer,
+    json_socket::JsonSocket,
     messages::{RequestId, ServerMessage},
 };
 use super::{
@@ -20,34 +22,42 @@ use super::{
     },
 };
 use crate::domain::{
-    Destination, Domain, GuestFault, HttpRequest, Match, NetworkRelay, Route, Routed,
+    Destination, Domain, GuestFault, HttpRequest, Match, NetworkRelay, RelayStream, Route, Routed,
 };
+
+const EXEC_SERVER: &str = "codex_exec_server";
 
 pub(super) struct Codex {
     app_server: AppServer,
-    thread: String,
+    exec_server: Option<JsonSocket>,
+    exec_server_connections: mpsc::UnboundedReceiver<RelayStream>,
+    tools: Vec<open_responses::FunctionTool>,
+    thread: Option<String>,
     turn: Option<String>,
     next_call: u64,
     model_calls: mpsc::UnboundedReceiver<HttpRequest>,
     unanswered_model_calls: HashMap<u64, u64>,
     unanswered_tool_calls: HashMap<u64, RequestId>,
     _model_route: Routed,
+    _exec_server_route: Routed,
 }
 
 impl Codex {
     async fn send(&mut self, message: &str) -> Result<(), GuestFault> {
-        let turn = self.app_server.start_turn(&self.thread, message).await?;
-        self.turn = Some(turn);
+        let thread = self
+            .thread
+            .as_ref()
+            .expect("Codex starts its thread before it reads its inbox");
 
-        Ok(())
+        self.app_server.start_turn(thread, message).await
     }
 
     async fn interrupt(&mut self) -> Result<(), GuestFault> {
-        let Some(turn) = &self.turn else {
+        let (Some(thread), Some(turn)) = (&self.thread, &self.turn) else {
             return Ok(());
         };
 
-        self.app_server.interrupt_turn(&self.thread, turn).await
+        self.app_server.interrupt_turn(thread, turn).await
     }
 
     fn answer_model_call(
@@ -102,20 +112,28 @@ impl Harness for Codex {
             matches: Match::Path("/v1/".into()),
             to: Destination::Requests(model_requests),
         });
+        let (exec_server_streams, exec_server_connections) = mpsc::unbounded_channel();
+        let exec_server_route = relay.add(Route {
+            matches: Match::Path("/exec".into()),
+            to: Destination::Streams(exec_server_streams),
+        });
 
         let shell = vm.shell();
-        let mut app_server = AppServer::start(&mut *shell.lock().await, relay).await?;
-        let thread = app_server.start_thread(&setup.tools).await?;
+        let app_server = AppServer::start(&mut *shell.lock().await, relay).await?;
 
         Ok(Codex {
             app_server,
-            thread,
+            exec_server: None,
+            exec_server_connections,
+            tools: setup.tools.clone(),
+            thread: None,
             turn: None,
             next_call: 0,
             model_calls,
             unanswered_model_calls: HashMap::new(),
             unanswered_tool_calls: HashMap::new(),
             _model_route: model_route,
+            _exec_server_route: exec_server_route,
         })
     }
 
@@ -130,34 +148,12 @@ impl Harness for Codex {
         requests: &UnboundedSender<FromHarness>,
     ) -> Result<(), HarnessFault> {
         let relay = network_relay(vm);
+        if self.thread.is_none() {
+            self.thread = Some(self.app_server.start_thread(&self.tools).await?);
+        }
         loop {
             tokio::select! {
-                message = inbox.recv() => match message {
-                    Some(ToHarness::Message(message)) => self.send(&message).await?,
-                    Some(ToHarness::Interrupt) => self.interrupt().await?,
-                    Some(ToHarness::ModelAnswer { call, response }) => {
-                        self.answer_model_call(relay, call, response)
-                    }
-                    Some(ToHarness::ToolAnswer { call, result }) => {
-                        self.answer_tool_call(call, &result).await?
-                    }
-                    Some(ToHarness::FromCapability { .. }) => unimplemented!("Codex's exec server"),
-                    None => return Ok(()),
-                },
-                Some(model_call) = self.model_calls.recv() => {
-                    let request = serde_json::from_slice(&model_call.body).map_err(|error| {
-                        GuestFault(format!(
-                            "codex app server: A model call we can't read: {error}"
-                        ))
-                    })?;
-                    let call = self.next_call();
-                    self.unanswered_model_calls.insert(call, model_call.id);
-                    let _ = requests.send(FromHarness::ModelCall {
-                        call,
-                        thread: ROOT_AGENT_THREAD,
-                        request,
-                    });
-                }
+                biased;
                 message = self.app_server.next_message() => match message? {
                     ServerMessage::ToolCall { id, params } => {
                         let call = self.next_call();
@@ -174,6 +170,7 @@ impl Harness for Codex {
                             },
                         });
                     }
+                    ServerMessage::TurnStarted { params } => self.turn = Some(params.turn.id),
                     ServerMessage::TurnCompleted => {
                         self.turn = None;
                         let _ = requests.send(FromHarness::Metadata(MetadataUpdate::ThreadEnded(
@@ -181,6 +178,56 @@ impl Harness for Codex {
                         )));
                     }
                     ServerMessage::Unhandled => {}
+                },
+                Some(connection) = self.exec_server_connections.recv() => {
+                    self.exec_server = Some(JsonSocket::accept(connection, EXEC_SERVER).await?);
+                }
+                message = async {
+                    self.exec_server
+                        .as_mut()
+                        .expect("Codex reads its exec server once it's connected")
+                        .receive()
+                        .await
+                },
+                    if self.exec_server.is_some() =>
+                {
+                    let _ = requests.send(FromHarness::ToCapability {
+                        capability: EXEC_SERVER.into(),
+                        message: message?,
+                    });
+                }
+                Some(model_call) = self.model_calls.recv() => {
+                    let request = serde_json::from_slice(&model_call.body).map_err(|error| {
+                        GuestFault(format!(
+                            "codex app server: A model call we can't read: {error}"
+                        ))
+                    })?;
+                    let call = self.next_call();
+                    self.unanswered_model_calls.insert(call, model_call.id);
+                    let _ = requests.send(FromHarness::ModelCall {
+                        call,
+                        thread: ROOT_AGENT_THREAD,
+                        request,
+                    });
+                }
+                message = inbox.recv() => match message {
+                    Some(ToHarness::Message(message)) => self.send(&message).await?,
+                    Some(ToHarness::Interrupt) => self.interrupt().await?,
+                    Some(ToHarness::ModelAnswer { call, response }) => {
+                        self.answer_model_call(relay, call, response)
+                    }
+                    Some(ToHarness::ToolAnswer { call, result }) => {
+                        self.answer_tool_call(call, &result).await?
+                    }
+                    Some(ToHarness::FromCapability { capability, message }) => {
+                        assert_eq!(capability, EXEC_SERVER, "Codex hears only from its exec server");
+                        self.exec_server
+                            .as_mut()
+                            .expect("The exec server answers a connection Codex opened")
+                            .send(message)
+                            .await?
+                    }
+                    None => return Ok(()),
                 },
             }
         }

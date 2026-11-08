@@ -25,6 +25,7 @@ pub(super) struct Capabilities {
 pub(super) struct ThreadStart<'a> {
     pub(super) approval_policy: ApprovalPolicy,
     pub(super) dynamic_tools: Vec<DynamicToolSpec<'a>>,
+    pub(super) environments: Vec<TurnEnvironment<'a>>,
 }
 
 #[derive(Serialize)]
@@ -54,6 +55,14 @@ pub(super) struct ThreadStarted {
 pub(super) struct TurnStart<'a> {
     pub(super) thread_id: &'a str,
     pub(super) input: Vec<UserInput<'a>>,
+    pub(super) environments: Vec<TurnEnvironment<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TurnEnvironment<'a> {
+    pub(super) environment_id: &'a str,
+    pub(super) cwd: &'a str,
 }
 
 #[derive(Serialize)]
@@ -87,6 +96,8 @@ pub(super) enum ServerMessage {
         id: RequestId,
         params: DynamicToolCall,
     },
+    #[serde(rename = "turn/started")]
+    TurnStarted { params: TurnStarted },
     #[serde(rename = "turn/completed")]
     TurnCompleted,
     #[serde(other)]
