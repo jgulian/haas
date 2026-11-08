@@ -18,7 +18,7 @@ use super::{
     command::FdTable,
     files::{FileKind, FileName, VmFiles, copy_data},
 };
-use crate::domain::HaasDomainFault;
+use crate::domain::DomainFault;
 
 /// The host's page size, in which QEMU maps a memfd's RAM.
 const PAGE: usize = 4096;
@@ -33,8 +33,8 @@ pub(super) struct GuestRam {
 }
 
 impl GuestRam {
-    pub(super) fn create(bytes: u64) -> Result<GuestRam, HaasDomainFault> {
-        let failed = |error| HaasDomainFault::Files {
+    pub(super) fn create(bytes: u64) -> Result<GuestRam, DomainFault> {
+        let failed = |error| DomainFault::Files {
             path: PathBuf::from(format!("memfd:{MEMFD}")),
             error,
         };
@@ -84,7 +84,7 @@ impl RamPages {
     }
 
     /// The pages of `ram` as they are now, as a restore leaves them.
-    pub(super) async fn of(ram: &GuestRam) -> Result<RamPages, HaasDomainFault> {
+    pub(super) async fn of(ram: &GuestRam) -> Result<RamPages, DomainFault> {
         let mut pages = RamPages::zero(ram);
         let memfd = ram.memfd.try_clone().expect("The memfd can be duplicated");
         let mut hashes = mem::take(&mut pages.hashes);
@@ -94,7 +94,7 @@ impl RamPages {
         })
         .await
         .expect("Hashing guest RAM doesn't panic");
-        hashed.map_err(|error| HaasDomainFault::Files {
+        hashed.map_err(|error| DomainFault::Files {
             path: PathBuf::from(format!("memfd:{MEMFD}")),
             error,
         })?;
@@ -110,7 +110,7 @@ impl RamPages {
         ram: &GuestRam,
         image: &RamImage,
         files: &VmFiles,
-    ) -> Result<(), HaasDomainFault> {
+    ) -> Result<(), DomainFault> {
         let memfd = ram.memfd.try_clone().expect("The memfd can be duplicated");
         let path = files.path(&image.file);
         let mut hashes = mem::take(&mut self.hashes);
@@ -139,7 +139,7 @@ impl RamImage {
         previous: Option<&RamImage>,
         bytes: u64,
         files: &mut VmFiles,
-    ) -> Result<RamImage, HaasDomainFault> {
+    ) -> Result<RamImage, DomainFault> {
         let file = match previous {
             Some(previous) => {
                 files
@@ -149,7 +149,7 @@ impl RamImage {
             None => {
                 let file = files.new_file(FileKind::RamImage);
                 let path = files.path(&file);
-                let failed = |error| HaasDomainFault::Files {
+                let failed = |error| DomainFault::Files {
                     path: path.clone(),
                     error,
                 };
@@ -164,15 +164,11 @@ impl RamImage {
     }
 
     /// Fills `ram`, all zero before, with the image.
-    pub(super) async fn load(
-        &self,
-        ram: &GuestRam,
-        files: &VmFiles,
-    ) -> Result<(), HaasDomainFault> {
+    pub(super) async fn load(&self, ram: &GuestRam, files: &VmFiles) -> Result<(), DomainFault> {
         let memfd = ram.memfd.try_clone().expect("The memfd can be duplicated");
         let path = files.path(&self.file);
         spawn_blocking(move || {
-            let failed = |error| HaasDomainFault::Files {
+            let failed = |error| DomainFault::Files {
                 path: path.clone(),
                 error,
             };
@@ -202,10 +198,10 @@ impl Run {
 
 /// Hashes every page of `ram`, and copies those whose hash isn't in `hashes` into `image` at the
 /// same offset, updating `hashes`.
-fn write_changed(ram: &File, image: &Path, hashes: &mut [u64]) -> Result<(), HaasDomainFault> {
+fn write_changed(ram: &File, image: &Path, hashes: &mut [u64]) -> Result<(), DomainFault> {
     let failed = |path: &Path| {
         let path = path.to_path_buf();
-        move |error: io::Error| HaasDomainFault::Files { path, error }
+        move |error: io::Error| DomainFault::Files { path, error }
     };
     let memfd = PathBuf::from(format!("memfd:{MEMFD}"));
     let runs = changed(ram, hashes).map_err(failed(&memfd))?;

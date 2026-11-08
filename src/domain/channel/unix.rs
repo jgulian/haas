@@ -3,10 +3,10 @@ use std::{os::fd::OwnedFd, path::Path};
 use socket2::Socket;
 use tokio::{net::UnixListener, sync::mpsc};
 
-use crate::domain::HaasDomainFault;
+use crate::domain::DomainFault;
 
-pub(crate) fn listen(path: &Path) -> Result<mpsc::Receiver<Socket>, HaasDomainFault> {
-    let listener = UnixListener::bind(path).map_err(|error| HaasDomainFault::Files {
+pub(crate) fn listen(path: &Path) -> Result<mpsc::Receiver<Socket>, DomainFault> {
+    let listener = UnixListener::bind(path).map_err(|error| DomainFault::Files {
         path: path.to_path_buf(),
         error,
     })?;

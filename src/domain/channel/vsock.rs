@@ -9,7 +9,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::domain::HaasDomainFault;
+use crate::domain::DomainFault;
 
 /// The vsock address that listens on every CID of the host.
 const ANY_CID: u32 = u32::MAX;
@@ -26,8 +26,8 @@ pub(crate) struct VsockListener {
 impl VsockListener {
     /// Before QEMU starts. It draws a CID whose port is free on this host, and listens on it
     /// until the connections it returns are dropped.
-    pub(crate) fn listen() -> Result<(VsockListener, mpsc::Receiver<Socket>), HaasDomainFault> {
-        let failed = |error| HaasDomainFault::Files {
+    pub(crate) fn listen() -> Result<(VsockListener, mpsc::Receiver<Socket>), DomainFault> {
+        let failed = |error| DomainFault::Files {
             path: "/dev/vhost-vsock".into(),
             error,
         };

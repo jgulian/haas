@@ -5,7 +5,7 @@ use std::{fs, io, os::unix::ffi::OsStrExt, path::Path};
 use tokio::process::Command;
 
 use super::run;
-use crate::domain::{Fault, GuestFault, HaasDomainFault};
+use crate::domain::{DomainFault, GuestFault};
 
 /// The label the guest mounts the disk by.
 const LABEL: &str = "workspace";
@@ -18,7 +18,7 @@ pub(super) async fn create(
     size: u64,
     uid: u32,
     gid: u32,
-) -> Result<(), Fault> {
+) -> Result<(), DomainFault> {
     let parent = path.parent().expect("A disk is in its VM's directory");
     let staging = tempfile::Builder::new()
         .prefix(".workspace-")
@@ -30,10 +30,10 @@ pub(super) async fn create(
         let mut extract = Command::new("tar");
         extract.arg("-xpzf").arg(archive).arg("-C").arg(&tree);
         run(&mut extract).await.map_err(|fault| match fault {
-            HaasDomainFault::Tool { stderr, .. } => {
-                Fault::Guest(GuestFault(format!("Archive: {stderr}")))
+            DomainFault::Tool { stderr, .. } => {
+                DomainFault::Guest(GuestFault(format!("Archive: {stderr}")))
             }
-            fault => Fault::Haas(fault),
+            fault => fault,
         })?;
     }
 
@@ -46,8 +46,7 @@ pub(super) async fn create(
         .arg("-d")
         .arg(&tree)
         .arg(path))
-    .await
-    .map_err(Fault::Haas)?;
+    .await?;
 
     // mkfs.ext4 copies the host's owners, so every file is given to the guest user.
     let mut script = Vec::new();
@@ -62,14 +61,13 @@ pub(super) async fn create(
         .arg("-f")
         .arg(&script_path)
         .arg(path))
-    .await
-    .map_err(Fault::Haas)?;
+    .await?;
     let errors = debugfs_errors(&output.stderr);
     if !errors.is_empty() {
-        return Err(Fault::Haas(HaasDomainFault::Tool {
+        return Err(DomainFault::Tool {
             command: "debugfs -w".into(),
             stderr: errors,
-        }));
+        });
     }
 
     Ok(())
@@ -83,7 +81,7 @@ fn owners(
     uid: u32,
     gid: u32,
     script: &mut Vec<u8>,
-) -> Result<(), Fault> {
+) -> Result<(), DomainFault> {
     let entries = fs::read_dir(directory).map_err(|error| files_failed(directory, error))?;
     for entry in entries {
         let entry = entry.map_err(|error| files_failed(directory, error))?;
@@ -108,10 +106,10 @@ fn owners(
 
 /// `path` as one debugfs argument. debugfs splits requests on whitespace and lines, and inside
 /// quotes `""` is a literal quote, so a name with a newline can't be addressed.
-fn quote(path: &Path) -> Result<Vec<u8>, Fault> {
+fn quote(path: &Path) -> Result<Vec<u8>, DomainFault> {
     let bytes = path.as_os_str().as_bytes();
     if bytes.contains(&b'\n') {
-        return Err(Fault::Guest(GuestFault(format!(
+        return Err(DomainFault::Guest(GuestFault(format!(
             "Archive: A file name has a newline: {}",
             path.display()
         ))));
@@ -138,9 +136,9 @@ fn debugfs_errors(stderr: &[u8]) -> String {
         .join("\n")
 }
 
-fn files_failed(path: &Path, error: io::Error) -> Fault {
-    Fault::Haas(HaasDomainFault::Files {
+fn files_failed(path: &Path, error: io::Error) -> DomainFault {
+    DomainFault::Files {
         path: path.into(),
         error,
-    })
+    }
 }

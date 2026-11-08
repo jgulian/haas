@@ -23,7 +23,7 @@ use self::{
     image::Image,
 };
 use super::{
-    Domain, Fault, HaasDomainFault,
+    Domain, DomainFault,
     capabilities::{Capabilities, Capability, GuestTools},
     channel::{Channels, CheckpointedReceiver, CheckpointedSender, unix},
     network_relay::NetworkRelay,
@@ -56,7 +56,7 @@ struct FirecrackerSave {
 }
 
 impl FirecrackerVm {
-    async fn checkpoint(&mut self) -> Result<FirecrackerSave, Fault> {
+    async fn checkpoint(&mut self) -> Result<FirecrackerSave, DomainFault> {
         let number = self.saves;
         self.saves += 1;
         let save = FirecrackerSave {
@@ -64,27 +64,20 @@ impl FirecrackerVm {
             memory: self.directory.join(format!("memory-{number}")),
         };
 
-        self.api
-            .set_state(VmState::Paused)
-            .await
-            .map_err(Fault::Haas)?;
+        self.api.set_state(VmState::Paused).await?;
         self.api
             .create_snapshot(&save.snapshot, &save.memory)
-            .await
-            .map_err(Fault::Haas)?;
+            .await?;
 
         Ok(save)
     }
 
-    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
-        self.api
-            .set_state(VmState::Resumed)
-            .await
-            .map_err(Fault::Haas)?;
+    async fn resume(&mut self, at: SystemTime) -> Result<(), DomainFault> {
+        self.api.set_state(VmState::Resumed).await?;
 
         let mut shell = self.shell.lock().await;
 
-        set_clock(&mut *shell, at).await.map_err(Fault::Guest)
+        set_clock(&mut *shell, at).await.map_err(DomainFault::Guest)
     }
 }
 
@@ -96,7 +89,7 @@ impl Domain for FirecrackerVm {
         specification: &FirecrackerSpecification,
         directory: &Path,
         at: SystemTime,
-    ) -> Result<FirecrackerVm, Fault> {
+    ) -> Result<FirecrackerVm, DomainFault> {
         let image = Image::open(&specification.image);
         let socket = directory.join("firecracker.socket");
         let config = directory.join("firecracker.json");
@@ -104,10 +97,9 @@ impl Domain for FirecrackerVm {
         let vsock = directory.join("vsock.socket");
         let failed = |path: &Path| {
             let path = path.to_path_buf();
-            move |error| Fault::Haas(HaasDomainFault::Files { path, error })
+            move |error| DomainFault::Files { path, error }
         };
-        let connections = unix::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))
-            .map_err(Fault::Haas)?;
+        let connections = unix::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))?;
         let channels = Channels::start(connections);
         let mut json = image.config();
         json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": vsock });
@@ -136,10 +128,16 @@ impl Domain for FirecrackerVm {
             .stderr(stderr)
             .kill_on_drop(true)
             .spawn()
-            .map_err(|error| Fault::Haas(HaasDomainFault::Spawn(error)))?;
-        let mut shell = ConsoleShell::start(console).await.map_err(Fault::Guest)?;
-        set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
-        Channels::install(&mut shell).await.map_err(Fault::Guest)?;
+            .map_err(DomainFault::Spawn)?;
+        let mut shell = ConsoleShell::start(console)
+            .await
+            .map_err(DomainFault::Guest)?;
+        set_clock(&mut shell, at)
+            .await
+            .map_err(DomainFault::Guest)?;
+        Channels::install(&mut shell)
+            .await
+            .map_err(DomainFault::Guest)?;
         let mut capabilities = Capabilities::default();
         let (to_guest, from_guest) = channels.open(GuestTools::channel());
         capabilities.add_guest_tools(GuestTools::attach(to_guest, from_guest, None));
@@ -148,11 +146,11 @@ impl Domain for FirecrackerVm {
         capabilities
             .install(&mut shell)
             .await
-            .map_err(Fault::Guest)?;
+            .map_err(DomainFault::Guest)?;
         capabilities
             .start(&mut shell, GUEST_LOG)
             .await
-            .map_err(Fault::Guest)?;
+            .map_err(DomainFault::Guest)?;
 
         Ok(FirecrackerVm {
             child,

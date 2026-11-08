@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use super::save::QemuVersion;
-use crate::domain::{Fault, GuestFault, HaasDomainFault};
+use crate::domain::{DomainFault, GuestFault};
 
 /// QEMU's control protocol: commands, replies and events.
 pub(super) struct Qmp {
@@ -44,12 +44,12 @@ type Pending = HashMap<u64, oneshot::Sender<Value>>;
 
 impl Qmp {
     /// Waits for the greeting.
-    pub(super) async fn start(socket: UnixStream) -> Result<(Qmp, QemuVersion), Fault> {
+    pub(super) async fn start(socket: UnixStream) -> Result<(Qmp, QemuVersion), DomainFault> {
         let (reader, writer) = socket.into_split();
         let mut lines = BufReader::new(reader).lines();
-        let greeting = next_message(&mut lines)
-            .await
-            .ok_or_else(|| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
+        let greeting = next_message(&mut lines).await.ok_or_else(|| {
+            DomainFault::Guest(GuestFault("Exited: its QMP socket closed".into()))
+        })?;
         let version = serde_json::from_value(greeting["QMP"]["version"]["qemu"].clone())
             .expect("QEMU's greeting names its version");
 
@@ -66,7 +66,7 @@ impl Qmp {
         Ok((qmp, version))
     }
 
-    pub(super) async fn execute<C: QmpCommand>(&self, command: C) -> Result<C::Reply, Fault> {
+    pub(super) async fn execute<C: QmpCommand>(&self, command: C) -> Result<C::Reply, DomainFault> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (replied, reply) = oneshot::channel();
         self.pending.lock().await.insert(id, replied);
@@ -77,17 +77,17 @@ impl Qmp {
         writer
             .write_all(line.as_bytes())
             .await
-            .map_err(|_| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
+            .map_err(|_| DomainFault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
         drop(writer);
 
         let reply = reply
             .await
-            .map_err(|_| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
+            .map_err(|_| DomainFault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
         if let Some(error) = reply.get("error") {
-            return Err(Fault::Haas(HaasDomainFault::Qemu {
+            return Err(DomainFault::Qemu {
                 command: C::NAME.into(),
                 error: error.to_string(),
-            }));
+            });
         }
 
         Ok(serde_json::from_value(reply["return"].clone())
@@ -315,7 +315,7 @@ impl QmpEvents {
     pub(super) async fn until(
         &mut self,
         wanted: impl Fn(&QmpEvent) -> bool,
-    ) -> Result<QmpEvent, Fault> {
+    ) -> Result<QmpEvent, DomainFault> {
         loop {
             match self.events.recv().await {
                 Ok(event) if wanted(&event) => return Ok(event),
@@ -324,7 +324,7 @@ impl QmpEvents {
                     panic!("A subscriber reads QEMU's events as they come")
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    return Err(Fault::Guest(GuestFault(
+                    return Err(DomainFault::Guest(GuestFault(
                         "Exited: its QMP socket closed".into(),
                     )));
                 }

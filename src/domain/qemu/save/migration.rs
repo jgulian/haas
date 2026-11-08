@@ -5,11 +5,11 @@ use std::path::Path;
 use super::super::qmp::{
     Capability, Migrate, MigrateIncoming, MigrateSetCapabilities, Qmp, QmpCommand, QmpEvents,
 };
-use crate::domain::{Fault, HaasDomainFault};
+use crate::domain::DomainFault;
 
 /// Writes the stopped guest's device state to `path`. The guest's RAM is shared, so migration
 /// leaves it out, and a save keeps it itself.
-pub(crate) async fn save_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
+pub(crate) async fn save_devices(qmp: &Qmp, path: &Path) -> Result<(), DomainFault> {
     let mut events = start(qmp).await?;
     qmp.execute(Migrate { uri: uri(path) }).await?;
 
@@ -17,7 +17,7 @@ pub(crate) async fn save_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
 }
 
 /// Reads the device state at `path` into a QEMU started to wait for it, which stays paused.
-pub(crate) async fn load_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
+pub(crate) async fn load_devices(qmp: &Qmp, path: &Path) -> Result<(), DomainFault> {
     let mut events = start(qmp).await?;
     qmp.execute(MigrateIncoming { uri: uri(path) }).await?;
 
@@ -25,7 +25,7 @@ pub(crate) async fn load_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
 }
 
 /// Leaves the shared RAM out of migrations, and turns on their events, which it returns.
-async fn start(qmp: &Qmp) -> Result<QmpEvents, Fault> {
+async fn start(qmp: &Qmp) -> Result<QmpEvents, DomainFault> {
     let capabilities = MigrateSetCapabilities {
         capabilities: [
             Capability {
@@ -52,7 +52,7 @@ fn uri(path: &Path) -> String {
 }
 
 /// Waits for the migration `command` started to finish.
-async fn finished(events: &mut QmpEvents, command: &str) -> Result<(), Fault> {
+async fn finished(events: &mut QmpEvents, command: &str) -> Result<(), DomainFault> {
     let ended = events
         .until(|event| {
             event.event == "MIGRATION"
@@ -63,10 +63,10 @@ async fn finished(events: &mut QmpEvents, command: &str) -> Result<(), Fault> {
         })
         .await?;
     if ended.data["status"] != "completed" {
-        return Err(Fault::Haas(HaasDomainFault::Qemu {
+        return Err(DomainFault::Qemu {
             command: command.into(),
             error: ended.data.to_string(),
-        }));
+        });
     }
 
     Ok(())
