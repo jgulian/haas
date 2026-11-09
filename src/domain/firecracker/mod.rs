@@ -26,8 +26,9 @@ use super::{
     Domain, DomainControl, DomainDrive, DomainFault, DomainSpecification, Fault,
     capabilities::{Capabilities, Capability},
     channel::{Channels, CheckpointedReceiver, CheckpointedSender, unix},
+    disk::{Drive, copy_file},
     set_clock,
-    shell::{ConsoleShell, GuestCommand, GuestShell},
+    shell::ConsoleShell,
     socket_pair,
 };
 
@@ -39,6 +40,7 @@ pub(crate) struct FirecrackerVm {
     control: FirecrackerControl,
     capabilities: Capabilities,
     image: PathBuf,
+    disk: PathBuf,
     directory: PathBuf,
     saves: u64,
     state: FirecrackerState,
@@ -136,6 +138,7 @@ impl FirecrackerState {
 #[derive(Clone)]
 pub(crate) struct FirecrackerControl {
     channels: Arc<Channels>,
+    drive: Drive,
 }
 
 impl DomainControl for FirecrackerControl {
@@ -147,7 +150,11 @@ impl DomainControl for FirecrackerControl {
     }
 
     fn drive(&mut self) -> Option<&mut dyn DomainDrive> {
-        unimplemented!("A Firecracker VM's drive")
+        if self.drive.is_online() {
+            return None;
+        }
+
+        Some(&mut self.drive)
     }
 }
 
@@ -161,9 +168,17 @@ impl Domain for FirecrackerVm {
         mut capabilities: Capabilities,
         directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {
+        let disk = directory.join("rootfs.ext4");
+        let (source, target) = (Image::open(&specification.image).rootfs, disk.clone());
+        tokio::task::spawn_blocking(move || copy_file(&source, &target))
+            .await
+            .expect("Copying a file doesn't panic")
+            .map_err(Fault::Haas)?;
+
         capabilities.setup(&mut specification);
         let control = FirecrackerControl {
             channels: Arc::new(Channels::new(specification.channels)),
+            drive: Drive::new(disk.clone()),
         };
         capabilities.attach(&control);
 
@@ -171,6 +186,7 @@ impl Domain for FirecrackerVm {
             control,
             capabilities,
             image: specification.image,
+            disk,
             directory: directory.to_path_buf(),
             saves: 0,
             state: FirecrackerState::Created,
@@ -194,6 +210,7 @@ impl Domain for FirecrackerVm {
                 unimplemented!("Booting a Firecracker VM again after a shutdown")
             }
         }
+        self.control.drive.set_online(true);
         let image = Image::open(&self.image);
         let directory = &self.directory;
         let socket = directory.join("firecracker.socket");
@@ -203,7 +220,7 @@ impl Domain for FirecrackerVm {
         let connections = unix::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))
             .map_err(Fault::Haas)?;
         self.control.channels.route(connections);
-        let mut json = image.config();
+        let mut json = image.config(&self.disk);
         json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": vsock });
         let json = serde_json::to_vec(&json).expect("A config is JSON");
         tokio::fs::write(&config, json)
@@ -255,20 +272,13 @@ impl Domain for FirecrackerVm {
     /// Reboots the guest, which ends Firecracker, and waits for it to exit.
     async fn shutdown(&mut self) -> Result<(), Fault> {
         let running = self.state.running();
-        let reboot = GuestCommand::new(&["reboot"]);
-        running
-            .shell
-            .lock()
-            .await
-            .run(&reboot)
-            .await
-            .and_then(|output| output.succeeded(&reboot))
-            .map_err(Fault::Guest)?;
+        running.api.send_ctrl_alt_del().await.map_err(Fault::Haas)?;
         running.child.wait().await.map_err(|error| {
             Fault::Haas(DomainFault(format!("firecracker: Waiting failed: {error}")))
         })?;
 
         self.state = FirecrackerState::ShutDown;
+        self.control.drive.set_online(false);
 
         Ok(())
     }

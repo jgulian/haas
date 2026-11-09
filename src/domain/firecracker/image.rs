@@ -6,7 +6,7 @@ const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1";
 
 pub(super) struct Image {
     kernel: PathBuf,
-    rootfs: PathBuf,
+    pub(super) rootfs: PathBuf,
 }
 
 impl Image {
@@ -17,7 +17,7 @@ impl Image {
         }
     }
 
-    pub(super) fn config(&self) -> Value {
+    pub(super) fn config(&self, disk: &Path) -> Value {
         json!({
             "boot-source": {
                 "kernel_image_path": self.kernel,
@@ -25,9 +25,9 @@ impl Image {
             },
             "drives": [{
                 "drive_id": "rootfs",
-                "path_on_host": self.rootfs,
+                "path_on_host": disk,
                 "is_root_device": true,
-                "is_read_only": true,
+                "is_read_only": false,
             }],
         })
     }

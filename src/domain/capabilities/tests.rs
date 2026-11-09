@@ -1,13 +1,15 @@
-use std::time::SystemTime;
+use std::{path::Path, time::SystemTime};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use super::{Capabilities, Capability, SessionControl};
+use super::{
+    Capabilities, Capability, GuestTools, SessionControl, guest_tools::tests::run_to_exit,
+};
 use crate::{
     domain::{
-        Domain, DomainControl, DomainSpecification, GuestFault, PROGRAMS,
+        Domain, DomainControl, DomainSpecification, DriveError, GuestFault, PROGRAMS,
         channel::{CheckpointedReceiver, CheckpointedSender, Sent},
         shell::{GuestCommand, GuestShell},
     },
@@ -91,6 +93,79 @@ async fn an_added_capability_s_program_echoes_the_host<D: Domain>(specification:
     assert_eq!(echoed, Some(Sent::Message(json!({"echo": "hi"}))));
 }
 
+async fn a_file_put_on_the_drive_before_boot_is_in_the_guest<D: Domain>(
+    specification: D::Specification,
+) {
+    let scratch = testing::scratch();
+    let mut vm = D::create(specification, Capabilities::new(), scratch.path())
+        .await
+        .unwrap();
+    vm.control()
+        .drive()
+        .unwrap()
+        .write(Path::new("/root/note.txt"), b"from the host")
+        .unwrap();
+
+    vm.boot(SystemTime::now()).await.unwrap();
+    let guest_tools = vm.get_capability::<GuestTools>().unwrap();
+    let cat = guest_tools
+        .shell(&["cat", "/root/note.txt"])
+        .await
+        .unwrap()
+        .unwrap();
+    let read = run_to_exit(guest_tools, cat, b"").await;
+    vm.kill().await;
+
+    assert_eq!(read, (b"from the host".to_vec(), 0));
+}
+
+async fn a_file_the_guest_writes_is_on_the_drive_after_shutdown<D: Domain>(
+    specification: D::Specification,
+) {
+    let scratch = testing::scratch();
+    let mut vm = D::create(specification, Capabilities::new(), scratch.path())
+        .await
+        .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
+    let guest_tools = vm.get_capability::<GuestTools>().unwrap();
+    let echo = guest_tools
+        .shell(&["sh", "-c", "echo from the guest > /root/note.txt"])
+        .await
+        .unwrap()
+        .unwrap();
+    let wrote = run_to_exit(guest_tools, echo, b"").await;
+
+    vm.shutdown().await.unwrap();
+    let read = vm
+        .control()
+        .drive()
+        .unwrap()
+        .read(Path::new("/root/note.txt"))
+        .unwrap();
+    vm.kill().await;
+
+    assert_eq!(wrote, (Vec::new(), 0));
+    assert_eq!(read, b"from the guest\n");
+}
+
+async fn reading_a_file_the_drive_doesnt_have_is_not_found<D: Domain>(
+    specification: D::Specification,
+) {
+    let scratch = testing::scratch();
+    let mut vm = D::create(specification, Capabilities::new(), scratch.path())
+        .await
+        .unwrap();
+
+    let read = vm
+        .control()
+        .drive()
+        .unwrap()
+        .read(Path::new("/root/missing.txt"));
+    vm.kill().await;
+
+    assert!(matches!(read, Err(DriveError::NotFound)), "{read:?}");
+}
+
 mod firecracker {
     use crate::{
         domain::{FirecrackerSpecification, FirecrackerVm},
@@ -102,5 +177,66 @@ mod firecracker {
         let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
 
         super::an_added_capability_s_program_echoes_the_host::<FirecrackerVm>(specification).await;
+    }
+
+    #[tokio::test]
+    async fn a_file_put_on_the_drive_before_boot_is_in_the_guest() {
+        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+
+        super::a_file_put_on_the_drive_before_boot_is_in_the_guest::<FirecrackerVm>(specification)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_file_the_guest_writes_is_on_the_drive_after_shutdown() {
+        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+
+        super::a_file_the_guest_writes_is_on_the_drive_after_shutdown::<FirecrackerVm>(
+            specification,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reading_a_file_the_drive_doesnt_have_is_not_found() {
+        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+
+        super::reading_a_file_the_drive_doesnt_have_is_not_found::<FirecrackerVm>(specification)
+            .await;
+    }
+}
+
+mod qemu {
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    use crate::{
+        domain::{QemuSpecification, QemuVm, Resources},
+        testing,
+    };
+
+    fn specification() -> QemuSpecification {
+        let resources = Resources {
+            cpus: NonZeroU16::MIN,
+            memory_mib: NonZeroU32::new(256).unwrap(),
+            disk_gib: NonZeroU32::MIN,
+        };
+
+        QemuSpecification::new(testing::alpine_ubuntu(), None, resources)
+    }
+
+    #[tokio::test]
+    async fn a_file_put_on_the_drive_before_boot_is_in_the_guest() {
+        super::a_file_put_on_the_drive_before_boot_is_in_the_guest::<QemuVm>(specification()).await;
+    }
+
+    #[tokio::test]
+    async fn a_file_the_guest_writes_is_on_the_drive_after_shutdown() {
+        super::a_file_the_guest_writes_is_on_the_drive_after_shutdown::<QemuVm>(specification())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reading_a_file_the_drive_doesnt_have_is_not_found() {
+        super::reading_a_file_the_drive_doesnt_have_is_not_found::<QemuVm>(specification()).await;
     }
 }

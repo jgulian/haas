@@ -1,5 +1,6 @@
 ::sysinit:/bin/mount -t proc proc /proc
-::sysinit:/bin/mount -t tmpfs tmpfs /tmp
-::sysinit:/bin/mount -t tmpfs tmpfs /opt
 ::sysinit:/sbin/ip link set lo up
 ttyS0::respawn:/bin/sh -c 'echo haas-shell-ready; exec sh'
+::ctrlaltdel:/sbin/reboot
+::shutdown:/usr/bin/python3 -B /usr/local/bin/stop_processes.py
+::shutdown:/bin/mount -o remount,ro /dev/root /

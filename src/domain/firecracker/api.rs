@@ -34,6 +34,13 @@ impl Api {
         Ok(())
     }
 
+    pub(super) async fn send_ctrl_alt_del(&self) -> Result<(), DomainFault> {
+        let body = json!({ "action_type": "SendCtrlAltDel" });
+        self.send(Method::PUT, "/actions", Some(body)).await?;
+
+        Ok(())
+    }
+
     pub(super) async fn create_snapshot(
         &self,
         snapshot: &Path,

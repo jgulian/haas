@@ -16,9 +16,9 @@ use tokio::task::spawn_blocking;
 
 use super::{
     command::FdTable,
-    files::{FileKind, FileName, VmFiles, copy_data},
+    files::{FileKind, FileName, VmFiles},
 };
-use crate::domain::DomainFault;
+use crate::domain::{DomainFault, disk::copy_data};
 
 /// The host's page size, in which QEMU maps a memfd's RAM.
 const PAGE: usize = 4096;
