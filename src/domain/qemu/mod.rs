@@ -75,11 +75,6 @@ struct RunningQemu {
 }
 
 impl QemuVm {
-    /// Resolves if the guest stops on its own.
-    pub(crate) async fn exited(&mut self) -> Fault {
-        unimplemented!()
-    }
-
     pub(crate) async fn kill(self) {
         if let QemuState::Running(mut running) = self.state {
             running.child.kill().await.expect("QEMU can be killed");

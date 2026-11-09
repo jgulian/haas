@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use sqlx::{Type, query, query_as, query_scalar};
+use sqlx::{Type, postgres::PgListener, query, query_as, query_scalar};
 
 use super::Database;
 use crate::coordinator::leasing::{AgentId, EndReason, LeaseTarget, WorkspaceId};
@@ -154,6 +154,19 @@ impl Database {
             target: kind.lease_target(instance),
             fence,
         })
+    }
+
+    /// A listener on `free_lease`, which a commit sends when a lease may have become free to take.
+    pub(crate) async fn listen_for_free_leases(&self) -> PgListener {
+        let mut listener = PgListener::connect_with(&self.pool)
+            .await
+            .expect("Postgres is reachable");
+        listener
+            .listen("free_lease")
+            .await
+            .expect("Postgres is reachable");
+
+        listener
     }
 
     pub(crate) async fn renew_lease(&self, instance: i64, fence: i64) -> bool {

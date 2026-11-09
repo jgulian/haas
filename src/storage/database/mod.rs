@@ -23,6 +23,7 @@ pub(crate) fn connect_options_from_env() -> PgConnectOptions {
     PgConnectOptions::from_str(&url).expect("HAAS_POSTGRES_URL is a Postgres URL")
 }
 
+#[derive(Clone)]
 pub(crate) struct Database {
     pool: PgPool,
 }

@@ -6,9 +6,13 @@
 
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, mpsc::Receiver};
+use tokio::sync::{
+    Mutex,
+    mpsc::{self, Receiver, Sender},
+};
 
 use super::leasing::Lease;
+use crate::{service::tunnel::manager::TunnelManager, storage::database::Database};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkerKind {
@@ -21,9 +25,29 @@ pub(crate) enum WorkerKind {
 pub(crate) struct WorkerHandle {
     room: Arc<Mutex<WorkerKind>>,
     leases: Arc<Mutex<Receiver<Lease>>>,
+    pub(super) database: Database,
+    pub(super) tunnels: TunnelManager,
 }
 
 impl WorkerHandle {
+    pub(super) fn new(
+        database: Database,
+        tunnels: TunnelManager,
+        worker: i64,
+        kind: WorkerKind,
+    ) -> WorkerHandle {
+        let (lease_sender, leases) = mpsc::channel(1);
+        let handle = WorkerHandle {
+            room: Arc::new(Mutex::new(kind)),
+            leases: Arc::new(Mutex::new(leases)),
+            database,
+            tunnels,
+        };
+        tokio::spawn(take_leases(worker, handle.clone(), lease_sender));
+
+        handle
+    }
+
     pub(crate) async fn next(&self) -> Lease {
         let mut leases = self.leases.lock().await;
 
@@ -31,5 +55,29 @@ impl WorkerHandle {
             .recv()
             .await
             .expect("A registered worker's leases never stop")
+    }
+}
+
+async fn take_leases(worker: i64, handle: WorkerHandle, leases: Sender<Lease>) {
+    let mut free_leases = handle.database.listen_for_free_leases().await;
+    let mut event_senders = Vec::new();
+    loop {
+        while let Some(taken) = handle.database.take_lease(worker).await {
+            let (event_sender, events) = mpsc::channel(1);
+            event_senders.push(event_sender);
+            let lease = Lease::new(
+                handle.clone(),
+                taken.session,
+                taken.target,
+                taken.fence as u64,
+                events,
+            );
+            leases
+                .send(lease)
+                .await
+                .expect("The handle this holds keeps its leases open");
+        }
+
+        free_leases.recv().await.expect("Postgres is reachable");
     }
 }

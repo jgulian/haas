@@ -9,4 +9,4 @@ mod requests;
 mod responses;
 mod streams;
 
-pub(super) use self::{items::*, requests::*, responses::*, streams::*};
+pub(crate) use self::{items::*, requests::*, responses::*, streams::*};

@@ -8,8 +8,9 @@ use tokio::sync::mpsc::Receiver;
 use super::{
     checkpoint::{Checkpoint, CheckpointId},
     registry::WorkerHandle,
-    transport::{Stream, StreamFull},
+    transport::StreamFull,
 };
+use crate::{service::tunnel::Tunnel, storage::database::streams::StreamSide};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceId(pub(crate) u64);
@@ -21,6 +22,15 @@ pub(crate) struct AgentId(pub(crate) u64);
 pub(crate) enum LeaseTarget {
     Workspace(WorkspaceId),
     Agent(AgentId),
+}
+
+impl LeaseTarget {
+    fn instance_id(self) -> i64 {
+        match self {
+            LeaseTarget::Workspace(WorkspaceId(instance))
+            | LeaseTarget::Agent(AgentId(instance)) => instance as i64,
+        }
+    }
 }
 
 pub(crate) enum LeaseEvent {
@@ -49,18 +59,42 @@ pub(crate) enum CheckpointError {
 
 pub(crate) struct Lease {
     worker: WorkerHandle,
+    metadata: LeaseMetadata,
+}
+
+struct LeaseMetadata {
+    session: i64,
     target: LeaseTarget,
     fence: u64,
     events: Receiver<LeaseEvent>,
 }
 
 impl Lease {
+    pub(super) fn new(
+        worker: WorkerHandle,
+        session: i64,
+        target: LeaseTarget,
+        fence: u64,
+        events: Receiver<LeaseEvent>,
+    ) -> Lease {
+        Lease {
+            worker,
+            metadata: LeaseMetadata {
+                session,
+                target,
+                fence,
+                events,
+            },
+        }
+    }
+
     pub(crate) fn target(&self) -> LeaseTarget {
-        self.target
+        self.metadata.target
     }
 
     pub(crate) async fn next(&mut self) -> LeaseEvent {
-        self.events
+        self.metadata
+            .events
             .recv()
             .await
             .expect("A held lease's events never stop")
@@ -70,8 +104,29 @@ impl Lease {
         Checkpoint::new(self, id)
     }
 
-    pub(crate) async fn open_stream(&mut self, name: &str) -> Result<Stream, StreamFull> {
-        unimplemented!("open_stream: this tree has no storage::database to store it in");
+    pub(crate) async fn open_stream(&self, name: &str) -> Result<Tunnel, StreamFull> {
+        let session = self.metadata.session;
+        let listened = self.worker.tunnels.listen(session, name);
+        match self
+            .worker
+            .database
+            .open_stream(self.metadata.target.instance_id(), name)
+            .await?
+        {
+            StreamSide::First => Ok(listened),
+            StreamSide::Second => {
+                let first_end = self
+                    .worker
+                    .database
+                    .first_end_address(session, name)
+                    .await
+                    .expect("The stream's first end is held by a worker")
+                    .parse()
+                    .expect("A worker registers a socket address");
+
+                Ok(self.worker.tunnels.open(first_end, session, name))
+            }
+        }
     }
 
     pub(crate) async fn request_checkpoint(&mut self, frozen: bool) {

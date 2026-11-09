@@ -1,0 +1,42 @@
+use std::time::SystemTime;
+
+use super::controller::Controller;
+use crate::{
+    coordinator::{leasing::Lease}, domain::Fault,
+};
+
+/// What a worker keeps for the participants it runs, and what creates the one each lease holds.
+pub(super) trait Manager: Sized {
+    type Participant: Participant<Manager = Self>;
+
+    /// The participant `lease` holds, before it's booted or restored.
+    async fn create(&self, lease: &Lease) -> Self::Participant;
+
+    async fn restore(&self, remote_checkpoint_root: &str) -> Self::Participant;
+}
+
+/// A workspace or an agent, for as long as one lease holds it. It starts with `boot`, or with
+/// `restore` from a checkpoint, runs, and is paused for each local checkpoint until it's resumed
+/// or killed.
+pub(super) trait Participant: Sized {
+    type Manager: Manager<Participant = Self>;
+
+    /// Returns running, with the guest's clock at `at`.
+    async fn boot(&mut self, at: SystemTime) -> Result<(), Fault>;
+
+    /// Runs until `incoming` closes, or returns the fault that stopped it, the VM stopping
+    /// included.
+    async fn run(
+        &self,
+        participant_controller: Controller
+    ) -> Result<(), Fault>;
+
+    /// Pauses and puts its checkpoint under `remote_checkpoint_root`. It stays paused until
+    /// `resume`.
+    async fn pause_and_checkpoint(&self, remote_checkpoint_root: &str) -> Result<(), Fault>;
+
+    /// Resumes the paused participant, with the guest's clock set to `at`.
+    async fn resume(&self, at: SystemTime) -> Result<(), Fault>;
+
+    async fn kill(self);
+}

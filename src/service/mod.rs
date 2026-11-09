@@ -1,14 +1,23 @@
+#[cfg(test)]
+mod tests;
+
+mod participant;
+mod controller;
+mod harness;
+pub(crate) mod tunnel;
+mod workspace;
+
 use crate::coordinator::{
     Coordinator,
     checkpoint::CheckpointId,
-    leasing::{CheckpointError, EndReason, Lease, LeaseEvent},
+    leasing::{EndReason, Lease, LeaseEvent},
     registry::WorkerKind,
 };
 
-pub(crate) async fn serve(memory_gbs: u64, cpus: u64) {
+pub(crate) async fn serve(worker_kind: WorkerKind) {
     let coordinator = Coordinator::from_env().await;
     let worker = coordinator
-        .register(WorkerKind::Workspace { memory_gbs, cpus })
+        .register(worker_kind)
         .await;
 
     loop {
@@ -40,12 +49,4 @@ async fn handle_checkpoint(lease: &mut Lease, id: CheckpointId) -> Option<EndRea
 
     unimplemented!("taking a local checkpoint: the workspace has no VM yet");
 
-    match checkpoint.finish().await {
-        Ok(Some(_)) => None,
-        Ok(None) => Some(EndReason::Frozen),
-        Err(CheckpointError::LeaseLost) => Some(EndReason::Lost),
-        Err(CheckpointError::Abandoned) => {
-            unimplemented!("abandoned checkpoint: the lease has no restore event yet");
-        }
-    }
 }
