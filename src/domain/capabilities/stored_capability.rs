@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Capability, SessionControl, VmControl};
-use crate::domain::{DomainSpecification, GuestFault, shell::GuestShell};
+use super::{Capability, SessionControl};
+use crate::domain::{DomainControl, DomainSpecification, GuestFault, shell::GuestShell};
 
 #[async_trait]
 pub(super) trait StoredCapability: Any + Send + Sync {
@@ -16,7 +16,7 @@ pub(super) trait StoredCapability: Any + Send + Sync {
     fn attach(
         &mut self,
         state: Option<Value>,
-        vm_control: Box<dyn VmControl>,
+        domain_control: Box<dyn DomainControl>,
         session_control: Box<dyn SessionControl>,
     );
 
@@ -42,13 +42,13 @@ impl<C: Capability> StoredCapability for C {
     fn attach(
         &mut self,
         state: Option<Value>,
-        vm_control: Box<dyn VmControl>,
+        domain_control: Box<dyn DomainControl>,
         session_control: Box<dyn SessionControl>,
     ) {
         let state = state.map(|state| {
             serde_json::from_value(state).expect("A capability's save is one it made")
         });
-        Capability::attach(self, state, vm_control, session_control);
+        Capability::attach(self, state, domain_control, session_control);
     }
 
     async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {

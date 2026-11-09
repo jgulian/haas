@@ -7,8 +7,8 @@ use tokio::sync::Mutex;
 
 use super::{EXEC_SERVER, app_server::PORT};
 use crate::domain::{
-    Capability, CheckpointedReceiver, CheckpointedSender, DomainSpecification, GuestCommand,
-    GuestFault, GuestShell, PROGRAMS, Sent, SessionControl, VmControl,
+    Capability, CheckpointedReceiver, CheckpointedSender, DomainControl, DomainSpecification,
+    GuestCommand, GuestFault, GuestShell, PROGRAMS, Sent, SessionControl,
 };
 
 const HOME: &str = "/opt/haas/codex";
@@ -54,7 +54,7 @@ impl Capability for AppServerProgram {
     fn attach(
         &mut self,
         _state: Option<()>,
-        _vm_control: Box<dyn VmControl>,
+        _domain_control: Box<dyn DomainControl>,
         _session_control: Box<dyn SessionControl>,
     ) {
     }
@@ -103,10 +103,10 @@ impl Capability for ExecServerProgram {
     fn attach(
         &mut self,
         _state: Option<()>,
-        vm_control: Box<dyn VmControl>,
+        domain_control: Box<dyn DomainControl>,
         _session_control: Box<dyn SessionControl>,
     ) {
-        let (to_guest, from_guest) = vm_control.connect_channel(EXEC_SERVER);
+        let (to_guest, from_guest) = domain_control.connect_channel(EXEC_SERVER);
         self.to_guest = Some(Mutex::new(to_guest));
         self.from_guest = Some(Mutex::new(from_guest));
     }

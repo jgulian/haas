@@ -17,6 +17,7 @@ use crate::domain::{GuestFault, GuestShell, PROGRAMS};
 
 /// The host side of every channel to one guest.
 pub(crate) struct Channels {
+    recorded: Vec<String>,
     /// One `Link` task per channel, and the task routing connections to them.
     routes: Mutex<Vec<JoinHandle<()>>>,
     /// Where the router hands each channel's connections.
@@ -35,17 +36,21 @@ impl Channels {
     }
 
     /// With no channels yet. Each one starts when it's opened.
-    pub(crate) fn start(connections: mpsc::Receiver<Socket>) -> Channels {
+    pub(crate) fn new(recorded: Vec<String>) -> Channels {
         let (faults, ended) = mpsc::unbounded_channel();
-        let links = Arc::new(Mutex::new(HashMap::new()));
-        let router = report(route(connections, links.clone()), faults.clone());
 
         Channels {
-            routes: Mutex::new(vec![router]),
-            links,
+            recorded,
+            routes: Mutex::new(Vec::new()),
+            links: Arc::new(Mutex::new(HashMap::new())),
             faults,
             ended,
         }
+    }
+
+    pub(crate) fn route(&self, connections: mpsc::Receiver<Socket>) {
+        let router = report(route(connections, self.links.clone()), self.faults.clone());
+        self.routes.lock().unwrap().push(router);
     }
 
     /// Once per name, before the guest opens it. A message on the sender reaches the guest once,
@@ -55,6 +60,10 @@ impl Channels {
         &self,
         name: &str,
     ) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>) {
+        assert!(
+            self.recorded.iter().any(|recorded| recorded == name),
+            "Channel {name:?} is one a capability recorded"
+        );
         let (sockets, sockets_in) = mpsc::channel(1);
         let (to_guest, outgoing) = checkpointed_spsc::channel();
         let (incoming, from_guest) = checkpointed_spsc::channel();

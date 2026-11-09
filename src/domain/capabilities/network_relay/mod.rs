@@ -17,9 +17,9 @@ pub(crate) use self::{
     route::{Destination, HostPattern, Match, Route, Routed},
     stream::RelayStream,
 };
-use super::{Capability, SessionControl, VmControl};
+use super::{Capability, SessionControl};
 use crate::domain::{
-    DomainSpecification, GuestFault, PROGRAMS,
+    DomainControl, DomainSpecification, GuestFault, PROGRAMS,
     shell::{GuestCommand, GuestShell},
 };
 
@@ -147,10 +147,10 @@ impl Capability for NetworkRelay {
     fn attach(
         &mut self,
         _state: Option<()>,
-        vm_control: Box<dyn VmControl>,
+        domain_control: Box<dyn DomainControl>,
         _session_control: Box<dyn SessionControl>,
     ) {
-        let (to_guest, from_guest) = vm_control.connect_channel(CHANNEL);
+        let (to_guest, from_guest) = domain_control.connect_channel(CHANNEL);
         let commanded = self
             .unattached_commands
             .take()

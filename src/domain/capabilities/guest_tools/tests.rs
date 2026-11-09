@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use super::GuestTools;
 use crate::{
     domain::{
-        Capabilities, Domain, DomainSpecification,
+        Capabilities, Domain,
         firecracker::{FirecrackerSpecification, FirecrackerVm},
     },
     testing,
@@ -12,11 +12,11 @@ use crate::{
 #[tokio::test]
 async fn guest_tools_run_a_command_and_give_its_output() {
     let scratch = testing::scratch();
-    let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-    specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
+    let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
 
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
     let id = guest_tools.shell(&["echo", "hi"]).await.unwrap().unwrap();
@@ -29,11 +29,11 @@ async fn guest_tools_run_a_command_and_give_its_output() {
 #[tokio::test]
 async fn guest_tools_run_commands_in_parallel() {
     let scratch = testing::scratch();
-    let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-    specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
+    let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
 
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
     let reads = ["sh", "-c", r#"read line && echo "got $line""#];

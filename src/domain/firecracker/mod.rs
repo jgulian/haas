@@ -12,7 +12,7 @@ use std::{
     time::SystemTime,
 };
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{
     process::{Child, Command},
     sync::Mutex,
@@ -23,11 +23,11 @@ use self::{
     image::Image,
 };
 use super::{
-    Domain, DomainFault, DomainSpecification, Fault,
+    Domain, DomainControl, DomainDrive, DomainFault, DomainSpecification, Fault,
     capabilities::{Capabilities, Capability},
-    channel::{Channels, unix},
+    channel::{Channels, CheckpointedReceiver, CheckpointedSender, unix},
     set_clock,
-    shell::ConsoleShell,
+    shell::{ConsoleShell, GuestCommand, GuestShell},
     socket_pair,
 };
 
@@ -36,18 +36,28 @@ const GUEST_CID: u32 = 3;
 const GUEST_LOG: &str = "/dev/null";
 
 pub(crate) struct FirecrackerVm {
-    child: Child,
-    api: Api,
-    _channels: Channels,
-    shell: Arc<Mutex<ConsoleShell>>,
+    control: FirecrackerControl,
     capabilities: Capabilities,
+    image: PathBuf,
     directory: PathBuf,
     saves: u64,
+    state: FirecrackerState,
+}
+
+enum FirecrackerState {
+    Created,
+    Running(RunningFirecracker),
+    ShutDown,
+}
+
+struct RunningFirecracker {
+    child: Child,
+    api: Api,
+    shell: Arc<Mutex<ConsoleShell>>,
 }
 
 pub(crate) struct FirecrackerSpecification {
     image: PathBuf,
-    at: Option<SystemTime>,
     channels: Vec<String>,
 }
 
@@ -60,17 +70,12 @@ impl FirecrackerSpecification {
     pub(crate) fn new(image: PathBuf) -> FirecrackerSpecification {
         FirecrackerSpecification {
             image,
-            at: None,
             channels: Vec::new(),
         }
     }
 }
 
 impl DomainSpecification for FirecrackerSpecification {
-    fn set_time(&mut self, at: SystemTime) {
-        self.at = Some(at);
-    }
-
     fn add_channel(&mut self, name: &str) {
         assert!(
             !self.channels.iter().any(|channel| channel == name),
@@ -89,11 +94,14 @@ impl FirecrackerVm {
             memory: self.directory.join(format!("memory-{number}")),
         };
 
-        self.api
+        let running = self.state.running();
+        running
+            .api
             .set_state(VmState::Paused)
             .await
             .map_err(Fault::Haas)?;
-        self.api
+        running
+            .api
             .create_snapshot(&save.snapshot, &save.memory)
             .await
             .map_err(Fault::Haas)?;
@@ -102,38 +110,99 @@ impl FirecrackerVm {
     }
 
     async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
-        self.api
+        let running = self.state.running();
+        running
+            .api
             .set_state(VmState::Resumed)
             .await
             .map_err(Fault::Haas)?;
 
-        let mut shell = self.shell.lock().await;
+        let mut shell = running.shell.lock().await;
 
         set_clock(&mut *shell, at).await.map_err(Fault::Guest)
     }
 }
 
+impl FirecrackerState {
+    fn running(&mut self) -> &mut RunningFirecracker {
+        let FirecrackerState::Running(running) = self else {
+            panic!("A Firecracker VM is running for this");
+        };
+
+        running
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct FirecrackerControl {
+    channels: Arc<Channels>,
+}
+
+impl DomainControl for FirecrackerControl {
+    fn connect_channel(
+        &self,
+        name: &str,
+    ) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>) {
+        self.channels.open(name)
+    }
+
+    fn drive(&mut self) -> Option<&mut dyn DomainDrive> {
+        unimplemented!("A Firecracker VM's drive")
+    }
+}
+
 impl Domain for FirecrackerVm {
     type Specification = FirecrackerSpecification;
+    type Control = FirecrackerControl;
     type State = FirecrackerSave;
 
-    async fn boot(
+    async fn create(
         mut specification: FirecrackerSpecification,
         mut capabilities: Capabilities,
         directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {
         capabilities.setup(&mut specification);
-        let at = specification
-            .at
-            .expect("A specification's time is set before boot");
-        let image = Image::open(&specification.image);
+        let control = FirecrackerControl {
+            channels: Arc::new(Channels::new(specification.channels)),
+        };
+        capabilities.attach(&control);
+
+        Ok(FirecrackerVm {
+            control,
+            capabilities,
+            image: specification.image,
+            directory: directory.to_path_buf(),
+            saves: 0,
+            state: FirecrackerState::Created,
+        })
+    }
+
+    async fn restore(
+        _specification: FirecrackerSpecification,
+        _capabilities: Capabilities,
+        _state: &FirecrackerSave,
+        _directory: &Path,
+    ) -> Result<FirecrackerVm, Fault> {
+        unimplemented!("Restoring a Firecracker VM")
+    }
+
+    async fn boot(&mut self, at: SystemTime) -> Result<(), Fault> {
+        match self.state {
+            FirecrackerState::Created => {}
+            FirecrackerState::Running(_) => panic!("A running Firecracker VM isn't booted"),
+            FirecrackerState::ShutDown => {
+                unimplemented!("Booting a Firecracker VM again after a shutdown")
+            }
+        }
+        let image = Image::open(&self.image);
+        let directory = &self.directory;
         let socket = directory.join("firecracker.socket");
         let config = directory.join("firecracker.json");
         let log = directory.join("firecracker.log");
         let vsock = directory.join("vsock.socket");
         let connections = unix::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))
             .map_err(Fault::Haas)?;
-        let channels = Channels::start(connections);
+        self.control.channels.route(connections);
         let mut json = image.config();
         json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": vsock });
         let json = serde_json::to_vec(&json).expect("A config is JSON");
@@ -169,29 +238,39 @@ impl Domain for FirecrackerVm {
         let mut shell = ConsoleShell::start(console).await.map_err(Fault::Guest)?;
         set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
         Channels::install(&mut shell).await.map_err(Fault::Guest)?;
-        capabilities
-            .start(&channels, &specification.channels, &mut shell, GUEST_LOG)
+        self.capabilities
+            .start(&mut shell, GUEST_LOG)
             .await
             .map_err(Fault::Guest)?;
 
-        Ok(FirecrackerVm {
+        self.state = FirecrackerState::Running(RunningFirecracker {
             child,
             api: Api::new(&socket),
-            _channels: channels,
             shell: Arc::new(Mutex::new(shell)),
-            capabilities,
-            directory: directory.to_path_buf(),
-            saves: 0,
-        })
+        });
+
+        Ok(())
     }
 
-    async fn restore(
-        _specification: FirecrackerSpecification,
-        _capabilities: Capabilities,
-        _state: &FirecrackerSave,
-        _directory: &Path,
-    ) -> Result<FirecrackerVm, Fault> {
-        unimplemented!("Restoring a Firecracker VM")
+    /// Reboots the guest, which ends Firecracker, and waits for it to exit.
+    async fn shutdown(&mut self) -> Result<(), Fault> {
+        let running = self.state.running();
+        let reboot = GuestCommand::new(&["reboot"]);
+        running
+            .shell
+            .lock()
+            .await
+            .run(&reboot)
+            .await
+            .and_then(|output| output.succeeded(&reboot))
+            .map_err(Fault::Guest)?;
+        running.child.wait().await.map_err(|error| {
+            Fault::Haas(DomainFault(format!("firecracker: Waiting failed: {error}")))
+        })?;
+
+        self.state = FirecrackerState::ShutDown;
+
+        Ok(())
     }
 
     async fn checkpoint_and_pause(&mut self) -> Result<FirecrackerSave, Fault> {
@@ -202,11 +281,21 @@ impl Domain for FirecrackerVm {
         unimplemented!("Resuming a Firecracker VM")
     }
 
+    fn control(&mut self) -> &mut FirecrackerControl {
+        &mut self.control
+    }
+
     fn get_capability<C: Capability>(&self) -> Option<&C> {
         self.capabilities.get()
     }
 
-    async fn kill(mut self) {
-        self.child.kill().await.expect("Firecracker can be killed");
+    async fn kill(self) {
+        if let FirecrackerState::Running(mut running) = self.state {
+            running
+                .child
+                .kill()
+                .await
+                .expect("Firecracker can be killed");
+        }
     }
 }

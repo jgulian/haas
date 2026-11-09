@@ -3,22 +3,25 @@
 
 mod capabilities;
 mod channel;
+mod disk;
 mod firecracker;
 mod qemu;
 mod shell;
 
 use std::{
+    ffi::OsString,
     os::fd::OwnedFd,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use serde_json::Value;
 use tokio::net::UnixStream;
 
 pub(crate) use self::{
     capabilities::{
         Capabilities, Capability, Destination, HttpRequest, Match, NetworkRelay, RelayStream,
-        Route, Routed, SessionControl, VmControl,
+        Route, Routed, SessionControl,
     },
     channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     firecracker::{FirecrackerSpecification, FirecrackerVm},
@@ -28,9 +31,10 @@ pub(crate) use self::{
 
 pub(crate) trait Domain: Sized {
     type Specification: DomainSpecification;
+    type Control: DomainControl;
     type State;
 
-    async fn boot(
+    async fn create(
         specification: Self::Specification,
         capabilities: Capabilities,
         directory: &Path,
@@ -43,18 +47,88 @@ pub(crate) trait Domain: Sized {
         directory: &Path,
     ) -> Result<Self, Fault>;
 
+    async fn boot(&mut self, at: SystemTime) -> Result<(), Fault>;
+
+    async fn shutdown(&mut self) -> Result<(), Fault>;
+
     async fn checkpoint_and_pause(&mut self) -> Result<Self::State, Fault>;
 
     async fn resume(&mut self, at: SystemTime) -> Result<(), Fault>;
+
+    fn control(&mut self) -> &mut Self::Control;
 
     fn get_capability<C: Capability>(&self) -> Option<&C>;
 
     async fn kill(self);
 }
 
-pub(crate) trait DomainSpecification {
-    fn set_time(&mut self, at: SystemTime);
+pub(crate) trait DomainControl: Send + Sync {
+    fn connect_channel(
+        &self,
+        name: &str,
+    ) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>);
 
+    // None if domain is online
+    // Some if domain is shutdown or hibernated
+    fn drive(&mut self) -> Option<&mut dyn DomainDrive>;
+}
+
+pub(crate) trait DomainDrive {
+    fn read(&self, path: &Path) -> Result<Vec<u8>, DriveError>;
+
+    fn write(&mut self, path: &Path, contents: &[u8]) -> Result<(), DriveError>;
+
+    fn create_directory(&mut self, path: &Path) -> Result<(), DriveError>;
+
+    fn remove_directory(&mut self, path: &Path) -> Result<(), DriveError>;
+
+    fn remove_file(&mut self, path: &Path) -> Result<(), DriveError>;
+
+    fn metadata(&self, path: &Path) -> Result<DriveMetadata, DriveError>;
+
+    fn read_directory(&self, path: &Path) -> Result<Vec<DriveEntry>, DriveError>;
+
+    fn set_owner(&mut self, path: &Path, uid: u32, gid: u32) -> Result<(), DriveError>;
+
+    fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), DriveError>;
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct DriveMetadata {
+    pub(crate) kind: DriveEntryKind,
+    pub(crate) size: u64,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mode: u32,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct DriveEntry {
+    pub(crate) name: OsString,
+    pub(crate) kind: DriveEntryKind,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum DriveEntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug)]
+pub(crate) enum DriveError {
+    NotFound,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    NoSpace,
+    InvalidPath,
+    Corrupted,
+}
+
+pub(crate) trait DomainSpecification {
     fn add_channel(&mut self, name: &str);
 }
 

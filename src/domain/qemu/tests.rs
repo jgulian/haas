@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 use super::{
     super::{
-        Capabilities, Domain, DomainSpecification,
+        Capabilities, Domain,
         capabilities::GuestTools,
         shell::{GuestCommand, GuestShell},
     },
@@ -21,11 +21,18 @@ use crate::testing;
 #[tokio::test]
 async fn a_booted_vm_says_it_runs_over_qmp() {
     let (root, spec) = setup();
-    let vm = QemuVm::boot(spec, Capabilities::new(), &root.path().join("vm"))
+    let mut vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
 
-    let status = vm.qmp.execute(QueryStatus {}).await.unwrap();
+    let status = vm
+        .state
+        .running()
+        .qmp
+        .execute(QueryStatus {})
+        .await
+        .unwrap();
     vm.kill().await;
 
     assert_eq!(status.status, "running");
@@ -36,13 +43,30 @@ async fn a_booted_guest_reads_its_workspace() {
     let (root, mut spec) = setup();
     spec.archive = Some(testing::archive(root.path(), &[("notes.txt", "hi")]));
 
-    let vm = QemuVm::boot(spec, Capabilities::new(), &root.path().join("vm"))
+    let mut vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
     let notes = GuestCommand::new(&["cat", "/workspace/notes.txt"]);
-    let notes = vm.shell.lock().await.run(&notes).await.unwrap();
+    let notes = vm
+        .state
+        .running()
+        .shell
+        .lock()
+        .await
+        .run(&notes)
+        .await
+        .unwrap();
     let owner = GuestCommand::new(&["stat", "-c", "%u:%g", "/workspace/notes.txt"]);
-    let owner = vm.shell.lock().await.run(&owner).await.unwrap();
+    let owner = vm
+        .state
+        .running()
+        .shell
+        .lock()
+        .await
+        .run(&owner)
+        .await
+        .unwrap();
     vm.kill().await;
 
     assert_eq!((notes.output.as_str(), notes.exit_code), ("hi", 0));
@@ -53,9 +77,10 @@ async fn a_booted_guest_reads_its_workspace() {
 #[ignore = "QEMU restore is unimplemented for now"]
 async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore() {
     let (root, spec) = setup();
-    let mut vm = QemuVm::boot(spec, Capabilities::new(), &root.path().join("vm"))
+    let mut vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
     let reads = ["sh", "-c", r#"read line && echo "got $line""#];
     let reader = guest_tools.shell(&reads).await.unwrap().unwrap();
@@ -88,26 +113,49 @@ async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore() {
 #[tokio::test]
 async fn a_checkpoint_pauses_the_vm_until_it_resumes() {
     let (root, spec) = setup();
-    let mut vm = QemuVm::boot(spec, Capabilities::new(), &root.path().join("vm"))
+    let mut vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
 
     let first = vm.checkpoint().await.unwrap();
-    let paused = vm.qmp.execute(QueryStatus {}).await.unwrap();
+    let paused = vm
+        .state
+        .running()
+        .qmp
+        .execute(QueryStatus {})
+        .await
+        .unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     let write = GuestCommand::new(&["sh", "-c", "echo hi > /workspace/notes.txt && sync"]);
-    let wrote = vm.shell.lock().await.run(&write).await.unwrap();
+    let wrote = vm
+        .state
+        .running()
+        .shell
+        .lock()
+        .await
+        .run(&write)
+        .await
+        .unwrap();
     let second = vm.checkpoint().await.unwrap();
     let at = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
     vm.resume(at).await.unwrap();
     let clock = vm
+        .state
+        .running()
         .shell
         .lock()
         .await
         .run(&GuestCommand::new(&["date", "+%s"]))
         .await
         .unwrap();
-    let running = vm.qmp.execute(QueryStatus {}).await.unwrap();
+    let running = vm
+        .state
+        .running()
+        .qmp
+        .execute(QueryStatus {})
+        .await
+        .unwrap();
     vm.kill().await;
 
     assert_eq!(paused.status, "postmigrate");
@@ -130,14 +178,17 @@ async fn a_checkpoint_pauses_the_vm_until_it_resumes() {
 #[ignore = "QEMU restore is unimplemented for now"]
 async fn a_restored_guest_finds_its_files_where_it_left_them() {
     let (root, spec) = setup();
-    let mut vm = QemuVm::boot(spec, Capabilities::new(), &root.path().join("vm"))
+    let mut vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
     // The second save backs up only what changed since the first.
     vm.checkpoint().await.unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     let write = "echo disk > /workspace/disk.txt && sync && echo memory > /workspace/memory.txt";
-    vm.shell
+    vm.state
+        .running()
+        .shell
         .lock()
         .await
         .run(&GuestCommand::new(&["sh", "-c", write]))
@@ -155,6 +206,8 @@ async fn a_restored_guest_finds_its_files_where_it_left_them() {
     // written out, so only the restored RAM has it.
     let read = "echo 3 > /proc/sys/vm/drop_caches && cat /workspace/disk.txt /workspace/memory.txt";
     let read = vm
+        .state
+        .running()
         .shell
         .lock()
         .await
@@ -170,11 +223,11 @@ async fn a_restored_guest_finds_its_files_where_it_left_them() {
 }
 
 /// A scratch directory holding an empty VM directory, and a small specification of the reference
-/// Alpine image, timed now.
+/// Alpine image.
 fn setup() -> (TempDir, QemuSpecification) {
     let scratch = testing::scratch();
     fs::create_dir(scratch.path().join("vm")).unwrap();
-    let mut spec = QemuSpecification::new(
+    let spec = QemuSpecification::new(
         testing::alpine_ubuntu(),
         None,
         Resources {
@@ -183,7 +236,6 @@ fn setup() -> (TempDir, QemuSpecification) {
             disk_gib: NonZeroU32::MIN,
         },
     );
-    spec.set_time(SystemTime::now());
 
     (scratch, spec)
 }

@@ -1,17 +1,10 @@
 //! A disk as one live file and one image per save: finding what changed since the last save,
 //! copying it out, and combining it into the next image.
 
-mod debugfs;
-mod drive;
-
-use std::{
-    path::Path,
-    process::{Command, Output},
-};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use self::drive::Drive;
 use super::{
     files::{FileKind, FileName, VmFiles},
     image::Image,
@@ -20,7 +13,7 @@ use super::{
         BlockdevFile, Qmp, QmpCommand,
     },
 };
-use crate::domain::{DomainFault, Fault};
+use crate::domain::{DomainFault, Fault, disk::Drive};
 
 /// The name of the dirty bitmap QEMU keeps on each disk.
 const BITMAP: &str = "dirty";
@@ -32,6 +25,7 @@ pub(super) const FORMAT: &str = "raw";
 /// A live disk file, and the dirty bitmap QEMU keeps of what changed on it since the last save.
 pub(super) struct Disk {
     pub(super) live: FileName,
+    pub(super) drive: Drive,
 }
 
 impl Disk {
@@ -48,17 +42,18 @@ impl Disk {
             .await
             .map_err(Fault::Haas)?;
         let drive = Drive::new(files.path(&live));
+        let filling = drive.clone();
         let archive = archive.map(Path::to_path_buf);
         let uid = image.metadata.uid;
         let gid = image.metadata.gid;
         tokio::task::spawn_blocking(move || {
-            drive.grow(workspace_size).map_err(Fault::Haas)?;
-            drive.add_workspace(archive.as_deref(), uid, gid)
+            filling.grow(workspace_size).map_err(Fault::Haas)?;
+            filling.add_workspace(archive.as_deref(), uid, gid)
         })
         .await
         .expect("Filling a disk doesn't panic")?;
 
-        Ok(Disk { live })
+        Ok(Disk { live, drive })
     }
 
     /// A reflink where the file system allows.
@@ -70,7 +65,10 @@ impl Disk {
             .copy(&files.path(&image.file), FileKind::LiveDisk)
             .await?;
 
-        Ok(Disk { live })
+        Ok(Disk {
+            drive: Drive::new(files.path(&live)),
+            live,
+        })
     }
 
     /// Starts the dirty bitmap, once QEMU runs.
@@ -167,19 +165,4 @@ impl DiskImage {
             .copy(&files.path(&self.file), FileKind::DiskImage)
             .await
     }
-}
-
-/// Runs a host tool to its end, and returns what it printed.
-fn run(command: &mut Command) -> Result<Output, DomainFault> {
-    let output = command
-        .output()
-        .map_err(|error| DomainFault(format!("{command:?}: Spawning failed: {error}")))?;
-    if !output.status.success() {
-        return Err(DomainFault(format!(
-            "{command:?}: The command failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-
-    Ok(output)
 }

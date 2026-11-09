@@ -31,9 +31,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::{sync::Mutex, time::timeout};
 
-use super::{Capability, SessionControl, VmControl};
+use super::{Capability, SessionControl};
 use crate::domain::{
-    DomainSpecification, GuestFault, PROGRAMS,
+    DomainControl, DomainSpecification, GuestFault, PROGRAMS,
     channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     shell::{GuestCommand, GuestShell},
 };
@@ -139,10 +139,10 @@ impl Capability for GuestTools {
     fn attach(
         &mut self,
         state: Option<GuestToolsSave>,
-        vm_control: Box<dyn VmControl>,
+        domain_control: Box<dyn DomainControl>,
         _session_control: Box<dyn SessionControl>,
     ) {
-        self.channel = Some(Mutex::new(vm_control.connect_channel(CHANNEL)));
+        self.channel = Some(Mutex::new(domain_control.connect_channel(CHANNEL)));
         if let Some(state) = state {
             *self.next_id.get_mut() = state.next_id;
         }

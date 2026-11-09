@@ -191,6 +191,14 @@ impl QmpCommand for Cont {
     type Reply = IgnoredAny;
 }
 
+#[derive(Serialize)]
+pub(super) struct Quit {}
+
+impl QmpCommand for Quit {
+    const NAME: &'static str = "quit";
+    type Reply = IgnoredAny;
+}
+
 /// Starts tracking what the guest writes to `node`.
 #[derive(Serialize)]
 pub(super) struct BlockDirtyBitmapAdd<'a> {

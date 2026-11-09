@@ -15,20 +15,15 @@ use std::any::Any;
 
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
 
-use crate::domain::DomainSpecification;
+use crate::domain::{DomainControl, DomainSpecification};
 
 pub(crate) use self::{
     guest_tools::GuestTools,
     list::{Capabilities, CapabilitiesSave},
     network_relay::{Destination, HttpRequest, Match, NetworkRelay, RelayStream, Route, Routed},
 };
-use super::{
-    GuestFault,
-    channel::{CheckpointedReceiver, CheckpointedSender},
-    shell::GuestShell,
-};
+use super::{GuestFault, shell::GuestShell};
 
 #[async_trait]
 pub(crate) trait Capability: Any + Send + Sync {
@@ -41,7 +36,7 @@ pub(crate) trait Capability: Any + Send + Sync {
     fn attach(
         &mut self,
         state: Option<Self::State>,
-        vm_control: Box<dyn VmControl>,
+        domain_control: Box<dyn DomainControl>,
         session_control: Box<dyn SessionControl>,
     );
 
@@ -52,13 +47,6 @@ pub(crate) trait Capability: Any + Send + Sync {
     async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault>;
 
     fn save(&self) -> Self::State;
-}
-
-pub(crate) trait VmControl: Send + Sync {
-    fn connect_channel(
-        &self,
-        name: &str,
-    ) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>);
 }
 
 pub(crate) trait SessionControl: Send + Sync {

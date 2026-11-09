@@ -10,7 +10,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use super::{Destination, HostPattern, Match, NetworkRelay, Route};
 use crate::{
     domain::{
-        Capabilities, Domain, DomainSpecification,
+        Capabilities, Domain,
         capabilities::{GuestTools, guest_tools::tests::run_to_exit},
         firecracker::{FirecrackerSpecification, FirecrackerVm},
     },
@@ -43,11 +43,11 @@ print(frame[:2].hex(), frame[2:].decode())
 #[tokio::test]
 async fn a_guest_s_http_request_is_answered_by_the_host() {
     let scratch = testing::scratch();
-    let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-    specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
+    let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
 
     let relay = vm.get_capability::<NetworkRelay>().unwrap();
@@ -91,11 +91,11 @@ async fn a_guest_s_http_request_is_answered_by_the_host() {
 #[tokio::test]
 async fn a_route_hands_a_guest_s_connection_to_its_stream() {
     let scratch = testing::scratch();
-    let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-    specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
+    let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
 
     let relay = vm.get_capability::<NetworkRelay>().unwrap();
@@ -141,11 +141,11 @@ async fn a_route_hands_a_guest_s_connection_to_its_stream() {
 #[tokio::test]
 async fn a_guest_s_websocket_is_answered_by_the_host() {
     let scratch = testing::scratch();
-    let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-    specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
+    let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
 
     let relay = vm.get_capability::<NetworkRelay>().unwrap();
@@ -177,11 +177,11 @@ async fn a_guest_s_websocket_is_answered_by_the_host() {
 #[tokio::test]
 async fn a_host_s_connection_reaches_a_server_in_the_guest() {
     let scratch = testing::scratch();
-    let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-    specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
+    let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
 
     let start = [

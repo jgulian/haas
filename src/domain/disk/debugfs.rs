@@ -5,16 +5,17 @@ use std::{
     process::Command,
 };
 
-use super::run;
-use crate::domain::DomainFault;
+use crate::domain::DriveError;
 
 const MAX_LINE: usize = 8190;
 
+#[derive(Clone)]
 pub(super) struct Debugfs {
     pub(super) disk_file: PathBuf,
 }
 
 pub(super) enum Request {
+    List(PathBuf),
     Mkdir(PathBuf),
     Rmdir(PathBuf),
     Remove(PathBuf),
@@ -46,44 +47,65 @@ impl Debugfs {
             .expect("A disk is in its VM's directory")
     }
 
-    pub(super) fn run(&self, requests: &[Request]) -> Result<(), DomainFault> {
+    pub(super) fn run(&self, requests: &[Request]) -> Result<Vec<u8>, DriveError> {
         let mut script = Vec::new();
         for request in requests {
             let line = request.line();
             if line.len() > MAX_LINE || line.contains(&b'\n') || line.contains(&b'\r') {
-                return Err(DomainFault(format!(
-                    "debugfs: A request doesn't fit on one line: {}",
-                    String::from_utf8_lossy(&line)
-                )));
+                return Err(DriveError::InvalidPath);
             }
             script.extend(line);
             script.push(b'\n');
         }
 
         let mut script_file = tempfile::NamedTempFile::new_in(self.directory())
-            .map_err(|error| DomainFault(format!("{}: {error}", self.directory().display())))?;
+            .expect("A script can be made in the VM's directory");
         script_file
             .write_all(&script)
-            .map_err(|error| DomainFault(format!("{}: {error}", script_file.path().display())))?;
-        let output = run(Command::new("debugfs")
+            .expect("A script in the VM's directory can be written");
+        let output = Command::new("debugfs")
             .arg("-w")
             .arg("-f")
             .arg(script_file.path())
-            .arg(&self.disk_file))?;
+            .arg(&self.disk_file)
+            .output()
+            .expect("debugfs starts");
+        assert!(
+            output.status.success(),
+            "debugfs exits cleanly: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let errors = debugfs_errors(&output.stderr);
+        if errors.contains("File not found by ext2_lookup") {
+            return Err(DriveError::NotFound);
+        }
+        if errors.contains("already exists") {
+            return Err(DriveError::AlreadyExists);
+        }
+        if errors.contains("directory not empty") {
+            return Err(DriveError::DirectoryNotEmpty);
+        }
+        if errors.contains("is not a directory") {
+            return Err(DriveError::NotADirectory);
+        }
+        if errors.contains("file is a directory") {
+            return Err(DriveError::IsADirectory);
+        }
+        if errors.contains("Could not allocate") {
+            return Err(DriveError::NoSpace);
+        }
         if !errors.is_empty() {
-            return Err(DomainFault(format!(
-                "debugfs -w: The command failed: {errors}"
-            )));
+            return Err(DriveError::Corrupted);
         }
 
-        Ok(())
+        Ok(output.stdout)
     }
 }
 
 impl Request {
     fn line(&self) -> Vec<u8> {
         match self {
+            Request::List(path) => [b"ls -p ".as_slice(), &quote(path)].concat(),
             Request::Mkdir(path) => [b"mkdir ".as_slice(), &quote(path)].concat(),
             Request::Rmdir(path) => [b"rmdir ".as_slice(), &quote(path)].concat(),
             Request::Remove(path) => [b"rm ".as_slice(), &quote(path)].concat(),

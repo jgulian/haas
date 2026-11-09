@@ -6,7 +6,6 @@ use std::{
     num::{NonZeroU16, NonZeroU32},
     os::fd::OwnedFd,
     path::PathBuf,
-    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
@@ -26,7 +25,6 @@ pub(crate) struct QemuSpecification {
     pub(super) cpu: String,
     /// For the caller's capabilities.
     devices: Vec<Device>,
-    pub(super) at: Option<SystemTime>,
     pub(super) channels: Vec<String>,
 }
 
@@ -45,7 +43,6 @@ impl QemuSpecification {
             machine: "q35".into(),
             cpu: "host".into(),
             devices: Vec::new(),
-            at: None,
             channels: Vec::new(),
         }
     }
@@ -65,10 +62,6 @@ impl QemuSpecification {
 }
 
 impl DomainSpecification for QemuSpecification {
-    fn set_time(&mut self, at: SystemTime) {
-        self.at = Some(at);
-    }
-
     fn add_channel(&mut self, name: &str) {
         assert!(
             !self.channels.iter().any(|channel| channel == name),

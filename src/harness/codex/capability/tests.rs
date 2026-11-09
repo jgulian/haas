@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use super::ExecServerProgram;
 use crate::{
-    domain::{Capabilities, Domain, DomainSpecification, QemuSpecification, QemuVm, Resources},
+    domain::{Capabilities, Domain, QemuSpecification, QemuVm, Resources},
     testing,
 };
 
@@ -26,14 +26,13 @@ async fn exec_server_vm() -> (TempDir, QemuVm) {
         memory_mib: NonZeroU32::new(256).unwrap(),
         disk_gib: NonZeroU32::MIN,
     };
-    let mut specification =
-        QemuSpecification::new(testing::alpine_ubuntu(), Some(archive), resources);
-    specification.set_time(SystemTime::now());
+    let specification = QemuSpecification::new(testing::alpine_ubuntu(), Some(archive), resources);
     let mut capabilities = Capabilities::new();
     capabilities.add(ExecServerProgram::default());
-    let vm = QemuVm::boot(specification, capabilities, &directory)
+    let mut vm = QemuVm::create(specification, capabilities, &directory)
         .await
         .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
     let exec_server = vm.get_capability::<ExecServerProgram>().unwrap();
 
     // Request: the host opens a session.

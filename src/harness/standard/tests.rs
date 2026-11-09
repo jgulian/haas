@@ -10,7 +10,7 @@ use super::{
     ToHarness,
 };
 use crate::{
-    domain::{Capabilities, Domain, DomainSpecification, FirecrackerSpecification, FirecrackerVm},
+    domain::{Capabilities, Domain, FirecrackerSpecification, FirecrackerVm},
     harness::{codex::tests::codex, open_responses},
     testing,
 };
@@ -285,13 +285,13 @@ impl RunningHarness {
         answer_capability: fn(&Value) -> Option<Value>,
     ) -> RunningHarness {
         let scratch = testing::scratch();
-        let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-        specification.set_time(SystemTime::now());
+        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
         let mut capabilities = Capabilities::new();
         H::setup_vm(&mut capabilities);
-        let vm = FirecrackerVm::boot(specification, capabilities, scratch.path())
+        let mut vm = FirecrackerVm::create(specification, capabilities, scratch.path())
             .await
             .unwrap();
+        vm.boot(SystemTime::now()).await.unwrap();
         let setup = HarnessConfiguration {
             model: "gpt-5.5".into(),
             tools,

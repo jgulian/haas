@@ -1,38 +1,16 @@
 use std::{
     any::{Any, type_name},
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    collections::BTreeMap,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    Capability, GuestTools, NetworkRelay, SessionControl, VmControl, VmStateChange,
+    Capability, GuestTools, NetworkRelay, SessionControl, VmStateChange,
     stored_capability::StoredCapability,
 };
-use crate::domain::{
-    DomainSpecification, GuestFault,
-    channel::{Channels, CheckpointedReceiver, CheckpointedSender},
-    shell::GuestShell,
-};
-
-type ChannelEnds = (CheckpointedSender<Value>, CheckpointedReceiver<Value>);
-
-struct OpenedChannels(Arc<Mutex<HashMap<String, ChannelEnds>>>);
-
-impl VmControl for OpenedChannels {
-    fn connect_channel(
-        &self,
-        name: &str,
-    ) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>) {
-        self.0
-            .lock()
-            .unwrap()
-            .remove(name)
-            .expect("A capability connects once to a channel its setup recorded")
-    }
-}
+use crate::domain::{DomainControl, DomainSpecification, GuestFault, shell::GuestShell};
 
 struct UnwiredSessionControl;
 
@@ -81,24 +59,22 @@ impl Capabilities {
         }
     }
 
-    pub(crate) async fn start(
-        &mut self,
-        channels: &Channels,
-        recorded: &[String],
-        shell: &mut dyn GuestShell,
-        log: &str,
-    ) -> Result<(), GuestFault> {
-        let opened = recorded
-            .iter()
-            .map(|name| (name.clone(), channels.open(name)))
-            .collect();
-        let opened = Arc::new(Mutex::new(opened));
+    pub(crate) fn attach<C: DomainControl + Clone + 'static>(&mut self, control: &C) {
         for capability in &mut self.added {
             capability.attach(
                 None,
-                Box::new(OpenedChannels(opened.clone())),
+                Box::new(control.clone()),
                 Box::new(UnwiredSessionControl),
             );
+        }
+    }
+
+    pub(crate) async fn start(
+        &self,
+        shell: &mut dyn GuestShell,
+        log: &str,
+    ) -> Result<(), GuestFault> {
+        for capability in &self.added {
             capability.install(shell).await?;
             capability.start(shell, log).await?;
         }
