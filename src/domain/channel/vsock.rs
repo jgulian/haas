@@ -9,7 +9,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::domain::HaasDomainFault;
+use crate::domain::DomainFault;
 
 /// The vsock address that listens on every CID of the host.
 const ANY_CID: u32 = u32::MAX;
@@ -26,23 +26,25 @@ pub(crate) struct VsockListener {
 impl VsockListener {
     /// Before QEMU starts. It draws a CID whose port is free on this host, and listens on it
     /// until the connections it returns are dropped.
-    pub(crate) fn listen() -> Result<(VsockListener, mpsc::Receiver<Socket>), HaasDomainFault> {
-        let failed = |error| HaasDomainFault::Files {
-            path: "/dev/vhost-vsock".into(),
-            error,
-        };
+    pub(crate) fn listen() -> Result<(VsockListener, mpsc::Receiver<Socket>), DomainFault> {
         let (cid, socket) = loop {
             let cid = fastrand::u32(LOWEST_CID..ANY_CID);
-            let socket = Socket::new(Domain::VSOCK, Type::STREAM, None).map_err(failed)?;
+            let socket = Socket::new(Domain::VSOCK, Type::STREAM, None)
+                .map_err(|error| DomainFault(format!("/dev/vhost-vsock: {error}")))?;
             match socket.bind(&SockAddr::vsock(ANY_CID, cid)) {
                 Ok(()) => break (cid, socket),
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
-                Err(error) => return Err(failed(error)),
+                Err(error) => return Err(DomainFault(format!("/dev/vhost-vsock: {error}"))),
             }
         };
-        socket.listen(16).map_err(failed)?;
-        socket.set_nonblocking(true).map_err(failed)?;
-        let listener = AsyncFd::new(socket).map_err(failed)?;
+        socket
+            .listen(16)
+            .map_err(|error| DomainFault(format!("/dev/vhost-vsock: {error}")))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|error| DomainFault(format!("/dev/vhost-vsock: {error}")))?;
+        let listener = AsyncFd::new(socket)
+            .map_err(|error| DomainFault(format!("/dev/vhost-vsock: {error}")))?;
         let (accepted, connections) = mpsc::channel(1);
         tokio::spawn(accept(listener, cid, accepted));
 

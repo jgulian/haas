@@ -23,7 +23,7 @@ use self::{
     image::Image,
 };
 use super::{
-    Domain, DomainSpecification, Fault, HaasDomainFault,
+    Domain, DomainFault, DomainSpecification, Fault,
     capabilities::{Capabilities, Capability},
     channel::{Channels, unix},
     set_clock,
@@ -131,10 +131,6 @@ impl Domain for FirecrackerVm {
         let config = directory.join("firecracker.json");
         let log = directory.join("firecracker.log");
         let vsock = directory.join("vsock.socket");
-        let failed = |path: &Path| {
-            let path = path.to_path_buf();
-            move |error| Fault::Haas(HaasDomainFault::Files { path, error })
-        };
         let connections = unix::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))
             .map_err(Fault::Haas)?;
         let channels = Channels::start(connections);
@@ -143,12 +139,12 @@ impl Domain for FirecrackerVm {
         let json = serde_json::to_vec(&json).expect("A config is JSON");
         tokio::fs::write(&config, json)
             .await
-            .map_err(failed(&config))?;
+            .map_err(|error| Fault::Haas(DomainFault(format!("{}: {error}", config.display()))))?;
         let stderr = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log)
-            .map_err(failed(&log))?;
+            .map_err(|error| Fault::Haas(DomainFault(format!("{}: {error}", log.display()))))?;
         let (console, firecrackers_console) = socket_pair();
         let firecrackers_input = firecrackers_console
             .try_clone()
@@ -165,7 +161,11 @@ impl Domain for FirecrackerVm {
             .stderr(stderr)
             .kill_on_drop(true)
             .spawn()
-            .map_err(|error| Fault::Haas(HaasDomainFault::Spawn(error)))?;
+            .map_err(|error| {
+                Fault::Haas(DomainFault(format!(
+                    "firecracker: Spawning failed: {error}"
+                )))
+            })?;
         let mut shell = ConsoleShell::start(console).await.map_err(Fault::Guest)?;
         set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
         Channels::install(&mut shell).await.map_err(Fault::Guest)?;

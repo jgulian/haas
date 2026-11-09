@@ -10,7 +10,7 @@ use super::{
     debugfs::{Debugfs, InodeField, Request},
     run,
 };
-use crate::domain::{Fault, GuestFault, HaasDomainFault};
+use crate::domain::{DomainFault, Fault, GuestFault};
 
 const WORKSPACE: &str = "/workspace";
 
@@ -25,51 +25,37 @@ impl Drive {
         }
     }
 
-    pub(super) fn grow(&self, extra_bytes: u64) -> Result<(), HaasDomainFault> {
+    pub(super) fn grow(&self, extra_bytes: u64) -> Result<(), DomainFault> {
         let disk_file = &self.debugfs.disk_file;
         let opened = fs::OpenOptions::new().write(true).open(disk_file);
         let grown = opened.and_then(|disk| disk.set_len(disk.metadata()?.len() + extra_bytes));
-        grown.map_err(|error| HaasDomainFault::Files {
-            path: disk_file.clone(),
-            error,
-        })?;
+        grown.map_err(|error| DomainFault(format!("{}: {error}", disk_file.display())))?;
         run(Command::new("resize2fs").arg(disk_file))?;
 
         Ok(())
     }
 
-    pub(super) fn read(&self, path: &Path) -> Result<Vec<u8>, HaasDomainFault> {
+    pub(super) fn read(&self, path: &Path) -> Result<Vec<u8>, DomainFault> {
         let copy = tempfile::NamedTempFile::new_in(self.debugfs.directory()).map_err(|error| {
-            HaasDomainFault::Files {
-                path: self.debugfs.directory().into(),
-                error,
-            }
+            DomainFault(format!("{}: {error}", self.debugfs.directory().display()))
         })?;
         self.debugfs.run(&[Request::Dump {
             source: path.into(),
             destination: copy.path().into(),
         }])?;
 
-        fs::read(copy.path()).map_err(|error| HaasDomainFault::Files {
-            path: copy.path().into(),
-            error,
-        })
+        fs::read(copy.path())
+            .map_err(|error| DomainFault(format!("{}: {error}", copy.path().display())))
     }
 
-    pub(super) fn write(&self, path: &Path, contents: &[u8]) -> Result<(), HaasDomainFault> {
+    pub(super) fn write(&self, path: &Path, contents: &[u8]) -> Result<(), DomainFault> {
         let mut source =
             tempfile::NamedTempFile::new_in(self.debugfs.directory()).map_err(|error| {
-                HaasDomainFault::Files {
-                    path: self.debugfs.directory().into(),
-                    error,
-                }
+                DomainFault(format!("{}: {error}", self.debugfs.directory().display()))
             })?;
         source
             .write_all(contents)
-            .map_err(|error| HaasDomainFault::Files {
-                path: source.path().into(),
-                error,
-            })?;
+            .map_err(|error| DomainFault(format!("{}: {error}", source.path().display())))?;
 
         self.debugfs.run(&[Request::Write {
             source: source.path().into(),
@@ -77,19 +63,19 @@ impl Drive {
         }])
     }
 
-    pub(super) fn mkdir(&self, path: &Path) -> Result<(), HaasDomainFault> {
+    pub(super) fn mkdir(&self, path: &Path) -> Result<(), DomainFault> {
         self.debugfs.run(&[Request::Mkdir(path.into())])
     }
 
-    pub(super) fn rmdir(&self, path: &Path) -> Result<(), HaasDomainFault> {
+    pub(super) fn rmdir(&self, path: &Path) -> Result<(), DomainFault> {
         self.debugfs.run(&[Request::Rmdir(path.into())])
     }
 
-    pub(super) fn remove(&self, path: &Path) -> Result<(), HaasDomainFault> {
+    pub(super) fn remove(&self, path: &Path) -> Result<(), DomainFault> {
         self.debugfs.run(&[Request::Remove(path.into())])
     }
 
-    pub(super) fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<(), HaasDomainFault> {
+    pub(super) fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<(), DomainFault> {
         self.debugfs.run(&[
             Request::SetInodeField {
                 path: path.into(),
@@ -104,7 +90,7 @@ impl Drive {
         ])
     }
 
-    pub(super) fn set_mode(&self, path: &Path, mode: u32) -> Result<(), HaasDomainFault> {
+    pub(super) fn set_mode(&self, path: &Path, mode: u32) -> Result<(), DomainFault> {
         self.debugfs.run(&[Request::SetInodeField {
             path: path.into(),
             field: InodeField::Mode,
@@ -123,10 +109,7 @@ impl Drive {
             .prefix(".workspace-")
             .tempdir_in(directory)
             .map_err(|error| {
-                Fault::Haas(HaasDomainFault::Files {
-                    path: directory.into(),
-                    error,
-                })
+                Fault::Haas(DomainFault(format!("{}: {error}", directory.display())))
             })?;
         if let Some(archive) = archive {
             let mut extract = Command::new("tar");
@@ -135,12 +118,17 @@ impl Drive {
                 .arg(archive)
                 .arg("-C")
                 .arg(staging.path());
-            run(&mut extract).map_err(|fault| match fault {
-                HaasDomainFault::Tool { stderr, .. } => {
-                    Fault::Guest(GuestFault(format!("Archive: {stderr}")))
-                }
-                fault => Fault::Haas(fault),
+            let output = extract.output().map_err(|error| {
+                Fault::Haas(DomainFault(format!(
+                    "{extract:?}: Spawning failed: {error}"
+                )))
             })?;
+            if !output.status.success() {
+                return Err(Fault::Guest(GuestFault(format!(
+                    "Archive: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ))));
+            }
         }
 
         let workspace = PathBuf::from(WORKSPACE);
@@ -160,24 +148,21 @@ impl Drive {
         let mut directories = vec![(staging.path().to_path_buf(), workspace)];
         while let Some((source_directory, destination_directory)) = directories.pop() {
             let entries = fs::read_dir(&source_directory).map_err(|error| {
-                Fault::Haas(HaasDomainFault::Files {
-                    path: source_directory.clone(),
-                    error,
-                })
+                Fault::Haas(DomainFault(format!(
+                    "{}: {error}",
+                    source_directory.display()
+                )))
             })?;
             for entry in entries {
                 let entry = entry.map_err(|error| {
-                    Fault::Haas(HaasDomainFault::Files {
-                        path: source_directory.clone(),
-                        error,
-                    })
+                    Fault::Haas(DomainFault(format!(
+                        "{}: {error}",
+                        source_directory.display()
+                    )))
                 })?;
                 let source = entry.path();
                 let metadata = entry.metadata().map_err(|error| {
-                    Fault::Haas(HaasDomainFault::Files {
-                        path: source.clone(),
-                        error,
-                    })
+                    Fault::Haas(DomainFault(format!("{}: {error}", source.display())))
                 })?;
                 let destination = destination_directory.join(entry.file_name());
                 if metadata.is_dir() {

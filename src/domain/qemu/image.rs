@@ -1,13 +1,10 @@
 //! Reading an image in our format: what a VM boots from.
 
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::domain::HaasDomainFault;
+use crate::domain::DomainFault;
 
 /// An image in our format, which another layer builds and caches.
 pub(super) struct Image {
@@ -18,15 +15,13 @@ pub(super) struct Image {
 
 impl Image {
     /// Reads the metadata beside the disk.
-    pub(super) async fn open(directory: &Path) -> Result<Image, HaasDomainFault> {
+    pub(super) async fn open(directory: &Path) -> Result<Image, DomainFault> {
         let path = directory.join("metadata.json");
-        let failed = |error| HaasDomainFault::Files {
-            path: path.clone(),
-            error,
-        };
-        let metadata = tokio::fs::read(&path).await.map_err(failed)?;
-        let metadata =
-            serde_json::from_slice(&metadata).map_err(|error| failed(io::Error::other(error)))?;
+        let metadata = tokio::fs::read(&path)
+            .await
+            .map_err(|error| DomainFault(format!("{}: {error}", path.display())))?;
+        let metadata = serde_json::from_slice(&metadata)
+            .map_err(|error| DomainFault(format!("{}: {error}", path.display())))?;
 
         Ok(Image {
             disk: directory.join("base.raw"),

@@ -5,7 +5,7 @@ use std::path::Path;
 use super::super::qmp::{
     Capability, Migrate, MigrateIncoming, MigrateSetCapabilities, Qmp, QmpCommand, QmpEvents,
 };
-use crate::domain::{Fault, HaasDomainFault};
+use crate::domain::{DomainFault, Fault};
 
 /// Writes the stopped guest's device state to `path`. The guest's RAM is shared, so migration
 /// leaves it out, and a save keeps it itself.
@@ -63,10 +63,10 @@ async fn finished(events: &mut QmpEvents, command: &str) -> Result<(), Fault> {
         })
         .await?;
     if ended.data["status"] != "completed" {
-        return Err(Fault::Haas(HaasDomainFault::Qemu {
-            command: command.into(),
-            error: ended.data.to_string(),
-        }));
+        return Err(Fault::Haas(DomainFault(format!(
+            "QMP {command}: The migration failed: {}",
+            ended.data
+        ))));
     }
 
     Ok(())

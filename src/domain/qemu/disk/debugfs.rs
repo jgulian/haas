@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::run;
-use crate::domain::HaasDomainFault;
+use crate::domain::DomainFault;
 
 const MAX_LINE: usize = 8190;
 
@@ -46,36 +46,25 @@ impl Debugfs {
             .expect("A disk is in its VM's directory")
     }
 
-    pub(super) fn run(&self, requests: &[Request]) -> Result<(), HaasDomainFault> {
+    pub(super) fn run(&self, requests: &[Request]) -> Result<(), DomainFault> {
         let mut script = Vec::new();
         for request in requests {
             let line = request.line();
             if line.len() > MAX_LINE || line.contains(&b'\n') || line.contains(&b'\r') {
-                return Err(HaasDomainFault::Tool {
-                    command: "debugfs".into(),
-                    stderr: format!(
-                        "A request doesn't fit on one line: {}",
-                        String::from_utf8_lossy(&line)
-                    ),
-                });
+                return Err(DomainFault(format!(
+                    "debugfs: A request doesn't fit on one line: {}",
+                    String::from_utf8_lossy(&line)
+                )));
             }
             script.extend(line);
             script.push(b'\n');
         }
 
-        let mut script_file =
-            tempfile::NamedTempFile::new_in(self.directory()).map_err(|error| {
-                HaasDomainFault::Files {
-                    path: self.directory().into(),
-                    error,
-                }
-            })?;
+        let mut script_file = tempfile::NamedTempFile::new_in(self.directory())
+            .map_err(|error| DomainFault(format!("{}: {error}", self.directory().display())))?;
         script_file
             .write_all(&script)
-            .map_err(|error| HaasDomainFault::Files {
-                path: script_file.path().into(),
-                error,
-            })?;
+            .map_err(|error| DomainFault(format!("{}: {error}", script_file.path().display())))?;
         let output = run(Command::new("debugfs")
             .arg("-w")
             .arg("-f")
@@ -83,10 +72,9 @@ impl Debugfs {
             .arg(&self.disk_file))?;
         let errors = debugfs_errors(&output.stderr);
         if !errors.is_empty() {
-            return Err(HaasDomainFault::Tool {
-                command: "debugfs -w".into(),
-                stderr: errors,
-            });
+            return Err(DomainFault(format!(
+                "debugfs -w: The command failed: {errors}"
+            )));
         }
 
         Ok(())

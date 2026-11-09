@@ -20,7 +20,7 @@ use super::{
         BlockdevFile, Qmp, QmpCommand,
     },
 };
-use crate::domain::{Fault, HaasDomainFault};
+use crate::domain::{DomainFault, Fault};
 
 /// The name of the dirty bitmap QEMU keeps on each disk.
 const BITMAP: &str = "dirty";
@@ -65,7 +65,7 @@ impl Disk {
     pub(super) async fn from_image(
         image: &DiskImage,
         files: &mut VmFiles,
-    ) -> Result<Disk, HaasDomainFault> {
+    ) -> Result<Disk, DomainFault> {
         let live = files
             .copy(&files.path(&image.file), FileKind::LiveDisk)
             .await?;
@@ -144,10 +144,10 @@ impl Disk {
             .await?;
         qmp.execute(BlockdevDel { node_name: &node }).await?;
         if let Some(error) = completed.data.get("error") {
-            return Err(Fault::Haas(HaasDomainFault::Qemu {
-                command: BlockdevBackup::NAME.into(),
-                error: error.to_string(),
-            }));
+            return Err(Fault::Haas(DomainFault(format!(
+                "QMP {}: The backup failed: {error}",
+                BlockdevBackup::NAME
+            ))));
         }
 
         Ok(())
@@ -162,7 +162,7 @@ pub(super) struct DiskImage {
 
 impl DiskImage {
     /// Before the pause: a copy, for the next save to back up what changed into.
-    pub(super) async fn copy(&self, files: &mut VmFiles) -> Result<FileName, HaasDomainFault> {
+    pub(super) async fn copy(&self, files: &mut VmFiles) -> Result<FileName, DomainFault> {
         files
             .copy(&files.path(&self.file), FileKind::DiskImage)
             .await
@@ -170,13 +170,15 @@ impl DiskImage {
 }
 
 /// Runs a host tool to its end, and returns what it printed.
-fn run(command: &mut Command) -> Result<Output, HaasDomainFault> {
-    let output = command.output().map_err(HaasDomainFault::Spawn)?;
+fn run(command: &mut Command) -> Result<Output, DomainFault> {
+    let output = command
+        .output()
+        .map_err(|error| DomainFault(format!("{command:?}: Spawning failed: {error}")))?;
     if !output.status.success() {
-        return Err(HaasDomainFault::Tool {
-            command: format!("{command:?}"),
-            stderr: String::from_utf8_lossy(&output.stderr).into(),
-        });
+        return Err(DomainFault(format!(
+            "{command:?}: The command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
     }
 
     Ok(output)

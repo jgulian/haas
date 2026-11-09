@@ -8,9 +8,8 @@ mod qemu;
 mod shell;
 
 use std::{
-    io,
     os::fd::OwnedFd,
-    path::{Path, PathBuf},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -62,19 +61,13 @@ pub(crate) trait DomainSpecification {
 /// One of the two failures. Bugs still panic.
 #[derive(Debug)]
 pub(crate) enum Fault {
-    Haas(HaasDomainFault),
+    Haas(DomainFault),
     Guest(GuestFault),
 }
 
 /// A failure on our side.
 #[derive(Debug)]
-pub(crate) enum HaasDomainFault {
-    Files { path: PathBuf, error: io::Error },
-    Tool { command: String, stderr: String },
-    Qemu { command: String, error: String },
-    Firecracker { request: String, error: String },
-    Spawn(io::Error),
-}
+pub(crate) struct DomainFault(pub(crate) String);
 
 /// A failure the guest caused.
 #[derive(Debug)]

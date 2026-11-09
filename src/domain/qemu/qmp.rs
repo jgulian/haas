@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use super::save::QemuVersion;
-use crate::domain::{Fault, GuestFault, HaasDomainFault};
+use crate::domain::{DomainFault, Fault, GuestFault};
 
 /// QEMU's control protocol: commands, replies and events.
 pub(super) struct Qmp {
@@ -84,10 +84,10 @@ impl Qmp {
             .await
             .map_err(|_| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
         if let Some(error) = reply.get("error") {
-            return Err(Fault::Haas(HaasDomainFault::Qemu {
-                command: C::NAME.into(),
-                error: error.to_string(),
-            }));
+            return Err(Fault::Haas(DomainFault(format!(
+                "QMP {}: The command failed: {error}",
+                C::NAME
+            ))));
         }
 
         Ok(serde_json::from_value(reply["return"].clone())
