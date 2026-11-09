@@ -7,8 +7,8 @@ use tokio::sync::Mutex;
 
 use super::{EXEC_SERVER, app_server::PORT};
 use crate::domain::{
-    Capability, CheckpointedReceiver, CheckpointedSender, GuestCommand, GuestFault, GuestShell,
-    PROGRAMS, Sent,
+    Capability, CheckpointedReceiver, CheckpointedSender, DomainSpecification, GuestCommand,
+    GuestFault, GuestShell, PROGRAMS, Sent, SessionControl, VmControl,
 };
 
 const HOME: &str = "/opt/haas/codex";
@@ -17,24 +17,23 @@ pub(super) struct AppServerProgram;
 
 #[derive(Default)]
 pub(super) struct ExecServerProgram {
-    channel: Option<(
-        Mutex<CheckpointedSender<Value>>,
-        Mutex<CheckpointedReceiver<Value>>,
-    )>,
+    to_guest: Option<Mutex<CheckpointedSender<Value>>>,
+    from_guest: Option<Mutex<CheckpointedReceiver<Value>>>,
 }
 
 impl ExecServerProgram {
     pub(super) async fn send(&self, message: Value) {
-        let (to_guest, _) = self
-            .channel
+        self.to_guest
             .as_ref()
-            .expect("The exec server is attached at boot");
-        to_guest.lock().await.send(message);
+            .expect("The exec server is attached at boot")
+            .lock()
+            .await
+            .send(message);
     }
 
     pub(super) async fn receive(&self) -> Result<Value, GuestFault> {
-        let (_, from_guest) = self
-            .channel
+        let from_guest = self
+            .from_guest
             .as_ref()
             .expect("The exec server is attached at boot");
 
@@ -48,14 +47,15 @@ impl ExecServerProgram {
 
 #[async_trait]
 impl Capability for AppServerProgram {
-    fn channel(&self) -> &'static str {
-        "codex_app_server"
-    }
+    type State = ();
+
+    fn setup(&self, _state: Option<&()>, _specification: &mut dyn DomainSpecification) {}
 
     fn attach(
         &mut self,
-        _to_guest: CheckpointedSender<Value>,
-        _from_guest: CheckpointedReceiver<Value>,
+        _state: Option<()>,
+        _vm_control: Box<dyn VmControl>,
+        _session_control: Box<dyn SessionControl>,
     ) {
     }
 
@@ -89,23 +89,26 @@ impl Capability for AppServerProgram {
         Ok(())
     }
 
-    fn save(&self) -> Value {
-        Value::Null
-    }
+    fn save(&self) {}
 }
 
 #[async_trait]
 impl Capability for ExecServerProgram {
-    fn channel(&self) -> &'static str {
-        EXEC_SERVER
+    type State = ();
+
+    fn setup(&self, _state: Option<&()>, specification: &mut dyn DomainSpecification) {
+        specification.add_channel(EXEC_SERVER);
     }
 
     fn attach(
         &mut self,
-        to_guest: CheckpointedSender<Value>,
-        from_guest: CheckpointedReceiver<Value>,
+        _state: Option<()>,
+        vm_control: Box<dyn VmControl>,
+        _session_control: Box<dyn SessionControl>,
     ) {
-        self.channel = Some((Mutex::new(to_guest), Mutex::new(from_guest)));
+        let (to_guest, from_guest) = vm_control.connect_channel(EXEC_SERVER);
+        self.to_guest = Some(Mutex::new(to_guest));
+        self.from_guest = Some(Mutex::new(from_guest));
     }
 
     async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
@@ -132,7 +135,5 @@ impl Capability for ExecServerProgram {
         Ok(())
     }
 
-    fn save(&self) -> Value {
-        Value::Null
-    }
+    fn save(&self) {}
 }

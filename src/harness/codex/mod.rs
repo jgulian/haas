@@ -24,8 +24,8 @@ use super::{
     },
 };
 use crate::domain::{
-    Destination, Domain, DomainSpecification, GuestFault, HttpRequest, Match, NetworkRelay,
-    RelayStream, Route, Routed,
+    Capabilities, Destination, Domain, GuestFault, HttpRequest, Match, NetworkRelay, RelayStream,
+    Route, Routed,
 };
 
 const EXEC_SERVER: &str = "codex_exec_server";
@@ -108,8 +108,8 @@ impl Codex {
 impl Harness for Codex {
     type State = ();
 
-    fn setup_vm(specification: &mut impl DomainSpecification) {
-        specification.add_capability(AppServerProgram);
+    fn setup_vm(capabilities: &mut Capabilities) {
+        capabilities.add(AppServerProgram);
     }
 
     async fn start(setup: &HarnessConfiguration, vm: &impl Domain) -> Result<Codex, HarnessFault> {

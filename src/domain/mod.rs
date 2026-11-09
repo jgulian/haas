@@ -18,7 +18,8 @@ use tokio::net::UnixStream;
 
 pub(crate) use self::{
     capabilities::{
-        Capability, Destination, HttpRequest, Match, NetworkRelay, RelayStream, Route, Routed,
+        Capabilities, Capability, Destination, HttpRequest, Match, NetworkRelay, RelayStream,
+        Route, Routed, SessionControl, VmControl,
     },
     channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     firecracker::{FirecrackerSpecification, FirecrackerVm},
@@ -30,10 +31,15 @@ pub(crate) trait Domain: Sized {
     type Specification: DomainSpecification;
     type State;
 
-    async fn boot(specification: Self::Specification, directory: &Path) -> Result<Self, Fault>;
+    async fn boot(
+        specification: Self::Specification,
+        capabilities: Capabilities,
+        directory: &Path,
+    ) -> Result<Self, Fault>;
 
     async fn restore(
         specification: Self::Specification,
+        capabilities: Capabilities,
         state: &Self::State,
         directory: &Path,
     ) -> Result<Self, Fault>;
@@ -50,7 +56,7 @@ pub(crate) trait Domain: Sized {
 pub(crate) trait DomainSpecification {
     fn set_time(&mut self, at: SystemTime);
 
-    fn add_capability(&mut self, capability: impl Capability);
+    fn add_channel(&mut self, name: &str);
 }
 
 /// One of the two failures. Bugs still panic.

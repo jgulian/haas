@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{
     super::{
-        Domain, DomainSpecification,
+        Capabilities, Domain, DomainSpecification,
         shell::{GuestCommand, GuestShell},
     },
     FirecrackerSpecification, FirecrackerVm,
@@ -14,7 +14,7 @@ async fn a_booted_vm_says_it_runs_over_its_api() {
     let scratch = testing::scratch();
     let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
     specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, scratch.path())
+    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
 
@@ -29,7 +29,7 @@ async fn a_checkpoint_pauses_the_vm_until_it_resumes() {
     let scratch = testing::scratch();
     let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
     specification.set_time(SystemTime::now());
-    let mut vm = FirecrackerVm::boot(specification, scratch.path())
+    let mut vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
 

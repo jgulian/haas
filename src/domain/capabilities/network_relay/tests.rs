@@ -10,7 +10,7 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 use super::{Destination, HostPattern, Match, NetworkRelay, Route};
 use crate::{
     domain::{
-        Domain, DomainSpecification,
+        Capabilities, Domain, DomainSpecification,
         capabilities::{GuestTools, guest_tools::tests::run_to_exit},
         firecracker::{FirecrackerSpecification, FirecrackerVm},
     },
@@ -45,7 +45,7 @@ async fn a_guest_s_http_request_is_answered_by_the_host() {
     let scratch = testing::scratch();
     let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
     specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, scratch.path())
+    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
@@ -93,7 +93,7 @@ async fn a_route_hands_a_guest_s_connection_to_its_stream() {
     let scratch = testing::scratch();
     let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
     specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, scratch.path())
+    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
@@ -143,7 +143,7 @@ async fn a_guest_s_websocket_is_answered_by_the_host() {
     let scratch = testing::scratch();
     let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
     specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, scratch.path())
+    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
@@ -179,7 +179,7 @@ async fn a_host_s_connection_reaches_a_server_in_the_guest() {
     let scratch = testing::scratch();
     let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
     specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, scratch.path())
+    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();

@@ -25,7 +25,6 @@ use self::{
     qmp::{Cont, Qmp, Stop},
     ram::{GuestRam, RamImage, RamPages},
     save::{QemuVersion, SaveImages, migration},
-    specification::QemuSettings,
 };
 pub(crate) use self::{
     save::SaveManifest,
@@ -56,7 +55,7 @@ pub(crate) struct QemuVm {
     pages: RamPages,
     /// The last save's images, which the next save starts from.
     previous: Option<SaveImages>,
-    spec: QemuSettings,
+    spec: QemuSpecification,
     files: VmFiles,
     qemu: QemuVersion,
     platform: String,
@@ -136,20 +135,24 @@ impl Domain for QemuVm {
 
     /// Returns once the guest's shell answers, with its clock at the specification's time and a
     /// workspace holding the specification's archive.
-    async fn boot(specification: QemuSpecification, directory: &Path) -> Result<QemuVm, Fault> {
-        let QemuSpecification {
-            settings,
-            at,
-            mut capabilities,
-        } = specification;
-        let at = at.expect("A specification's time is set before boot");
-        let image = Image::open(&settings.image).await.map_err(Fault::Haas)?;
+    async fn boot(
+        mut specification: QemuSpecification,
+        mut capabilities: Capabilities,
+        directory: &Path,
+    ) -> Result<QemuVm, Fault> {
+        capabilities.setup(&mut specification);
+        let at = specification
+            .at
+            .expect("A specification's time is set before boot");
+        let image = Image::open(&specification.image)
+            .await
+            .map_err(Fault::Haas)?;
         let mut files = VmFiles::open(directory.to_path_buf(), 0);
-        let ram = GuestRam::create(settings.ram_bytes()).map_err(Fault::Haas)?;
+        let ram = GuestRam::create(specification.ram_bytes()).map_err(Fault::Haas)?;
         let disks = Disk::create(
             &image,
-            settings.archive.as_deref(),
-            settings.disk_bytes(),
+            specification.archive.as_deref(),
+            specification.disk_bytes(),
             &mut files,
         )
         .await?;
@@ -162,7 +165,7 @@ impl Domain for QemuVm {
         let (qmp, qemus_qmp) = socket_pair();
         let (console, qemus_console) = socket_pair();
         let child = QemuCommand::boot(
-            &settings,
+            &specification,
             &disks,
             &files.path(&seed),
             &ram,
@@ -181,7 +184,7 @@ impl Domain for QemuVm {
         set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
         Channels::install(&mut shell).await.map_err(Fault::Guest)?;
         capabilities
-            .start(&channels, &mut shell, GUEST_LOG)
+            .start(&channels, &specification.channels, &mut shell, GUEST_LOG)
             .await
             .map_err(Fault::Guest)?;
 
@@ -196,7 +199,7 @@ impl Domain for QemuVm {
             disks,
             seed,
             previous: None,
-            spec: settings,
+            spec: specification,
             files,
             qemu,
             platform: image.metadata.platform.clone(),
@@ -205,6 +208,7 @@ impl Domain for QemuVm {
 
     async fn restore(
         _specification: QemuSpecification,
+        _capabilities: Capabilities,
         _state: &SaveManifest,
         _directory: &Path,
     ) -> Result<QemuVm, Fault> {

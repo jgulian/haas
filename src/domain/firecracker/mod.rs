@@ -48,7 +48,7 @@ pub(crate) struct FirecrackerVm {
 pub(crate) struct FirecrackerSpecification {
     image: PathBuf,
     at: Option<SystemTime>,
-    capabilities: Capabilities,
+    channels: Vec<String>,
 }
 
 pub(crate) struct FirecrackerSave {
@@ -61,7 +61,7 @@ impl FirecrackerSpecification {
         FirecrackerSpecification {
             image,
             at: None,
-            capabilities: Capabilities::new(),
+            channels: Vec::new(),
         }
     }
 }
@@ -71,8 +71,12 @@ impl DomainSpecification for FirecrackerSpecification {
         self.at = Some(at);
     }
 
-    fn add_capability(&mut self, capability: impl Capability) {
-        self.capabilities.add(capability);
+    fn add_channel(&mut self, name: &str) {
+        assert!(
+            !self.channels.iter().any(|channel| channel == name),
+            "A channel is recorded once"
+        );
+        self.channels.push(name.to_owned());
     }
 }
 
@@ -114,16 +118,15 @@ impl Domain for FirecrackerVm {
     type State = FirecrackerSave;
 
     async fn boot(
-        specification: FirecrackerSpecification,
+        mut specification: FirecrackerSpecification,
+        mut capabilities: Capabilities,
         directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {
-        let FirecrackerSpecification {
-            image,
-            at,
-            mut capabilities,
-        } = specification;
-        let at = at.expect("A specification's time is set before boot");
-        let image = Image::open(&image);
+        capabilities.setup(&mut specification);
+        let at = specification
+            .at
+            .expect("A specification's time is set before boot");
+        let image = Image::open(&specification.image);
         let socket = directory.join("firecracker.socket");
         let config = directory.join("firecracker.json");
         let log = directory.join("firecracker.log");
@@ -167,7 +170,7 @@ impl Domain for FirecrackerVm {
         set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
         Channels::install(&mut shell).await.map_err(Fault::Guest)?;
         capabilities
-            .start(&channels, &mut shell, GUEST_LOG)
+            .start(&channels, &specification.channels, &mut shell, GUEST_LOG)
             .await
             .map_err(Fault::Guest)?;
 
@@ -184,6 +187,7 @@ impl Domain for FirecrackerVm {
 
     async fn restore(
         _specification: FirecrackerSpecification,
+        _capabilities: Capabilities,
         _state: &FirecrackerSave,
         _directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {

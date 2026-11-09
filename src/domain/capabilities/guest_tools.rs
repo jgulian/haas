@@ -31,9 +31,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::{sync::Mutex, time::timeout};
 
-use super::Capability;
+use super::{Capability, SessionControl, VmControl};
 use crate::domain::{
-    GuestFault, PROGRAMS,
+    DomainSpecification, GuestFault, PROGRAMS,
     channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     shell::{GuestCommand, GuestShell},
 };
@@ -130,17 +130,22 @@ impl GuestTools {
 
 #[async_trait]
 impl Capability for GuestTools {
-    /// The channel it runs on, which every VM has.
-    fn channel(&self) -> &'static str {
-        CHANNEL
+    type State = GuestToolsSave;
+
+    fn setup(&self, _state: Option<&GuestToolsSave>, specification: &mut dyn DomainSpecification) {
+        specification.add_channel(CHANNEL);
     }
 
     fn attach(
         &mut self,
-        to_guest: CheckpointedSender<Value>,
-        from_guest: CheckpointedReceiver<Value>,
+        state: Option<GuestToolsSave>,
+        vm_control: Box<dyn VmControl>,
+        _session_control: Box<dyn SessionControl>,
     ) {
-        self.channel = Some(Mutex::new((to_guest, from_guest)));
+        self.channel = Some(Mutex::new(vm_control.connect_channel(CHANNEL)));
+        if let Some(state) = state {
+            *self.next_id.get_mut() = state.next_id;
+        }
     }
 
     async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
@@ -166,19 +171,17 @@ impl Capability for GuestTools {
     }
 
     /// What a save keeps. Only a checkpoint calls it, when no call runs.
-    fn save(&self) -> Value {
-        let save = GuestToolsSave {
+    fn save(&self) -> GuestToolsSave {
+        GuestToolsSave {
             next_id: self.next_id.load(Ordering::Relaxed),
-        };
-
-        serde_json::to_value(save).expect("A guest tools save is JSON")
+        }
     }
 }
 
 /// What a save keeps of guest tools: the ID the next command gets, so IDs keep counting after a
 /// restore.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct GuestToolsSave {
+pub(crate) struct GuestToolsSave {
     next_id: u64,
 }
 

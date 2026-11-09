@@ -76,8 +76,8 @@ async fn a_command_the_model_runs_goes_to_the_exec_server(
     codex.finish().await.unwrap();
     assert_eq!(capability, "codex_exec_server");
     assert_eq!(
-        message["params"]["argv"],
-        json!(["/bin/sh", "-lc", "echo hi"])
+        (&message["params"]["argv"], &message["params"]["sandbox"]),
+        (&json!(["/bin/sh", "-lc", "echo hi"]), &Value::Null)
     );
 }
 

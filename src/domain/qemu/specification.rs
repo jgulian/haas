@@ -11,12 +11,23 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{Capability, DomainSpecification, capabilities::Capabilities};
+use crate::domain::DomainSpecification;
 
+/// What a VM is given. It's saved with every save.
+///
+/// Note: The base devices aren't in it, since every VM has them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct QemuSpecification {
-    pub(super) settings: QemuSettings,
+    pub(super) image: PathBuf,
+    pub(super) archive: Option<PathBuf>,
+    pub(super) resources: Resources,
+    pub(super) accelerator: String,
+    pub(super) machine: String,
+    pub(super) cpu: String,
+    /// For the caller's capabilities.
+    devices: Vec<Device>,
     pub(super) at: Option<SystemTime>,
-    pub(super) capabilities: Capabilities,
+    pub(super) channels: Vec<String>,
 }
 
 impl QemuSpecification {
@@ -27,47 +38,18 @@ impl QemuSpecification {
         resources: Resources,
     ) -> QemuSpecification {
         QemuSpecification {
-            settings: QemuSettings {
-                image,
-                archive,
-                resources,
-                accelerator: "kvm".into(),
-                machine: "q35".into(),
-                cpu: "host".into(),
-                devices: Vec::new(),
-            },
+            image,
+            archive,
+            resources,
+            accelerator: "kvm".into(),
+            machine: "q35".into(),
+            cpu: "host".into(),
+            devices: Vec::new(),
             at: None,
-            capabilities: Capabilities::new(),
+            channels: Vec::new(),
         }
     }
-}
 
-impl DomainSpecification for QemuSpecification {
-    fn set_time(&mut self, at: SystemTime) {
-        self.at = Some(at);
-    }
-
-    fn add_capability(&mut self, capability: impl Capability) {
-        self.capabilities.add(capability);
-    }
-}
-
-/// What a VM is given. It's saved with every save.
-///
-/// Note: The base devices aren't in it, since every VM has them.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct QemuSettings {
-    pub(super) image: PathBuf,
-    pub(super) archive: Option<PathBuf>,
-    pub(super) resources: Resources,
-    pub(super) accelerator: String,
-    pub(super) machine: String,
-    pub(super) cpu: String,
-    /// For the caller's capabilities.
-    devices: Vec<Device>,
-}
-
-impl QemuSettings {
     /// The one place devices are added.
     pub(super) fn add(&mut self, devices: Vec<Device>) {
         self.devices.extend(devices);
@@ -79,6 +61,20 @@ impl QemuSettings {
 
     pub(super) fn disk_bytes(&self) -> u64 {
         u64::from(self.resources.disk_gib.get()) * 1024 * 1024 * 1024
+    }
+}
+
+impl DomainSpecification for QemuSpecification {
+    fn set_time(&mut self, at: SystemTime) {
+        self.at = Some(at);
+    }
+
+    fn add_channel(&mut self, name: &str) {
+        assert!(
+            !self.channels.iter().any(|channel| channel == name),
+            "A channel is recorded once"
+        );
+        self.channels.push(name.to_owned());
     }
 }
 

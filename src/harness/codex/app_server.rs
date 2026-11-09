@@ -10,8 +10,8 @@ use super::{
     json_socket::JsonSocket,
     messages::{
         ApprovalPolicy, Capabilities, ClientInfo, DynamicToolCallResponse, DynamicToolOutput,
-        DynamicToolSpec, Initialize, RequestId, ServerMessage, ThreadStart, ThreadStarted,
-        TurnEnvironment, TurnInterrupt, TurnStart, UserInput,
+        DynamicToolSpec, Initialize, RequestId, SandboxMode, ServerMessage, ThreadStart,
+        ThreadStarted, TurnEnvironment, TurnInterrupt, TurnStart, UserInput,
     },
 };
 use crate::{
@@ -79,6 +79,7 @@ impl AppServer {
             .collect::<Result<_, _>>()?;
         let thread = ThreadStart {
             approval_policy: ApprovalPolicy::Never,
+            sandbox: SandboxMode::DangerFullAccess,
             dynamic_tools,
             environments: Vec::new(),
         };

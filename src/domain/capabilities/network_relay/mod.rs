@@ -10,7 +10,6 @@ mod task;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use serde_json::Value;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use self::task::RelayTask;
@@ -18,10 +17,9 @@ pub(crate) use self::{
     route::{Destination, HostPattern, Match, Route, Routed},
     stream::RelayStream,
 };
-use super::Capability;
+use super::{Capability, SessionControl, VmControl};
 use crate::domain::{
-    GuestFault, PROGRAMS,
-    channel::{CheckpointedReceiver, CheckpointedSender},
+    DomainSpecification, GuestFault, PROGRAMS,
     shell::{GuestCommand, GuestShell},
 };
 
@@ -140,15 +138,19 @@ impl NetworkRelay {
 
 #[async_trait]
 impl Capability for NetworkRelay {
-    fn channel(&self) -> &'static str {
-        CHANNEL
+    type State = ();
+
+    fn setup(&self, _state: Option<&()>, specification: &mut dyn DomainSpecification) {
+        specification.add_channel(CHANNEL);
     }
 
     fn attach(
         &mut self,
-        to_guest: CheckpointedSender<Value>,
-        from_guest: CheckpointedReceiver<Value>,
+        _state: Option<()>,
+        vm_control: Box<dyn VmControl>,
+        _session_control: Box<dyn SessionControl>,
     ) {
+        let (to_guest, from_guest) = vm_control.connect_channel(CHANNEL);
         let commanded = self
             .unattached_commands
             .take()
@@ -182,9 +184,7 @@ impl Capability for NetworkRelay {
         Ok(())
     }
 
-    fn save(&self) -> Value {
-        Value::Null
-    }
+    fn save(&self) {}
 }
 
 impl Drop for NetworkRelay {

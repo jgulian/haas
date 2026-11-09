@@ -6,14 +6,14 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use super::open_responses;
-use crate::domain::{Domain, DomainSpecification, GuestFault};
+use crate::domain::{Capabilities, Domain, GuestFault};
 
 pub(super) const ROOT_AGENT_THREAD: u64 = 0;
 
 pub(super) trait Harness: Sized {
     type State: Serialize + DeserializeOwned;
 
-    fn setup_vm(specification: &mut impl DomainSpecification);
+    fn setup_vm(capabilities: &mut Capabilities);
 
     async fn start(setup: &HarnessConfiguration, vm: &impl Domain) -> Result<Self, HarnessFault>;
 

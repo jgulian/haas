@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use super::Capability;
+use super::{Capabilities, Capability, SessionControl, VmControl};
 use crate::{
     domain::{
         Domain, DomainSpecification, GuestFault, PROGRAMS,
@@ -30,16 +30,19 @@ struct Echo {
 
 #[async_trait]
 impl Capability for Echo {
-    fn channel(&self) -> &'static str {
-        "echo"
+    type State = ();
+
+    fn setup(&self, _state: Option<&()>, specification: &mut dyn DomainSpecification) {
+        specification.add_channel("echo");
     }
 
     fn attach(
         &mut self,
-        to_guest: CheckpointedSender<Value>,
-        from_guest: CheckpointedReceiver<Value>,
+        _state: Option<()>,
+        vm_control: Box<dyn VmControl>,
+        _session_control: Box<dyn SessionControl>,
     ) {
-        self.channel = Some(Mutex::new((to_guest, from_guest)));
+        self.channel = Some(Mutex::new(vm_control.connect_channel("echo")));
     }
 
     async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
@@ -62,9 +65,7 @@ impl Capability for Echo {
         Ok(())
     }
 
-    fn save(&self) -> Value {
-        Value::Null
-    }
+    fn save(&self) {}
 }
 
 async fn an_added_capability_s_program_echoes_the_host<D: Domain>(
@@ -72,8 +73,11 @@ async fn an_added_capability_s_program_echoes_the_host<D: Domain>(
 ) {
     let scratch = testing::scratch();
     specification.set_time(SystemTime::now());
-    specification.add_capability(Echo::default());
-    let vm = D::boot(specification, scratch.path()).await.unwrap();
+    let mut capabilities = Capabilities::new();
+    capabilities.add(Echo::default());
+    let vm = D::boot(specification, capabilities, scratch.path())
+        .await
+        .unwrap();
     let echo = vm.get_capability::<Echo>().unwrap();
     let mut channel = echo.channel.as_ref().unwrap().lock().await;
     let (to_guest, from_guest) = &mut *channel;

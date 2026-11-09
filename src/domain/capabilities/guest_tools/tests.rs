@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use super::GuestTools;
 use crate::{
     domain::{
-        Domain, DomainSpecification,
+        Capabilities, Domain, DomainSpecification,
         firecracker::{FirecrackerSpecification, FirecrackerVm},
     },
     testing,
@@ -14,7 +14,7 @@ async fn guest_tools_run_a_command_and_give_its_output() {
     let scratch = testing::scratch();
     let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
     specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, scratch.path())
+    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
 
@@ -31,7 +31,7 @@ async fn guest_tools_run_commands_in_parallel() {
     let scratch = testing::scratch();
     let mut specification = FirecrackerSpecification::new(testing::alpine_firecracker());
     specification.set_time(SystemTime::now());
-    let vm = FirecrackerVm::boot(specification, scratch.path())
+    let vm = FirecrackerVm::boot(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
 

@@ -24,6 +24,7 @@ pub(super) struct Capabilities {
 #[serde(rename_all = "camelCase")]
 pub(super) struct ThreadStart<'a> {
     pub(super) approval_policy: ApprovalPolicy,
+    pub(super) sandbox: SandboxMode,
     pub(super) dynamic_tools: Vec<DynamicToolSpec<'a>>,
     pub(super) environments: Vec<TurnEnvironment<'a>>,
 }
@@ -32,6 +33,12 @@ pub(super) struct ThreadStart<'a> {
 #[serde(rename_all = "camelCase")]
 pub(super) enum ApprovalPolicy {
     Never,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum SandboxMode {
+    DangerFullAccess,
 }
 
 #[derive(Serialize)]

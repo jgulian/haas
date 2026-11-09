@@ -4,13 +4,14 @@ use std::{
     time::SystemTime,
 };
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use rstest::{fixture, rstest};
 use serde_json::json;
 use tempfile::TempDir;
 
 use super::ExecServerProgram;
 use crate::{
-    domain::{Domain, DomainSpecification, QemuSpecification, QemuVm, Resources},
+    domain::{Capabilities, Domain, DomainSpecification, QemuSpecification, QemuVm, Resources},
     testing,
 };
 
@@ -27,8 +28,11 @@ async fn exec_server_vm() -> (TempDir, QemuVm) {
     };
     let mut specification = QemuSpecification::new(testing::alpine(), Some(archive), resources);
     specification.set_time(SystemTime::now());
-    specification.add_capability(ExecServerProgram::default());
-    let vm = QemuVm::boot(specification, &directory).await.unwrap();
+    let mut capabilities = Capabilities::new();
+    capabilities.add(ExecServerProgram::default());
+    let vm = QemuVm::boot(specification, capabilities, &directory)
+        .await
+        .unwrap();
     let exec_server = vm.get_capability::<ExecServerProgram>().unwrap();
 
     // Request: the host opens a session.
@@ -97,31 +101,32 @@ async fn the_exec_server_runs_a_process_in_the_guest(
         }))
         .await;
 
-    // Response: the start's answer, and the process's output, exit and close, which can come
-    // before the answer.
-    let mut answers = Vec::new();
+    // Response: the start's answer, and the process's output and exit, in any order, until it
+    // closes.
+    let mut started = None;
+    let mut stdout = Vec::new();
+    let mut exited = None;
     loop {
         let answer = exec_server.receive().await.unwrap();
-        let closed = answer["method"] == "process/closed";
-        answers.push(answer);
-        if closed {
-            break;
+        match answer["method"].as_str() {
+            None => started = Some(answer),
+            Some("process/output") => {
+                let chunk = answer["params"]["chunk"].as_str().unwrap();
+                stdout.extend(BASE64_STANDARD.decode(chunk).unwrap());
+            }
+            Some("process/exited") => exited = Some(answer["params"]["exitCode"].clone()),
+            Some("process/closed") => break,
+            Some(other) => panic!("The exec server sent {other}"),
         }
     }
 
     vm.kill().await;
-    answers.sort_by_key(|answer| answer["params"]["seq"].as_u64());
     assert_eq!(
-        answers,
-        [
-            json!({"id": 1, "result": {"processId": "echo", "sandboxType": "none"}}),
-            json!({"method": "process/output", "params": {
-                "processId": "echo", "seq": 1, "stream": "stdout", "chunk": "aGkK",
-            }}),
-            json!({"method": "process/exited", "params": {
-                "processId": "echo", "seq": 2, "exitCode": 0, "sandboxDenied": false,
-            }}),
-            json!({"method": "process/closed", "params": {"processId": "echo", "seq": 3}}),
-        ]
+        (started, stdout, exited),
+        (
+            Some(json!({"id": 1, "result": {"processId": "echo", "sandboxType": "none"}})),
+            b"hi\n".to_vec(),
+            Some(json!(0))
+        )
     );
 }
