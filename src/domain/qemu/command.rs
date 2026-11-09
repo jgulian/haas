@@ -12,7 +12,7 @@ use rustix::io::{FdFlags, fcntl_setfd};
 use tokio::process::{Child, Command};
 
 use super::{
-    disk::Disk,
+    disk::{Disk, FORMAT, NODE},
     files::{Logs, VmFiles},
     ram::GuestRam,
     specification::QemuSpecification,
@@ -31,8 +31,7 @@ pub(super) struct QemuCommand {
 impl QemuCommand {
     pub(super) fn boot(
         spec: &QemuSpecification,
-        disks: &[Disk; 2],
-        seed: &Path,
+        disk: &Disk,
         ram: &GuestRam,
         cid: u32,
         qmp_end: OwnedFd,
@@ -56,19 +55,10 @@ impl QemuCommand {
         .map(String::from)
         .into();
         args.extend(ram.backend(&mut fds));
-        for disk in disks {
-            args.push("-drive".into());
-            args.push(format!(
-                "file={},format={},if=virtio,id={}",
-                option_path(&files.path(&disk.live)),
-                disk.role.format(),
-                disk.role.id(),
-            ));
-        }
         args.push("-drive".into());
         args.push(format!(
-            "file={},format=raw,if=virtio,readonly=on",
-            option_path(seed)
+            "file={},format={FORMAT},if=virtio,id={NODE}",
+            option_path(&files.path(&disk.live)),
         ));
 
         let qmp = fds.add(qmp_end);
@@ -106,15 +96,14 @@ impl QemuCommand {
     /// Adds `-incoming defer -S`.
     pub(super) fn restore(
         spec: &QemuSpecification,
-        disks: &[Disk; 2],
-        seed: &Path,
+        disk: &Disk,
         ram: &GuestRam,
         cid: u32,
         qmp_end: OwnedFd,
         shell_end: OwnedFd,
         files: &mut VmFiles,
     ) -> QemuCommand {
-        let mut command = QemuCommand::boot(spec, disks, seed, ram, cid, qmp_end, shell_end, files);
+        let mut command = QemuCommand::boot(spec, disk, ram, cid, qmp_end, shell_end, files);
         command
             .args
             .extend(["-incoming", "defer", "-S"].map(String::from));

@@ -15,12 +15,10 @@ use crate::domain::capabilities::CapabilitiesSave;
 /// Note: A restore needs the same `QemuVersion`, and workers register theirs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SaveManifest {
-    pub(super) disks: [DiskImage; 2],
+    pub(super) disk: DiskImage,
     pub(super) ram: RamImage,
     /// The device state migration wrote.
     pub(super) devices: FileName,
-    /// The image's seed, which the guest has a drive for.
-    pub(super) seed: FileName,
     pub(super) spec: QemuSpecification,
     pub(super) qemu: QemuVersion,
     pub(super) platform: String,
@@ -30,11 +28,12 @@ pub(crate) struct SaveManifest {
 impl SaveManifest {
     /// Every file of the save, by its name in the VM's directory.
     pub(super) fn files(&self) -> impl Iterator<Item = &str> {
-        self.disks.iter().map(|disk| disk.file.0.as_str()).chain([
+        [
+            self.disk.file.0.as_str(),
             self.ram.file.0.as_str(),
             self.devices.0.as_str(),
-            self.seed.0.as_str(),
-        ])
+        ]
+        .into_iter()
     }
 }
 
@@ -49,6 +48,6 @@ pub(super) struct QemuVersion {
 /// The last save's images, which the next save copies before the pause and brings up to date in
 /// it.
 pub(super) struct SaveImages {
-    pub(super) disks: [DiskImage; 2],
+    pub(super) disk: DiskImage,
     pub(super) ram: RamImage,
 }

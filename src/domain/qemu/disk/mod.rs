@@ -1,13 +1,17 @@
 //! A disk as one live file and one image per save: finding what changed since the last save,
 //! copying it out, and combining it into the next image.
 
-mod workspace_disk;
+mod debugfs;
+mod drive;
 
-use std::{path::Path, process::Output};
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
 
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 
+use self::drive::Drive;
 use super::{
     files::{FileKind, FileName, VmFiles},
     image::Image,
@@ -21,46 +25,40 @@ use crate::domain::{Fault, HaasDomainFault};
 /// The name of the dirty bitmap QEMU keeps on each disk.
 const BITMAP: &str = "dirty";
 
+pub(super) const NODE: &str = "disk";
+
+pub(super) const FORMAT: &str = "raw";
+
 /// A live disk file, and the dirty bitmap QEMU keeps of what changed on it since the last save.
 pub(super) struct Disk {
-    pub(super) role: Role,
     pub(super) live: FileName,
 }
 
 impl Disk {
-    /// The OS disk, a copy of the image's, and a workspace disk of `workspace_size` bytes
-    /// holding `archive`.
+    /// A copy of the image's disk, grown by `workspace_size` bytes, holding `archive` at
+    /// /workspace.
     pub(super) async fn create(
         image: &Image,
         archive: Option<&Path>,
         workspace_size: u64,
         files: &mut VmFiles,
-    ) -> Result<[Disk; 2], Fault> {
-        let os = files
+    ) -> Result<Disk, Fault> {
+        let live = files
             .copy(&image.disk, FileKind::LiveDisk)
             .await
             .map_err(Fault::Haas)?;
+        let drive = Drive::new(files.path(&live));
+        let archive = archive.map(Path::to_path_buf);
+        let uid = image.metadata.uid;
+        let gid = image.metadata.gid;
+        tokio::task::spawn_blocking(move || {
+            drive.grow(workspace_size).map_err(Fault::Haas)?;
+            drive.add_workspace(archive.as_deref(), uid, gid)
+        })
+        .await
+        .expect("Filling a disk doesn't panic")?;
 
-        let workspace = files.new_file(FileKind::LiveDisk);
-        workspace_disk::create(
-            archive,
-            &files.path(&workspace),
-            workspace_size,
-            image.metadata.uid,
-            image.metadata.gid,
-        )
-        .await?;
-
-        Ok([
-            Disk {
-                role: Role::Os,
-                live: os,
-            },
-            Disk {
-                role: Role::Workspace,
-                live: workspace,
-            },
-        ])
+        Ok(Disk { live })
     }
 
     /// A reflink where the file system allows.
@@ -72,16 +70,13 @@ impl Disk {
             .copy(&files.path(&image.file), FileKind::LiveDisk)
             .await?;
 
-        Ok(Disk {
-            role: image.role,
-            live,
-        })
+        Ok(Disk { live })
     }
 
     /// Starts the dirty bitmap, once QEMU runs.
     pub(super) async fn track(&self, qmp: &Qmp) -> Result<(), Fault> {
         let add = BlockDirtyBitmapAdd {
-            node: self.role.id(),
+            node: NODE,
             name: BITMAP,
         };
         qmp.execute(add).await?;
@@ -104,7 +99,7 @@ impl Disk {
                     .await
                     .map_err(Fault::Haas)?;
                 let clear = BlockDirtyBitmapClear {
-                    node: self.role.id(),
+                    node: NODE,
                     name: BITMAP,
                 };
                 qmp.execute(clear).await?;
@@ -116,17 +111,14 @@ impl Disk {
             }
         };
 
-        Ok(DiskImage {
-            role: self.role,
-            file,
-        })
+        Ok(DiskImage { file })
     }
 
     /// Backs up what the bitmap marks into `image`, and clears the bitmap once that's done.
     async fn back_up(&self, image: &Path, qmp: &Qmp) -> Result<(), Fault> {
-        let node = format!("{}-save", self.role.id());
+        let node = format!("{NODE}-save");
         let add = BlockdevAdd {
-            driver: self.role.format(),
+            driver: FORMAT,
             node_name: &node,
             file: BlockdevFile {
                 driver: "file",
@@ -138,7 +130,7 @@ impl Disk {
         let mut events = qmp.subscribe();
         let backup = BlockdevBackup {
             job_id: &node,
-            device: self.role.id(),
+            device: NODE,
             target: &node,
             sync: "bitmap",
             bitmap: BITMAP,
@@ -162,36 +154,9 @@ impl Disk {
     }
 }
 
-/// Which of a VM's two disks it is.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub(super) enum Role {
-    Os,
-    Workspace,
-}
-
-impl Role {
-    /// QEMU's ID for the disk.
-    pub(super) fn id(&self) -> &'static str {
-        match self {
-            Role::Os => "os",
-            Role::Workspace => "workspace",
-        }
-    }
-
-    /// The format of its live file: the OS disk is a copy of the image's qcow2, and the workspace
-    /// disk is a raw ext4.
-    pub(super) fn format(&self) -> &'static str {
-        match self {
-            Role::Os => "qcow2",
-            Role::Workspace => "raw",
-        }
-    }
-}
-
 /// The disk as a save keeps it, as one file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct DiskImage {
-    role: Role,
     pub(super) file: FileName,
 }
 
@@ -205,15 +170,11 @@ impl DiskImage {
 }
 
 /// Runs a host tool to its end, and returns what it printed.
-async fn run(command: &mut Command) -> Result<Output, HaasDomainFault> {
-    let output = command
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(HaasDomainFault::Spawn)?;
+fn run(command: &mut Command) -> Result<Output, HaasDomainFault> {
+    let output = command.output().map_err(HaasDomainFault::Spawn)?;
     if !output.status.success() {
         return Err(HaasDomainFault::Tool {
-            command: format!("{:?}", command.as_std()),
+            command: format!("{command:?}"),
             stderr: String::from_utf8_lossy(&output.stderr).into(),
         });
     }

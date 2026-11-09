@@ -83,7 +83,6 @@ impl DomainSpecification for QemuSpecification {
 pub(crate) struct Resources {
     pub(crate) cpus: NonZeroU16,
     pub(crate) memory_mib: NonZeroU32,
-    /// The workspace disk's size.
     pub(crate) disk_gib: NonZeroU32,
 }
 

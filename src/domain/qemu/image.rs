@@ -13,8 +13,6 @@ use crate::domain::HaasDomainFault;
 pub(super) struct Image {
     /// The OS disk.
     pub(super) disk: PathBuf,
-    /// The cloud-init seed.
-    pub(super) seed: PathBuf,
     pub(super) metadata: ImageMetadata,
 }
 
@@ -31,8 +29,7 @@ impl Image {
             serde_json::from_slice(&metadata).map_err(|error| failed(io::Error::other(error)))?;
 
         Ok(Image {
-            disk: directory.join("base.qcow2"),
-            seed: directory.join("seed.img"),
+            disk: directory.join("base.raw"),
             metadata,
         })
     }

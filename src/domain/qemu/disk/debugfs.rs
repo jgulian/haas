@@ -1,0 +1,164 @@
+use std::{
+    io::Write,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use super::run;
+use crate::domain::HaasDomainFault;
+
+const MAX_LINE: usize = 8190;
+
+pub(super) struct Debugfs {
+    pub(super) disk_file: PathBuf,
+}
+
+pub(super) enum Request {
+    Mkdir(PathBuf),
+    Rmdir(PathBuf),
+    Remove(PathBuf),
+    Write {
+        source: PathBuf,
+        destination: PathBuf,
+    },
+    Dump {
+        source: PathBuf,
+        destination: PathBuf,
+    },
+    SetInodeField {
+        path: PathBuf,
+        field: InodeField,
+        value: u32,
+    },
+}
+
+pub(super) enum InodeField {
+    Uid,
+    Gid,
+    Mode,
+}
+
+impl Debugfs {
+    pub(super) fn directory(&self) -> &Path {
+        self.disk_file
+            .parent()
+            .expect("A disk is in its VM's directory")
+    }
+
+    pub(super) fn run(&self, requests: &[Request]) -> Result<(), HaasDomainFault> {
+        let mut script = Vec::new();
+        for request in requests {
+            let line = request.line();
+            if line.len() > MAX_LINE || line.contains(&b'\n') || line.contains(&b'\r') {
+                return Err(HaasDomainFault::Tool {
+                    command: "debugfs".into(),
+                    stderr: format!(
+                        "A request doesn't fit on one line: {}",
+                        String::from_utf8_lossy(&line)
+                    ),
+                });
+            }
+            script.extend(line);
+            script.push(b'\n');
+        }
+
+        let mut script_file =
+            tempfile::NamedTempFile::new_in(self.directory()).map_err(|error| {
+                HaasDomainFault::Files {
+                    path: self.directory().into(),
+                    error,
+                }
+            })?;
+        script_file
+            .write_all(&script)
+            .map_err(|error| HaasDomainFault::Files {
+                path: script_file.path().into(),
+                error,
+            })?;
+        let output = run(Command::new("debugfs")
+            .arg("-w")
+            .arg("-f")
+            .arg(script_file.path())
+            .arg(&self.disk_file))?;
+        let errors = debugfs_errors(&output.stderr);
+        if !errors.is_empty() {
+            return Err(HaasDomainFault::Tool {
+                command: "debugfs -w".into(),
+                stderr: errors,
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl Request {
+    fn line(&self) -> Vec<u8> {
+        match self {
+            Request::Mkdir(path) => [b"mkdir ".as_slice(), &quote(path)].concat(),
+            Request::Rmdir(path) => [b"rmdir ".as_slice(), &quote(path)].concat(),
+            Request::Remove(path) => [b"rm ".as_slice(), &quote(path)].concat(),
+            Request::Write {
+                source,
+                destination,
+            } => [
+                b"write ".as_slice(),
+                &quote(source),
+                b" ",
+                &quote(destination),
+            ]
+            .concat(),
+            Request::Dump {
+                source,
+                destination,
+            } => [
+                b"dump ".as_slice(),
+                &quote(source),
+                b" ",
+                &quote(destination),
+            ]
+            .concat(),
+            Request::SetInodeField { path, field, value } => [
+                b"set_inode_field ".as_slice(),
+                &quote(path),
+                format!(" {} {value}", field.name()).as_bytes(),
+            ]
+            .concat(),
+        }
+    }
+}
+
+impl InodeField {
+    fn name(&self) -> &'static str {
+        match self {
+            InodeField::Uid => "uid",
+            InodeField::Gid => "gid",
+            InodeField::Mode => "mode",
+        }
+    }
+}
+
+/// `path` as one debugfs argument. debugfs splits requests on whitespace and lines, and inside
+/// quotes `""` is a literal quote, so a name with a newline can't be addressed.
+fn quote(path: &Path) -> Vec<u8> {
+    let mut quoted = vec![b'"'];
+    for &byte in path.as_os_str().as_bytes() {
+        if byte == b'"' {
+            quoted.push(b'"');
+        }
+        quoted.push(byte);
+    }
+    quoted.push(b'"');
+
+    quoted
+}
+
+/// debugfs reports failures on stderr with exit status 0, after its banner.
+fn debugfs_errors(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter(|line| !line.starts_with("debugfs ") && !line.contains("catastrophic mode"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}

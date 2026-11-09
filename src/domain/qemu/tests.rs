@@ -175,7 +175,7 @@ fn setup() -> (TempDir, QemuSpecification) {
     let scratch = testing::scratch();
     fs::create_dir(scratch.path().join("vm")).unwrap();
     let mut spec = QemuSpecification::new(
-        testing::alpine(),
+        testing::alpine_ubuntu(),
         None,
         Resources {
             cpus: NonZeroU16::MIN,

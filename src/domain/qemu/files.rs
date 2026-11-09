@@ -138,7 +138,6 @@ pub(super) enum FileKind {
     RamDiff,
     RamImage,
     DeviceState,
-    Seed,
 }
 
 impl FileKind {
@@ -150,7 +149,6 @@ impl FileKind {
             FileKind::RamDiff => "ram-diff",
             FileKind::RamImage => "ram-image",
             FileKind::DeviceState => "devices",
-            FileKind::Seed => "seed",
         }
     }
 }
