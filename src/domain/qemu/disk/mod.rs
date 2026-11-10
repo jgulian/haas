@@ -16,7 +16,7 @@ use super::{
         BlockdevFile, Qmp, QmpCommand,
     },
 };
-use crate::domain::DomainFault;
+use crate::domain::{Fault, HaasDomainFault};
 
 /// The name of the dirty bitmap QEMU keeps on each disk.
 const BITMAP: &str = "dirty";
@@ -35,8 +35,11 @@ impl Disk {
         archive: Option<&Path>,
         workspace_size: u64,
         files: &mut VmFiles,
-    ) -> Result<[Disk; 2], DomainFault> {
-        let os = files.copy(&image.disk, FileKind::LiveDisk).await?;
+    ) -> Result<[Disk; 2], Fault> {
+        let os = files
+            .copy(&image.disk, FileKind::LiveDisk)
+            .await
+            .map_err(Fault::Haas)?;
 
         let workspace = files.new_file(FileKind::LiveDisk);
         workspace_disk::create(
@@ -64,7 +67,7 @@ impl Disk {
     pub(super) async fn from_image(
         image: &DiskImage,
         files: &mut VmFiles,
-    ) -> Result<Disk, DomainFault> {
+    ) -> Result<Disk, HaasDomainFault> {
         let live = files
             .copy(&files.path(&image.file), FileKind::LiveDisk)
             .await?;
@@ -76,7 +79,7 @@ impl Disk {
     }
 
     /// Starts the dirty bitmap, once QEMU runs.
-    pub(super) async fn track(&self, qmp: &Qmp) -> Result<(), DomainFault> {
+    pub(super) async fn track(&self, qmp: &Qmp) -> Result<(), Fault> {
         let add = BlockDirtyBitmapAdd {
             node: self.role.id(),
             name: BITMAP,
@@ -93,12 +96,13 @@ impl Disk {
         copy: Option<FileName>,
         qmp: &Qmp,
         files: &mut VmFiles,
-    ) -> Result<DiskImage, DomainFault> {
+    ) -> Result<DiskImage, Fault> {
         let file = match copy {
             None => {
                 let file = files
                     .copy(&files.path(&self.live), FileKind::DiskImage)
-                    .await?;
+                    .await
+                    .map_err(Fault::Haas)?;
                 let clear = BlockDirtyBitmapClear {
                     node: self.role.id(),
                     name: BITMAP,
@@ -119,7 +123,7 @@ impl Disk {
     }
 
     /// Backs up what the bitmap marks into `image`, and clears the bitmap once that's done.
-    async fn back_up(&self, image: &Path, qmp: &Qmp) -> Result<(), DomainFault> {
+    async fn back_up(&self, image: &Path, qmp: &Qmp) -> Result<(), Fault> {
         let node = format!("{}-save", self.role.id());
         let add = BlockdevAdd {
             driver: self.role.format(),
@@ -148,10 +152,10 @@ impl Disk {
             .await?;
         qmp.execute(BlockdevDel { node_name: &node }).await?;
         if let Some(error) = completed.data.get("error") {
-            return Err(DomainFault::Qemu {
+            return Err(Fault::Haas(HaasDomainFault::Qemu {
                 command: BlockdevBackup::NAME.into(),
                 error: error.to_string(),
-            });
+            }));
         }
 
         Ok(())
@@ -193,7 +197,7 @@ pub(super) struct DiskImage {
 
 impl DiskImage {
     /// Before the pause: a copy, for the next save to back up what changed into.
-    pub(super) async fn copy(&self, files: &mut VmFiles) -> Result<FileName, DomainFault> {
+    pub(super) async fn copy(&self, files: &mut VmFiles) -> Result<FileName, HaasDomainFault> {
         files
             .copy(&files.path(&self.file), FileKind::DiskImage)
             .await
@@ -201,14 +205,14 @@ impl DiskImage {
 }
 
 /// Runs a host tool to its end, and returns what it printed.
-async fn run(command: &mut Command) -> Result<Output, DomainFault> {
+async fn run(command: &mut Command) -> Result<Output, HaasDomainFault> {
     let output = command
         .kill_on_drop(true)
         .output()
         .await
-        .map_err(DomainFault::Spawn)?;
+        .map_err(HaasDomainFault::Spawn)?;
     if !output.status.success() {
-        return Err(DomainFault::Tool {
+        return Err(HaasDomainFault::Tool {
             command: format!("{:?}", command.as_std()),
             stderr: String::from_utf8_lossy(&output.stderr).into(),
         });

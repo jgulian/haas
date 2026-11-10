@@ -15,7 +15,7 @@ use rustix::{
 use serde::{Deserialize, Serialize};
 
 use super::save::SaveManifest;
-use crate::domain::DomainFault;
+use crate::domain::HaasDomainFault;
 
 /// Where a VM's files live, and names for new ones.
 ///
@@ -49,7 +49,7 @@ impl VmFiles {
         &mut self,
         from: &Path,
         kind: FileKind,
-    ) -> Result<FileName, DomainFault> {
+    ) -> Result<FileName, HaasDomainFault> {
         let to = self.new_file(kind);
         let (source, target) = (from.to_path_buf(), self.path(&to));
         tokio::task::spawn_blocking(move || copy_file(&source, &target))
@@ -77,7 +77,7 @@ impl VmFiles {
         format!("{prefix}-{}-{next}", self.fence)
     }
 
-    pub(super) async fn remove_unused(&self, keep: &SaveManifest) -> Result<(), DomainFault> {
+    pub(super) async fn remove_unused(&self, keep: &SaveManifest) -> Result<(), HaasDomainFault> {
         unimplemented!()
     }
 }
@@ -86,10 +86,10 @@ impl VmFiles {
 const CHUNK: usize = 1024 * 1024;
 
 /// Copies `source` into the new file `target`, keeping holes.
-fn copy_file(source: &Path, target: &Path) -> Result<(), DomainFault> {
+fn copy_file(source: &Path, target: &Path) -> Result<(), HaasDomainFault> {
     let failed = |path: &Path| {
         let path = path.to_path_buf();
-        move |error: io::Error| DomainFault::Files { path, error }
+        move |error: io::Error| HaasDomainFault::Files { path, error }
     };
     let from = File::open(source).map_err(failed(source))?;
     let to = File::create_new(target).map_err(failed(target))?;

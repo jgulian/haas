@@ -38,7 +38,7 @@ pub(crate) trait Domain: Sized {
         specification: &Self::Specification,
         directory: &Path,
         at: SystemTime,
-    ) -> Result<Self, DomainFault>;
+    ) -> Result<Self, Fault>;
 
     fn shell(&self) -> Arc<Mutex<Self::Shell>>;
 
@@ -49,15 +49,21 @@ pub(crate) trait Domain: Sized {
     async fn kill(self);
 }
 
-/// A failure on our side or the guest's. Bugs still panic.
+/// One of the two failures. Bugs still panic.
 #[derive(Debug)]
-pub(crate) enum DomainFault {
+pub(crate) enum Fault {
+    Haas(HaasDomainFault),
+    Guest(GuestFault),
+}
+
+/// A failure on our side.
+#[derive(Debug)]
+pub(crate) enum HaasDomainFault {
     Files { path: PathBuf, error: io::Error },
     Tool { command: String, stderr: String },
     Qemu { command: String, error: String },
     Firecracker { request: String, error: String },
     Spawn(io::Error),
-    Guest(GuestFault),
 }
 
 /// A failure the guest caused.

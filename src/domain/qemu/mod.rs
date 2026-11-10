@@ -30,7 +30,7 @@ use self::{
     spec::QemuSpecification,
 };
 use super::{
-    Domain, DomainFault, GuestFault,
+    Domain, Fault, GuestFault,
     capabilities::{Capabilities, Capability, GuestTools},
     channel::{Channels, CheckpointedReceiver, CheckpointedSender, vsock::VsockListener},
     network_relay::NetworkRelay,
@@ -63,14 +63,18 @@ pub(crate) struct QemuVm {
 
 impl QemuVm {
     /// Loads the save, with the VM paused until `resume`.
-    async fn restore(save: &SaveManifest, mut files: VmFiles) -> Result<QemuVm, DomainFault> {
-        let ram = GuestRam::create(save.spec.ram_bytes())?;
-        save.ram.load(&ram, &files).await?;
+    async fn restore(save: &SaveManifest, mut files: VmFiles) -> Result<QemuVm, Fault> {
+        let ram = GuestRam::create(save.spec.ram_bytes()).map_err(Fault::Haas)?;
+        save.ram.load(&ram, &files).await.map_err(Fault::Haas)?;
         let disks = [
-            Disk::from_image(&save.disks[0], &mut files).await?,
-            Disk::from_image(&save.disks[1], &mut files).await?,
+            Disk::from_image(&save.disks[0], &mut files)
+                .await
+                .map_err(Fault::Haas)?,
+            Disk::from_image(&save.disks[1], &mut files)
+                .await
+                .map_err(Fault::Haas)?,
         ];
-        let (vsock, connections) = VsockListener::listen()?;
+        let (vsock, connections) = VsockListener::listen().map_err(Fault::Haas)?;
         let channels = Channels::start(connections);
         let (qmp, qemus_qmp) = socket_pair();
         let (console, qemus_console) = socket_pair();
@@ -84,7 +88,8 @@ impl QemuVm {
             qemus_console,
             &mut files,
         )
-        .spawn()?;
+        .spawn()
+        .map_err(Fault::Haas)?;
         let (qmp, qemu) = Qmp::start(qmp).await?;
         assert_eq!(
             qemu, save.qemu,
@@ -98,7 +103,7 @@ impl QemuVm {
 
         Ok(QemuVm {
             child,
-            pages: RamPages::of(&ram).await?,
+            pages: RamPages::of(&ram).await.map_err(Fault::Haas)?,
             ram,
             qmp,
             channels,
@@ -118,16 +123,18 @@ impl QemuVm {
     }
 
     /// Pauses the VM and returns its save. The VM stays paused until `resume`.
-    pub(crate) async fn checkpoint(&mut self) -> Result<SaveManifest, DomainFault> {
+    pub(crate) async fn checkpoint(&mut self) -> Result<SaveManifest, Fault> {
         // Copying the last save's images first leaves the pause only what changed since.
         let mut copies = [None, None];
         if let Some(previous) = &self.previous {
             for (copy, image) in copies.iter_mut().zip(&previous.disks) {
-                *copy = Some(image.copy(&mut self.files).await?);
+                *copy = Some(image.copy(&mut self.files).await.map_err(Fault::Haas)?);
             }
         }
         let previous_ram = self.previous.as_ref().map(|previous| &previous.ram);
-        let ram = RamImage::next(previous_ram, self.spec.ram_bytes(), &mut self.files).await?;
+        let ram = RamImage::next(previous_ram, self.spec.ram_bytes(), &mut self.files)
+            .await
+            .map_err(Fault::Haas)?;
 
         self.qmp.execute(Stop {}).await?;
         let [os_copy, workspace_copy] = copies;
@@ -139,7 +146,10 @@ impl QemuVm {
                 .save(workspace_copy, &self.qmp, &mut self.files)
                 .await?,
         ];
-        self.pages.save(&self.ram, &ram, &self.files).await?;
+        self.pages
+            .save(&self.ram, &ram, &self.files)
+            .await
+            .map_err(Fault::Haas)?;
         let devices = self.files.new_file(FileKind::DeviceState);
         migration::save_devices(&self.qmp, &self.files.path(&devices)).await?;
 
@@ -161,12 +171,12 @@ impl QemuVm {
     }
 
     /// Resumes the paused VM, with the guest's clock set to `at`.
-    pub(crate) async fn resume(&mut self, at: SystemTime) -> Result<(), DomainFault> {
+    pub(crate) async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
         self.qmp.execute(Cont {}).await?;
 
         let mut shell = self.shell.lock().await;
 
-        set_clock(&mut *shell, at).await.map_err(DomainFault::Guest)
+        set_clock(&mut *shell, at).await.map_err(Fault::Guest)
     }
 
     /// Resolves if the guest stops on its own.
@@ -189,10 +199,10 @@ impl Domain for QemuVm {
         spec: &QemuSpecification,
         directory: &Path,
         at: SystemTime,
-    ) -> Result<QemuVm, DomainFault> {
-        let image = Image::open(&spec.image).await?;
+    ) -> Result<QemuVm, Fault> {
+        let image = Image::open(&spec.image).await.map_err(Fault::Haas)?;
         let mut files = VmFiles::open(directory.to_path_buf(), 0);
-        let ram = GuestRam::create(spec.ram_bytes())?;
+        let ram = GuestRam::create(spec.ram_bytes()).map_err(Fault::Haas)?;
         let disks = Disk::create(
             &image,
             spec.archive.as_deref(),
@@ -200,8 +210,11 @@ impl Domain for QemuVm {
             &mut files,
         )
         .await?;
-        let seed = files.copy(&image.seed, FileKind::Seed).await?;
-        let (vsock, connections) = VsockListener::listen()?;
+        let seed = files
+            .copy(&image.seed, FileKind::Seed)
+            .await
+            .map_err(Fault::Haas)?;
+        let (vsock, connections) = VsockListener::listen().map_err(Fault::Haas)?;
         let channels = Channels::start(connections);
         let (qmp, qemus_qmp) = socket_pair();
         let (console, qemus_console) = socket_pair();
@@ -215,20 +228,15 @@ impl Domain for QemuVm {
             qemus_console,
             &mut files,
         )
-        .spawn()?;
+        .spawn()
+        .map_err(Fault::Haas)?;
         let (qmp, qemu) = Qmp::start(qmp).await?;
         for disk in &disks {
             disk.track(&qmp).await?;
         }
-        let mut shell = ConsoleShell::start(console)
-            .await
-            .map_err(DomainFault::Guest)?;
-        set_clock(&mut shell, at)
-            .await
-            .map_err(DomainFault::Guest)?;
-        Channels::install(&mut shell)
-            .await
-            .map_err(DomainFault::Guest)?;
+        let mut shell = ConsoleShell::start(console).await.map_err(Fault::Guest)?;
+        set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
+        Channels::install(&mut shell).await.map_err(Fault::Guest)?;
         let mut capabilities = Capabilities::default();
         let (to_guest, from_guest) = channels.open(GuestTools::channel());
         capabilities.add_guest_tools(GuestTools::attach(to_guest, from_guest, None));
@@ -237,11 +245,11 @@ impl Domain for QemuVm {
         capabilities
             .install(&mut shell)
             .await
-            .map_err(DomainFault::Guest)?;
+            .map_err(Fault::Guest)?;
         capabilities
             .start(&mut shell, GUEST_LOG)
             .await
-            .map_err(DomainFault::Guest)?;
+            .map_err(Fault::Guest)?;
 
         Ok(QemuVm {
             child,

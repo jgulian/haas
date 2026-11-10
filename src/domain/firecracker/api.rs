@@ -5,7 +5,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::domain::DomainFault;
+use crate::domain::HaasDomainFault;
 
 pub(super) struct Api {
     client: reqwest::Client,
@@ -21,13 +21,13 @@ impl Api {
         Api { client }
     }
 
-    pub(super) async fn instance_info(&self) -> Result<InstanceInfo, DomainFault> {
+    pub(super) async fn instance_info(&self) -> Result<InstanceInfo, HaasDomainFault> {
         let info = self.send(Method::GET, "/", None).await?;
 
         Ok(serde_json::from_slice(&info).expect("Firecracker's instance info is JSON"))
     }
 
-    pub(super) async fn set_state(&self, state: VmState) -> Result<(), DomainFault> {
+    pub(super) async fn set_state(&self, state: VmState) -> Result<(), HaasDomainFault> {
         self.send(Method::PATCH, "/vm", Some(json!({ "state": state })))
             .await?;
 
@@ -38,7 +38,7 @@ impl Api {
         &self,
         snapshot: &Path,
         memory: &Path,
-    ) -> Result<(), DomainFault> {
+    ) -> Result<(), HaasDomainFault> {
         let body = json!({
             "snapshot_type": "Full",
             "snapshot_path": snapshot,
@@ -55,8 +55,8 @@ impl Api {
         method: Method,
         path: &str,
         body: Option<Value>,
-    ) -> Result<Bytes, DomainFault> {
-        let failed = |error: String| DomainFault::Firecracker {
+    ) -> Result<Bytes, HaasDomainFault> {
+        let failed = |error: String| HaasDomainFault::Firecracker {
             request: format!("{method} {path}"),
             error,
         };

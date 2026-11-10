@@ -17,7 +17,7 @@ use super::{
     ram::GuestRam,
     spec::QemuSpecification,
 };
-use crate::domain::DomainFault;
+use crate::domain::HaasDomainFault;
 
 /// The QEMU command line, and the fds the child inherits.
 ///
@@ -122,8 +122,8 @@ impl QemuCommand {
         command
     }
 
-    pub(super) fn spawn(self) -> Result<Child, DomainFault> {
-        let stderr = File::create(&self.logs.qemu).map_err(|error| DomainFault::Files {
+    pub(super) fn spawn(self) -> Result<Child, HaasDomainFault> {
+        let stderr = File::create(&self.logs.qemu).map_err(|error| HaasDomainFault::Files {
             path: self.logs.qemu.clone(),
             error,
         })?;
@@ -141,7 +141,7 @@ impl QemuCommand {
             command.pre_exec(move || fds.inherit());
         }
 
-        command.spawn().map_err(DomainFault::Spawn)
+        command.spawn().map_err(HaasDomainFault::Spawn)
     }
 }
 

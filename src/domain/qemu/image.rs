@@ -7,7 +7,7 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::domain::DomainFault;
+use crate::domain::HaasDomainFault;
 
 /// An image in our format, which another layer builds and caches.
 pub(super) struct Image {
@@ -20,9 +20,9 @@ pub(super) struct Image {
 
 impl Image {
     /// Reads the metadata beside the disk.
-    pub(super) async fn open(directory: &Path) -> Result<Image, DomainFault> {
+    pub(super) async fn open(directory: &Path) -> Result<Image, HaasDomainFault> {
         let path = directory.join("metadata.json");
-        let failed = |error| DomainFault::Files {
+        let failed = |error| HaasDomainFault::Files {
             path: path.clone(),
             error,
         };
