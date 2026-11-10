@@ -3,11 +3,11 @@ use std::{os::fd::OwnedFd, path::Path};
 use socket2::Socket;
 use tokio::{net::UnixListener, sync::mpsc};
 
-use crate::domain::DomainFault;
+use crate::domain::Fault;
 
-pub(crate) fn listen(path: &Path) -> Result<mpsc::Receiver<Socket>, DomainFault> {
+pub(crate) fn listen(path: &Path) -> Result<mpsc::Receiver<Socket>, Fault> {
     let listener = UnixListener::bind(path)
-        .map_err(|error| DomainFault(format!("{}: {error}", path.display())))?;
+        .map_err(|_| Fault::Domain("channel: Listening on the Unix socket failed"))?;
     let (accepted, connections) = mpsc::channel(1);
     tokio::spawn(accept(listener, accepted));
 

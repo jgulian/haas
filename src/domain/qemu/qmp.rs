@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use super::save::QemuVersion;
-use crate::domain::{DomainFault, Fault, GuestFault};
+use crate::domain::Fault;
 
 /// QEMU's control protocol: commands, replies and events.
 pub(super) struct Qmp {
@@ -49,7 +49,7 @@ impl Qmp {
         let mut lines = BufReader::new(reader).lines();
         let greeting = next_message(&mut lines)
             .await
-            .ok_or_else(|| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
+            .ok_or(Fault::Guest("Exited: its QMP socket closed"))?;
         let version = serde_json::from_value(greeting["QMP"]["version"]["qemu"].clone())
             .expect("QEMU's greeting names its version");
 
@@ -77,17 +77,14 @@ impl Qmp {
         writer
             .write_all(line.as_bytes())
             .await
-            .map_err(|_| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
+            .map_err(|_| Fault::Guest("Exited: its QMP socket closed"))?;
         drop(writer);
 
         let reply = reply
             .await
-            .map_err(|_| Fault::Guest(GuestFault("Exited: its QMP socket closed".into())))?;
-        if let Some(error) = reply.get("error") {
-            return Err(Fault::Haas(DomainFault(format!(
-                "QMP {}: The command failed: {error}",
-                C::NAME
-            ))));
+            .map_err(|_| Fault::Guest("Exited: its QMP socket closed"))?;
+        if reply.get("error").is_some() {
+            return Err(Fault::Domain("QMP: A command failed"));
         }
 
         Ok(serde_json::from_value(reply["return"].clone())
@@ -332,9 +329,7 @@ impl QmpEvents {
                     panic!("A subscriber reads QEMU's events as they come")
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    return Err(Fault::Guest(GuestFault(
-                        "Exited: its QMP socket closed".into(),
-                    )));
+                    return Err(Fault::Guest("Exited: its QMP socket closed"));
                 }
             }
         }

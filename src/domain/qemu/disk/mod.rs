@@ -10,10 +10,10 @@ use super::{
     image::Image,
     qmp::{
         BlockDirtyBitmapAdd, BlockDirtyBitmapClear, BlockdevAdd, BlockdevBackup, BlockdevDel,
-        BlockdevFile, Qmp, QmpCommand,
+        BlockdevFile, Qmp,
     },
 };
-use crate::domain::{DomainFault, Fault, disk::Drive};
+use crate::domain::{Fault, disk::Drive};
 
 /// The name of the dirty bitmap QEMU keeps on each disk.
 const BITMAP: &str = "dirty";
@@ -37,17 +37,14 @@ impl Disk {
         workspace_size: u64,
         files: &mut VmFiles,
     ) -> Result<Disk, Fault> {
-        let live = files
-            .copy(&image.disk, FileKind::LiveDisk)
-            .await
-            .map_err(Fault::Haas)?;
+        let live = files.copy(&image.disk, FileKind::LiveDisk).await?;
         let drive = Drive::new(files.path(&live));
         let filling = drive.clone();
         let archive = archive.map(Path::to_path_buf);
         let uid = image.metadata.uid;
         let gid = image.metadata.gid;
         tokio::task::spawn_blocking(move || {
-            filling.grow(workspace_size).map_err(Fault::Haas)?;
+            filling.grow(workspace_size)?;
             filling.add_workspace(archive.as_deref(), uid, gid)
         })
         .await
@@ -57,10 +54,7 @@ impl Disk {
     }
 
     /// A reflink where the file system allows.
-    pub(super) async fn from_image(
-        image: &DiskImage,
-        files: &mut VmFiles,
-    ) -> Result<Disk, DomainFault> {
+    pub(super) async fn from_image(image: &DiskImage, files: &mut VmFiles) -> Result<Disk, Fault> {
         let live = files
             .copy(&files.path(&image.file), FileKind::LiveDisk)
             .await?;
@@ -94,8 +88,7 @@ impl Disk {
             None => {
                 let file = files
                     .copy(&files.path(&self.live), FileKind::DiskImage)
-                    .await
-                    .map_err(Fault::Haas)?;
+                    .await?;
                 let clear = BlockDirtyBitmapClear {
                     node: NODE,
                     name: BITMAP,
@@ -141,11 +134,8 @@ impl Disk {
             })
             .await?;
         qmp.execute(BlockdevDel { node_name: &node }).await?;
-        if let Some(error) = completed.data.get("error") {
-            return Err(Fault::Haas(DomainFault(format!(
-                "QMP {}: The backup failed: {error}",
-                BlockdevBackup::NAME
-            ))));
+        if completed.data.get("error").is_some() {
+            return Err(Fault::Domain("QMP blockdev-backup: The backup failed"));
         }
 
         Ok(())
@@ -160,7 +150,7 @@ pub(super) struct DiskImage {
 
 impl DiskImage {
     /// Before the pause: a copy, for the next save to back up what changed into.
-    pub(super) async fn copy(&self, files: &mut VmFiles) -> Result<FileName, DomainFault> {
+    pub(super) async fn copy(&self, files: &mut VmFiles) -> Result<FileName, Fault> {
         files
             .copy(&files.path(&self.file), FileKind::DiskImage)
             .await

@@ -22,7 +22,7 @@ pub(crate) use self::{
 };
 use super::{Capability, SessionControl, SetupKind};
 use crate::domain::{
-    DomainControl, DomainSpecification, DriveError, GuestFault, PROGRAMS,
+    DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS,
     shell::{GuestCommand, GuestShell},
 };
 
@@ -35,7 +35,7 @@ pub(crate) struct NetworkRelay {
     unattached_commands: Option<mpsc::UnboundedReceiver<Command>>,
     next_route: AtomicU64,
     next_connection: AtomicU64,
-    task: Option<JoinHandle<GuestFault>>,
+    task: Option<JoinHandle<Fault>>,
 }
 
 pub(crate) struct HttpRequest {
@@ -126,7 +126,7 @@ impl NetworkRelay {
         let _ = self.commands.send(Command::Close { connection: id });
     }
 
-    pub(super) async fn ended(&mut self) -> GuestFault {
+    pub(super) async fn ended(&mut self) -> Fault {
         self.task
             .as_mut()
             .expect("The relay is attached at boot")
@@ -178,7 +178,7 @@ impl Capability for NetworkRelay {
         ));
     }
 
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {
+    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
         let start = GuestCommand::new(&[
             "sh",
             "-c",
@@ -187,7 +187,7 @@ impl Capability for NetworkRelay {
             log,
         ]);
 
-        shell.run(&start).await?.succeeded(&start)?;
+        shell.run(&start).await?.succeeded()?;
 
         Ok(())
     }

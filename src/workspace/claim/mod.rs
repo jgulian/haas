@@ -23,7 +23,7 @@ use crate::{
         messages::{Messages, Request},
         transport::Transport,
     },
-    domain::{GuestFault, QemuVm, SaveManifest},
+    domain::{Fault, QemuVm, SaveManifest},
 };
 
 /// How a claim ended.
@@ -178,7 +178,7 @@ enum Vm {
 
 impl Claim {
     /// Resolves if the online guest stops on its own.
-    async fn exited(&mut self) -> GuestFault {
+    async fn exited(&mut self) -> Fault {
         match &mut self.vm {
             Vm::Online(vm) => vm.exited().await,
             Vm::None | Vm::Offline(_) => future::pending().await,

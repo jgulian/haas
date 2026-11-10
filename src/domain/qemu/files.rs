@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::save::SaveManifest;
-use crate::domain::{DomainFault, disk::copy_file};
+use crate::domain::{Fault, disk::copy_file};
 
 /// Where a VM's files live, and names for new ones.
 ///
@@ -36,11 +36,7 @@ impl VmFiles {
 
     /// A new file of `kind` holding what the file at `from` holds: a reflink where the file
     /// system allows, and otherwise a copy that keeps its holes.
-    pub(super) async fn copy(
-        &mut self,
-        from: &Path,
-        kind: FileKind,
-    ) -> Result<FileName, DomainFault> {
+    pub(super) async fn copy(&mut self, from: &Path, kind: FileKind) -> Result<FileName, Fault> {
         let to = self.new_file(kind);
         let (source, target) = (from.to_path_buf(), self.path(&to));
         tokio::task::spawn_blocking(move || copy_file(&source, &target))
@@ -68,7 +64,7 @@ impl VmFiles {
         format!("{prefix}-{}-{next}", self.fence)
     }
 
-    pub(super) async fn remove_unused(&self, keep: &SaveManifest) -> Result<(), DomainFault> {
+    pub(super) async fn remove_unused(&self, keep: &SaveManifest) -> Result<(), Fault> {
         unimplemented!()
     }
 }

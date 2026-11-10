@@ -13,7 +13,7 @@ use super::{
     checkpointed_spsc::{CheckpointedReceiver, CheckpointedSender, Sent},
     stream::{LineRead, MAX_LINE, Stream, read_line},
 };
-use crate::domain::GuestFault;
+use crate::domain::Fault;
 
 /// The most messages either side may have sent on a channel that the other hasn't acked.
 const WINDOW_MESSAGES: usize = 64;
@@ -46,7 +46,6 @@ struct Outgoing<'a> {
 /// What a link keeps across its guest end's reconnects, and what only the current connection
 /// needs.
 pub(super) struct Link {
-    name: String,
     reader: Option<BufReader<ReadHalf<Reader>>>,
     writer: Option<WriteHalf<Reader>>,
     /// The part of the guest's next line read so far on this connection.
@@ -73,12 +72,10 @@ pub(super) struct Link {
 impl Link {
     /// A link before its guest end connects.
     pub(super) fn new(
-        name: String,
         outgoing: CheckpointedReceiver<Value>,
         incoming: CheckpointedSender<Value>,
     ) -> Link {
         Link {
-            name,
             reader: None,
             writer: None,
             line: Vec::new(),
@@ -98,10 +95,7 @@ impl Link {
     /// Moves the channel's messages until the guest breaks the protocol, or until there is
     /// nothing left to move. Reading the guest comes first, so a connection that ended is seen
     /// to end before its successor arrives.
-    pub(super) async fn run(
-        mut self,
-        mut sockets: mpsc::Receiver<Reader>,
-    ) -> Result<(), GuestFault> {
+    pub(super) async fn run(mut self, mut sockets: mpsc::Receiver<Reader>) -> Result<(), Fault> {
         loop {
             let can_number = self.unacked.len() < WINDOW_MESSAGES
                 && self.unacked_bytes + MAX_LINE <= WINDOW_BYTES;
@@ -131,12 +125,11 @@ impl Link {
 
     /// Takes the guest's next connection, which may only follow one that ended, and queues the
     /// host's ack-only first line on it.
-    fn connect(&mut self, reader: Reader) -> Result<(), GuestFault> {
+    fn connect(&mut self, reader: Reader) -> Result<(), Fault> {
         if self.reader.is_some() {
-            return Err(GuestFault(format!(
-                "{}: A second connection while one is open",
-                self.name
-            )));
+            return Err(Fault::Guest(
+                "channel: A second connection while one is open",
+            ));
         }
         let (read, write) = tokio::io::split(reader);
         self.reader = Some(BufReader::new(read));
@@ -156,16 +149,13 @@ impl Link {
         self.handshaken = false;
     }
 
-    fn on_read(&mut self, read: io::Result<LineRead>) -> Result<(), GuestFault> {
+    fn on_read(&mut self, read: io::Result<LineRead>) -> Result<(), Fault> {
         match read {
             Ok(LineRead::Line) => {
                 let line = std::mem::take(&mut self.line);
                 self.take(&line)
             }
-            Ok(LineRead::Oversize) => Err(GuestFault(format!(
-                "{}: A line over {MAX_LINE} bytes",
-                self.name
-            ))),
+            Ok(LineRead::Oversize) => Err(Fault::Guest("channel: A line over the limit")),
             Ok(LineRead::Closed) | Err(_) => {
                 self.disconnect();
                 Ok(())
@@ -176,18 +166,13 @@ impl Link {
     /// Takes one whole line from the guest: its ack, and its message if it carries one. The
     /// first line on a connection is the guest's ack, after which every unacked message is sent
     /// again.
-    fn take(&mut self, line: &[u8]) -> Result<(), GuestFault> {
-        let incoming: Incoming = serde_json::from_slice(line).map_err(|error| {
-            GuestFault(format!("{}: A line that isn't one: {error}", self.name))
-        })?;
+    fn take(&mut self, line: &[u8]) -> Result<(), Fault> {
+        let incoming: Incoming = serde_json::from_slice(line)
+            .map_err(|_| Fault::Guest("channel: A line that isn't one"))?;
         if !(self.acked..=self.sent()).contains(&incoming.ack) {
-            return Err(GuestFault(format!(
-                "{}: An ack of {} after {} of the {} sent",
-                self.name,
-                incoming.ack,
-                self.acked,
-                self.sent()
-            )));
+            return Err(Fault::Guest(
+                "channel: An ack of more than was sent, or less than was acked",
+            ));
         }
         while self.acked < incoming.ack {
             let (_, size) = self
@@ -200,16 +185,12 @@ impl Link {
 
         if !self.handshaken {
             if incoming.body.is_some() {
-                return Err(GuestFault(format!(
-                    "{}: A first line that isn't ack-only",
-                    self.name
-                )));
+                return Err(Fault::Guest("channel: A first line that isn't ack-only"));
             }
             if incoming.seq < self.received {
-                return Err(GuestFault(format!(
-                    "{}: The guest's end started over at {} below the {} received",
-                    self.name, incoming.seq, self.received
-                )));
+                return Err(Fault::Guest(
+                    "channel: The guest's end started over below what was received",
+                ));
             }
             self.handshaken = true;
             let unacked: Vec<_> = self.unacked.iter().map(|(body, _)| body.clone()).collect();
@@ -224,12 +205,7 @@ impl Link {
         };
 
         if incoming.seq != self.read + 1 {
-            return Err(GuestFault(format!(
-                "{}: Message {} where {} was next",
-                self.name,
-                incoming.seq,
-                self.read + 1
-            )));
+            return Err(Fault::Guest("channel: A message out of order"));
         }
         self.read = incoming.seq;
         if incoming.seq <= self.received {

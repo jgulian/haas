@@ -132,30 +132,24 @@ pub(crate) trait DomainSpecification {
     fn add_channel(&mut self, name: &str);
 }
 
-/// One of the two failures. Bugs still panic.
+/// A failure that isn't a bug. Bugs still panic.
 #[derive(Debug)]
 pub(crate) enum Fault {
-    Haas(DomainFault),
-    Guest(GuestFault),
+    /// A failure the guest caused.
+    Guest(&'static str),
+    /// A failure on our side.
+    Domain(&'static str),
 }
-
-/// A failure on our side.
-#[derive(Debug)]
-pub(crate) struct DomainFault(pub(crate) String);
-
-/// A failure the guest caused.
-#[derive(Debug)]
-pub(crate) struct GuestFault(pub(crate) String);
 
 pub(crate) const PROGRAMS: &str = "/opt/haas";
 
-async fn set_clock(shell: &mut dyn GuestShell, at: SystemTime) -> Result<(), GuestFault> {
+async fn set_clock(shell: &mut dyn GuestShell, at: SystemTime) -> Result<(), Fault> {
     let seconds = at
         .duration_since(UNIX_EPOCH)
         .expect("The session clock is after 1970")
         .as_secs();
     let date = GuestCommand::new(&["date", "-s", &format!("@{seconds}")]);
-    shell.run(&date).await?.succeeded(&date)?;
+    shell.run(&date).await?.succeeded()?;
 
     Ok(())
 }

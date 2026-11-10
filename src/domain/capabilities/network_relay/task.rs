@@ -5,14 +5,14 @@ use serde_json::Value;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    CHANNEL, Command, HttpRequest, PIECE,
+    Command, HttpRequest, PIECE,
     head::Head,
     messages::{GuestMessage, HostMessage},
     route::{Destination, Route},
     stream::RelayStream,
 };
 use crate::domain::{
-    GuestFault,
+    Fault,
     channel::{CheckpointedReceiver, CheckpointedSender, Sent},
 };
 
@@ -62,7 +62,7 @@ impl RelayTask {
         from_guest: CheckpointedReceiver<Value>,
         commands: mpsc::UnboundedSender<Command>,
         commanded: mpsc::UnboundedReceiver<Command>,
-    ) -> JoinHandle<GuestFault> {
+    ) -> JoinHandle<Fault> {
         let task = RelayTask {
             to_guest,
             from_guest,
@@ -74,7 +74,7 @@ impl RelayTask {
         tokio::spawn(task.run(commanded))
     }
 
-    async fn run(mut self, mut commanded: mpsc::UnboundedReceiver<Command>) -> GuestFault {
+    async fn run(mut self, mut commanded: mpsc::UnboundedReceiver<Command>) -> Fault {
         loop {
             let handled = tokio::select! {
                 biased;
@@ -145,24 +145,17 @@ impl RelayTask {
         }
     }
 
-    fn guest(&mut self, message: Option<Sent<Value>>) -> Result<(), GuestFault> {
-        let message = message.ok_or_else(|| GuestFault(format!("{CHANNEL}: The channel ended")))?;
+    fn guest(&mut self, message: Option<Sent<Value>>) -> Result<(), Fault> {
+        let message = message.ok_or(Fault::Guest("network: The channel ended"))?;
         let Sent::Message(message) = message else {
             unreachable!("Nothing checkpoints a channel yet");
         };
-        let message: GuestMessage = serde_json::from_value(message).map_err(|error| {
-            GuestFault(format!(
-                "{}: A message that isn't the expected one: {error}",
-                CHANNEL
-            ))
-        })?;
+        let message: GuestMessage = serde_json::from_value(message)
+            .map_err(|_| Fault::Guest("network: A message that isn't the expected one"))?;
         match message {
             GuestMessage::Open { id } => {
                 if id % 2 == 1 {
-                    return Err(GuestFault(format!(
-                        "{}: Connection {id} is one the host opens",
-                        CHANNEL
-                    )));
+                    return Err(Fault::Guest("network: A connection the host opens"));
                 }
                 let opened = Connection {
                     reading: Reading::Head(Vec::new()),
@@ -170,19 +163,17 @@ impl RelayTask {
                     writable: true,
                 };
                 if self.connections.insert(id, opened).is_some() {
-                    return Err(GuestFault(format!(
-                        "{}: Connection {id} opened twice",
-                        CHANNEL
-                    )));
+                    return Err(Fault::Guest("network: A connection opened twice"));
                 }
             }
             GuestMessage::Data { id, data } => {
-                let data = BASE64_STANDARD.decode(data).map_err(|error| {
-                    GuestFault(format!("{}: Data that isn't base64: {error}", CHANNEL))
-                })?;
-                let connection = self.connections.get_mut(&id).ok_or_else(|| {
-                    GuestFault(format!("{}: Data for no connection: {id}", CHANNEL))
-                })?;
+                let data = BASE64_STANDARD
+                    .decode(data)
+                    .map_err(|_| Fault::Guest("network: Data that isn't base64"))?;
+                let connection = self
+                    .connections
+                    .get_mut(&id)
+                    .ok_or(Fault::Guest("network: Data for no connection"))?;
                 match &mut connection.reading {
                     Reading::Head(received) => {
                         received.extend(data);
@@ -193,24 +184,19 @@ impl RelayTask {
                         let _ = incoming.send(data);
                     }
                     Reading::Closed => {
-                        return Err(GuestFault(format!(
-                            "{}: Data after connection {id} closed",
-                            CHANNEL
-                        )));
+                        return Err(Fault::Guest("network: Data after a connection closed"));
                     }
                 }
             }
             GuestMessage::Close { id } => {
-                let connection = self.connections.get_mut(&id).ok_or_else(|| {
-                    GuestFault(format!("{}: A close for no connection: {id}", CHANNEL))
-                })?;
+                let connection = self
+                    .connections
+                    .get_mut(&id)
+                    .ok_or(Fault::Guest("network: A close for no connection"))?;
                 let reading = std::mem::replace(&mut connection.reading, Reading::Closed);
                 match reading {
                     Reading::Closed => {
-                        return Err(GuestFault(format!(
-                            "{}: Connection {id} closed twice",
-                            CHANNEL
-                        )));
+                        return Err(Fault::Guest("network: A connection closed twice"));
                     }
                     Reading::Head(_) => self.close(id),
                     Reading::Ignored | Reading::Stream(_) => self.forget_if_done(id),

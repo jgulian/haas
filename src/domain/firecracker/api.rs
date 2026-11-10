@@ -5,7 +5,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::domain::DomainFault;
+use crate::domain::Fault;
 
 pub(super) struct Api {
     client: reqwest::Client,
@@ -21,20 +21,20 @@ impl Api {
         Api { client }
     }
 
-    pub(super) async fn instance_info(&self) -> Result<InstanceInfo, DomainFault> {
+    pub(super) async fn instance_info(&self) -> Result<InstanceInfo, Fault> {
         let info = self.send(Method::GET, "/", None).await?;
 
         Ok(serde_json::from_slice(&info).expect("Firecracker's instance info is JSON"))
     }
 
-    pub(super) async fn set_state(&self, state: VmState) -> Result<(), DomainFault> {
+    pub(super) async fn set_state(&self, state: VmState) -> Result<(), Fault> {
         self.send(Method::PATCH, "/vm", Some(json!({ "state": state })))
             .await?;
 
         Ok(())
     }
 
-    pub(super) async fn send_ctrl_alt_del(&self) -> Result<(), DomainFault> {
+    pub(super) async fn send_ctrl_alt_del(&self) -> Result<(), Fault> {
         let body = json!({ "action_type": "SendCtrlAltDel" });
         self.send(Method::PUT, "/actions", Some(body)).await?;
 
@@ -45,7 +45,7 @@ impl Api {
         &self,
         snapshot: &Path,
         memory: &Path,
-    ) -> Result<(), DomainFault> {
+    ) -> Result<(), Fault> {
         let body = json!({
             "snapshot_type": "Full",
             "snapshot_path": snapshot,
@@ -57,34 +57,24 @@ impl Api {
         Ok(())
     }
 
-    async fn send(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> Result<Bytes, DomainFault> {
+    async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Result<Bytes, Fault> {
         let mut request = self
             .client
             .request(method.clone(), format!("http://localhost{path}"));
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await.map_err(|error| {
-            DomainFault(format!(
-                "Firecracker API {method} {path}: The request failed: {error}"
-            ))
-        })?;
+        let response = request
+            .send()
+            .await
+            .map_err(|_| Fault::Domain("Firecracker API: The request failed"))?;
         let status = response.status();
-        let content = response.bytes().await.map_err(|error| {
-            DomainFault(format!(
-                "Firecracker API {method} {path}: The response broke: {error}"
-            ))
-        })?;
+        let content = response
+            .bytes()
+            .await
+            .map_err(|_| Fault::Domain("Firecracker API: The response broke"))?;
         if !status.is_success() {
-            return Err(DomainFault(format!(
-                "Firecracker API {method} {path}: The request was refused: {}",
-                String::from_utf8_lossy(&content)
-            )));
+            return Err(Fault::Domain("Firecracker API: The request was refused"));
         }
 
         Ok(content)

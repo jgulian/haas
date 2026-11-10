@@ -9,7 +9,6 @@ unreachable_pub = "deny"
 
 [dependencies]
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
-anyhow = "1"
 base64 = "0.22"
 async-trait = "0.1.92"
 blake3 = "1.8.2"

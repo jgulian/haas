@@ -9,9 +9,9 @@ use tokio::{io::BufReader, sync::mpsc};
 
 use super::{
     link::Reader,
-    stream::{LineRead, MAX_LINE, Stream, read_line},
+    stream::{LineRead, Stream, read_line},
 };
-use crate::domain::GuestFault;
+use crate::domain::Fault;
 
 /// The first line of every connection: the channel it is for.
 #[derive(Deserialize)]
@@ -26,30 +26,25 @@ struct Hello {
 pub(super) async fn route(
     mut connections: mpsc::Receiver<Socket>,
     links: Arc<Mutex<HashMap<String, mpsc::Sender<Reader>>>>,
-) -> Result<(), GuestFault> {
+) -> Result<(), Fault> {
     while let Some(socket) = connections.recv().await {
         let mut reader = BufReader::new(Stream::new(socket));
         let mut line = Vec::new();
         match read_line(&mut reader, &mut line).await {
             Ok(LineRead::Line) => {}
             Ok(LineRead::Oversize) => {
-                return Err(GuestFault(format!("a first line: Over {MAX_LINE} bytes")));
+                return Err(Fault::Guest("channel: A first line over the limit"));
             }
             Ok(LineRead::Closed) | Err(_) => continue,
         }
         let hello: Hello = serde_json::from_slice(&line)
-            .map_err(|error| GuestFault(format!("a first line: Not a hello: {error}")))?;
+            .map_err(|_| Fault::Guest("channel: A first line that isn't a hello"))?;
         let sockets = links
             .lock()
             .unwrap()
             .get(&hello.channel)
             .cloned()
-            .ok_or_else(|| {
-                GuestFault(format!(
-                    "a first line: A channel nobody opened: {:?}",
-                    hello.channel
-                ))
-            })?;
+            .ok_or(Fault::Guest("channel: A hello for a channel nobody opened"))?;
         // The link may have ended on a fault, which it reported.
         let _ = sockets.send(reader).await;
     }

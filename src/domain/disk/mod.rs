@@ -9,7 +9,7 @@ use rustix::{
 };
 
 pub(super) use self::drive::Drive;
-use crate::domain::DomainFault;
+use crate::domain::Fault;
 
 // File system utilities: copying a file the way `cp --reflink=auto --sparse=always` does, as a
 // reflink where the file system allows and otherwise keeping the source's holes. Nothing we
@@ -19,22 +19,21 @@ use crate::domain::DomainFault;
 const CHUNK: usize = 1024 * 1024;
 
 /// Copies `source` into the new file `target`, keeping holes.
-pub(super) fn copy_file(source: &Path, target: &Path) -> Result<(), DomainFault> {
-    let from = File::open(source)
-        .map_err(|error| DomainFault(format!("{}: {error}", source.display())))?;
-    let to = File::create_new(target)
-        .map_err(|error| DomainFault(format!("{}: {error}", target.display())))?;
+pub(super) fn copy_file(source: &Path, target: &Path) -> Result<(), Fault> {
+    let from = File::open(source).map_err(|_| Fault::Domain("copy: Opening the source failed"))?;
+    let to =
+        File::create_new(target).map_err(|_| Fault::Domain("copy: Making the target failed"))?;
     if ioctl_ficlone(&to, &from).is_ok() {
         return Ok(());
     }
 
     let length = from
         .metadata()
-        .map_err(|error| DomainFault(format!("{}: {error}", source.display())))?
+        .map_err(|_| Fault::Domain("copy: Reading the source's metadata failed"))?
         .len();
     to.set_len(length)
-        .map_err(|error| DomainFault(format!("{}: {error}", target.display())))?;
-    copy_data(&from, &to).map_err(|error| DomainFault(format!("{}: {error}", target.display())))
+        .map_err(|_| Fault::Domain("copy: Sizing the target failed"))?;
+    copy_data(&from, &to).map_err(|_| Fault::Domain("copy: Copying the data failed"))
 }
 
 /// Writes what `from` holds into `to` at the same offsets, skipping `from`'s holes, which `to`

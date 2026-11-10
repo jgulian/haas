@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     domain::{
-        Domain, DomainControl, DomainSpecification, DriveError, GuestFault, PROGRAMS,
+        Domain, DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS,
         channel::{CheckpointedReceiver, CheckpointedSender, Sent},
         shell::{GuestCommand, GuestShell},
     },
@@ -57,7 +57,7 @@ impl Capability for Echo {
         self.channel = Some(Mutex::new(domain_control.connect_channel("echo")));
     }
 
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {
+    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
         let start = GuestCommand::new(&[
             "sh",
             "-c",
@@ -66,7 +66,7 @@ impl Capability for Echo {
             log,
         ]);
 
-        shell.run(&start).await?.succeeded(&start)?;
+        shell.run(&start).await?.succeeded()?;
 
         Ok(())
     }

@@ -34,7 +34,7 @@ use tokio::{sync::Mutex, time::timeout};
 
 use super::{Capability, SessionControl, SetupKind};
 use crate::domain::{
-    DomainControl, DomainSpecification, DriveError, GuestFault, PROGRAMS,
+    DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS,
     channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     shell::{GuestCommand, GuestShell},
 };
@@ -61,7 +61,7 @@ pub(crate) struct GuestTools {
 impl GuestTools {
     /// Starts `argv` as root, without waiting on it, and answers with its ID, or why it wasn't
     /// started.
-    pub(crate) async fn shell(&self, argv: &[&str]) -> Result<Result<u64, Refused>, GuestFault> {
+    pub(crate) async fn shell(&self, argv: &[&str]) -> Result<Result<u64, Refused>, Fault> {
         assert!(!argv.is_empty(), "A command names its program");
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
@@ -74,11 +74,7 @@ impl GuestTools {
     /// Gives command `id` `input`, and answers with what it printed since the last call. Once
     /// that's all of it and the command exited, the answer has its exit, and the program forgets
     /// `id`.
-    pub(crate) async fn io(
-        &self,
-        id: u64,
-        input: &[u8],
-    ) -> Result<Result<Io, Refused>, GuestFault> {
+    pub(crate) async fn io(&self, id: u64, input: &[u8]) -> Result<Result<Io, Refused>, Fault> {
         assert!(
             input.len() <= MAX_INPUT,
             "An io's input fits in one message"
@@ -87,9 +83,9 @@ impl GuestTools {
 
         match self.request(&HostMessage::Io { id, input: &input }).await? {
             IoAnswer::Io(IoMessage { output, exit }) => {
-                let output = BASE64_STANDARD.decode(output).map_err(|error| {
-                    GuestFault(format!("{}: Output that isn't base64: {error}", CHANNEL))
-                })?;
+                let output = BASE64_STANDARD
+                    .decode(output)
+                    .map_err(|_| Fault::Guest("guest_tools: Output that isn't base64"))?;
 
                 Ok(Ok(Io { output, exit }))
             }
@@ -97,10 +93,7 @@ impl GuestTools {
         }
     }
 
-    async fn request<T: DeserializeOwned>(
-        &self,
-        request: &HostMessage<'_>,
-    ) -> Result<T, GuestFault> {
+    async fn request<T: DeserializeOwned>(&self, request: &HostMessage<'_>) -> Result<T, Fault> {
         let mut channel = self
             .channel
             .as_ref()
@@ -114,18 +107,14 @@ impl GuestTools {
         let answer = timeout(DEADLINE, from_guest.receive()).await;
         mem::forget(not_cancelled);
         let answer = answer
-            .map_err(|_| GuestFault(format!("No guest tools' answer after {DEADLINE:?}")))?
-            .ok_or_else(|| GuestFault(format!("{CHANNEL}: The channel ended")))?;
+            .map_err(|_| Fault::Guest("guest_tools: No answer before the deadline"))?
+            .ok_or(Fault::Guest("guest_tools: The channel ended"))?;
         let Sent::Message(answer) = answer else {
             unreachable!("Nothing checkpoints a channel yet");
         };
 
-        serde_json::from_value(answer).map_err(|error| {
-            GuestFault(format!(
-                "{}: A message that isn't the expected one: {error}",
-                CHANNEL
-            ))
-        })
+        serde_json::from_value(answer)
+            .map_err(|_| Fault::Guest("guest_tools: A message that isn't the expected one"))
     }
 }
 
@@ -162,7 +151,7 @@ impl Capability for GuestTools {
     }
 
     /// Starts the program as root, after a boot.
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {
+    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
         let start = GuestCommand::new(&[
             "sh",
             "-c",
@@ -171,7 +160,7 @@ impl Capability for GuestTools {
             log,
         ]);
 
-        shell.run(&start).await?.succeeded(&start)?;
+        shell.run(&start).await?.succeeded()?;
 
         Ok(())
     }

@@ -10,10 +10,7 @@ use std::{
 };
 
 use super::debugfs::{Debugfs, InodeField, Request};
-use crate::domain::{
-    DomainDrive, DomainFault, DriveEntry, DriveEntryKind, DriveError, DriveMetadata, Fault,
-    GuestFault,
-};
+use crate::domain::{DomainDrive, DriveEntry, DriveEntryKind, DriveError, DriveMetadata, Fault};
 
 const WORKSPACE: &str = "/workspace";
 
@@ -51,21 +48,18 @@ impl Drive {
         *self.online.lock().unwrap()
     }
 
-    pub(crate) fn grow(&self, extra_bytes: u64) -> Result<(), DomainFault> {
+    pub(crate) fn grow(&self, extra_bytes: u64) -> Result<(), Fault> {
         let disk_file = &self.debugfs.disk_file;
         let opened = fs::OpenOptions::new().write(true).open(disk_file);
         let grown = opened.and_then(|disk| disk.set_len(disk.metadata()?.len() + extra_bytes));
-        grown.map_err(|error| DomainFault(format!("{}: {error}", disk_file.display())))?;
+        grown.map_err(|_| Fault::Domain("disk: Growing the file failed"))?;
         let mut resize = Command::new("resize2fs");
         resize.arg(disk_file);
         let output = resize
             .output()
-            .map_err(|error| DomainFault(format!("{resize:?}: Spawning failed: {error}")))?;
+            .map_err(|_| Fault::Domain("resize2fs: Spawning failed"))?;
         if !output.status.success() {
-            return Err(DomainFault(format!(
-                "{resize:?}: The command failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
+            return Err(Fault::Domain("resize2fs: The command failed"));
         }
 
         Ok(())
@@ -81,9 +75,7 @@ impl Drive {
         let staging = tempfile::Builder::new()
             .prefix(".workspace-")
             .tempdir_in(directory)
-            .map_err(|error| {
-                Fault::Haas(DomainFault(format!("{}: {error}", directory.display())))
-            })?;
+            .map_err(|_| Fault::Domain("disk: Making the workspace's staging directory failed"))?;
         if let Some(archive) = archive {
             let mut extract = Command::new("tar");
             extract
@@ -91,16 +83,11 @@ impl Drive {
                 .arg(archive)
                 .arg("-C")
                 .arg(staging.path());
-            let output = extract.output().map_err(|error| {
-                Fault::Haas(DomainFault(format!(
-                    "{extract:?}: Spawning failed: {error}"
-                )))
-            })?;
+            let output = extract
+                .output()
+                .map_err(|_| Fault::Domain("tar: Spawning failed"))?;
             if !output.status.success() {
-                return Err(Fault::Guest(GuestFault(format!(
-                    "Archive: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                ))));
+                return Err(Fault::Guest("Archive: tar can't extract it"));
             }
         }
 
@@ -120,23 +107,15 @@ impl Drive {
         ];
         let mut directories = vec![(staging.path().to_path_buf(), workspace)];
         while let Some((source_directory, destination_directory)) = directories.pop() {
-            let entries = fs::read_dir(&source_directory).map_err(|error| {
-                Fault::Haas(DomainFault(format!(
-                    "{}: {error}",
-                    source_directory.display()
-                )))
-            })?;
+            let entries = fs::read_dir(&source_directory)
+                .map_err(|_| Fault::Domain("disk: Reading a staged directory failed"))?;
             for entry in entries {
-                let entry = entry.map_err(|error| {
-                    Fault::Haas(DomainFault(format!(
-                        "{}: {error}",
-                        source_directory.display()
-                    )))
-                })?;
+                let entry =
+                    entry.map_err(|_| Fault::Domain("disk: Reading a staged directory failed"))?;
                 let source = entry.path();
-                let metadata = entry.metadata().map_err(|error| {
-                    Fault::Haas(DomainFault(format!("{}: {error}", source.display())))
-                })?;
+                let metadata = entry
+                    .metadata()
+                    .map_err(|_| Fault::Domain("disk: Reading a staged file's metadata failed"))?;
                 let destination = destination_directory.join(entry.file_name());
                 if metadata.is_dir() {
                     requests.push(Request::Mkdir(destination.clone()));
@@ -147,10 +126,9 @@ impl Drive {
                         destination: destination.clone(),
                     });
                 } else {
-                    return Err(Fault::Guest(GuestFault(format!(
-                        "Archive: {} is neither a file nor a directory",
-                        destination.display()
-                    ))));
+                    return Err(Fault::Guest(
+                        "Archive: An entry that's neither a file nor a directory",
+                    ));
                 }
 
                 requests.extend([
@@ -174,12 +152,8 @@ impl Drive {
         }
 
         self.run(&requests).map(drop).map_err(|error| match error {
-            DriveError::NoSpace => {
-                Fault::Guest(GuestFault("Archive: It doesn't fit on the disk".into()))
-            }
-            DriveError::InvalidPath => {
-                Fault::Guest(GuestFault("Archive: A path debugfs can't take".into()))
-            }
+            DriveError::NoSpace => Fault::Guest("Archive: It doesn't fit on the disk"),
+            DriveError::InvalidPath => Fault::Guest("Archive: A path debugfs can't take"),
             error => panic!("Writing a new workspace only fails on a fault: {error:?}"),
         })
     }

@@ -24,8 +24,8 @@ use super::{
     },
 };
 use crate::domain::{
-    Capabilities, Destination, Domain, GuestFault, HttpRequest, Match, NetworkRelay, RelayStream,
-    Route, Routed,
+    Capabilities, Destination, Domain, Fault, HttpRequest, Match, NetworkRelay, RelayStream, Route,
+    Routed,
 };
 
 const EXEC_SERVER: &str = "codex_exec_server";
@@ -46,7 +46,7 @@ pub(super) struct Codex {
 }
 
 impl Codex {
-    async fn send(&mut self, message: &str) -> Result<(), GuestFault> {
+    async fn send(&mut self, message: &str) -> Result<(), Fault> {
         let thread = self
             .thread
             .as_ref()
@@ -55,7 +55,7 @@ impl Codex {
         self.app_server.start_turn(thread, message).await
     }
 
-    async fn interrupt(&mut self) -> Result<(), GuestFault> {
+    async fn interrupt(&mut self) -> Result<(), Fault> {
         let (Some(thread), Some(turn)) = (&self.thread, &self.turn) else {
             return Ok(());
         };
@@ -88,7 +88,7 @@ impl Codex {
         &mut self,
         call: u64,
         result: &open_responses::FunctionCallOutput,
-    ) -> Result<(), GuestFault> {
+    ) -> Result<(), Fault> {
         let request = self
             .unanswered_tool_calls
             .remove(&call)
@@ -186,7 +186,7 @@ impl Harness for Codex {
                     ServerMessage::Unhandled => {}
                 },
                 Some(connection) = self.exec_server_connections.recv() => {
-                    self.exec_server = Some(JsonSocket::accept(connection, EXEC_SERVER).await?);
+                    self.exec_server = Some(JsonSocket::accept(connection).await?);
                 }
                 message = async {
                     self.exec_server
@@ -203,11 +203,7 @@ impl Harness for Codex {
                     });
                 }
                 Some(model_call) = self.model_calls.recv() => {
-                    let request = serde_json::from_slice(&model_call.body).map_err(|error| {
-                        GuestFault(format!(
-                            "codex app server: A model call we can't read: {error}"
-                        ))
-                    })?;
+                    let request = serde_json::from_slice(&model_call.body).map_err(|_| Fault::Guest("codex app server: A model call we can't read"))?;
                     let call = self.next_call();
                     self.unanswered_model_calls.insert(call, model_call.id);
                     let _ = requests.send(FromHarness::ModelCall {

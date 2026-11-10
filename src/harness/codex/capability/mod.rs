@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 use super::{EXEC_SERVER, app_server::PORT};
 use crate::domain::{
     Capability, CheckpointedReceiver, CheckpointedSender, DomainControl, DomainSpecification,
-    DriveError, GuestCommand, GuestFault, GuestShell, PROGRAMS, Sent, SessionControl, SetupKind,
+    DriveError, Fault, GuestCommand, GuestShell, PROGRAMS, Sent, SessionControl, SetupKind,
 };
 
 const HOME: &str = "/opt/haas/codex";
@@ -33,7 +33,7 @@ impl ExecServerProgram {
             .send(message);
     }
 
-    pub(super) async fn receive(&self) -> Result<Value, GuestFault> {
+    pub(super) async fn receive(&self) -> Result<Value, Fault> {
         let from_guest = self
             .from_guest
             .as_ref()
@@ -42,7 +42,7 @@ impl ExecServerProgram {
         match from_guest.lock().await.receive().await {
             Some(Sent::Message(message)) => Ok(message),
             Some(Sent::Checkpoint) => unreachable!("Nothing checkpoints a channel yet"),
-            None => Err(GuestFault(format!("{EXEC_SERVER}: The channel ended"))),
+            None => Err(Fault::Guest("codex_exec_server: The channel ended")),
         }
     }
 }
@@ -75,7 +75,7 @@ impl Capability for AppServerProgram {
     ) {
     }
 
-    async fn start(&self, shell: &mut dyn GuestShell, _log: &str) -> Result<(), GuestFault> {
+    async fn start(&self, shell: &mut dyn GuestShell, _log: &str) -> Result<(), Fault> {
         let launch = GuestCommand::new(&[
             "sh",
             "-c",
@@ -93,7 +93,7 @@ impl Capability for AppServerProgram {
             r#"model_providers.haas={ name = "haas", base_url = "http://127.0.0.1:8080/v1", wire_api = "responses" }"#,
         ]);
 
-        shell.run(&launch).await?.succeeded(&launch)?;
+        shell.run(&launch).await?.succeeded()?;
 
         Ok(())
     }
@@ -132,7 +132,7 @@ impl Capability for ExecServerProgram {
         self.from_guest = Some(Mutex::new(from_guest));
     }
 
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {
+    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
         let start = GuestCommand::new(&[
             "sh",
             "-c",
@@ -141,7 +141,7 @@ impl Capability for ExecServerProgram {
             log,
         ]);
 
-        shell.run(&start).await?.succeeded(&start)?;
+        shell.run(&start).await?.succeeded()?;
 
         Ok(())
     }

@@ -15,7 +15,7 @@ use super::{
     },
 };
 use crate::{
-    domain::{GuestFault, NetworkRelay},
+    domain::{Fault, NetworkRelay},
     harness::{open_responses, standard::HarnessFault},
 };
 
@@ -33,9 +33,9 @@ pub(super) struct AppServer {
 }
 
 impl AppServer {
-    pub(super) async fn connect(relay: &NetworkRelay) -> Result<AppServer, GuestFault> {
+    pub(super) async fn connect(relay: &NetworkRelay) -> Result<AppServer, Fault> {
         let mut app_server = AppServer {
-            socket: JsonSocket::connect(relay, PORT, "codex app server").await?,
+            socket: JsonSocket::connect(relay, PORT).await?,
             next_request: 0,
             unread: VecDeque::new(),
         };
@@ -88,11 +88,7 @@ impl AppServer {
         Ok(started.thread.id)
     }
 
-    pub(super) async fn start_turn(
-        &mut self,
-        thread: &str,
-        message: &str,
-    ) -> Result<(), GuestFault> {
+    pub(super) async fn start_turn(&mut self, thread: &str, message: &str) -> Result<(), Fault> {
         let turn = TurnStart {
             thread_id: thread,
             input: vec![UserInput::Text { text: message }],
@@ -106,11 +102,7 @@ impl AppServer {
         Ok(())
     }
 
-    pub(super) async fn interrupt_turn(
-        &mut self,
-        thread: &str,
-        turn: &str,
-    ) -> Result<(), GuestFault> {
+    pub(super) async fn interrupt_turn(&mut self, thread: &str, turn: &str) -> Result<(), Fault> {
         let interrupt = TurnInterrupt {
             thread_id: thread,
             turn_id: turn,
@@ -124,7 +116,7 @@ impl AppServer {
         &mut self,
         request: RequestId,
         result: &open_responses::FunctionCallOutput,
-    ) -> Result<(), GuestFault> {
+    ) -> Result<(), Fault> {
         let content_items = match &result.output {
             open_responses::Content::Text(text) => vec![DynamicToolOutput::InputText { text }],
             open_responses::Content::Parts(parts) => parts
@@ -151,7 +143,7 @@ impl AppServer {
         &mut self,
         method: &str,
         params: P,
-    ) -> Result<R, GuestFault> {
+    ) -> Result<R, Fault> {
         let id = self.send_request(method, params).await?;
 
         loop {
@@ -160,25 +152,16 @@ impl AppServer {
                 self.unread.push_back(message);
                 continue;
             }
-            if let Some(error) = message.get("error") {
-                return Err(GuestFault(format!(
-                    "codex app server: {method} failed: {error}"
-                )));
+            if message.get("error").is_some() {
+                return Err(Fault::Guest("codex app server: A request failed"));
             }
 
-            return serde_json::from_value(message["result"].clone()).map_err(|error| {
-                GuestFault(format!(
-                    "codex app server: A {method} answer we can't read: {error}"
-                ))
-            });
+            return serde_json::from_value(message["result"].clone())
+                .map_err(|_| Fault::Guest("codex app server: An answer we can't read"));
         }
     }
 
-    async fn send_request<P: Serialize>(
-        &mut self,
-        method: &str,
-        params: P,
-    ) -> Result<u64, GuestFault> {
+    async fn send_request<P: Serialize>(&mut self, method: &str, params: P) -> Result<u64, Fault> {
         let id = self.next_request;
         self.next_request += 1;
         self.socket
@@ -188,26 +171,21 @@ impl AppServer {
         Ok(id)
     }
 
-    pub(super) async fn next_message(&mut self) -> Result<ServerMessage, GuestFault> {
+    pub(super) async fn next_message(&mut self) -> Result<ServerMessage, Fault> {
         loop {
             let message = match self.unread.pop_front() {
                 Some(message) => message,
                 None => self.socket.receive().await?,
             };
             if message.get("method").is_none() {
-                if let Some(error) = message.get("error") {
-                    return Err(GuestFault(format!(
-                        "codex app server: A request failed: {error}"
-                    )));
+                if message.get("error").is_some() {
+                    return Err(Fault::Guest("codex app server: A request failed"));
                 }
                 continue;
             }
 
-            return serde_json::from_value(message).map_err(|error| {
-                GuestFault(format!(
-                    "codex app server: A message we can't read: {error}"
-                ))
-            });
+            return serde_json::from_value(message)
+                .map_err(|_| Fault::Guest("codex app server: A message we can't read"));
         }
     }
 }

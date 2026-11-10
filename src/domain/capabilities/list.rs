@@ -12,8 +12,7 @@ use super::{
     stored_capability::StoredCapability,
 };
 use crate::domain::{
-    DomainControl, DomainDrive, DomainSpecification, DriveError, Fault, GuestFault, PROGRAMS,
-    shell::GuestShell,
+    DomainControl, DomainDrive, DomainSpecification, DriveError, Fault, PROGRAMS, shell::GuestShell,
 };
 
 struct UnwiredSessionControl;
@@ -69,9 +68,7 @@ impl Capabilities {
         }
 
         set_up.map_err(|error| match error {
-            DriveError::NoSpace => Fault::Guest(GuestFault(
-                "Archive: It leaves no room for the capabilities".into(),
-            )),
+            DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for the capabilities"),
             error => panic!("Setting up the capabilities only fails on a full disk: {error:?}"),
         })
     }
@@ -86,11 +83,7 @@ impl Capabilities {
         }
     }
 
-    pub(crate) async fn start(
-        &self,
-        shell: &mut dyn GuestShell,
-        log: &str,
-    ) -> Result<(), GuestFault> {
+    pub(crate) async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
         for capability in &self.added {
             capability.start(shell, log).await?;
         }

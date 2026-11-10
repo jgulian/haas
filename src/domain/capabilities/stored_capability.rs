@@ -5,9 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Capability, SessionControl, SetupKind};
-use crate::domain::{
-    DomainControl, DomainSpecification, DriveError, GuestFault, shell::GuestShell,
-};
+use crate::domain::{DomainControl, DomainSpecification, DriveError, Fault, shell::GuestShell};
 
 #[async_trait]
 pub(super) trait StoredCapability: Any + Send + Sync {
@@ -26,7 +24,7 @@ pub(super) trait StoredCapability: Any + Send + Sync {
         session_control: Box<dyn SessionControl>,
     );
 
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault>;
+    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault>;
 
     fn save(&self) -> Value;
 }
@@ -66,7 +64,7 @@ impl<C: Capability> StoredCapability for C {
         Capability::attach(self, state, domain_control, session_control);
     }
 
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {
+    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
         Capability::start(self, shell, log).await
     }
 

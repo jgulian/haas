@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use super::super::qmp::{
-    Capability, Migrate, MigrateIncoming, MigrateSetCapabilities, Qmp, QmpCommand, QmpEvents,
+    Capability, Migrate, MigrateIncoming, MigrateSetCapabilities, Qmp, QmpEvents,
 };
-use crate::domain::{DomainFault, Fault};
+use crate::domain::Fault;
 
 /// Writes the stopped guest's device state to `path`. The guest's RAM is shared, so migration
 /// leaves it out, and a save keeps it itself.
@@ -13,7 +13,7 @@ pub(crate) async fn save_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
     let mut events = start(qmp).await?;
     qmp.execute(Migrate { uri: uri(path) }).await?;
 
-    finished(&mut events, Migrate::NAME).await
+    finished(&mut events).await
 }
 
 /// Reads the device state at `path` into a QEMU started to wait for it, which stays paused.
@@ -21,7 +21,7 @@ pub(crate) async fn load_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
     let mut events = start(qmp).await?;
     qmp.execute(MigrateIncoming { uri: uri(path) }).await?;
 
-    finished(&mut events, MigrateIncoming::NAME).await
+    finished(&mut events).await
 }
 
 /// Leaves the shared RAM out of migrations, and turns on their events, which it returns.
@@ -51,8 +51,8 @@ fn uri(path: &Path) -> String {
     format!("file:{path}")
 }
 
-/// Waits for the migration `command` started to finish.
-async fn finished(events: &mut QmpEvents, command: &str) -> Result<(), Fault> {
+/// Waits for the migration that was started to finish.
+async fn finished(events: &mut QmpEvents) -> Result<(), Fault> {
     let ended = events
         .until(|event| {
             event.event == "MIGRATION"
@@ -63,10 +63,7 @@ async fn finished(events: &mut QmpEvents, command: &str) -> Result<(), Fault> {
         })
         .await?;
     if ended.data["status"] != "completed" {
-        return Err(Fault::Haas(DomainFault(format!(
-            "QMP {command}: The migration failed: {}",
-            ended.data
-        ))));
+        return Err(Fault::Domain("QMP: The migration failed"));
     }
 
     Ok(())

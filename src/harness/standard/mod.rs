@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use super::open_responses;
-use crate::domain::{Capabilities, Domain, GuestFault};
+use crate::domain::{Capabilities, Domain, Fault};
 
 pub(super) const ROOT_AGENT_THREAD: u64 = 0;
 
@@ -31,13 +31,13 @@ pub(super) trait Harness: Sized {
 
 #[derive(Debug)]
 pub(super) enum HarnessFault {
-    GuestFault(GuestFault),
+    Fault(Fault),
     Unsupported(String),
 }
 
-impl From<GuestFault> for HarnessFault {
-    fn from(fault: GuestFault) -> HarnessFault {
-        HarnessFault::GuestFault(fault)
+impl From<Fault> for HarnessFault {
+    fn from(fault: Fault) -> HarnessFault {
+        HarnessFault::Fault(fault)
     }
 }
 

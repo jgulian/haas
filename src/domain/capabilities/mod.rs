@@ -23,7 +23,7 @@ pub(crate) use self::{
     list::{Capabilities, CapabilitiesSave},
     network_relay::{Destination, HttpRequest, Match, NetworkRelay, RelayStream, Route, Routed},
 };
-use super::{GuestFault, shell::GuestShell};
+use super::{Fault, shell::GuestShell};
 
 #[async_trait]
 pub(crate) trait Capability: Any + Send + Sync {
@@ -46,7 +46,7 @@ pub(crate) trait Capability: Any + Send + Sync {
     );
 
     // called on boot
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault>;
+    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault>;
 
     fn save(&self) -> Self::State;
 }

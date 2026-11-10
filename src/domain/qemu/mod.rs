@@ -32,7 +32,7 @@ pub(crate) use self::{
     specification::{QemuSpecification, Resources},
 };
 use super::{
-    Domain, DomainControl, DomainDrive, DomainFault, Fault, GuestFault,
+    Domain, DomainControl, DomainDrive, Fault,
     capabilities::{Capabilities, Capability},
     channel::{Channels, CheckpointedReceiver, CheckpointedSender, vsock::VsockListener},
     disk::Drive,
@@ -77,27 +77,15 @@ impl QemuVm {
         // Copying the last save's images first leaves the pause only what changed since.
         let mut copy = None;
         if let Some(previous) = &self.previous {
-            copy = Some(
-                previous
-                    .disk
-                    .copy(&mut self.files)
-                    .await
-                    .map_err(Fault::Haas)?,
-            );
+            copy = Some(previous.disk.copy(&mut self.files).await?);
         }
         let running = self.state.running();
         let previous_ram = self.previous.as_ref().map(|previous| &previous.ram);
-        let ram = RamImage::next(previous_ram, self.spec.ram_bytes(), &mut self.files)
-            .await
-            .map_err(Fault::Haas)?;
+        let ram = RamImage::next(previous_ram, self.spec.ram_bytes(), &mut self.files).await?;
 
         running.qmp.execute(Stop {}).await?;
         let disk = self.disk.save(copy, &running.qmp, &mut self.files).await?;
-        running
-            .pages
-            .save(&running.ram, &ram, &self.files)
-            .await
-            .map_err(Fault::Haas)?;
+        running.pages.save(&running.ram, &ram, &self.files).await?;
         let devices = self.files.new_file(FileKind::DeviceState);
         migration::save_devices(&running.qmp, &self.files.path(&devices)).await?;
 
@@ -124,11 +112,11 @@ impl QemuVm {
 
         let mut shell = running.shell.lock().await;
 
-        set_clock(&mut *shell, at).await.map_err(Fault::Guest)
+        set_clock(&mut *shell, at).await
     }
 
     /// Resolves if the guest stops on its own.
-    pub(crate) async fn exited(&mut self) -> GuestFault {
+    pub(crate) async fn exited(&mut self) -> Fault {
         unimplemented!()
     }
 
@@ -183,9 +171,7 @@ impl Domain for QemuVm {
         mut capabilities: Capabilities,
         directory: &Path,
     ) -> Result<QemuVm, Fault> {
-        let image = Image::open(&specification.image)
-            .await
-            .map_err(Fault::Haas)?;
+        let image = Image::open(&specification.image).await?;
         let mut files = VmFiles::open(directory.to_path_buf(), 0);
         let mut disk = Disk::create(
             &image,
@@ -230,8 +216,8 @@ impl Domain for QemuVm {
             QemuState::ShutDown => unimplemented!("Booting a QEMU VM again after a shutdown"),
         }
         self.disk.drive.set_online(true);
-        let ram = GuestRam::create(self.spec.ram_bytes()).map_err(Fault::Haas)?;
-        let (vsock, connections) = VsockListener::listen().map_err(Fault::Haas)?;
+        let ram = GuestRam::create(self.spec.ram_bytes())?;
+        let (vsock, connections) = VsockListener::listen()?;
         self.control.channels.route(connections);
         let (qmp, qemus_qmp) = socket_pair();
         let (console, qemus_console) = socket_pair();
@@ -244,17 +230,13 @@ impl Domain for QemuVm {
             qemus_console,
             &mut self.files,
         )
-        .spawn()
-        .map_err(Fault::Haas)?;
+        .spawn()?;
         let (qmp, qemu) = Qmp::start(qmp).await?;
         self.disk.track(&qmp).await?;
-        let mut shell = ConsoleShell::start(console).await.map_err(Fault::Guest)?;
-        set_clock(&mut shell, at).await.map_err(Fault::Guest)?;
-        Channels::install(&mut shell).await.map_err(Fault::Guest)?;
-        self.capabilities
-            .start(&mut shell, GUEST_LOG)
-            .await
-            .map_err(Fault::Guest)?;
+        let mut shell = ConsoleShell::start(console).await?;
+        set_clock(&mut shell, at).await?;
+        Channels::install(&mut shell).await?;
+        self.capabilities.start(&mut shell, GUEST_LOG).await?;
 
         self.state = QemuState::Running(Box::new(RunningQemu {
             child,
@@ -279,15 +261,14 @@ impl Domain for QemuVm {
             .await
             .run(&poweroff)
             .await
-            .and_then(|output| output.succeeded(&poweroff))
-            .map_err(Fault::Guest)?;
+            .and_then(|output| output.succeeded())?;
         events.until(|event| event.event == "SHUTDOWN").await?;
         running.qmp.execute(Quit {}).await?;
-        running.child.wait().await.map_err(|error| {
-            Fault::Haas(DomainFault(format!(
-                "qemu-system-x86_64: Waiting failed: {error}"
-            )))
-        })?;
+        running
+            .child
+            .wait()
+            .await
+            .map_err(|_| Fault::Domain("qemu-system-x86_64: Waiting failed"))?;
 
         self.state = QemuState::ShutDown;
         self.disk.drive.set_online(false);

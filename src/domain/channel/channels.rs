@@ -13,7 +13,7 @@ use super::{
     link::{Link, Reader},
     router::route,
 };
-use crate::domain::{GuestFault, GuestShell, PROGRAMS};
+use crate::domain::{Fault, GuestShell, PROGRAMS};
 
 /// The host side of every channel to one guest.
 pub(crate) struct Channels {
@@ -22,13 +22,13 @@ pub(crate) struct Channels {
     routes: Mutex<Vec<JoinHandle<()>>>,
     /// Where the router hands each channel's connections.
     links: Arc<Mutex<HashMap<String, mpsc::Sender<Reader>>>>,
-    faults: mpsc::UnboundedSender<GuestFault>,
+    faults: mpsc::UnboundedSender<Fault>,
     /// Where a link or the router sends the fault when the guest breaks the protocol.
-    ended: mpsc::UnboundedReceiver<GuestFault>,
+    ended: mpsc::UnboundedReceiver<Fault>,
 }
 
 impl Channels {
-    pub(crate) async fn install(shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
+    pub(crate) async fn install(shell: &mut dyn GuestShell) -> Result<(), Fault> {
         let channel = include_str!("channel.py");
         shell
             .write(&format!("{PROGRAMS}/channel.py"), channel.as_bytes())
@@ -69,14 +69,14 @@ impl Channels {
         let (incoming, from_guest) = checkpointed_spsc::channel();
         let earlier = self.links.lock().unwrap().insert(name.to_owned(), sockets);
         assert!(earlier.is_none(), "Channel {name:?} is opened once");
-        let link = Link::new(name.to_owned(), outgoing, incoming);
+        let link = Link::new(outgoing, incoming);
         let task = report(link.run(sockets_in), self.faults.clone());
         self.routes.lock().unwrap().push(task);
 
         (to_guest, from_guest)
     }
 
-    pub(crate) async fn ended(&mut self) -> GuestFault {
+    pub(crate) async fn ended(&mut self) -> Fault {
         self.ended
             .recv()
             .await
@@ -94,8 +94,8 @@ impl Drop for Channels {
 
 /// Runs `work`, and sends its fault to `faults` if it has one.
 fn report(
-    work: impl Future<Output = Result<(), GuestFault>> + Send + 'static,
-    faults: mpsc::UnboundedSender<GuestFault>,
+    work: impl Future<Output = Result<(), Fault>> + Send + 'static,
+    faults: mpsc::UnboundedSender<Fault>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(fault) = work.await {

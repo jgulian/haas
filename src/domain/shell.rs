@@ -5,7 +5,7 @@ use tokio::{
     net::UnixStream,
 };
 
-use crate::domain::GuestFault;
+use crate::domain::Fault;
 
 const READY: &str = "haas-shell-ready";
 
@@ -15,32 +15,28 @@ const WRITE_PIECE: usize = 768;
 
 #[async_trait]
 pub(crate) trait GuestShell: Send {
-    async fn run(&mut self, command: &GuestCommand) -> Result<CommandOutput, GuestFault>;
+    async fn run(&mut self, command: &GuestCommand) -> Result<CommandOutput, Fault>;
 
-    async fn read(&mut self, path: &str) -> Result<Vec<u8>, GuestFault> {
+    async fn read(&mut self, path: &str) -> Result<Vec<u8>, Fault> {
         let read = GuestCommand::new(&["base64", path]);
-        let encoded = self.run(&read).await?.succeeded(&read)?.output;
+        let encoded = self.run(&read).await?.succeeded()?.output;
 
         BASE64_STANDARD
             .decode(encoded.replace('\n', ""))
-            .map_err(|error| {
-                GuestFault(format!(
-                    "shell: A read of {path} that isn't base64: {error}"
-                ))
-            })
+            .map_err(|_| Fault::Guest("shell: A read that isn't base64"))
     }
 
-    async fn write(&mut self, path: &str, contents: &[u8]) -> Result<(), GuestFault> {
+    async fn write(&mut self, path: &str, contents: &[u8]) -> Result<(), Fault> {
         let create = GuestCommand::new(&[
             "sh",
             "-c",
             r#"mkdir -p "$(dirname "$0")" && : > "$0""#,
             path,
         ]);
-        self.run(&create).await?.succeeded(&create)?;
+        self.run(&create).await?.succeeded()?;
         for piece in contents.chunks(WRITE_PIECE) {
             let append = GuestCommand::new(&["sh", "-c", r#"cat >> "$0""#, path]).stdin(piece);
-            self.run(&append).await?.succeeded(&append)?;
+            self.run(&append).await?.succeeded()?;
         }
 
         Ok(())
@@ -63,7 +59,7 @@ pub(crate) struct CommandOutput {
 }
 
 impl ConsoleShell {
-    pub(super) async fn start(console: UnixStream) -> Result<ConsoleShell, GuestFault> {
+    pub(super) async fn start(console: UnixStream) -> Result<ConsoleShell, Fault> {
         let mut shell = ConsoleShell::attach(console);
         shell
             .read_until(|seen| seen.contains(READY).then_some(()))
@@ -79,7 +75,7 @@ impl ConsoleShell {
         }
     }
 
-    async fn read_until<T>(&mut self, found: impl Fn(&str) -> Option<T>) -> Result<T, GuestFault> {
+    async fn read_until<T>(&mut self, found: impl Fn(&str) -> Option<T>) -> Result<T, Fault> {
         let mut seen = Vec::new();
         loop {
             let mut chunk = [0; 4096];
@@ -87,9 +83,9 @@ impl ConsoleShell {
                 .console
                 .read(&mut chunk)
                 .await
-                .map_err(|_| GuestFault("Exited: its console closed".into()))?;
+                .map_err(|_| Fault::Guest("Exited: its console closed"))?;
             if read == 0 {
-                return Err(GuestFault("Exited: its console closed".into()));
+                return Err(Fault::Guest("Exited: its console closed"));
             }
             seen.extend_from_slice(&chunk[..read]);
 
@@ -102,7 +98,7 @@ impl ConsoleShell {
 
 #[async_trait]
 impl GuestShell for ConsoleShell {
-    async fn run(&mut self, command: &GuestCommand) -> Result<CommandOutput, GuestFault> {
+    async fn run(&mut self, command: &GuestCommand) -> Result<CommandOutput, Fault> {
         let id = self.next_id;
         self.next_id += 1;
         let line = format!(
@@ -116,7 +112,7 @@ impl GuestShell for ConsoleShell {
         self.console
             .write_all(line.as_bytes())
             .await
-            .map_err(|_| GuestFault("Exited: its console closed".into()))?;
+            .map_err(|_| Fault::Guest("Exited: its console closed"))?;
 
         let start = format!("haas-{id}-start\n");
         let end = format!("\nhaas-{id}-end ");
@@ -130,7 +126,7 @@ impl GuestShell for ConsoleShell {
             .await?;
         let exit_code = status
             .parse()
-            .map_err(|_| GuestFault(format!("console: An exit status of {status:?}")))?;
+            .map_err(|_| Fault::Guest("console: An exit status that isn't a number"))?;
 
         Ok(CommandOutput { output, exit_code })
     }
@@ -173,13 +169,9 @@ impl GuestCommand {
 }
 
 impl CommandOutput {
-    pub(crate) fn succeeded(self, command: &GuestCommand) -> Result<CommandOutput, GuestFault> {
+    pub(crate) fn succeeded(self) -> Result<CommandOutput, Fault> {
         if self.exit_code != 0 {
-            return Err(GuestFault(format!(
-                "{} failed: {}",
-                command.line(),
-                self.output
-            )));
+            return Err(Fault::Guest("shell: A command failed"));
         }
 
         Ok(self)

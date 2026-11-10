@@ -17,7 +17,7 @@ use super::{
     ram::GuestRam,
     specification::QemuSpecification,
 };
-use crate::domain::DomainFault;
+use crate::domain::Fault;
 
 /// The QEMU command line, and the fds the child inherits.
 ///
@@ -111,9 +111,9 @@ impl QemuCommand {
         command
     }
 
-    pub(super) fn spawn(self) -> Result<Child, DomainFault> {
+    pub(super) fn spawn(self) -> Result<Child, Fault> {
         let stderr = File::create(&self.logs.qemu)
-            .map_err(|error| DomainFault(format!("{}: {error}", self.logs.qemu.display())))?;
+            .map_err(|_| Fault::Domain("qemu-system-x86_64: Making the log failed"))?;
         let mut command = Command::new("qemu-system-x86_64");
         command
             .args(&self.args)
@@ -130,7 +130,7 @@ impl QemuCommand {
 
         command
             .spawn()
-            .map_err(|error| DomainFault(format!("qemu-system-x86_64: Spawning failed: {error}")))
+            .map_err(|_| Fault::Domain("qemu-system-x86_64: Spawning failed"))
     }
 }
 

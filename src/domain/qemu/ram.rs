@@ -18,7 +18,7 @@ use super::{
     command::FdTable,
     files::{FileKind, FileName, VmFiles},
 };
-use crate::domain::{DomainFault, disk::copy_data};
+use crate::domain::{Fault, disk::copy_data};
 
 /// The host's page size, in which QEMU maps a memfd's RAM.
 const PAGE: usize = 4096;
@@ -33,14 +33,14 @@ pub(super) struct GuestRam {
 }
 
 impl GuestRam {
-    pub(super) fn create(bytes: u64) -> Result<GuestRam, DomainFault> {
+    pub(super) fn create(bytes: u64) -> Result<GuestRam, Fault> {
         let memfd = File::from(
             memfd_create(MEMFD, MemfdFlags::CLOEXEC)
-                .map_err(|errno| DomainFault(format!("memfd:{MEMFD}: {errno}")))?,
+                .map_err(|_| Fault::Domain("memfd: Making the guest's RAM failed"))?,
         );
         memfd
             .set_len(bytes)
-            .map_err(|error| DomainFault(format!("memfd:{MEMFD}: {error}")))?;
+            .map_err(|_| Fault::Domain("memfd: Sizing the guest's RAM failed"))?;
 
         Ok(GuestRam { memfd, bytes })
     }
@@ -83,7 +83,7 @@ impl RamPages {
     }
 
     /// The pages of `ram` as they are now, as a restore leaves them.
-    pub(super) async fn of(ram: &GuestRam) -> Result<RamPages, DomainFault> {
+    pub(super) async fn of(ram: &GuestRam) -> Result<RamPages, Fault> {
         let mut pages = RamPages::zero(ram);
         let memfd = ram.memfd.try_clone().expect("The memfd can be duplicated");
         let mut hashes = mem::take(&mut pages.hashes);
@@ -93,7 +93,7 @@ impl RamPages {
         })
         .await
         .expect("Hashing guest RAM doesn't panic");
-        hashed.map_err(|error| DomainFault(format!("memfd:{MEMFD}: {error}")))?;
+        hashed.map_err(|_| Fault::Domain("memfd: Hashing the guest's RAM failed"))?;
         pages.hashes = hashes;
 
         Ok(pages)
@@ -106,7 +106,7 @@ impl RamPages {
         ram: &GuestRam,
         image: &RamImage,
         files: &VmFiles,
-    ) -> Result<(), DomainFault> {
+    ) -> Result<(), Fault> {
         let memfd = ram.memfd.try_clone().expect("The memfd can be duplicated");
         let path = files.path(&image.file);
         let mut hashes = mem::take(&mut self.hashes);
@@ -135,7 +135,7 @@ impl RamImage {
         previous: Option<&RamImage>,
         bytes: u64,
         files: &mut VmFiles,
-    ) -> Result<RamImage, DomainFault> {
+    ) -> Result<RamImage, Fault> {
         let file = match previous {
             Some(previous) => {
                 files
@@ -147,7 +147,7 @@ impl RamImage {
                 let path = files.path(&file);
                 File::create_new(&path)
                     .and_then(|image| image.set_len(bytes))
-                    .map_err(|error| DomainFault(format!("{}: {error}", path.display())))?;
+                    .map_err(|_| Fault::Domain("RAM image: Making it failed"))?;
                 file
             }
         };
@@ -156,14 +156,13 @@ impl RamImage {
     }
 
     /// Fills `ram`, all zero before, with the image.
-    pub(super) async fn load(&self, ram: &GuestRam, files: &VmFiles) -> Result<(), DomainFault> {
+    pub(super) async fn load(&self, ram: &GuestRam, files: &VmFiles) -> Result<(), Fault> {
         let memfd = ram.memfd.try_clone().expect("The memfd can be duplicated");
         let path = files.path(&self.file);
         spawn_blocking(move || {
-            let image = File::open(&path)
-                .map_err(|error| DomainFault(format!("{}: {error}", path.display())))?;
-            copy_data(&image, &memfd)
-                .map_err(|error| DomainFault(format!("{}: {error}", path.display())))
+            let image =
+                File::open(&path).map_err(|_| Fault::Domain("RAM image: Opening it failed"))?;
+            copy_data(&image, &memfd).map_err(|_| Fault::Domain("RAM image: Loading it failed"))
         })
         .await
         .expect("Loading guest RAM doesn't panic")
@@ -188,13 +187,13 @@ impl Run {
 
 /// Hashes every page of `ram`, and copies those whose hash isn't in `hashes` into `image` at the
 /// same offset, updating `hashes`.
-fn write_changed(ram: &File, image: &Path, hashes: &mut [u64]) -> Result<(), DomainFault> {
+fn write_changed(ram: &File, image: &Path, hashes: &mut [u64]) -> Result<(), Fault> {
     let runs =
-        changed(ram, hashes).map_err(|error| DomainFault(format!("memfd:{MEMFD}: {error}")))?;
+        changed(ram, hashes).map_err(|_| Fault::Domain("memfd: Hashing the guest's RAM failed"))?;
     let image_file = OpenOptions::new()
         .write(true)
         .open(image)
-        .map_err(|error| DomainFault(format!("{}: {error}", image.display())))?;
+        .map_err(|_| Fault::Domain("RAM image: Opening it failed"))?;
 
     let mut buffer = vec![0; CHUNK_PAGES * PAGE];
     for run in runs {
@@ -204,10 +203,10 @@ fn write_changed(ram: &File, image: &Path, hashes: &mut [u64]) -> Result<(), Dom
             let chunk = &mut buffer[..pages * PAGE];
             let offset = (start * PAGE) as u64;
             ram.read_exact_at(chunk, offset)
-                .map_err(|error| DomainFault(format!("memfd:{MEMFD}: {error}")))?;
+                .map_err(|_| Fault::Domain("memfd: Reading the guest's RAM failed"))?;
             image_file
                 .write_all_at(chunk, offset)
-                .map_err(|error| DomainFault(format!("{}: {error}", image.display())))?;
+                .map_err(|_| Fault::Domain("RAM image: Writing it failed"))?;
         }
     }
 

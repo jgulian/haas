@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::domain::DomainFault;
+use crate::domain::Fault;
 
 /// An image in our format, which another layer builds and caches.
 pub(super) struct Image {
@@ -15,13 +15,13 @@ pub(super) struct Image {
 
 impl Image {
     /// Reads the metadata beside the disk.
-    pub(super) async fn open(directory: &Path) -> Result<Image, DomainFault> {
+    pub(super) async fn open(directory: &Path) -> Result<Image, Fault> {
         let path = directory.join("metadata.json");
         let metadata = tokio::fs::read(&path)
             .await
-            .map_err(|error| DomainFault(format!("{}: {error}", path.display())))?;
+            .map_err(|_| Fault::Domain("image: Reading metadata.json failed"))?;
         let metadata = serde_json::from_slice(&metadata)
-            .map_err(|error| DomainFault(format!("{}: {error}", path.display())))?;
+            .map_err(|_| Fault::Domain("image: metadata.json isn't valid"))?;
 
         Ok(Image {
             disk: directory.join("base.raw"),
