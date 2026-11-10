@@ -9,11 +9,11 @@ use tokio::{
     sync::mpsc,
 };
 
-use super::{
-    checkpointed_spsc::{CheckpointedReceiver, CheckpointedSender, Sent},
-    stream::{LineRead, MAX_LINE, Stream, read_line},
+use super::stream::{LineRead, MAX_LINE, Stream, read_line};
+use crate::{
+    domain::Fault,
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
 };
-use crate::domain::Fault;
 
 /// The most messages either side may have sent on a channel that the other hasn't acked.
 const WINDOW_MESSAGES: usize = 64;

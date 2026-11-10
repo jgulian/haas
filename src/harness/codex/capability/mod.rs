@@ -8,9 +8,12 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use super::{EXEC_SERVER, app_server::PORT};
-use crate::domain::{
-    Capability, CheckpointedReceiver, CheckpointedSender, DomainControl, DomainSpecification,
-    DriveError, Fault, GuestCommand, GuestShell, PROGRAMS, Sent, SessionControl, SetupKind,
+use crate::{
+    domain::{
+        Capability, DomainControl, DomainSpecification, DriveError, Fault, GuestCommand,
+        GuestShell, PROGRAMS, SessionControl, SetupKind,
+    },
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
 };
 
 const HOME: &str = "/opt/haas/codex";

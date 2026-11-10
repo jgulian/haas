@@ -11,9 +11,9 @@ use super::{
     route::{Destination, Route},
     stream::RelayStream,
 };
-use crate::domain::{
-    Fault,
-    channel::{CheckpointedReceiver, CheckpointedSender, Sent},
+use crate::{
+    domain::Fault,
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
 };
 
 const MAX_REQUEST: usize = 64 * 1024 * 1024;

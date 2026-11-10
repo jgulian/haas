@@ -26,11 +26,11 @@ pub(crate) use self::{
         Capabilities, Capability, Destination, HttpRequest, Match, NetworkRelay, RelayStream,
         Route, Routed, SessionControl, SetupKind,
     },
-    channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     firecracker::{FirecrackerSpecification, FirecrackerVm},
     qemu::{QemuSpecification, QemuVm, Resources, SaveManifest},
     shell::{GuestCommand, GuestShell},
 };
+use crate::util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 
 pub(crate) trait Domain: Sized {
     type Specification: DomainSpecification;

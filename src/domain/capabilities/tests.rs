@@ -11,10 +11,10 @@ use super::{
 use crate::{
     domain::{
         Domain, DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS,
-        channel::{CheckpointedReceiver, CheckpointedSender, Sent},
         shell::{GuestCommand, GuestShell},
     },
     testing,
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
 };
 
 /// Sends the host's first message back. It then stays connected, since the host drops a message

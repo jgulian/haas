@@ -8,7 +8,6 @@
 //! every message after the other's ack. `channel.py` is the guest's side.
 
 mod channels;
-mod checkpointed_spsc;
 mod link;
 mod router;
 mod stream;
@@ -16,4 +15,3 @@ pub(super) mod unix;
 pub(super) mod vsock;
 
 pub(super) use self::channels::Channels;
-pub(crate) use self::checkpointed_spsc::{CheckpointedReceiver, CheckpointedSender, Sent};

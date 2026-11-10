@@ -13,12 +13,16 @@ mod sender;
 
 use std::collections::VecDeque;
 
-use self::checkpoint::{ReceiverCheckpoint, SenderCheckpoint};
+use serde::{Deserialize, Serialize};
+
 pub(crate) use self::{
-    checkpoint::open, receiver::CheckpointedReceiver, sender::CheckpointedSender,
+    checkpoint::{ReceiverCheckpoint, SenderCheckpoint, open},
+    receiver::CheckpointedReceiver,
+    sender::CheckpointedSender,
 };
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Sent<T> {
     Message(T),
     Checkpoint,

@@ -34,12 +34,13 @@ pub(crate) use self::{
 use super::{
     Domain, DomainControl, DomainDrive, DomainMetadata, DomainState, Fault,
     capabilities::{Capabilities, Capability},
-    channel::{Channels, CheckpointedReceiver, CheckpointedSender, vsock::VsockListener},
+    channel::{Channels, vsock::VsockListener},
     disk::Drive,
     set_clock,
     shell::{ConsoleShell, GuestCommand, GuestShell},
     socket_pair,
 };
+use crate::util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 
 const GUEST_LOG: &str = "/dev/ttyS0";
 

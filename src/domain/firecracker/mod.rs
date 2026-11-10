@@ -25,12 +25,13 @@ use self::{
 use super::{
     Domain, DomainControl, DomainDrive, DomainMetadata, DomainSpecification, DomainState, Fault,
     capabilities::{Capabilities, Capability},
-    channel::{Channels, CheckpointedReceiver, CheckpointedSender, unix},
+    channel::{Channels, unix},
     disk::{Drive, copy_file},
     set_clock,
     shell::ConsoleShell,
     socket_pair,
 };
+use crate::util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 
 const GUEST_CID: u32 = 3;
 

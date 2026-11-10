@@ -9,11 +9,13 @@ use socket2::Socket;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
-    checkpointed_spsc::{self, CheckpointedReceiver, CheckpointedSender},
     link::{Link, Reader},
     router::route,
 };
-use crate::domain::{Fault, GuestShell, PROGRAMS};
+use crate::{
+    domain::{Fault, GuestShell, PROGRAMS},
+    util::checkpoint_queue::{self, CheckpointedReceiver, CheckpointedSender},
+};
 
 /// The host side of every channel to one guest.
 pub(crate) struct Channels {
@@ -65,8 +67,8 @@ impl Channels {
             "Channel {name:?} is one a capability recorded"
         );
         let (sockets, sockets_in) = mpsc::channel(1);
-        let (to_guest, outgoing) = checkpointed_spsc::channel();
-        let (incoming, from_guest) = checkpointed_spsc::channel();
+        let (to_guest, outgoing) = checkpoint_queue::channel();
+        let (incoming, from_guest) = checkpoint_queue::channel();
         let earlier = self.links.lock().unwrap().insert(name.to_owned(), sockets);
         assert!(earlier.is_none(), "Channel {name:?} is opened once");
         let link = Link::new(outgoing, incoming);

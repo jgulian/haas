@@ -6,4 +6,5 @@ mod harness;
 mod storage;
 #[cfg(test)]
 mod testing;
+mod util;
 mod workspace;

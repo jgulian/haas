@@ -33,10 +33,12 @@ use serde_json::Value;
 use tokio::{sync::Mutex, time::timeout};
 
 use super::{Capability, SessionControl, SetupKind};
-use crate::domain::{
-    DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS,
-    channel::{CheckpointedReceiver, CheckpointedSender, Sent},
-    shell::{GuestCommand, GuestShell},
+use crate::{
+    domain::{
+        DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS,
+        shell::{GuestCommand, GuestShell},
+    },
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
 };
 
 /// The most bytes of input one `io` carries. Base64 makes a line of them about 683 KiB, under the
