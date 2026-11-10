@@ -4,14 +4,20 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Capability, SessionControl};
-use crate::domain::{DomainControl, DomainSpecification, GuestFault, shell::GuestShell};
+use super::{Capability, SessionControl, SetupKind};
+use crate::domain::{
+    DomainControl, DomainSpecification, DriveError, GuestFault, shell::GuestShell,
+};
 
 #[async_trait]
 pub(super) trait StoredCapability: Any + Send + Sync {
     fn name(&self) -> &'static str;
 
-    fn setup(&self, state: Option<&Value>, specification: &mut dyn DomainSpecification);
+    fn setup(
+        &self,
+        kind: SetupKind<'_, Value>,
+        specification: &mut dyn DomainSpecification,
+    ) -> Result<(), DriveError>;
 
     fn attach(
         &mut self,
@@ -19,8 +25,6 @@ pub(super) trait StoredCapability: Any + Send + Sync {
         domain_control: Box<dyn DomainControl>,
         session_control: Box<dyn SessionControl>,
     );
-
-    async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault>;
 
     async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault>;
 
@@ -33,10 +37,21 @@ impl<C: Capability> StoredCapability for C {
         type_name::<C>()
     }
 
-    fn setup(&self, state: Option<&Value>, specification: &mut dyn DomainSpecification) {
-        let state = state
-            .map(|state| C::State::deserialize(state).expect("A capability's save is one it made"));
-        Capability::setup(self, state.as_ref(), specification);
+    fn setup(
+        &self,
+        kind: SetupKind<'_, Value>,
+        specification: &mut dyn DomainSpecification,
+    ) -> Result<(), DriveError> {
+        match kind {
+            SetupKind::Startup(drive) => {
+                Capability::setup(self, SetupKind::Startup(drive), specification)
+            }
+            SetupKind::Recover(state) => {
+                let state =
+                    C::State::deserialize(state).expect("A capability's save is one it made");
+                Capability::setup(self, SetupKind::Recover(&state), specification)
+            }
+        }
     }
 
     fn attach(
@@ -49,10 +64,6 @@ impl<C: Capability> StoredCapability for C {
             serde_json::from_value(state).expect("A capability's save is one it made")
         });
         Capability::attach(self, state, domain_control, session_control);
-    }
-
-    async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
-        Capability::install(self, shell).await
     }
 
     async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {

@@ -183,18 +183,18 @@ impl Domain for QemuVm {
         mut capabilities: Capabilities,
         directory: &Path,
     ) -> Result<QemuVm, Fault> {
-        capabilities.setup(&mut specification);
         let image = Image::open(&specification.image)
             .await
             .map_err(Fault::Haas)?;
         let mut files = VmFiles::open(directory.to_path_buf(), 0);
-        let disk = Disk::create(
+        let mut disk = Disk::create(
             &image,
             specification.archive.as_deref(),
             specification.disk_bytes(),
             &mut files,
         )
         .await?;
+        capabilities.setup(&mut specification, &mut disk.drive)?;
         let control = QemuControl {
             channels: Arc::new(Channels::new(specification.channels.clone())),
             drive: disk.drive.clone(),

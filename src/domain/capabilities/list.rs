@@ -1,16 +1,20 @@
 use std::{
     any::{Any, type_name},
     collections::BTreeMap,
+    path::Path,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    Capability, GuestTools, NetworkRelay, SessionControl, VmStateChange,
+    Capability, GuestTools, NetworkRelay, SessionControl, SetupKind, VmStateChange,
     stored_capability::StoredCapability,
 };
-use crate::domain::{DomainControl, DomainSpecification, GuestFault, shell::GuestShell};
+use crate::domain::{
+    DomainControl, DomainDrive, DomainSpecification, DriveError, Fault, GuestFault, PROGRAMS,
+    shell::GuestShell,
+};
 
 struct UnwiredSessionControl;
 
@@ -53,10 +57,23 @@ impl Capabilities {
         })
     }
 
-    pub(crate) fn setup(&self, specification: &mut dyn DomainSpecification) {
+    pub(crate) fn setup(
+        &self,
+        specification: &mut dyn DomainSpecification,
+        drive: &mut dyn DomainDrive,
+    ) -> Result<(), Fault> {
+        let mut set_up = drive.create_directory(Path::new(PROGRAMS));
         for capability in &self.added {
-            capability.setup(None, specification);
+            set_up =
+                set_up.and_then(|()| capability.setup(SetupKind::Startup(drive), specification));
         }
+
+        set_up.map_err(|error| match error {
+            DriveError::NoSpace => Fault::Guest(GuestFault(
+                "Archive: It leaves no room for the capabilities".into(),
+            )),
+            error => panic!("Setting up the capabilities only fails on a full disk: {error:?}"),
+        })
     }
 
     pub(crate) fn attach<C: DomainControl + Clone + 'static>(&mut self, control: &C) {
@@ -75,7 +92,6 @@ impl Capabilities {
         log: &str,
     ) -> Result<(), GuestFault> {
         for capability in &self.added {
-            capability.install(shell).await?;
             capability.start(shell, log).await?;
         }
 

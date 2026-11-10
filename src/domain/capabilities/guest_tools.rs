@@ -20,6 +20,7 @@ pub(super) mod tests;
 
 use std::{
     mem,
+    path::Path,
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::Duration,
@@ -31,9 +32,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::{sync::Mutex, time::timeout};
 
-use super::{Capability, SessionControl};
+use super::{Capability, SessionControl, SetupKind};
 use crate::domain::{
-    DomainControl, DomainSpecification, GuestFault, PROGRAMS,
+    DomainControl, DomainSpecification, DriveError, GuestFault, PROGRAMS,
     channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     shell::{GuestCommand, GuestShell},
 };
@@ -132,8 +133,20 @@ impl GuestTools {
 impl Capability for GuestTools {
     type State = GuestToolsSave;
 
-    fn setup(&self, _state: Option<&GuestToolsSave>, specification: &mut dyn DomainSpecification) {
+    fn setup(
+        &self,
+        kind: SetupKind<'_, GuestToolsSave>,
+        specification: &mut dyn DomainSpecification,
+    ) -> Result<(), DriveError> {
         specification.add_channel(CHANNEL);
+        if let SetupKind::Startup(drive) = kind {
+            drive.write(
+                &Path::new(PROGRAMS).join("guest_tools.py"),
+                include_bytes!("guest_tools.py"),
+            )?;
+        }
+
+        Ok(())
     }
 
     fn attach(
@@ -146,13 +159,6 @@ impl Capability for GuestTools {
         if let Some(state) = state {
             *self.next_id.get_mut() = state.next_id;
         }
-    }
-
-    async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
-        let program = include_str!("guest_tools.py");
-        shell
-            .write(&format!("{PROGRAMS}/guest_tools.py"), program.as_bytes())
-            .await
     }
 
     /// Starts the program as root, after a boot.

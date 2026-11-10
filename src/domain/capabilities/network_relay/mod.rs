@@ -7,7 +7,10 @@ mod route;
 mod stream;
 mod task;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use async_trait::async_trait;
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -17,9 +20,9 @@ pub(crate) use self::{
     route::{Destination, HostPattern, Match, Route, Routed},
     stream::RelayStream,
 };
-use super::{Capability, SessionControl};
+use super::{Capability, SessionControl, SetupKind};
 use crate::domain::{
-    DomainControl, DomainSpecification, GuestFault, PROGRAMS,
+    DomainControl, DomainSpecification, DriveError, GuestFault, PROGRAMS,
     shell::{GuestCommand, GuestShell},
 };
 
@@ -140,8 +143,20 @@ impl NetworkRelay {
 impl Capability for NetworkRelay {
     type State = ();
 
-    fn setup(&self, _state: Option<&()>, specification: &mut dyn DomainSpecification) {
+    fn setup(
+        &self,
+        kind: SetupKind<'_, ()>,
+        specification: &mut dyn DomainSpecification,
+    ) -> Result<(), DriveError> {
         specification.add_channel(CHANNEL);
+        if let SetupKind::Startup(drive) = kind {
+            drive.write(
+                &Path::new(PROGRAMS).join("relay.py"),
+                include_bytes!("relay.py"),
+            )?;
+        }
+
+        Ok(())
     }
 
     fn attach(
@@ -161,13 +176,6 @@ impl Capability for NetworkRelay {
             self.commands.clone(),
             commanded,
         ));
-    }
-
-    async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
-        let program = include_str!("relay.py");
-        shell
-            .write(&format!("{PROGRAMS}/relay.py"), program.as_bytes())
-            .await
     }
 
     async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {

@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests;
 
+use std::path::Path;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -8,7 +10,7 @@ use tokio::sync::Mutex;
 use super::{EXEC_SERVER, app_server::PORT};
 use crate::domain::{
     Capability, CheckpointedReceiver, CheckpointedSender, DomainControl, DomainSpecification,
-    GuestCommand, GuestFault, GuestShell, PROGRAMS, Sent, SessionControl,
+    DriveError, GuestCommand, GuestFault, GuestShell, PROGRAMS, Sent, SessionControl, SetupKind,
 };
 
 const HOME: &str = "/opt/haas/codex";
@@ -49,7 +51,21 @@ impl ExecServerProgram {
 impl Capability for AppServerProgram {
     type State = ();
 
-    fn setup(&self, _state: Option<&()>, _specification: &mut dyn DomainSpecification) {}
+    fn setup(
+        &self,
+        kind: SetupKind<'_, ()>,
+        _specification: &mut dyn DomainSpecification,
+    ) -> Result<(), DriveError> {
+        if let SetupKind::Startup(drive) = kind {
+            drive.create_directory(Path::new(HOME))?;
+            drive.write(
+                &Path::new(HOME).join("app_server.py"),
+                include_bytes!("app_server.py"),
+            )?;
+        }
+
+        Ok(())
+    }
 
     fn attach(
         &mut self,
@@ -57,13 +73,6 @@ impl Capability for AppServerProgram {
         _domain_control: Box<dyn DomainControl>,
         _session_control: Box<dyn SessionControl>,
     ) {
-    }
-
-    async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
-        let program = include_str!("app_server.py");
-        shell
-            .write(&format!("{HOME}/app_server.py"), program.as_bytes())
-            .await
     }
 
     async fn start(&self, shell: &mut dyn GuestShell, _log: &str) -> Result<(), GuestFault> {
@@ -96,8 +105,20 @@ impl Capability for AppServerProgram {
 impl Capability for ExecServerProgram {
     type State = ();
 
-    fn setup(&self, _state: Option<&()>, specification: &mut dyn DomainSpecification) {
+    fn setup(
+        &self,
+        kind: SetupKind<'_, ()>,
+        specification: &mut dyn DomainSpecification,
+    ) -> Result<(), DriveError> {
         specification.add_channel(EXEC_SERVER);
+        if let SetupKind::Startup(drive) = kind {
+            drive.write(
+                &Path::new(PROGRAMS).join("codex_exec_server.py"),
+                include_bytes!("exec_server.py"),
+            )?;
+        }
+
+        Ok(())
     }
 
     fn attach(
@@ -109,16 +130,6 @@ impl Capability for ExecServerProgram {
         let (to_guest, from_guest) = domain_control.connect_channel(EXEC_SERVER);
         self.to_guest = Some(Mutex::new(to_guest));
         self.from_guest = Some(Mutex::new(from_guest));
-    }
-
-    async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
-        let program = include_str!("exec_server.py");
-        shell
-            .write(
-                &format!("{PROGRAMS}/codex_exec_server.py"),
-                program.as_bytes(),
-            )
-            .await
     }
 
     async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {

@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::{
-    Capabilities, Capability, GuestTools, SessionControl, guest_tools::tests::run_to_exit,
+    Capabilities, Capability, GuestTools, SessionControl, SetupKind,
+    guest_tools::tests::run_to_exit,
 };
 use crate::{
     domain::{
@@ -34,8 +35,17 @@ struct Echo {
 impl Capability for Echo {
     type State = ();
 
-    fn setup(&self, _state: Option<&()>, specification: &mut dyn DomainSpecification) {
+    fn setup(
+        &self,
+        kind: SetupKind<'_, ()>,
+        specification: &mut dyn DomainSpecification,
+    ) -> Result<(), DriveError> {
         specification.add_channel("echo");
+        if let SetupKind::Startup(drive) = kind {
+            drive.write(&Path::new(PROGRAMS).join("echo.py"), ECHO.as_bytes())?;
+        }
+
+        Ok(())
     }
 
     fn attach(
@@ -45,12 +55,6 @@ impl Capability for Echo {
         _session_control: Box<dyn SessionControl>,
     ) {
         self.channel = Some(Mutex::new(domain_control.connect_channel("echo")));
-    }
-
-    async fn install(&self, shell: &mut dyn GuestShell) -> Result<(), GuestFault> {
-        shell
-            .write(&format!("{PROGRAMS}/echo.py"), ECHO.as_bytes())
-            .await
     }
 
     async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), GuestFault> {

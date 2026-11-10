@@ -175,10 +175,11 @@ impl Domain for FirecrackerVm {
             .expect("Copying a file doesn't panic")
             .map_err(Fault::Haas)?;
 
-        capabilities.setup(&mut specification);
+        let mut drive = Drive::new(disk.clone());
+        capabilities.setup(&mut specification, &mut drive)?;
         let control = FirecrackerControl {
             channels: Arc::new(Channels::new(specification.channels)),
-            drive: Drive::new(disk.clone()),
+            drive,
         };
         capabilities.attach(&control);
 

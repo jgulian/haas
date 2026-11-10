@@ -21,7 +21,7 @@ use tokio::net::UnixStream;
 pub(crate) use self::{
     capabilities::{
         Capabilities, Capability, Destination, HttpRequest, Match, NetworkRelay, RelayStream,
-        Route, Routed, SessionControl,
+        Route, Routed, SessionControl, SetupKind,
     },
     channel::{CheckpointedReceiver, CheckpointedSender, Sent},
     firecracker::{FirecrackerSpecification, FirecrackerVm},
