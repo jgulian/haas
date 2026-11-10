@@ -1,23 +1,77 @@
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
+use std::{path::Path, process::Command};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use super::{EXEC_SERVER, app_server::PORT};
 use crate::{
     domain::{
-        Capability, DomainControl, DomainSpecification, DriveError, Fault, GuestCommand,
-        GuestShell, PROGRAMS, SessionControl, SetupKind,
+        Capability, DomainControl, DomainDrive, DomainSpecification, DriveError, Fault,
+        GuestCommand, GuestShell, PROGRAMS, SessionControl, SetupKind,
     },
     harness::HarnessConfiguration,
     util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
 };
 
 const HOME: &str = "/opt/haas/codex";
+
+//TODO: eventually cache this in a tmp directory
+const RELEASE: &str = "rust-v0.166.0";
+
+const TARGET: &str = "x86_64-unknown-linux-musl";
+
+const APP_SERVER_BINARY: CodexBinary = CodexBinary {
+    name: "codex-app-server",
+    sha256: "5730d9931eb51d49576f4ce26062cb8f7ebd0bc18ab8d80b4e7f45529f06c08d",
+};
+
+const EXEC_SERVER_BINARY: CodexBinary = CodexBinary {
+    name: "codex-exec-server",
+    sha256: "79e4b41b564bc3190146389ecc95d6c05ba2a20d6503e025e5fcafb47db05849",
+};
+
+struct CodexBinary {
+    name: &'static str,
+    sha256: &'static str,
+}
+
+impl CodexBinary {
+    fn install(&self, drive: &mut dyn DomainDrive) -> Result<(), DriveError> {
+        let archive = format!(
+            "https://github.com/openai/codex/releases/download/{RELEASE}/{}-{TARGET}.tar.gz",
+            self.name
+        );
+        let download = Command::new("sh")
+            .args([
+                "-c",
+                r#"curl -sSfL "$0" | tar -xzOf - "$1""#,
+                &archive,
+                &format!("{}-{TARGET}", self.name),
+            ])
+            .output()
+            .expect("sh starts");
+        assert!(
+            download.status.success(),
+            "{archive} downloads: {}",
+            String::from_utf8_lossy(&download.stderr)
+        );
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&download.stdout)),
+            self.sha256,
+            "{archive} holds the {} we pinned",
+            self.name
+        );
+        let path = Path::new("/usr/local/bin").join(self.name);
+        drive.write(&path, &download.stdout)?;
+
+        drive.set_mode(&path, 0o755)
+    }
+}
 
 pub(super) struct AppServerProgram {
     model_catalog: Value,
@@ -93,6 +147,7 @@ impl Capability for AppServerProgram {
                 &Path::new(HOME).join("model_catalog.json"),
                 self.model_catalog.to_string().as_bytes(),
             )?;
+            APP_SERVER_BINARY.install(drive)?;
         }
 
         Ok(())
@@ -153,6 +208,7 @@ impl Capability for ExecServerProgram {
                 &Path::new(PROGRAMS).join("codex_exec_server.py"),
                 include_bytes!("exec_server.py"),
             )?;
+            EXEC_SERVER_BINARY.install(drive)?;
         }
 
         Ok(())
