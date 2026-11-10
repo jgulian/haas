@@ -211,22 +211,7 @@ mod firecracker {
 }
 
 mod qemu {
-    use std::num::{NonZeroU16, NonZeroU32};
-
-    use crate::{
-        domain::{QemuSpecification, QemuVm, Resources},
-        testing,
-    };
-
-    fn specification() -> QemuSpecification {
-        let resources = Resources {
-            cpus: NonZeroU16::MIN,
-            memory_mib: NonZeroU32::new(256).unwrap(),
-            disk_gib: NonZeroU32::MIN,
-        };
-
-        QemuSpecification::new(testing::alpine_ubuntu(), None, resources)
-    }
+    use crate::domain::{QemuVm, tests::qemu_specification as specification};
 
     #[tokio::test]
     async fn a_file_put_on_the_drive_before_boot_is_in_the_guest() {

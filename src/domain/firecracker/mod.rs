@@ -23,7 +23,7 @@ use self::{
     image::Image,
 };
 use super::{
-    Domain, DomainControl, DomainDrive, DomainSpecification, Fault,
+    Domain, DomainControl, DomainDrive, DomainMetadata, DomainSpecification, DomainState, Fault,
     capabilities::{Capabilities, Capability},
     channel::{Channels, CheckpointedReceiver, CheckpointedSender, unix},
     disk::{Drive, copy_file},
@@ -35,6 +35,8 @@ use super::{
 const GUEST_CID: u32 = 3;
 
 const GUEST_LOG: &str = "/dev/null";
+
+const WORKSPACE_OWNER: u32 = 0;
 
 pub(crate) struct FirecrackerVm {
     control: FirecrackerControl,
@@ -58,6 +60,7 @@ struct RunningFirecracker {
     shell: Arc<Mutex<ConsoleShell>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct FirecrackerSpecification {
     image: PathBuf,
     channels: Vec<String>,
@@ -84,35 +87,6 @@ impl DomainSpecification for FirecrackerSpecification {
             "A channel is recorded once"
         );
         self.channels.push(name.to_owned());
-    }
-}
-
-impl FirecrackerVm {
-    async fn checkpoint(&mut self) -> Result<FirecrackerSave, Fault> {
-        let number = self.saves;
-        self.saves += 1;
-        let save = FirecrackerSave {
-            snapshot: self.directory.join(format!("snapshot-{number}")),
-            memory: self.directory.join(format!("memory-{number}")),
-        };
-
-        let running = self.state.running();
-        running.api.set_state(VmState::Paused).await?;
-        running
-            .api
-            .create_snapshot(&save.snapshot, &save.memory)
-            .await?;
-
-        Ok(save)
-    }
-
-    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
-        let running = self.state.running();
-        running.api.set_state(VmState::Resumed).await?;
-
-        let mut shell = running.shell.lock().await;
-
-        set_clock(&mut *shell, at).await
     }
 }
 
@@ -154,18 +128,23 @@ impl Domain for FirecrackerVm {
     type Control = FirecrackerControl;
     type State = FirecrackerSave;
 
+    /// A copy of the image's disk, with an empty /workspace, not yet booted.
     async fn create(
         mut specification: FirecrackerSpecification,
         mut capabilities: Capabilities,
         directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {
         let disk = directory.join("rootfs.ext4");
-        let (source, target) = (Image::open(&specification.image).rootfs, disk.clone());
-        tokio::task::spawn_blocking(move || copy_file(&source, &target))
-            .await
-            .expect("Copying a file doesn't panic")?;
-
         let mut drive = Drive::new(disk.clone());
+        let filling = drive.clone();
+        let (source, target) = (Image::open(&specification.image).rootfs, disk.clone());
+        tokio::task::spawn_blocking(move || {
+            copy_file(&source, &target)?;
+            filling.add_workspace(None, WORKSPACE_OWNER, WORKSPACE_OWNER)
+        })
+        .await
+        .expect("Filling a disk doesn't panic")?;
+
         capabilities.setup(&mut specification, &mut drive)?;
         let control = FirecrackerControl {
             channels: Arc::new(Channels::new(specification.channels)),
@@ -268,12 +247,48 @@ impl Domain for FirecrackerVm {
         Ok(())
     }
 
+    /// Pauses the VM and snapshots its devices and memory. The VM stays paused until `resume`.
     async fn checkpoint_and_pause(&mut self) -> Result<FirecrackerSave, Fault> {
-        unimplemented!("Checkpointing a Firecracker VM")
+        let number = self.saves;
+        self.saves += 1;
+        let save = FirecrackerSave {
+            snapshot: self.directory.join(format!("snapshot-{number}")),
+            memory: self.directory.join(format!("memory-{number}")),
+        };
+
+        let running = self.state.running();
+        running.api.set_state(VmState::Paused).await?;
+        running
+            .api
+            .create_snapshot(&save.snapshot, &save.memory)
+            .await?;
+
+        Ok(save)
     }
 
-    async fn resume(&mut self, _at: SystemTime) -> Result<(), Fault> {
-        unimplemented!("Resuming a Firecracker VM")
+    /// Resumes the paused VM, with the guest's clock set to `at`.
+    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
+        let running = self.state.running();
+        running.api.set_state(VmState::Resumed).await?;
+
+        let mut shell = running.shell.lock().await;
+
+        set_clock(&mut *shell, at).await
+    }
+
+    async fn metadata(&self) -> Result<DomainMetadata, Fault> {
+        let FirecrackerState::Running(running) = &self.state else {
+            return Ok(DomainMetadata {
+                state: DomainState { paused: false },
+            });
+        };
+        let info = running.api.instance_info().await?;
+
+        Ok(DomainMetadata {
+            state: DomainState {
+                paused: info.state == "Paused",
+            },
+        })
     }
 
     fn control(&mut self) -> &mut FirecrackerControl {

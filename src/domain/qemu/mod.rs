@@ -23,7 +23,7 @@ use self::{
     disk::Disk,
     files::{FileKind, VmFiles},
     image::Image,
-    qmp::{Cont, Qmp, Quit, Stop},
+    qmp::{Cont, Qmp, QueryStatus, Quit, Stop},
     ram::{GuestRam, RamImage, RamPages},
     save::{QemuVersion, SaveImages, migration},
 };
@@ -32,7 +32,7 @@ pub(crate) use self::{
     specification::{QemuSpecification, Resources},
 };
 use super::{
-    Domain, DomainControl, DomainDrive, Fault,
+    Domain, DomainControl, DomainDrive, DomainMetadata, DomainState, Fault,
     capabilities::{Capabilities, Capability},
     channel::{Channels, CheckpointedReceiver, CheckpointedSender, vsock::VsockListener},
     disk::Drive,
@@ -72,49 +72,6 @@ struct RunningQemu {
 }
 
 impl QemuVm {
-    /// Pauses the VM and returns its save. The VM stays paused until `resume`.
-    pub(crate) async fn checkpoint(&mut self) -> Result<SaveManifest, Fault> {
-        // Copying the last save's images first leaves the pause only what changed since.
-        let mut copy = None;
-        if let Some(previous) = &self.previous {
-            copy = Some(previous.disk.copy(&mut self.files).await?);
-        }
-        let running = self.state.running();
-        let previous_ram = self.previous.as_ref().map(|previous| &previous.ram);
-        let ram = RamImage::next(previous_ram, self.spec.ram_bytes(), &mut self.files).await?;
-
-        running.qmp.execute(Stop {}).await?;
-        let disk = self.disk.save(copy, &running.qmp, &mut self.files).await?;
-        running.pages.save(&running.ram, &ram, &self.files).await?;
-        let devices = self.files.new_file(FileKind::DeviceState);
-        migration::save_devices(&running.qmp, &self.files.path(&devices)).await?;
-
-        self.previous = Some(SaveImages {
-            disk: disk.clone(),
-            ram: ram.clone(),
-        });
-
-        Ok(SaveManifest {
-            disk,
-            ram,
-            devices,
-            spec: self.spec.clone(),
-            qemu: running.qemu,
-            platform: self.platform.clone(),
-            capabilities: self.capabilities.save(),
-        })
-    }
-
-    /// Resumes the paused VM, with the guest's clock set to `at`.
-    pub(crate) async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
-        let running = self.state.running();
-        running.qmp.execute(Cont {}).await?;
-
-        let mut shell = running.shell.lock().await;
-
-        set_clock(&mut *shell, at).await
-    }
-
     /// Resolves if the guest stops on its own.
     pub(crate) async fn exited(&mut self) -> Fault {
         unimplemented!()
@@ -276,12 +233,62 @@ impl Domain for QemuVm {
         Ok(())
     }
 
+    /// Pauses the VM and returns its save. The VM stays paused until `resume`.
     async fn checkpoint_and_pause(&mut self) -> Result<SaveManifest, Fault> {
-        unimplemented!("Checkpointing a QEMU VM")
+        // Copying the last save's images first leaves the pause only what changed since.
+        let mut copy = None;
+        if let Some(previous) = &self.previous {
+            copy = Some(previous.disk.copy(&mut self.files).await?);
+        }
+        let running = self.state.running();
+        let previous_ram = self.previous.as_ref().map(|previous| &previous.ram);
+        let ram = RamImage::next(previous_ram, self.spec.ram_bytes(), &mut self.files).await?;
+
+        running.qmp.execute(Stop {}).await?;
+        let disk = self.disk.save(copy, &running.qmp, &mut self.files).await?;
+        running.pages.save(&running.ram, &ram, &self.files).await?;
+        let devices = self.files.new_file(FileKind::DeviceState);
+        migration::save_devices(&running.qmp, &self.files.path(&devices)).await?;
+
+        self.previous = Some(SaveImages {
+            disk: disk.clone(),
+            ram: ram.clone(),
+        });
+
+        Ok(SaveManifest {
+            disk,
+            ram,
+            devices,
+            spec: self.spec.clone(),
+            qemu: running.qemu,
+            platform: self.platform.clone(),
+            capabilities: self.capabilities.save(),
+        })
     }
 
-    async fn resume(&mut self, _at: SystemTime) -> Result<(), Fault> {
-        unimplemented!("Resuming a QEMU VM")
+    /// Resumes the paused VM, with the guest's clock set to `at`.
+    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
+        let running = self.state.running();
+        running.qmp.execute(Cont {}).await?;
+
+        let mut shell = running.shell.lock().await;
+
+        set_clock(&mut *shell, at).await
+    }
+
+    async fn metadata(&self) -> Result<DomainMetadata, Fault> {
+        let QemuState::Running(running) = &self.state else {
+            return Ok(DomainMetadata {
+                state: DomainState { paused: false },
+            });
+        };
+        let status = running.qmp.execute(QueryStatus {}).await?;
+
+        Ok(DomainMetadata {
+            state: DomainState {
+                paused: !status.running,
+            },
+        })
     }
 
     fn control(&mut self) -> &mut QemuControl {

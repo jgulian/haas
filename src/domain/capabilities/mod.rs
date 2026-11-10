@@ -6,7 +6,7 @@
 #[cfg(test)]
 mod tests;
 
-mod guest_tools;
+pub(crate) mod guest_tools;
 mod list;
 mod network_relay;
 mod stored_capability;

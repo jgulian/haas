@@ -23,7 +23,7 @@ use crate::{
         messages::{Messages, Request},
         transport::Transport,
     },
-    domain::{Fault, QemuVm, SaveManifest},
+    domain::{Domain, Fault, QemuVm, SaveManifest},
 };
 
 /// How a claim ended.
@@ -220,8 +220,8 @@ impl Claim {
         transport.hold_back().await;
         match &mut self.vm {
             Vm::Online(vm) => {
-                let Ok(save) = vm.checkpoint().await else {
-                    unimplemented!("what claim does when QemuVm::checkpoint fails");
+                let Ok(save) = vm.checkpoint_and_pause().await else {
+                    unimplemented!("what claim does when QemuVm::checkpoint_and_pause fails");
                 };
                 saves.upload(&save, checkpoint).await;
             }

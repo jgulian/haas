@@ -16,7 +16,7 @@
 //! Its requests are its own types and have nothing to do with Codex.
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 use std::{
     mem,

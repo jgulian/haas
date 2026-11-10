@@ -1,6 +1,9 @@
 //! How a VM is run, checkpointed and restored: QEMU's for workspaces, and Firecracker's for
 //! harnesses.
 
+#[cfg(test)]
+mod tests;
+
 mod capabilities;
 mod channel;
 mod disk;
@@ -55,11 +58,26 @@ pub(crate) trait Domain: Sized {
 
     async fn resume(&mut self, at: SystemTime) -> Result<(), Fault>;
 
+    /// What the domain is doing, as its hypervisor reports it while it runs.
+    async fn metadata(&self) -> Result<DomainMetadata, Fault>;
+
     fn control(&mut self) -> &mut Self::Control;
 
     fn get_capability<C: Capability>(&self) -> Option<&C>;
 
     async fn kill(self);
+}
+
+/// What a domain reports about itself.
+#[derive(Debug, PartialEq)]
+pub(crate) struct DomainMetadata {
+    pub(crate) state: DomainState,
+}
+
+/// Where a domain is in running.
+#[derive(Debug, PartialEq)]
+pub(crate) struct DomainState {
+    pub(crate) paused: bool,
 }
 
 pub(crate) trait DomainControl: Send + Sync {

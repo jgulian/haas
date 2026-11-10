@@ -168,6 +168,8 @@ impl QmpCommand for QueryStatus {
 #[derive(Deserialize)]
 pub(super) struct Status {
     pub(super) status: String,
+    /// Whether the guest's CPUs run, which they don't from a `Stop` until a `Cont`.
+    pub(super) running: bool,
 }
 
 /// Pauses the guest's CPUs, once QEMU has flushed the disks.
