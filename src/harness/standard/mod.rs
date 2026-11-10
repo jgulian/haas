@@ -1,7 +1,7 @@
 #[cfg(test)]
 pub(super) mod tests;
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -10,10 +10,10 @@ use crate::domain::{Capabilities, Domain, Fault};
 
 pub(super) const ROOT_AGENT_THREAD: u64 = 0;
 
-pub(super) trait Harness: Sized {
+pub(crate) trait Harness: Sized {
     type State: Serialize + DeserializeOwned;
 
-    fn setup_vm(capabilities: &mut Capabilities);
+    fn setup_vm(setup: &HarnessConfiguration, capabilities: &mut Capabilities);
 
     async fn start(setup: &HarnessConfiguration, vm: &impl Domain) -> Result<Self, HarnessFault>;
 
@@ -30,7 +30,7 @@ pub(super) trait Harness: Sized {
 }
 
 #[derive(Debug)]
-pub(super) enum HarnessFault {
+pub(crate) enum HarnessFault {
     Fault(Fault),
     Unsupported(String),
 }
@@ -41,13 +41,26 @@ impl From<Fault> for HarnessFault {
     }
 }
 
-pub(super) struct HarnessConfiguration {
-    pub(super) model: String,
-    pub(super) tools: Vec<open_responses::FunctionTool>,
+impl From<HarnessFault> for Fault {
+    fn from(fault: HarnessFault) -> Fault {
+        match fault {
+            HarnessFault::Fault(fault) => fault,
+            HarnessFault::Unsupported(detail) => {
+                unimplemented!("a harness that doesn't support its configuration: {detail}")
+            }
+        }
+    }
+}
+
+pub(crate) struct HarnessConfiguration {
+    pub(crate) model: String,
+    pub(crate) reasoning_effort: Option<open_responses::ReasoningEffort>,
+    pub(crate) context_window: u64,
+    pub(crate) tools: Vec<open_responses::FunctionTool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum FromHarness {
+pub(crate) enum FromHarness {
     ModelCall {
         call: u64,
         thread: u64,
@@ -66,14 +79,17 @@ pub(super) enum FromHarness {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum MetadataUpdate {
+pub(crate) enum MetadataUpdate {
     NewThread(u64),
     ThreadEnded(u64),
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum ToHarness {
-    Message(String),
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ToHarness {
+    Message {
+        text: String,
+        interrupt: bool,
+    },
     Interrupt,
     ModelAnswer {
         call: u64,

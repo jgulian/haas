@@ -42,7 +42,7 @@ impl Tunnel {
         }
     }
 
-    pub(super) async fn send<T: Serialize>(&self, message: T) {
+    pub(crate) async fn send<T: Serialize>(&self, message: T) {
         self.outgoing
             .send(Outgoing::Message(encode(&message)))
             .await

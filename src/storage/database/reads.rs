@@ -1,8 +1,11 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use sqlx::query_as;
+use sqlx::{query_as, query_scalar, types::Json};
 
-use super::Database;
+use super::{
+    Database,
+    leases::{InstanceConfig, SessionMetadata},
+};
 
 pub(crate) struct LeaseState {
     pub(crate) fence: i64,
@@ -54,5 +57,25 @@ impl Database {
             checkpoint,
             resume_at: UNIX_EPOCH + Duration::from_micros(resume_at_micros as u64),
         })
+    }
+
+    pub(crate) async fn session_metadata(&self, session: i64) -> SessionMetadata {
+        let Json(metadata) = query_scalar("SELECT metadata FROM sessions WHERE id = $1")
+            .bind(session)
+            .fetch_one(&self.pool)
+            .await
+            .expect("Postgres is reachable");
+
+        metadata
+    }
+
+    pub(crate) async fn instance_config(&self, instance: i64) -> InstanceConfig {
+        let Json(config) = query_scalar("SELECT config FROM instances WHERE id = $1")
+            .bind(instance)
+            .fetch_one(&self.pool)
+            .await
+            .expect("Postgres is reachable");
+
+        config
     }
 }

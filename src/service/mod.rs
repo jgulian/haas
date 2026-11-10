@@ -7,12 +7,18 @@ mod harness;
 pub(crate) mod tunnel;
 mod workspace;
 
+use std::{sync::Arc, time::SystemTime};
+
 use crate::coordinator::{
     Coordinator,
-    checkpoint::CheckpointId,
-    leasing::{EndReason, Lease, LeaseEvent},
+    leasing::{EndReason, Lease},
     registry::WorkerKind,
 };
+
+use controller::Controller;
+use harness::HarnessManager;
+use participant::{Manager, Participant};
+use workspace::WorkspaceManager;
 
 pub(crate) async fn serve(worker_kind: WorkerKind) {
     let coordinator = Coordinator::from_env().await;
@@ -20,33 +26,33 @@ pub(crate) async fn serve(worker_kind: WorkerKind) {
         .register(worker_kind)
         .await;
 
-    loop {
-        let lease = worker.next().await;
-        tokio::spawn(serve_lease(lease));
+    match worker_kind {
+        WorkerKind::Workspace { .. } => {
+            let manager = Arc::new(WorkspaceManager::from_env());
+            loop {
+                tokio::spawn(serve_lease(manager.clone(), worker.next().await));
+            }
+        }
+        WorkerKind::Harness { .. } => {
+            let manager = Arc::new(HarnessManager::from_env());
+            loop {
+                tokio::spawn(serve_lease(manager.clone(), worker.next().await));
+            }
+        }
     }
 }
 
-async fn serve_lease(mut lease: Lease) {
-    let reason = loop {
-        match lease.next().await {
-            LeaseEvent::Checkpoint { id, .. } => {
-                if let Some(reason) = handle_checkpoint(&mut lease, id).await {
-                    break reason;
-                }
-            }
-            LeaseEvent::DeleteSaves(_) => {
-                unimplemented!("deleting saves: the workspace has no saves yet");
-            }
-            LeaseEvent::Lost => break EndReason::Lost,
-        }
+async fn serve_lease<M: Manager>(manager: Arc<M>, lease: Lease) {
+    let mut participant = manager.create(&lease).await;
+    let controller = Controller::new(lease);
+    let reason = match participant.boot(SystemTime::now()).await {
+        Ok(()) => match participant.run(&controller).await {
+            Ok(()) => unimplemented!("a participant shutting down on its own"),
+            Err(fault) => EndReason::Faulted(format!("{fault:?}")),
+        },
+        Err(fault) => EndReason::CouldNotStart(format!("{fault:?}")),
     };
 
-    lease.end(reason).await;
-}
-
-async fn handle_checkpoint(lease: &mut Lease, id: CheckpointId) -> Option<EndReason> {
-    let checkpoint = lease.start_checkpoint(id);
-
-    unimplemented!("taking a local checkpoint: the workspace has no VM yet");
-
+    participant.cleanup().await;
+    controller.end(reason).await;
 }

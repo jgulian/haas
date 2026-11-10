@@ -1,10 +1,13 @@
+use std::num::{NonZeroU16, NonZeroU32};
+
 use super::{
     Coordinator,
     leasing::{LeaseTarget, WorkspaceId},
     registry::WorkerKind,
 };
 use crate::{
-    service::tunnel::tests::tunnel_certificate, storage::database::leases::InstanceKind,
+    service::tunnel::tests::tunnel_certificate,
+    storage::database::leases::{InstanceConfig, ModelRequestHandler, SessionMetadata},
     testing::TestDatabase,
 };
 
@@ -20,9 +23,29 @@ async fn a_registered_worker_takes_the_lease_of_a_free_workspace() {
         &key,
     )
     .await;
-    let added = coordinator
+    let session = coordinator
         .database
-        .add_instance(None, InstanceKind::Workspace, 4, 4)
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
+    let instance = coordinator
+        .database
+        .add_instance(
+            session,
+            &InstanceConfig::Workspace {
+                memory_gbs: NonZeroU16::new(4).unwrap(),
+                cpus: NonZeroU16::new(4).unwrap(),
+                disk_gbs: NonZeroU32::MIN,
+            },
+        )
         .await
         .unwrap();
 
@@ -38,6 +61,6 @@ async fn a_registered_worker_takes_the_lease_of_a_free_workspace() {
     // Checks
     assert_eq!(
         lease.target(),
-        LeaseTarget::Workspace(WorkspaceId(added.instance as u64))
+        LeaseTarget::Workspace(WorkspaceId(instance as u64))
     );
 }

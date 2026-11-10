@@ -24,7 +24,10 @@ async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn(
     mut harness: RunningHarness,
 ) {
     // Request: the user asks the harness to say hi.
-    harness.send(ToHarness::Message("Say hi".into()));
+    harness.send(ToHarness::Message {
+        text: "Say hi".into(),
+        interrupt: false,
+    });
 
     // Request: the harness calls the model.
     let FromHarness::ModelCall {
@@ -74,7 +77,10 @@ async fn a_second_model_call_carries_the_first_message_and_its_answer(
     let mut model_requests = Vec::new();
     for (message, answer) in [("Say hi", "hi"), ("Say bye", "bye")] {
         // Request: the user sends the message.
-        harness.send(ToHarness::Message(message.into()));
+        harness.send(ToHarness::Message {
+            text: message.into(),
+            interrupt: false,
+        });
 
         // Request: the harness calls the model.
         let FromHarness::ModelCall { call, request, .. } = harness.next_request().await else {
@@ -185,7 +191,10 @@ async fn a_client_tool_s_result_goes_back_to_the_model(
     });
 
     // Request: the user asks for a sum.
-    harness.send(ToHarness::Message("What's 2 + 3?".into()));
+    harness.send(ToHarness::Message {
+        text: "What's 2 + 3?".into(),
+        interrupt: false,
+    });
 
     // Request: the harness calls the model.
     let FromHarness::ModelCall { call, .. } = harness.next_request().await else {
@@ -286,16 +295,18 @@ impl RunningHarness {
     ) -> RunningHarness {
         let scratch = testing::scratch();
         let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+        let setup = HarnessConfiguration {
+            model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools,
+        };
         let mut capabilities = Capabilities::new();
-        H::setup_vm(&mut capabilities);
+        H::setup_vm(&setup, &mut capabilities);
         let mut vm = FirecrackerVm::create(specification, capabilities, scratch.path())
             .await
             .unwrap();
         vm.boot(SystemTime::now()).await.unwrap();
-        let setup = HarnessConfiguration {
-            model: "gpt-5.5".into(),
-            tools,
-        };
         let mut harness = H::start(&setup, &vm).await.unwrap();
         let (to_harness, mut inbox) = mpsc::unbounded_channel();
         let (requests, from_harness) = mpsc::unbounded_channel();

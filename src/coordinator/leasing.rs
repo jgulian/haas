@@ -1,16 +1,28 @@
 //! Taking, renewing and losing a worker's lease on one agent or one workspace, and which leases are
 //! free to take.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
-use tokio::sync::mpsc::Receiver;
+use tokio::{
+    sync::mpsc::{Receiver, Sender},
+    time::{Instant, interval_at},
+};
 
 use super::{
     checkpoint::{Checkpoint, CheckpointId},
     registry::WorkerHandle,
     transport::StreamFull,
 };
-use crate::{service::tunnel::Tunnel, storage::database::streams::StreamSide};
+use crate::{
+    service::tunnel::Tunnel,
+    storage::database::{
+        Database,
+        leases::{InstanceConfig, LEASE_DURATION, SessionMetadata},
+        streams::StreamSide,
+    },
+};
+
+const RENEW_EVERY: Duration = Duration::from_secs(LEASE_DURATION.as_secs() / 3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceId(pub(crate) u64);
@@ -48,6 +60,7 @@ pub(crate) enum LeaseEvent {
 pub(crate) enum EndReason {
     Frozen,
     CouldNotStart(String),
+    Faulted(String),
     Lost,
 }
 
@@ -92,6 +105,20 @@ impl Lease {
         self.metadata.target
     }
 
+    pub(crate) async fn session_metadata(&self) -> SessionMetadata {
+        self.worker
+            .database
+            .session_metadata(self.metadata.session)
+            .await
+    }
+
+    pub(crate) async fn instance_config(&self) -> InstanceConfig {
+        self.worker
+            .database
+            .instance_config(self.metadata.target.instance_id())
+            .await
+    }
+
     pub(crate) async fn next(&mut self) -> LeaseEvent {
         self.metadata
             .events
@@ -114,18 +141,12 @@ impl Lease {
             .await?
         {
             StreamSide::First => Ok(listened),
-            StreamSide::Second => {
-                let first_end = self
-                    .worker
-                    .database
-                    .first_end_address(session, name)
-                    .await
-                    .expect("The stream's first end is held by a worker")
-                    .parse()
-                    .expect("A worker registers a socket address");
-
-                Ok(self.worker.tunnels.open(first_end, session, name))
-            }
+            StreamSide::Second => Ok(self
+                .worker
+                .tunnels
+                .open_to_first_end(&self.worker.database, session, name)
+                .await
+                .expect("The stream's first end is held by a worker")),
         }
     }
 
@@ -141,6 +162,34 @@ impl Lease {
     }
 
     pub(crate) async fn end(self, reason: EndReason) {
-        unimplemented!("ending: this tree has no storage::database to store it in");
+        self.worker
+            .database
+            .end_lease(
+                self.metadata.target.instance_id(),
+                self.metadata.fence as i64,
+                &reason,
+            )
+            .await;
+    }
+}
+
+pub(super) async fn renew(
+    database: Database,
+    target: LeaseTarget,
+    fence: i64,
+    events: Sender<LeaseEvent>,
+) {
+    let mut renewals = interval_at(Instant::now() + RENEW_EVERY, RENEW_EVERY);
+    loop {
+        tokio::select! {
+            _ = renewals.tick() => {
+                if !database.renew_lease(target.instance_id(), fence).await {
+                    let _ = events.send(LeaseEvent::Lost).await;
+
+                    return;
+                }
+            }
+            () = events.closed() => return,
+        }
     }
 }

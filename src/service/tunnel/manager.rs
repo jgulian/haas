@@ -21,6 +21,7 @@ use tokio::sync::mpsc::{self, Sender};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 use super::Tunnel;
+use crate::storage::database::Database;
 
 const SERVER_NAME: &str = "haas";
 
@@ -85,7 +86,7 @@ impl TunnelManager {
         Tunnel::new(connections)
     }
 
-    pub(crate) fn open(&self, peer: SocketAddr, session: i64, stream: &str) -> Tunnel {
+    pub(super) fn open(&self, peer: SocketAddr, session: i64, stream: &str) -> Tunnel {
         let (tunnel_end, connections) = mpsc::channel(1);
         let hello = Hello {
             session,
@@ -94,6 +95,20 @@ impl TunnelManager {
         tokio::spawn(dial(self.clone(), peer, hello, tunnel_end));
 
         Tunnel::new(connections)
+    }
+
+    pub(crate) async fn open_to_first_end(
+        &self,
+        database: &Database,
+        session: i64,
+        stream: &str,
+    ) -> Option<Tunnel> {
+        let first_end = database.first_end_address(session, stream).await?;
+        let first_end = first_end
+            .parse()
+            .expect("A worker registers a socket address");
+
+        Some(self.open(first_end, session, stream))
     }
 
     async fn open_streams(&self, peer: SocketAddr, hello: &Hello) -> io::Result<TunnelStreams> {

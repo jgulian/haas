@@ -3,27 +3,36 @@
 mod create_session;
 mod send_message;
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use axum::{
     Router,
     extract::FromRef,
     routing::{get, post},
 };
-use sqlx::PgPool;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Mutex};
 
 use create_session::create_session;
 use send_message::send_message;
 
-use crate::storage::database::{self, Database};
+use crate::{
+    coordinator::Coordinator,
+    service::tunnel::Tunnel,
+    storage::database::{self, Database},
+};
 
-/// What every request shares: the coordinator's tables through `database`, and the API's own
-/// tables, from `api_schema.sql`, through `pool`. A handler takes only the one it uses.
+pub(crate) const API_STREAM: &str = "api";
+
+type AgentTunnels = Arc<Mutex<HashMap<i64, Arc<Tunnel>>>>;
+
+/// What every request shares: the coordinator's tables through `database`, the coordinator
+/// itself for opening a tunnel to a session's agent, and the tunnels it has opened. A handler takes
+/// only the ones it uses.
 #[derive(Clone)]
 struct ApiState {
     database: Arc<Database>,
-    pool: PgPool,
+    coordinator: Arc<Coordinator>,
+    agents: AgentTunnels,
 }
 
 impl FromRef<ApiState> for Arc<Database> {
@@ -32,20 +41,24 @@ impl FromRef<ApiState> for Arc<Database> {
     }
 }
 
-impl FromRef<ApiState> for PgPool {
-    fn from_ref(state: &ApiState) -> PgPool {
-        state.pool.clone()
+impl FromRef<ApiState> for Arc<Coordinator> {
+    fn from_ref(state: &ApiState) -> Arc<Coordinator> {
+        state.coordinator.clone()
+    }
+}
+
+impl FromRef<ApiState> for AgentTunnels {
+    fn from_ref(state: &ApiState) -> AgentTunnels {
+        state.agents.clone()
     }
 }
 
 /// Serves the API on `address`. It never returns.
 pub(crate) async fn serve(address: SocketAddr) {
-    let connect_options = database::connect_options_from_env();
     let state = ApiState {
-        database: Arc::new(Database::connect(connect_options.clone()).await),
-        pool: PgPool::connect_with(connect_options)
-            .await
-            .expect("Postgres is reachable"),
+        database: Arc::new(Database::connect(database::connect_options_from_env()).await),
+        coordinator: Arc::new(Coordinator::from_env().await),
+        agents: AgentTunnels::default(),
     };
     let listener = TcpListener::bind(address)
         .await

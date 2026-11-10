@@ -23,8 +23,8 @@ use tokio::net::UnixStream;
 
 pub(crate) use self::{
     capabilities::{
-        Capabilities, Capability, Destination, HttpRequest, Match, NetworkRelay, RelayStream,
-        Route, Routed, SessionControl, SetupKind,
+        Capabilities, Capability, Destination, GuestTools, HttpRequest, Match, NetworkRelay,
+        RelayStream, Route, Routed, SessionControl, SetupKind,
     },
     firecracker::{FirecrackerSpecification, FirecrackerVm},
     qemu::{QemuSpecification, QemuVm, Resources, SaveManifest},

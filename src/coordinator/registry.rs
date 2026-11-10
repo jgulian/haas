@@ -11,7 +11,7 @@ use tokio::sync::{
     mpsc::{self, Receiver, Sender},
 };
 
-use super::leasing::Lease;
+use super::leasing::{Lease, renew};
 use crate::{service::tunnel::manager::TunnelManager, storage::database::Database};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +64,12 @@ async fn take_leases(worker: i64, handle: WorkerHandle, leases: Sender<Lease>) {
     loop {
         while let Some(taken) = handle.database.take_lease(worker).await {
             let (event_sender, events) = mpsc::channel(1);
+            tokio::spawn(renew(
+                handle.database.clone(),
+                taken.target,
+                taken.fence,
+                event_sender.clone(),
+            ));
             event_senders.push(event_sender);
             let lease = Lease::new(
                 handle.clone(),

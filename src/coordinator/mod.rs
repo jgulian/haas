@@ -22,7 +22,7 @@ use sqlx::postgres::PgConnectOptions;
 use registry::{WorkerHandle, WorkerKind};
 
 use crate::{
-    service::tunnel::manager::TunnelManager,
+    service::tunnel::{Tunnel, manager::TunnelManager},
     storage::database::{self, Database},
 };
 
@@ -78,5 +78,11 @@ impl Coordinator {
             .await;
 
         WorkerHandle::new(self.database.clone(), self.tunnels.clone(), worker, kind)
+    }
+
+    pub(crate) async fn open_tunnel(&self, session: i64, name: &str) -> Option<Tunnel> {
+        self.tunnels
+            .open_to_first_end(&self.database, session, name)
+            .await
     }
 }

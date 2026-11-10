@@ -61,6 +61,7 @@ impl AppServer {
 
     pub(super) async fn start_thread(
         &mut self,
+        model: &str,
         tools: &[open_responses::FunctionTool],
     ) -> Result<String, HarnessFault> {
         let dynamic_tools = tools
@@ -78,6 +79,7 @@ impl AppServer {
             })
             .collect::<Result<_, _>>()?;
         let thread = ThreadStart {
+            model,
             approval_policy: ApprovalPolicy::Never,
             sandbox: SandboxMode::DangerFullAccess,
             dynamic_tools,

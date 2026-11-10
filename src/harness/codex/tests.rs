@@ -41,7 +41,10 @@ async fn a_command_the_model_runs_goes_to_the_exec_server(
     #[future(awt)] mut codex: RunningHarness,
 ) {
     // Request: the user asks Codex to run a command.
-    codex.send(ToHarness::Message("Run echo hi".into()));
+    codex.send(ToHarness::Message {
+        text: "Run echo hi".into(),
+        interrupt: false,
+    });
 
     // Request: Codex calls the model, once its exec server has answered its setup.
     let FromHarness::ModelCall { call, .. } = codex.next_request().await else {
@@ -79,6 +82,24 @@ async fn a_command_the_model_runs_goes_to_the_exec_server(
         (&message["params"]["argv"], &message["params"]["sandbox"]),
         (&json!(["/bin/sh", "-lc", "echo hi"]), &Value::Null)
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_model_call_asks_for_the_configured_model(#[future(awt)] mut codex: RunningHarness) {
+    // Request: the user asks Codex to say hi.
+    codex.send(ToHarness::Message {
+        text: "Say hi".into(),
+        interrupt: false,
+    });
+
+    // Request: Codex calls the model.
+    let FromHarness::ModelCall { request, .. } = codex.next_request().await else {
+        panic!("Codex calls the model");
+    };
+
+    codex.finish().await.unwrap();
+    assert_eq!(request.model, Some("open-test-model".into()));
 }
 
 fn answer_exec_server(request: &Value) -> Option<Value> {

@@ -1,14 +1,21 @@
-use std::time::Duration;
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    time::Duration,
+};
 
-use sqlx::{Type, postgres::PgListener, query, query_as, query_scalar};
+use serde::{Deserialize, Serialize};
+use sqlx::{Type, postgres::PgListener, query, query_as, query_scalar, types::Json};
 
 use super::Database;
-use crate::coordinator::leasing::{AgentId, EndReason, LeaseTarget, WorkspaceId};
+use crate::{
+    coordinator::leasing::{AgentId, EndReason, LeaseTarget, WorkspaceId},
+    harness::open_responses::{FunctionTool, ReasoningEffort},
+};
 
 const NOTIFY_FREE_LEASE: &str = "SELECT pg_notify('free_lease', '')";
 pub(super) const NOTIFY_SESSION_CHANGED: &str = "SELECT pg_notify('session_changed', $1)";
 
-const LEASE_DURATION: Duration = Duration::from_secs(3 * 60);
+pub(crate) const LEASE_DURATION: Duration = Duration::from_secs(3 * 60);
 
 const TAKEABLE_INSTANCE: &str = "
     SELECT
@@ -25,16 +32,24 @@ const TAKEABLE_INSTANCE: &str = "
             SELECT FROM checkpoints
             WHERE checkpoints.session = session.id AND checkpoints.status = 'taking'
         ))
-        AND instance.memory_gbs + (
-            SELECT COALESCE(SUM(held.memory_gbs), 0)
-            FROM instances AS held
-            WHERE held.worker = worker.id AND held.id <> instance.id
-        ) <= worker.memory_gbs
-        AND instance.cpus + (
-            SELECT COALESCE(SUM(held.cpus), 0)
-            FROM instances AS held
-            WHERE held.worker = worker.id AND held.id <> instance.id
-        ) <= worker.cpus
+        AND CASE instance.kind
+            WHEN 'workspace' THEN
+                (instance.config->>'memory_gbs')::BIGINT + (
+                    SELECT COALESCE(SUM((held.config->>'memory_gbs')::BIGINT), 0)
+                    FROM instances AS held
+                    WHERE held.worker = worker.id AND held.id <> instance.id
+                ) <= worker.memory_gbs
+                AND (instance.config->>'cpus')::BIGINT + (
+                    SELECT COALESCE(SUM((held.config->>'cpus')::BIGINT), 0)
+                    FROM instances AS held
+                    WHERE held.worker = worker.id AND held.id <> instance.id
+                ) <= worker.cpus
+            WHEN 'agent' THEN (
+                SELECT COUNT(*)
+                FROM instances AS held
+                WHERE held.worker = worker.id AND held.id <> instance.id
+            ) < worker.memory_gbs
+        END
     ORDER BY instance.id
     LIMIT 1
     FOR UPDATE OF instance SKIP LOCKED";
@@ -55,9 +70,39 @@ impl InstanceKind {
     }
 }
 
-pub(crate) struct AddedInstance {
-    pub(crate) session: i64,
-    pub(crate) instance: i64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum InstanceConfig {
+    Workspace {
+        memory_gbs: NonZeroU16,
+        cpus: NonZeroU16,
+        disk_gbs: NonZeroU32,
+    },
+    Agent,
+}
+
+impl InstanceConfig {
+    fn kind(&self) -> InstanceKind {
+        match self {
+            InstanceConfig::Workspace { .. } => InstanceKind::Workspace,
+            InstanceConfig::Agent => InstanceKind::Agent,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SessionMetadata {
+    pub(crate) harness_model: String,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) context_window: u64,
+    pub(crate) tools: Vec<FunctionTool>,
+    pub(crate) model_request_handler: ModelRequestHandler,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ModelRequestHandler {
+    Remote { url: String, credentials: String },
 }
 
 pub(crate) struct TakenLease {
@@ -67,38 +112,32 @@ pub(crate) struct TakenLease {
 }
 
 impl Database {
-    pub(crate) async fn add_instance(
-        &self,
-        session: Option<i64>,
-        kind: InstanceKind,
-        memory_gbs: u64,
-        cpus: u64,
-    ) -> Option<AddedInstance> {
+    pub(crate) async fn add_session(&self, metadata: &SessionMetadata) -> i64 {
+        query_scalar("INSERT INTO sessions (metadata) VALUES ($1) RETURNING id")
+            .bind(Json(metadata))
+            .fetch_one(&self.pool)
+            .await
+            .expect("Postgres is reachable")
+    }
+
+    pub(crate) async fn add_instance(&self, session: i64, config: &InstanceConfig) -> Option<i64> {
         let mut transaction = self.pool.begin().await.expect("Postgres is reachable");
 
-        let (session, instance) = query_as(
-            "WITH new_session AS (
-                 INSERT INTO sessions (frozen)
-                 SELECT FALSE
-                 WHERE $1::BIGINT IS NULL
-                 RETURNING id
-             ),
-             live_session AS (
-                 SELECT session AS id
-                 FROM instances
+        let instance = query_scalar(
+            "WITH live_workspace AS (
+                 SELECT FROM instances
                  WHERE session = $1 AND kind = 'workspace' AND ended_reason IS NULL
                  LIMIT 1
                  FOR SHARE
              )
-             INSERT INTO instances (session, kind, memory_gbs, cpus)
-             SELECT id, $2, $3, $4
-             FROM (SELECT id FROM new_session UNION ALL SELECT id FROM live_session) AS added_to
-             RETURNING session, id",
+             INSERT INTO instances (session, kind, config)
+             SELECT $1, $2, $3
+             WHERE $2 = 'workspace'::instance_kind OR EXISTS (SELECT FROM live_workspace)
+             RETURNING id",
         )
         .bind(session)
-        .bind(kind)
-        .bind(memory_gbs as i64)
-        .bind(cpus as i64)
+        .bind(config.kind())
+        .bind(Json(config))
         .fetch_optional(&mut *transaction)
         .await
         .expect("Postgres is reachable")?;
@@ -110,7 +149,7 @@ impl Database {
 
         transaction.commit().await.expect("Postgres is reachable");
 
-        Some(AddedInstance { session, instance })
+        Some(instance)
     }
 
     pub(crate) async fn take_lease(&self, worker: i64) -> Option<TakenLease> {
@@ -187,7 +226,7 @@ impl Database {
 
     pub(crate) async fn end_lease(&self, instance: i64, fence: i64, reason: &EndReason) {
         let ended_reason = match reason {
-            EndReason::CouldNotStart(error) => Some(error.as_str()),
+            EndReason::CouldNotStart(error) | EndReason::Faulted(error) => Some(error.as_str()),
             EndReason::Frozen | EndReason::Lost => None,
         };
 

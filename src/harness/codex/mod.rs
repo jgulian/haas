@@ -5,6 +5,7 @@ mod app_server;
 mod capability;
 mod json_socket;
 mod messages;
+mod translation;
 
 use std::collections::HashMap;
 
@@ -15,6 +16,7 @@ use self::{
     capability::AppServerProgram,
     json_socket::JsonSocket,
     messages::{RequestId, ServerMessage},
+    translation::CodexTools,
 };
 use super::{
     open_responses,
@@ -28,18 +30,21 @@ use crate::domain::{
     Routed,
 };
 
-const EXEC_SERVER: &str = "codex_exec_server";
+pub(crate) use self::capability::ExecServerProgram;
 
-pub(super) struct Codex {
+pub(crate) const EXEC_SERVER: &str = "codex_exec_server";
+
+pub(crate) struct Codex {
     app_server: AppServer,
     exec_server: Option<JsonSocket>,
     exec_server_connections: mpsc::UnboundedReceiver<RelayStream>,
+    model: String,
     tools: Vec<open_responses::FunctionTool>,
     thread: Option<String>,
     turn: Option<String>,
     next_call: u64,
     model_calls: mpsc::UnboundedReceiver<HttpRequest>,
-    unanswered_model_calls: HashMap<u64, u64>,
+    unanswered_model_calls: HashMap<u64, (u64, CodexTools)>,
     unanswered_tool_calls: HashMap<u64, RequestId>,
     _model_route: Routed,
     _exec_server_route: Routed,
@@ -69,15 +74,11 @@ impl Codex {
         call: u64,
         response: open_responses::Response,
     ) {
-        let request = self
+        let (request, tools) = self
             .unanswered_model_calls
             .remove(&call)
             .expect("A model answer is for a model call Codex made");
-        let stream: String = response
-            .stream()
-            .iter()
-            .map(open_responses::StreamEvent::server_sent_event)
-            .collect();
+        let stream = translation::model_answer(&tools, response);
 
         relay.respond(request, 200, &[("content-type", "text/event-stream")]);
         relay.body(request, stream.as_bytes());
@@ -108,8 +109,8 @@ impl Codex {
 impl Harness for Codex {
     type State = ();
 
-    fn setup_vm(capabilities: &mut Capabilities) {
-        capabilities.add(AppServerProgram);
+    fn setup_vm(setup: &HarnessConfiguration, capabilities: &mut Capabilities) {
+        capabilities.add(AppServerProgram::new(setup));
     }
 
     async fn start(setup: &HarnessConfiguration, vm: &impl Domain) -> Result<Codex, HarnessFault> {
@@ -131,6 +132,7 @@ impl Harness for Codex {
             app_server,
             exec_server: None,
             exec_server_connections,
+            model: setup.model.clone(),
             tools: setup.tools.clone(),
             thread: None,
             turn: None,
@@ -155,7 +157,11 @@ impl Harness for Codex {
     ) -> Result<(), HarnessFault> {
         let relay = network_relay(vm);
         if self.thread.is_none() {
-            self.thread = Some(self.app_server.start_thread(&self.tools).await?);
+            self.thread = Some(
+                self.app_server
+                    .start_thread(&self.model, &self.tools)
+                    .await?,
+            );
         }
         loop {
             tokio::select! {
@@ -203,9 +209,12 @@ impl Harness for Codex {
                     });
                 }
                 Some(model_call) = self.model_calls.recv() => {
-                    let request = serde_json::from_slice(&model_call.body).map_err(|_| Fault::Guest("codex app server: A model call we can't read"))?;
+                    let (request, tools) =
+                        translation::model_call(&model_call.body).map_err(|_| {
+                            Fault::Guest("codex app server: A model call we can't read")
+                        })?;
                     let call = self.next_call();
-                    self.unanswered_model_calls.insert(call, model_call.id);
+                    self.unanswered_model_calls.insert(call, (model_call.id, tools));
                     let _ = requests.send(FromHarness::ModelCall {
                         call,
                         thread: ROOT_AGENT_THREAD,
@@ -213,7 +222,12 @@ impl Harness for Codex {
                     });
                 }
                 message = inbox.recv() => match message {
-                    Some(ToHarness::Message(message)) => self.send(&message).await?,
+                    Some(ToHarness::Message { text, interrupt }) => {
+                        if interrupt {
+                            self.interrupt().await?;
+                        }
+                        self.send(&text).await?
+                    }
                     Some(ToHarness::Interrupt) => self.interrupt().await?,
                     Some(ToHarness::ModelAnswer { call, response }) => {
                         self.answer_model_call(relay, call, response)

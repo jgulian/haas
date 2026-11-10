@@ -1,20 +1,23 @@
-use std::sync::Arc;
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    sync::Arc,
+};
 
 use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
 
-use crate::storage::database::{Database, leases::InstanceKind};
+use crate::storage::database::{
+    Database,
+    leases::{InstanceConfig, SessionMetadata},
+};
 
-/// An agent takes one of a harness worker's slots, which [`Database::register_worker`] stores as
-/// both its memory and its CPUs.
-const AGENT_SLOTS: u64 = 1;
-
-/// The room a new session's workspace needs. They're `u32` so any room a request sends fits in the
-/// database's `BIGINT` columns.
+/// The room a new session's workspace needs, and the session's metadata.
 #[derive(Deserialize)]
 pub(super) struct CreateSessionRequest {
-    memory_gbs: u32,
-    cpus: u32,
+    memory_gbs: NonZeroU16,
+    cpus: NonZeroU16,
+    disk_gbs: NonZeroU32,
+    metadata: SessionMetadata,
 }
 
 #[derive(Serialize)]
@@ -29,43 +32,43 @@ pub(super) async fn create_session(
     State(database): State<Arc<Database>>,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, StatusCode> {
-    let workspace = database
-        .add_instance(
-            None,
-            InstanceKind::Workspace,
-            request.memory_gbs.into(),
-            request.cpus.into(),
-        )
+    let session = database.add_session(&request.metadata).await;
+    let workspace = InstanceConfig::Workspace {
+        memory_gbs: request.memory_gbs,
+        cpus: request.cpus,
+        disk_gbs: request.disk_gbs,
+    };
+    database
+        .add_instance(session, &workspace)
         .await
         .expect("A new session always takes its first instance");
 
-    let agent = database
-        .add_instance(
-            Some(workspace.session),
-            InstanceKind::Agent,
-            AGENT_SLOTS,
-            AGENT_SLOTS,
-        )
-        .await;
+    let agent = database.add_instance(session, &InstanceConfig::Agent).await;
     if agent.is_none() {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     Ok(Json(CreateSessionResponse {
-        session: workspace.session as u64,
+        session: session as u64,
     }))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        num::{NonZeroU16, NonZeroU32},
+        sync::Arc,
+    };
 
     use axum::{Json, extract::State};
-    use sqlx::{PgPool, query_as};
+    use sqlx::{PgPool, query_as, types};
 
     use super::{CreateSessionRequest, create_session};
     use crate::{
-        storage::database::{Database, leases::InstanceKind},
+        storage::database::{
+            Database,
+            leases::{InstanceConfig, InstanceKind, ModelRequestHandler, SessionMetadata},
+        },
         testing::TestDatabase,
     };
 
@@ -82,23 +85,48 @@ mod tests {
         let Json(created) = create_session(
             State(database),
             Json(CreateSessionRequest {
-                memory_gbs: 4,
-                cpus: 2,
+                memory_gbs: NonZeroU16::new(4).unwrap(),
+                cpus: NonZeroU16::new(2).unwrap(),
+                disk_gbs: NonZeroU32::new(8).unwrap(),
+                metadata: SessionMetadata {
+                    harness_model: "open-test-model".into(),
+                    reasoning_effort: None,
+                    context_window: 272000,
+                    tools: Vec::new(),
+                    model_request_handler: ModelRequestHandler::Remote {
+                        url: "http://localhost/v1/responses".into(),
+                        credentials: "test".into(),
+                    },
+                },
             }),
         )
         .await
         .unwrap();
 
         // Checks
-        let instances: Vec<(InstanceKind, i64, i64)> =
-            query_as("SELECT kind, memory_gbs, cpus FROM instances WHERE session = $1 ORDER BY id")
+        let instances: Vec<(InstanceKind, types::Json<InstanceConfig>)> =
+            query_as("SELECT kind, config FROM instances WHERE session = $1 ORDER BY id")
                 .bind(created.session as i64)
                 .fetch_all(&pool)
                 .await
                 .unwrap();
+        let instances: Vec<_> = instances
+            .into_iter()
+            .map(|(kind, types::Json(config))| (kind, config))
+            .collect();
         assert_eq!(
             instances,
-            vec![(InstanceKind::Workspace, 4, 2), (InstanceKind::Agent, 1, 1)]
+            vec![
+                (
+                    InstanceKind::Workspace,
+                    InstanceConfig::Workspace {
+                        memory_gbs: NonZeroU16::new(4).unwrap(),
+                        cpus: NonZeroU16::new(2).unwrap(),
+                        disk_gbs: NonZeroU32::new(8).unwrap(),
+                    }
+                ),
+                (InstanceKind::Agent, InstanceConfig::Agent),
+            ]
         );
     }
 }

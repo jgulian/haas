@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{items::Item, responses::Response};
 
@@ -18,13 +19,10 @@ pub(crate) enum StreamEvent {
     },
 }
 
-impl StreamEvent {
-    pub(crate) fn server_sent_event(&self) -> String {
-        let data = serde_json::to_value(self).expect("A stream event is JSON");
-        let name = data["type"]
-            .as_str()
-            .expect("A stream event names its type");
+pub(crate) fn server_sent_event(data: &Value) -> String {
+    let name = data["type"]
+        .as_str()
+        .expect("A stream event names its type");
 
-        format!("event: {name}\ndata: {data}\n\n")
-    }
+    format!("event: {name}\ndata: {data}\n\n")
 }

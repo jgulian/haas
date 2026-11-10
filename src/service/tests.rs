@@ -1,10 +1,15 @@
+use std::num::{NonZeroU16, NonZeroU32};
+
 use super::{
     controller::Controller,
     tunnel::{TunnelTarget, tests::tunnel_certificate},
 };
 use crate::{
     coordinator::{Coordinator, registry::WorkerKind},
-    storage::database::{Database, leases::InstanceKind},
+    storage::database::{
+        Database,
+        leases::{InstanceConfig, ModelRequestHandler, SessionMetadata},
+    },
     testing::TestDatabase,
 };
 
@@ -13,12 +18,31 @@ async fn a_workspace_and_its_agent_send_and_call_each_other_through_a_tunnel() {
     // Setup
     let test_database = TestDatabase::create().await;
     let database = Database::connect(test_database.connect_options.clone()).await;
-    let workspace = database
-        .add_instance(None, InstanceKind::Workspace, 4, 4)
+    let session = database
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
+    database
+        .add_instance(
+            session,
+            &InstanceConfig::Workspace {
+                memory_gbs: NonZeroU16::new(4).unwrap(),
+                cpus: NonZeroU16::new(4).unwrap(),
+                disk_gbs: NonZeroU32::MIN,
+            },
+        )
         .await
         .unwrap();
     database
-        .add_instance(Some(workspace.session), InstanceKind::Agent, 1, 1)
+        .add_instance(session, &InstanceConfig::Agent)
         .await
         .unwrap();
     let (certificate, key) = tunnel_certificate();

@@ -23,6 +23,7 @@ pub(super) struct Capabilities {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ThreadStart<'a> {
+    pub(super) model: &'a str,
     pub(super) approval_policy: ApprovalPolicy,
     pub(super) sandbox: SandboxMode,
     pub(super) dynamic_tools: Vec<DynamicToolSpec<'a>>,

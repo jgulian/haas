@@ -1,14 +1,27 @@
-use std::time::{Duration, UNIX_EPOCH};
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    time::{Duration, UNIX_EPOCH},
+};
 
-use sqlx::{query_as, query_scalar};
+use sqlx::{query_as, query_scalar, types::Json};
 
-use super::{Database, leases::InstanceKind, streams::StreamSide};
+use super::{
+    Database,
+    leases::{InstanceConfig, InstanceKind, ModelRequestHandler, SessionMetadata},
+    streams::StreamSide,
+};
 use crate::{
     coordinator::{
         leasing::{EndReason, LeaseTarget, WorkspaceId},
         registry::WorkerKind,
     },
     testing::TestDatabase,
+};
+
+const TEST_WORKSPACE: InstanceConfig = InstanceConfig::Workspace {
+    memory_gbs: NonZeroU16::new(4).unwrap(),
+    cpus: NonZeroU16::new(4).unwrap(),
+    disk_gbs: NonZeroU32::MIN,
 };
 
 const TEST_WORKSPACE_WORKER: WorkerKind = WorkerKind::Workspace {
@@ -42,21 +55,36 @@ async fn adding_a_workspace_inserts_it_into_a_new_session() {
     // Setup
     let test_database = TestDatabase::create().await;
     let database = Database::connect(test_database.connect_options.clone()).await;
+    let session = database
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
 
     // Execution
-    let added = database
-        .add_instance(None, InstanceKind::Workspace, 4, 2)
+    let instance = database
+        .add_instance(session, &TEST_WORKSPACE)
         .await
         .unwrap();
 
     // Checks
-    let stored: (i64, InstanceKind, i64, i64) =
-        query_as("SELECT session, kind, memory_gbs, cpus FROM instances WHERE id = $1")
-            .bind(added.instance)
+    let (stored_session, kind, Json(config)): (i64, InstanceKind, Json<InstanceConfig>) =
+        query_as("SELECT session, kind, config FROM instances WHERE id = $1")
+            .bind(instance)
             .fetch_one(&database.pool)
             .await
             .unwrap();
-    assert_eq!(stored, (added.session, InstanceKind::Workspace, 4, 2));
+    assert_eq!(
+        (stored_session, kind, config),
+        (session, InstanceKind::Workspace, TEST_WORKSPACE)
+    );
 }
 
 #[tokio::test]
@@ -67,8 +95,20 @@ async fn taking_a_lease_hands_out_the_free_instance() {
     let worker = database
         .register_worker(TEST_WORKSPACE_WORKER, "workspace:1")
         .await;
-    let added = database
-        .add_instance(None, InstanceKind::Workspace, 4, 4)
+    let session = database
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
+    let instance = database
+        .add_instance(session, &TEST_WORKSPACE)
         .await
         .unwrap();
 
@@ -76,10 +116,10 @@ async fn taking_a_lease_hands_out_the_free_instance() {
     let taken = database.take_lease(worker).await.unwrap();
 
     // Checks
-    let target = LeaseTarget::Workspace(WorkspaceId(added.instance as u64));
+    let target = LeaseTarget::Workspace(WorkspaceId(instance as u64));
     assert_eq!(
         (taken.session, taken.target, taken.fence),
-        (added.session, target, 1)
+        (session, target, 1)
     );
 }
 
@@ -91,14 +131,26 @@ async fn renewing_a_held_lease_succeeds() {
     let worker = database
         .register_worker(TEST_WORKSPACE_WORKER, "workspace:1")
         .await;
-    let added = database
-        .add_instance(None, InstanceKind::Workspace, 4, 4)
+    let session = database
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
+    let instance = database
+        .add_instance(session, &TEST_WORKSPACE)
         .await
         .unwrap();
     let taken = database.take_lease(worker).await.unwrap();
 
     // Execution
-    let renewed = database.renew_lease(added.instance, taken.fence).await;
+    let renewed = database.renew_lease(instance, taken.fence).await;
 
     // Checks
     assert!(renewed);
@@ -112,20 +164,32 @@ async fn ending_a_frozen_lease_frees_its_instance() {
     let worker = database
         .register_worker(TEST_WORKSPACE_WORKER, "workspace:1")
         .await;
-    let added = database
-        .add_instance(None, InstanceKind::Workspace, 4, 4)
+    let session = database
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
+    let instance = database
+        .add_instance(session, &TEST_WORKSPACE)
         .await
         .unwrap();
     let taken = database.take_lease(worker).await.unwrap();
 
     // Execution
     database
-        .end_lease(added.instance, taken.fence, &EndReason::Frozen)
+        .end_lease(instance, taken.fence, &EndReason::Frozen)
         .await;
 
     // Checks
     let instance_worker: Option<i64> = query_scalar("SELECT worker FROM instances WHERE id = $1")
-        .bind(added.instance)
+        .bind(instance)
         .fetch_one(&database.pool)
         .await
         .unwrap();
@@ -137,13 +201,25 @@ async fn opening_a_stream_takes_its_first_side() {
     // Setup
     let test_database = TestDatabase::create().await;
     let database = Database::connect(test_database.connect_options.clone()).await;
-    let added = database
-        .add_instance(None, InstanceKind::Workspace, 4, 4)
+    let session = database
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
+    let instance = database
+        .add_instance(session, &TEST_WORKSPACE)
         .await
         .unwrap();
 
     // Execution
-    let side = database.open_stream(added.instance, "terminal").await;
+    let side = database.open_stream(instance, "terminal").await;
 
     // Checks
     let stored: (i64, String, StreamSide, i64) =
@@ -154,12 +230,7 @@ async fn opening_a_stream_takes_its_first_side() {
     assert_eq!(side, Ok(StreamSide::First));
     assert_eq!(
         stored,
-        (
-            added.session,
-            "terminal".into(),
-            StreamSide::First,
-            added.instance
-        )
+        (session, "terminal".into(), StreamSide::First, instance)
     );
 }
 
@@ -168,8 +239,20 @@ async fn an_instances_lease_state_has_its_sessions_taking_checkpoint() {
     // Setup
     let test_database = TestDatabase::create().await;
     let database = Database::connect(test_database.connect_options.clone()).await;
-    let added = database
-        .add_instance(None, InstanceKind::Workspace, 4, 4)
+    let session = database
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
+    let instance = database
+        .add_instance(session, &TEST_WORKSPACE)
         .await
         .unwrap();
     let checkpoint: i64 = query_scalar(
@@ -177,13 +260,13 @@ async fn an_instances_lease_state_has_its_sessions_taking_checkpoint() {
          VALUES ($1, 'checkpoints/1')
          RETURNING id",
     )
-    .bind(added.session)
+    .bind(session)
     .fetch_one(&database.pool)
     .await
     .unwrap();
 
     // Execution
-    let lease_state = database.lease_state(added.instance).await;
+    let lease_state = database.lease_state(instance).await;
 
     // Checks
     assert_eq!(
@@ -201,10 +284,12 @@ async fn the_recovery_line_is_the_sessions_committed_checkpoint() {
     // Setup
     let test_database = TestDatabase::create().await;
     let database = Database::connect(test_database.connect_options.clone()).await;
-    let session: i64 = query_scalar("INSERT INTO sessions DEFAULT VALUES RETURNING id")
-        .fetch_one(&database.pool)
-        .await
-        .unwrap();
+    let session: i64 = query_scalar(
+        r#"INSERT INTO sessions (metadata) VALUES ('{"harness_model": "open-test-model", "context_window": 272000, "tools": [], "model_request_handler": {"remote": {"url": "http://localhost/v1/responses", "credentials": "test"}}}') RETURNING id"#,
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
     let checkpoint: i64 = query_scalar(
         "INSERT INTO checkpoints (session, file_store_base_location, status, resume_at)
          VALUES ($1, 'checkpoints/1', 'committed', to_timestamp(60))
@@ -230,10 +315,12 @@ async fn requesting_a_frozen_checkpoint_inserts_it_and_freezes_the_session() {
     // Setup
     let test_database = TestDatabase::create().await;
     let database = Database::connect(test_database.connect_options.clone()).await;
-    let session: i64 = query_scalar("INSERT INTO sessions DEFAULT VALUES RETURNING id")
-        .fetch_one(&database.pool)
-        .await
-        .unwrap();
+    let session: i64 = query_scalar(
+        r#"INSERT INTO sessions (metadata) VALUES ('{"harness_model": "open-test-model", "context_window": 272000, "tools": [], "model_request_handler": {"remote": {"url": "http://localhost/v1/responses", "credentials": "test"}}}') RETURNING id"#,
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
 
     // Execution
     database
@@ -260,8 +347,20 @@ async fn registering_the_only_instance_commits_the_checkpoint() {
     let worker = database
         .register_worker(TEST_WORKSPACE_WORKER, "workspace:1")
         .await;
-    let added = database
-        .add_instance(None, InstanceKind::Workspace, 4, 4)
+    let session = database
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
+    let instance = database
+        .add_instance(session, &TEST_WORKSPACE)
         .await
         .unwrap();
     let taken = database.take_lease(worker).await.unwrap();
@@ -270,14 +369,14 @@ async fn registering_the_only_instance_commits_the_checkpoint() {
          VALUES ($1, 'checkpoints/1')
          RETURNING id",
     )
-    .bind(added.session)
+    .bind(session)
     .fetch_one(&database.pool)
     .await
     .unwrap();
 
     // Execution
     let registered = database
-        .register_checkpoint(added.instance, taken.fence, checkpoint)
+        .register_checkpoint(instance, taken.fence, checkpoint)
         .await;
 
     // Checks
@@ -295,7 +394,7 @@ async fn restoring_a_frozen_session_unfreezes_it() {
     // Setup
     let test_database = TestDatabase::create().await;
     let database = Database::connect(test_database.connect_options.clone()).await;
-    let session: i64 = query_scalar("INSERT INTO sessions (frozen) VALUES (TRUE) RETURNING id")
+    let session: i64 = query_scalar(r#"INSERT INTO sessions (frozen, metadata) VALUES (TRUE, '{"harness_model": "open-test-model", "context_window": 272000, "tools": [], "model_request_handler": {"remote": {"url": "http://localhost/v1/responses", "credentials": "test"}}}') RETURNING id"#)
         .fetch_one(&database.pool)
         .await
         .unwrap();

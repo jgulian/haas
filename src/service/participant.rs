@@ -24,12 +24,7 @@ pub(super) trait Participant: Sized {
     /// Returns running, with the guest's clock at `at`.
     async fn boot(&mut self, at: SystemTime) -> Result<(), Fault>;
 
-    /// Runs until `incoming` closes, or returns the fault that stopped it, the VM stopping
-    /// included.
-    async fn run(
-        &self,
-        participant_controller: Controller
-    ) -> Result<(), Fault>;
+    async fn run(&self, participant_controller: &Controller) -> Result<(), Fault>;
 
     /// Pauses and puts its checkpoint under `remote_checkpoint_root`. It stays paused until
     /// `resume`.
@@ -38,5 +33,5 @@ pub(super) trait Participant: Sized {
     /// Resumes the paused participant, with the guest's clock set to `at`.
     async fn resume(&self, at: SystemTime) -> Result<(), Fault>;
 
-    async fn kill(self);
+    async fn cleanup(self);
 }

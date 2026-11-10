@@ -11,7 +11,10 @@ use tempfile::TempDir;
 
 use super::ExecServerProgram;
 use crate::{
-    domain::{Capabilities, Domain, QemuSpecification, QemuVm, Resources},
+    domain::{
+        Capabilities, Domain, FirecrackerSpecification, FirecrackerVm, GuestTools,
+        QemuSpecification, QemuVm, Resources,
+    },
     testing,
 };
 
@@ -51,6 +54,46 @@ async fn exec_server_vm() -> (TempDir, QemuVm) {
     exec_server.send(json!({"method": "initialized"})).await;
 
     (scratch, vm)
+}
+
+/// `instructions.md` is Codex's default prompt as of 0.166.0
+/// (`codex-rs/models-manager/prompt.md` at tag `rust-v0.166.0`), with its mentions of
+/// `apply_patch` removed, since the model catalog turns that tool off. Before bumping Codex in the
+/// image, check that `instructions.md` is still the prompt at the new tag, and remove any mentions
+/// of `apply_patch` from it.
+#[tokio::test]
+async fn the_harness_image_runs_codex_0_166() {
+    let scratch = testing::scratch();
+    let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
+        .await
+        .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
+
+    let guest_tools = vm.get_capability::<GuestTools>().unwrap();
+    let version = guest_tools
+        .shell(&[
+            "sh",
+            "-c",
+            "/usr/local/bin/codex-app-server --version 2>/dev/null",
+        ])
+        .await
+        .unwrap()
+        .unwrap();
+    let mut printed = Vec::new();
+    let exit = loop {
+        let io = guest_tools.io(version, b"").await.unwrap().unwrap();
+        printed.extend(io.output);
+        if let Some(exit) = io.exit {
+            break exit;
+        }
+    };
+
+    vm.kill().await;
+    assert_eq!(
+        (String::from_utf8(printed).unwrap(), exit),
+        ("codex-app-server 0.166.0\n".into(), 0)
+    );
 }
 
 #[rstest]

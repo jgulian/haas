@@ -1,5 +1,8 @@
 use super::tunnel::{Tunnel, TunnelTarget};
-use crate::{coordinator::leasing::Lease, domain::Fault};
+use crate::{
+    coordinator::leasing::{EndReason, Lease},
+    domain::Fault,
+};
 
 pub(super) struct Controller {
     lease: Lease,
@@ -20,5 +23,9 @@ impl Controller {
             .open_stream(name)
             .await
             .expect("Only two participants open a stream")
+    }
+
+    pub(super) async fn end(self, reason: EndReason) {
+        self.lease.end(reason).await;
     }
 }

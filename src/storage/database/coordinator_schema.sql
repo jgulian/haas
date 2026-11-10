@@ -1,5 +1,6 @@
 CREATE TABLE sessions (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    metadata JSONB NOT NULL,
     frozen BOOLEAN NOT NULL DEFAULT FALSE,
     restore_barrier BIGINT NOT NULL DEFAULT 0
 );
@@ -34,8 +35,7 @@ CREATE TABLE instances (
     session BIGINT NOT NULL REFERENCES sessions,
 
     kind instance_kind NOT NULL,
-    memory_gbs BIGINT NOT NULL,
-    cpus BIGINT NOT NULL,
+    config JSONB NOT NULL,
 
     worker BIGINT REFERENCES workers,
     fence BIGINT NOT NULL DEFAULT 0,

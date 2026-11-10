@@ -9,8 +9,6 @@ pub(crate) enum Item {
     FunctionCallOutput(FunctionCallOutput),
     Reasoning(Reasoning),
     Compaction(Compaction),
-    #[serde(untagged)]
-    Unknown(Value),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
