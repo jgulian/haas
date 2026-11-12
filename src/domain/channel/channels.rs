@@ -1,45 +1,50 @@
 use std::{collections::HashMap, future::Future, sync::Mutex};
 
 use rmpv::Value;
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{io::AsyncReadExt, sync::mpsc, task::JoinHandle};
 
-use super::{
-    link::Link,
-    splitter::{join, split},
-    stream::Stream,
-};
+use super::stream::Stream;
 use crate::{
     domain::{
         Fault, PROGRAMS,
         shell::{GuestCommand, GuestShell},
     },
     util::{
+        ProtocolViolation,
         bridge::Bridge,
         checkpoint_queue::{self, CheckpointedReceiver, CheckpointedSender},
-        mux::{Demux, Mux},
+        link::Link,
+        splitter::{join, split},
     },
 };
 
 /// How many messages or packets wait between two layers, each way.
 const BETWEEN_LAYERS: usize = 8;
 
+/// What a guest that starts a stream for a channel nothing recorded has done.
+const UNRECORDED: ProtocolViolation =
+    ProtocolViolation("channel: A stream for an unrecorded channel");
+
 /// The guest's side of the channels: `channel.py`, and what it imports from beside it.
-const GUEST_SIDE: [(&str, &str); 5] = [
+const GUEST_SIDE: [(&str, &str); 4] = [
     ("channel.py", include_str!("channel.py")),
-    ("link.py", include_str!("link.py")),
-    ("splitter.py", include_str!("splitter.py")),
+    ("link.py", include_str!("../../util/link/link.py")),
+    (
+        "splitter.py",
+        include_str!("../../util/splitter/splitter.py"),
+    ),
     ("bridge.py", include_str!("../../util/bridge/bridge.py")),
-    ("mux.py", include_str!("../../util/mux/mux.py")),
 ];
 
-/// The host side of every channel to one guest. Each channel has a `Bridge`, and all of them
-/// share a `Mux` and a `Demux`, a splitter and a joiner, and the one `Link` to the guest.
+/// The host side of every channel to one guest. Each channel has a `Bridge`, a splitter and a
+/// joiner, and a `Link` to the guest, all of its own.
 pub(crate) struct Channels {
     recorded: Vec<String>,
     /// Each channel's ends for whoever opens it, until it's opened.
     unopened: Mutex<HashMap<String, (CheckpointedSender<Value>, CheckpointedReceiver<Value>)>>,
-    /// The link, until `connect` gives it the guest's streams.
-    link: Mutex<Option<Link<Stream>>>,
+    /// Where each channel's link takes its streams from, until `connect` routes the guest's
+    /// streams to them.
+    links: Mutex<Option<HashMap<String, mpsc::Sender<Stream>>>>,
     /// The task of each layer.
     layers: Mutex<Vec<JoinHandle<()>>>,
     faults: mpsc::UnboundedSender<Fault>,
@@ -48,50 +53,50 @@ pub(crate) struct Channels {
 }
 
 impl Channels {
-    /// With a channel for each of `recorded`, and every layer but the link running.
+    /// With a channel for each of `recorded`, and every layer of each running. A channel's link
+    /// has no stream until `connect`.
     pub(crate) fn new(recorded: Vec<String>) -> Channels {
         let (faults, ended) = mpsc::unbounded_channel();
-        let (to_splitter, from_mux) = mpsc::channel(BETWEEN_LAYERS);
-        let (to_link, from_splitter) = mpsc::channel(BETWEEN_LAYERS);
-        let (to_joiner, from_link) = mpsc::channel(BETWEEN_LAYERS);
-        let (to_demux, from_joiner) = mpsc::channel(BETWEEN_LAYERS);
-        let mut mux = Mux::new(to_splitter);
-        let mut demux = Demux::new(from_joiner);
         let mut unopened = HashMap::new();
+        let mut links = HashMap::new();
         let mut layers = Vec::new();
 
         for name in &recorded {
             let (to_guest, outgoing) = checkpoint_queue::channel();
             let (incoming, from_guest) = checkpoint_queue::channel();
-            let (to_mux, from_bridge) = mpsc::channel(BETWEEN_LAYERS);
-            let (to_bridge, from_demux) = mpsc::channel(BETWEEN_LAYERS);
-            mux.add(name, from_bridge);
-            demux.add(name, to_bridge);
-            let mut bridge = Bridge::new(outgoing, to_mux, from_demux, incoming);
+            let (to_splitter, from_bridge) = mpsc::channel(BETWEEN_LAYERS);
+            let (to_link, from_splitter) = mpsc::channel(BETWEEN_LAYERS);
+            let (to_joiner, from_link) = mpsc::channel(BETWEEN_LAYERS);
+            let (to_bridge, from_joiner) = mpsc::channel(BETWEEN_LAYERS);
+            let (routed, streams) = mpsc::channel(1);
+            let mut bridge = Bridge::new(outgoing, to_splitter, from_joiner, incoming);
+            let link = Link::new(from_splitter, to_joiner);
+
             layers.push(tokio::spawn(async move { bridge.run().await }));
+            layers.push(tokio::spawn(split(from_bridge, to_link)));
+            layers.push(report(join(from_link, to_bridge), faults.clone()));
+            layers.push(report(link.run(streams), faults.clone()));
             unopened.insert(name.clone(), (to_guest, from_guest));
+            links.insert(name.clone(), routed);
         }
-        layers.push(tokio::spawn(async move { mux.run().await }));
-        layers.push(tokio::spawn(async move { demux.run().await }));
-        layers.push(tokio::spawn(split(from_mux, to_link)));
-        layers.push(report(join(from_link, to_demux), faults.clone()));
 
         Channels {
             recorded,
             unopened: Mutex::new(unopened),
-            link: Mutex::new(Some(Link::new(from_splitter, to_joiner))),
+            links: Mutex::new(Some(links)),
             layers: Mutex::new(layers),
             faults,
             ended,
         }
     }
 
-    /// Starts the link, on the streams the guest connects on. It's called once.
+    /// Gives each stream the guest connects on to its channel's link, as `route` does. It's
+    /// called once.
     pub(crate) fn connect(&self, streams: mpsc::Receiver<Stream>) {
-        let link = self.link.lock().unwrap().take();
-        let link = link.expect("The guest's streams are given once");
-        let link = report(link.run(streams), self.faults.clone());
-        self.layers.lock().unwrap().push(link);
+        let links = self.links.lock().unwrap().take();
+        let links = links.expect("The guest's streams are given once");
+        let router = report(route(streams, links), self.faults.clone());
+        self.layers.lock().unwrap().push(router);
     }
 
     /// Puts the guest's side of the channels in the guest and starts it, which starts each
@@ -148,15 +153,51 @@ impl Drop for Channels {
     }
 }
 
-/// Runs `work`, and sends its fault to `faults` if it has one.
+/// Gives each of the guest's `streams` to the link in `links` of the channel it names, until the
+/// streams are over or one names a channel that has no link.
+///
+/// Note: The guest starts a stream with its channel's name: the name's length in four big-endian
+/// bytes, then the name. A stream that ends before all of its name is dropped.
+async fn route(
+    mut streams: mpsc::Receiver<Stream>,
+    links: HashMap<String, mpsc::Sender<Stream>>,
+) -> Result<(), ProtocolViolation> {
+    let longest_name = links.keys().map(String::len).max().unwrap_or(0);
+
+    while let Some(mut stream) = streams.recv().await {
+        let mut length = [0; 4];
+        if stream.read_exact(&mut length).await.is_err() {
+            continue;
+        }
+        let length = u32::from_be_bytes(length) as usize;
+        if length > longest_name {
+            return Err(UNRECORDED);
+        }
+        let mut name = vec![0; length];
+        if stream.read_exact(&mut name).await.is_err() {
+            continue;
+        }
+
+        let link = str::from_utf8(&name).ok().and_then(|name| links.get(name));
+        let Some(link) = link else {
+            return Err(UNRECORDED);
+        };
+        // Its link is over if the channel ended.
+        let _ = link.send(stream).await;
+    }
+
+    Ok(())
+}
+
+/// Runs `work`, and if the guest broke its protocol, sends `faults` that as the guest's fault.
 fn report(
-    work: impl Future<Output = Result<(), Fault>> + Send + 'static,
+    work: impl Future<Output = Result<(), ProtocolViolation>> + Send + 'static,
     faults: mpsc::UnboundedSender<Fault>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if let Err(fault) = work.await {
+        if let Err(ProtocolViolation(broken)) = work.await {
             // The channels may be gone.
-            let _ = faults.send(fault);
+            let _ = faults.send(Fault::Guest(broken));
         }
     })
 }

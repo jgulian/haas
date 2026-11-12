@@ -1,0 +1,55 @@
+%% How two participants open a tunnel to each other. Whichever participant's `open_stream`
+%% commits first is the first end; the workspace is drawn first here.
+sequenceDiagram
+    autonumber
+    participant W as Workspace<br/>Controller and Lease
+    participant MA as TunnelManager A<br/>workspace worker
+    participant DB as Postgres
+    participant MB as TunnelManager B<br/>harness worker
+    participant H as Harness<br/>Controller and Lease
+
+    Note over MA,MB: At boot each worker binds one QUIC endpoint, spawns accept_connections<br/>and registers the endpoint's address as the worker's address
+
+    rect rgba(128, 128, 128, 0.1)
+        Note over W,DB: The first end
+        W->>MA: listen(session, name)
+        Note over MA: tunnel_ends[(session, name)] = the Tunnel's stream sender<br/>Tunnel::new spawns split, join, give_streams and a Link with no stream yet
+        MA-->>W: Tunnel
+        W->>DB: open_stream(instance, name)
+        Note over DB: locks the session's row and takes side first
+        DB-->>W: First
+        Note over W: Controller wraps the Tunnel in a Bridge and gives the participant<br/>a CheckpointedSender and a CheckpointedReceiver
+    end
+
+    rect rgba(128, 128, 128, 0.1)
+        Note over DB,H: The second end
+        H->>MB: listen(session, name)
+        MB-->>H: Tunnel, which this end drops once it learns it's second
+        H->>DB: open_stream(instance, name)
+        DB-->>H: Second
+        H->>DB: first_end_address(session, name)
+        DB-->>H: the workspace worker's address
+        H->>MB: open(address, session, name)
+        Note over MB: spawns dial and Tunnel::new
+        MB-->>H: Tunnel
+        Note over H: Controller wraps the Tunnel in a Bridge and gives the participant<br/>a CheckpointedSender and a CheckpointedReceiver
+    end
+
+    rect rgba(128, 128, 128, 0.1)
+        Note over MA,MB: The first stream
+        MB->>MA: dial: QUIC connect with mutual TLS, or reuse the connection to A
+        MB->>MA: open_bi, then Hello with session and name as a 4-byte length and msgpack
+        Note over MB: dial gives the stream to B's Tunnel and give_streams hands it to the Link
+        Note over MA: accept_tunnels: accept_bi, then route_tunnel reads the Hello, finds<br/>tunnel_ends[(session, name)] and gives the stream to A's Tunnel
+        par each Link starts the stream without waiting
+            MA->>MB: ack-only frame
+        and
+            MB->>MA: ack-only frame
+        end
+        Note over MA,MB: after the other's ack-only frame, each Link sends again what wasn't acked
+    end
+
+    opt the connection closes
+        MB->>MA: dial opens a new stream with the same Hello
+        Note over MA,MB: each Link takes the new stream in place of the old one
+    end

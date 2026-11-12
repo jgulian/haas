@@ -1,10 +1,10 @@
 # This file will be removed. The build will change to put the Rust `split` and `join` from
-# `splitter.rs`, beside this file, into the VMs, so both ends run the same code. We aren't changing
+# `mod.rs`, beside this file, into the VMs, so both ends run the same code. We aren't changing
 # packaging right now.
 """Messages of any size over the link, which carries only packets, for `channel.py`, which imports
 it from beside it.
 
-`src/domain/channel/splitter.rs` says how a message crosses as packets. A link is an object with
+`src/util/splitter/mod.rs` says how a message crosses as packets. A link is an object with
 `put(packet)` and `get()`, like `Link` in `link.py`.
 
     splitter = Splitter(link)

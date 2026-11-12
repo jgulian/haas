@@ -4,7 +4,7 @@
 //!
 //! Note: A message crosses as its length in four big-endian bytes, then that many bytes of
 //! msgpack, cut into packets. A message's first packet starts with its length, and no packet
-//! has bytes of two messages. `splitter.py` is the guest's side.
+//! has bytes of two messages. `splitter.py` is a guest's side.
 
 #[cfg(test)]
 mod tests;
@@ -12,26 +12,33 @@ mod tests;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::mpsc;
 
-use super::link::MAX_PACKET;
-use crate::domain::Fault;
+use super::{ProtocolViolation, link::MAX_PACKET};
 
-/// The most bytes of msgpack in one message, which is the most the host holds of a message the
-/// guest hasn't sent all of yet.
+/// The most bytes of msgpack in one message, which is the most this end holds of a message the
+/// other end hasn't sent all of yet.
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
 /// Puts each of `messages` on `packets`, a message's packets together and in order, until either
 /// is over.
-pub(super) async fn split<M: Serialize>(
+pub(crate) async fn split<M: Serialize>(
     mut messages: mpsc::Receiver<M>,
     packets: mpsc::Sender<Vec<u8>>,
 ) {
-    while let Some(message) = messages.recv().await {
+    loop {
+        let message = tokio::select! {
+            message = messages.recv() => message,
+            () = packets.closed() => None,
+        };
+        let Some(message) = message else {
+            return;
+        };
+
         let mut bytes = vec![0; 4];
         rmp_serde::encode::write_named(&mut bytes, &message).expect("A message is msgpack");
         let length = bytes.len() - 4;
         assert!(
             length <= MAX_MESSAGE,
-            "A host message is at most {MAX_MESSAGE} bytes"
+            "A message this end sends is at most {MAX_MESSAGE} bytes"
         );
         bytes[..4].copy_from_slice(&(length as u32).to_be_bytes());
 
@@ -43,19 +50,21 @@ pub(super) async fn split<M: Serialize>(
     }
 }
 
-/// Puts each message the guest's `packets` make on `messages`, until either is over or the guest
-/// sends what `split` wouldn't.
-pub(super) async fn join<M: DeserializeOwned>(
+/// Puts each message the other end's `packets` make on `messages`, until either is over or the
+/// other end sends what `split` wouldn't.
+pub(crate) async fn join<M: DeserializeOwned>(
     mut packets: mpsc::Receiver<Vec<u8>>,
     messages: mpsc::Sender<M>,
-) -> Result<(), Fault> {
+) -> Result<(), ProtocolViolation> {
     while let Some(first) = packets.recv().await {
         let Some((length, start)) = first.split_first_chunk::<4>() else {
-            return Err(Fault::Guest("a message: A first packet without its length"));
+            return Err(ProtocolViolation(
+                "a message: A first packet without its length",
+            ));
         };
         let length = u32::from_be_bytes(*length) as usize;
         if length > MAX_MESSAGE {
-            return Err(Fault::Guest("a message: A length over the limit"));
+            return Err(ProtocolViolation("a message: A length over the limit"));
         }
 
         let mut bytes = Vec::with_capacity(length);
@@ -67,11 +76,13 @@ pub(super) async fn join<M: DeserializeOwned>(
             bytes.extend_from_slice(&packet);
         }
         if bytes.len() > length {
-            return Err(Fault::Guest("a message: More bytes than its length said"));
+            return Err(ProtocolViolation(
+                "a message: More bytes than its length said",
+            ));
         }
 
         let message = rmp_serde::from_slice(&bytes)
-            .map_err(|_| Fault::Guest("a message: Not the expected msgpack"))?;
+            .map_err(|_| ProtocolViolation("a message: Not the expected msgpack"))?;
         if messages.send(message).await.is_err() {
             return Ok(());
         }

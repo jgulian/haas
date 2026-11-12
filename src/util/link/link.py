@@ -1,11 +1,13 @@
-# This file will be removed. The build will change to put the Rust `Link` from `link.rs`, beside
+# This file will be removed. The build will change to put the Rust `Link` from `mod.rs`, beside
 # this file, into the VMs, so both ends run the same code. We aren't changing packaging right now.
-"""The guest's end of the link to the host, for `channel.py`, which imports it from beside it.
+"""The guest's end of a channel's link to the host, for `channel.py`, which imports it from beside
+it.
 
-`src/domain/channel/link.rs` says what the link does and what crosses its stream. The stream is a
-vsock connection, which the guest opens to the host (CID 2) on port = its own CID.
+`src/util/link/mod.rs` says what the link does and what crosses its stream. The stream is a
+vsock connection, which the guest opens to the host (CID 2) on port = its own CID, and starts with
+its channel's name, as `route` in `src/domain/channel/channels.rs` reads it.
 
-    link = Link()
+    link = Link("guest_tools")
     threading.Thread(target=link.hold, daemon=True).start()
     link.put(packet)        # returns once numbered; waits only on the window
     packet = link.get()     # waits for the host's next packet
@@ -63,7 +65,8 @@ class Link:
     `_state` guards everything else and is never held while writing.
     """
 
-    def __init__(self):
+    def __init__(self, channel):
+        self._channel = channel
         self._wire = threading.Lock()
         self._state = threading.Condition()
         self._sock = None
@@ -113,12 +116,12 @@ class Link:
             try:
                 sock.connect((socket.VMADDR_CID_HOST, local_cid()))
             except OSError as error:
-                log(f"the link could not connect: {error!r}")
+                log(f"the link of {self._channel} could not connect: {error!r}")
                 os._exit(1)
             try:
                 self._serve(sock)
             except (OSError, ValueError) as error:
-                log(f"the link lost its connection: {error!r}")
+                log(f"the link of {self._channel} lost its connection: {error!r}")
             finally:
                 with self._state:
                     self._sock = None
@@ -152,8 +155,11 @@ class Link:
             self._write(sock, frame)
 
     def _serve(self, sock):
-        """Sends again on `sock` what the host hasn't acked, then takes the host's frames until
-        the stream ends. A frame cut off with it is dropped."""
+        """Names its channel on `sock` and sends again what the host hasn't acked, then takes the
+        host's frames until the stream ends. A frame cut off with it is dropped."""
+        name = self._channel.encode()
+        sock.sendall(struct.pack(">I", len(name)) + name)
+
         reader = sock.makefile("rb")
         host = self._read(reader)
         if host is None:
@@ -161,7 +167,7 @@ class Link:
         with self._wire:
             with self._state:
                 if host["seq"] < self._taken or host["ack"] < self._acked:
-                    log("the host has no record of the link; starting over")
+                    log(f"the host has no record of the link of {self._channel}; starting over")
                     self._start_over()
                 self._take_ack(host["ack"])
                 frames = [self._frame(self._sent())]
@@ -173,7 +179,7 @@ class Link:
                 self._state.notify_all()
             for frame in frames:
                 sock.sendall(frame)
-        log(f"the link connected as CID {local_cid()}")
+        log(f"the link of {self._channel} connected as CID {local_cid()}")
 
         while (frame := self._read(reader)) is not None:
             self._take(frame)

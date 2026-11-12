@@ -157,6 +157,8 @@ pub(crate) enum Fault {
     Guest(&'static str),
     /// A failure on our side.
     Domain(&'static str),
+    /// A failure of a tunnel to another worker, like its other end closing it.
+    Tunnel(&'static str),
 }
 
 pub(crate) const PROGRAMS: &str = "/opt/haas";

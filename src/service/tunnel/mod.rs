@@ -1,99 +1,104 @@
 #[cfg(test)]
 pub(crate) mod tests;
 
-mod link;
 pub(crate) mod manager;
 
-use bytes::Bytes;
+use std::future::pending;
+
+use futures_util::future::BoxFuture;
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::sync::{
-    Mutex,
-    mpsc::{self, Receiver, Sender, UnboundedReceiver},
-    oneshot,
+use tokio::sync::mpsc;
+
+use crate::util::{
+    link::Link,
+    splitter::{join, split},
 };
+use manager::{TunnelBytes, TunnelStream};
 
-use link::{Link, Outgoing};
-use manager::TunnelStreams;
+/// What a tunnel can carry: anything both ends can write as msgpack and read back.
+pub(crate) trait TunnelMessage: Serialize + DeserializeOwned + Send + 'static {}
 
-pub(super) enum TunnelTarget {
-    Client,
-    Api,
-    Harness,
-    Workspace,
+impl<M: Serialize + DeserializeOwned + Send + 'static> TunnelMessage for M {}
+
+/// One end of a tunnel to another worker, which carries `M`s each way. The other end receives
+/// each message this end sends once and in order, even when the workers connect again, which
+/// rests on `Link` doing that for packets.
+///
+/// Dropping `from_other_end` closes the tunnel. Once the other end has closed it, sending fails,
+/// and `from_other_end` is over after the messages that had already come.
+///
+/// Note: its layers are `split` and `join` over a `Link`, whose streams are the QUIC streams the
+/// `TunnelManager` has for the tunnel.
+pub(crate) struct Tunnel<M> {
+    pub(crate) to_other_end: mpsc::Sender<M>,
+    pub(crate) from_other_end: mpsc::Receiver<M>,
 }
 
-pub(crate) struct Tunnel {
-    outgoing: Sender<Outgoing>,
-    messages: Mutex<UnboundedReceiver<Bytes>>,
-    requests: Mutex<UnboundedReceiver<(u64, Bytes)>>,
-}
+impl<M: TunnelMessage> Tunnel<M> {
+    fn new(streams: mpsc::Receiver<TunnelStream>) -> Tunnel<M> {
+        let (to_other_end, from_sender) = mpsc::channel(1);
+        let (to_link, from_splitter) = mpsc::channel(1);
+        let (to_joiner, from_link) = mpsc::channel(1);
+        let (to_receiver, from_other_end) = mpsc::channel(1);
+        let (given, link_streams) = mpsc::channel(1);
+        let link = Link::new(from_splitter, to_joiner);
+        let receiver = to_receiver.clone();
 
-impl Tunnel {
-    fn new(connections: Receiver<TunnelStreams>) -> Tunnel {
-        let (outgoing, outgoing_receiver) = mpsc::channel(1);
-        let (message_sender, messages) = mpsc::unbounded_channel();
-        let (request_sender, requests) = mpsc::unbounded_channel();
-        tokio::spawn(Link::new(message_sender, request_sender).run(connections, outgoing_receiver));
+        tokio::spawn(async move {
+            let joined = async {
+                let joined = join(from_link, to_receiver).await;
+                joined.expect("A tunnel's other end is a worker, which splits its messages");
+            };
+            let linked = async {
+                let linked = link.run(link_streams).await;
+                linked.expect("A tunnel's other end is a worker, which keeps the link's protocol");
+            };
+            let layers = async {
+                tokio::join!(
+                    split(from_sender, to_link),
+                    joined,
+                    linked,
+                    give_streams(streams, given),
+                );
+            };
+
+            tokio::select! {
+                () = layers => {}
+                () = receiver.closed() => {}
+            }
+        });
 
         Tunnel {
-            outgoing,
-            messages: Mutex::new(messages),
-            requests: Mutex::new(requests),
+            to_other_end,
+            from_other_end,
         }
-    }
-
-    pub(crate) async fn send<T: Serialize>(&self, message: T) {
-        self.outgoing
-            .send(Outgoing::Message(encode(&message)))
-            .await
-            .expect("The tunnel's other end stays open");
-    }
-
-    pub(super) async fn receive<T: DeserializeOwned>(&self) -> T {
-        let body = self.messages.lock().await.recv().await;
-
-        decode(&body.expect("The tunnel's other end stays open"))
-    }
-
-    // most communication will be messages speced out in area.
-    pub(super) async fn remote<T: Serialize, R: DeserializeOwned>(&self, request: T) -> R {
-        let (reply, response) = oneshot::channel();
-        self.outgoing
-            .send(Outgoing::Request {
-                body: encode(&request),
-                reply,
-            })
-            .await
-            .expect("The tunnel's other end stays open");
-        let body = response.await.expect("The tunnel's other end stays open");
-
-        decode(&body)
-    }
-
-    pub(super) async fn answer<T: DeserializeOwned, R: Serialize>(
-        &self,
-        answer: impl FnOnce(T) -> R,
-    ) {
-        let request = self.requests.lock().await.recv().await;
-        let (id, body) = request.expect("The tunnel's other end stays open");
-        let response = answer(decode(&body));
-
-        self.outgoing
-            .send(Outgoing::Response {
-                id,
-                body: encode(&response),
-            })
-            .await
-            .expect("The tunnel's other end stays open");
     }
 
     // we will also have a ... some sort of channel -> tunnel forwarding and vice versa
 }
 
-fn encode(value: &impl Serialize) -> Bytes {
-    Bytes::from(rmp_serde::to_vec_named(value).expect("A tunnel message serializes"))
-}
+/// Gives a tunnel's link each stream the manager has for the tunnel, until the other end closes
+/// the tunnel, the manager has no more or the link is over. After that the link has no stream to
+/// come, which ends it once its last stream does.
+async fn give_streams(
+    mut from_manager: mpsc::Receiver<TunnelStream>,
+    to_link: mpsc::Sender<TunnelBytes>,
+) {
+    let mut closed: BoxFuture<'static, ()> = Box::pin(pending());
 
-fn decode<T: DeserializeOwned>(body: &[u8]) -> T {
-    rmp_serde::from_slice(body).expect("The other end sends this tunnel's message type")
+    loop {
+        tokio::select! {
+            stream = from_manager.recv() => {
+                let Some(stream) = stream else {
+                    return;
+                };
+                closed = stream.dropped_by_other_end;
+                if to_link.send(stream.bytes).await.is_err() {
+                    return;
+                }
+            }
+            () = &mut closed => return,
+            () = to_link.closed() => return,
+        }
+    }
 }

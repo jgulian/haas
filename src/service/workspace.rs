@@ -1,18 +1,17 @@
 use std::{env, num::NonZeroU32, path::PathBuf, time::SystemTime};
 
-use serde_json::Value;
 use tempfile::TempDir;
 
 use super::{
     controller::Controller,
     participant::{Manager, Participant},
-    tunnel::TunnelTarget,
 };
 use crate::{
     coordinator::leasing::Lease,
     domain::{Capabilities, Domain, Fault, QemuSpecification, QemuVm, Resources},
     harness::{EXEC_SERVER, ExecServerProgram},
     storage::database::leases::InstanceConfig,
+    util::checkpoint_queue::Sent,
 };
 
 const MIB_PER_GIB: NonZeroU32 = NonZeroU32::new(1024).unwrap();
@@ -85,30 +84,49 @@ impl Participant for Workspace {
         Ok(())
     }
 
-    async fn run(&self, participant_controller: &Controller) -> Result<(), Fault> {
+    async fn run(&self, participant_controller: &mut Controller) -> Result<(), Fault> {
         let exec_server = self
             .vm
             .as_ref()
             .expect("A workspace runs once it's booted")
             .get_capability::<ExecServerProgram>()
             .expect("A workspace VM has the exec server");
-        let harness = participant_controller
-            .tunnel(TunnelTarget::Harness, EXEC_SERVER)
-            .await;
-        harness.answer(|()| ()).await;
+        let (mut to_harness, mut from_harness) = participant_controller.tunnel(EXEC_SERVER).await;
         loop {
             tokio::select! {
-                message = harness.receive::<Value>() => exec_server.send(message).await,
-                message = exec_server.receive() => harness.send(message?).await,
+                () = participant_controller.run() => {
+                    return Err(Fault::Tunnel("tunnel: The harness closed its tunnel"));
+                }
+                sent = from_harness.receive() => {
+                    let Some(Sent::Message(message)) = sent else {
+                        unreachable!("Nothing checkpoints the bridge yet, and it outlives this loop");
+                    };
+                    let message = rmpv::ext::from_value(message)
+                        .expect("The harness sends what it made from JSON");
+                    exec_server.send(message).await;
+                }
+                message = exec_server.receive() => {
+                    let message = rmpv::ext::to_value(message?)
+                        .expect("A JSON value is a msgpack value");
+                    to_harness.send(message);
+                }
             }
         }
     }
 
-    async fn pause_and_checkpoint(&self, _remote_checkpoint_root: &str) -> Result<(), Fault> {
+    async fn pause_and_checkpoint(
+        &self,
+        _participant_controller: &mut Controller,
+        _remote_checkpoint_root: &str,
+    ) -> Result<(), Fault> {
         unimplemented!("checkpointing a workspace")
     }
 
-    async fn resume(&self, _at: SystemTime) -> Result<(), Fault> {
+    async fn resume(
+        &self,
+        _participant_controller: &mut Controller,
+        _at: SystemTime,
+    ) -> Result<(), Fault> {
         unimplemented!("resuming a workspace")
     }
 

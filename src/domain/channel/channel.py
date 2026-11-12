@@ -1,9 +1,9 @@
-"""The guest's side of a domain's channels: the one program in the guest that holds the link to
+"""The guest's side of a domain's channels: the one program in the guest that holds the links to
 the host, and runs each channel's program.
 
 `src/domain/channel/mod.rs` names the layers a channel is made of. This program has the guest's
-end of each: a `Bridge` per channel, and for all of them a `Mux` and a `Demux`, a `Splitter` and a
-`Joiner`, and the `Link`. The host starts it after each boot with the channels' names:
+end of each, for every channel: a `Bridge`, a `Splitter` and a `Joiner`, and a `Link`. The host
+starts it after each boot with the channels' names:
 
     python3 -B channel.py guest_tools network
 
@@ -17,7 +17,7 @@ of its own:
 
 `send` is thread-safe, and `receive` is called from one thread.
 
-It needs `bridge.py`, `mux.py`, `splitter.py` and `link.py`, which are put beside it.
+It needs `bridge.py`, `splitter.py` and `link.py`, which are put beside it.
 """
 
 import importlib
@@ -27,7 +27,6 @@ import threading
 
 from bridge import CHECKPOINT, Bridge
 from link import Link, log
-from mux import Demux, Mux
 from splitter import Joiner, Splitter
 
 
@@ -39,19 +38,20 @@ def main(names):
     os.close(loaded)
     os.setsid()
 
-    link = Link()
-    mux = Mux(Splitter(link))
-    demux = Demux(Joiner(link))
+    links = []
     for name in names:
-        channel = Channel(Bridge(mux.lane(name), demux.lane(name)))
+        link = Link(name)
+        channel = Channel(Bridge(Splitter(link), Joiner(link)))
         program = importlib.import_module(name)
         threading.Thread(target=program.run, args=(channel,), daemon=True).start()
+        links.append(link)
         log(f"started {name}")
-    threading.Thread(target=link.hold, daemon=True).start()
     os.write(loading, b"\n")
     os.close(loading)
 
-    demux.run()
+    # These threads aren't daemons, so they keep the program running after this returns.
+    for link in links:
+        threading.Thread(target=link.hold).start()
 
 
 class Channel:

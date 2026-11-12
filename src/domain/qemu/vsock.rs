@@ -1,7 +1,7 @@
 //! QEMU's transport: a vhost-vsock CID of the VM's own, and a listener that takes connections only
 //! from it.
 
-use std::io;
+use std::{io, sync::Arc};
 
 use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::{
@@ -76,7 +76,7 @@ async fn accept(listener: AsyncFd<Socket>, cid: u32, accepted: mpsc::Sender<Stre
         socket
             .set_nonblocking(true)
             .expect("An accepted socket can be made non-blocking");
-        if accepted.send(Stream::new(socket)).await.is_err() {
+        if accepted.send(Stream::new(Arc::new(socket))).await.is_err() {
             return;
         }
     }

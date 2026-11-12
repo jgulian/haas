@@ -1,12 +1,12 @@
 use std::{
     collections::HashMap,
+    future::pending,
     io,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
 };
 
-use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::future::BoxFuture;
 use quinn::{
     ClientConfig, Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
@@ -17,15 +17,20 @@ use quinn::{
     },
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::{self, Sender};
-use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+use tokio::{
+    io::Join,
+    sync::mpsc::{self, Sender},
+};
 
-use super::Tunnel;
+use super::{Tunnel, TunnelMessage};
 use crate::storage::database::Database;
 
 const SERVER_NAME: &str = "haas";
 
-type TunnelEnds = Arc<Mutex<HashMap<(i64, String), Sender<TunnelStreams>>>>;
+type TunnelEnds = Arc<Mutex<HashMap<(i64, String), Sender<TunnelStream>>>>;
+
+/// Both directions of one QUIC stream, as one thing to read and write.
+pub(super) type TunnelBytes = Join<RecvStream, SendStream>;
 
 #[derive(Clone)]
 pub(crate) struct TunnelManager {
@@ -34,16 +39,61 @@ pub(crate) struct TunnelManager {
     tunnel_ends: TunnelEnds,
 }
 
+/// What the opening end starts each stream of a tunnel with, which names the tunnel for the
+/// listening end. It crosses as its length in four big-endian bytes, then that many bytes of
+/// msgpack.
 #[derive(Serialize, Deserialize)]
 struct Hello {
     session: i64,
     stream: String,
 }
 
-pub(super) struct TunnelStreams {
-    pub(super) connection: Connection,
-    pub(super) send: FramedWrite<SendStream, LengthDelimitedCodec>,
-    pub(super) receive: FramedRead<RecvStream, LengthDelimitedCodec>,
+impl Hello {
+    async fn write(&self, send: &mut SendStream) -> io::Result<()> {
+        let hello = rmp_serde::to_vec_named(self).expect("A hello serializes");
+        let length = (hello.len() as u32).to_be_bytes();
+        send.write_all(&length).await?;
+        send.write_all(&hello).await?;
+
+        Ok(())
+    }
+
+    /// The hello at the start of `receive`, or nothing if the stream ended before all of it.
+    async fn read(receive: &mut RecvStream) -> Option<Hello> {
+        let mut length = [0; 4];
+        receive.read_exact(&mut length).await.ok()?;
+        let length = u32::from_be_bytes(length) as usize;
+        let mut hello = vec![0; length];
+        receive.read_exact(&mut hello).await.ok()?;
+        let hello = rmp_serde::from_slice(&hello);
+        let hello = hello.expect("A coordinator starts a stream with a hello");
+
+        Some(hello)
+    }
+}
+
+/// One stream of a tunnel, after its hello.
+pub(super) struct TunnelStream {
+    pub(super) bytes: TunnelBytes,
+    /// Done when the other end drops the stream while its connection is still open, which is how
+    /// it closes the tunnel. It's never done for a stream that ends any other way.
+    pub(super) dropped_by_other_end: BoxFuture<'static, ()>,
+}
+
+impl TunnelStream {
+    fn new(send: SendStream, receive: RecvStream) -> TunnelStream {
+        let stopped = send.stopped();
+        let dropped_by_other_end = async move {
+            if !matches!(stopped.await, Ok(Some(_))) {
+                pending::<()>().await;
+            }
+        };
+
+        TunnelStream {
+            bytes: tokio::io::join(receive, send),
+            dropped_by_other_end: Box::pin(dropped_by_other_end),
+        }
+    }
 }
 
 impl TunnelManager {
@@ -76,33 +126,38 @@ impl TunnelManager {
             .expect("A bound endpoint has an address")
     }
 
-    pub(crate) fn listen(&self, session: i64, stream: &str) -> Tunnel {
-        let (tunnel_end, connections) = mpsc::channel(1);
+    pub(crate) fn listen<M: TunnelMessage>(&self, session: i64, stream: &str) -> Tunnel<M> {
+        let (tunnel_end, streams) = mpsc::channel(1);
         self.tunnel_ends
             .lock()
             .unwrap()
             .insert((session, stream.to_string()), tunnel_end);
 
-        Tunnel::new(connections)
+        Tunnel::new(streams)
     }
 
-    pub(super) fn open(&self, peer: SocketAddr, session: i64, stream: &str) -> Tunnel {
-        let (tunnel_end, connections) = mpsc::channel(1);
+    pub(super) fn open<M: TunnelMessage>(
+        &self,
+        peer: SocketAddr,
+        session: i64,
+        stream: &str,
+    ) -> Tunnel<M> {
+        let (tunnel_end, streams) = mpsc::channel(1);
         let hello = Hello {
             session,
             stream: stream.to_string(),
         };
         tokio::spawn(dial(self.clone(), peer, hello, tunnel_end));
 
-        Tunnel::new(connections)
+        Tunnel::new(streams)
     }
 
-    pub(crate) async fn open_to_first_end(
+    pub(crate) async fn open_to_first_end<M: TunnelMessage>(
         &self,
         database: &Database,
         session: i64,
         stream: &str,
-    ) -> Option<Tunnel> {
+    ) -> Option<Tunnel<M>> {
         let first_end = database.first_end_address(session, stream).await?;
         let first_end = first_end
             .parse()
@@ -111,20 +166,17 @@ impl TunnelManager {
         Some(self.open(first_end, session, stream))
     }
 
-    async fn open_streams(&self, peer: SocketAddr, hello: &Hello) -> io::Result<TunnelStreams> {
+    /// A new stream to `peer` that has started with `hello`, and the connection it's on.
+    async fn open_stream(
+        &self,
+        peer: SocketAddr,
+        hello: &Hello,
+    ) -> io::Result<(Connection, TunnelStream)> {
         let connection = self.connection_to(peer).await?;
-        let (send, receive) = connection.open_bi().await?;
-        let mut send = FramedWrite::new(send, LengthDelimitedCodec::new());
-        send.send(Bytes::from(
-            rmp_serde::to_vec_named(hello).expect("A hello serializes"),
-        ))
-        .await?;
+        let (mut send, receive) = connection.open_bi().await?;
+        hello.write(&mut send).await?;
 
-        Ok(TunnelStreams {
-            connection,
-            send,
-            receive: FramedRead::new(receive, LengthDelimitedCodec::new()),
-        })
+        Ok((connection, TunnelStream::new(send, receive)))
     }
 
     async fn connection_to(&self, peer: SocketAddr) -> io::Result<Connection> {
@@ -191,11 +243,10 @@ async fn dial(
     manager: TunnelManager,
     peer: SocketAddr,
     hello: Hello,
-    tunnel_end: Sender<TunnelStreams>,
+    tunnel_end: Sender<TunnelStream>,
 ) {
-    while let Ok(streams) = manager.open_streams(peer, &hello).await {
-        let connection = streams.connection.clone();
-        if tunnel_end.send(streams).await.is_err() {
+    while let Ok((connection, stream)) = manager.open_stream(peer, &hello).await {
+        if tunnel_end.send(stream).await.is_err() {
             return;
         }
 
@@ -217,27 +268,14 @@ async fn accept_tunnels(incoming: Incoming, tunnel_ends: TunnelEnds) {
         return;
     };
     while let Ok((send, receive)) = connection.accept_bi().await {
-        tokio::spawn(route_tunnel(
-            connection.clone(),
-            send,
-            receive,
-            Arc::clone(&tunnel_ends),
-        ));
+        tokio::spawn(route_tunnel(send, receive, Arc::clone(&tunnel_ends)));
     }
 }
 
-async fn route_tunnel(
-    connection: Connection,
-    send: SendStream,
-    receive: RecvStream,
-    tunnel_ends: TunnelEnds,
-) {
-    let mut receive = FramedRead::new(receive, LengthDelimitedCodec::new());
-    let Some(Ok(hello)) = receive.next().await else {
+async fn route_tunnel(send: SendStream, mut receive: RecvStream, tunnel_ends: TunnelEnds) {
+    let Some(hello) = Hello::read(&mut receive).await else {
         return;
     };
-    let hello: Hello =
-        rmp_serde::from_slice(&hello).expect("A coordinator's first frame is a hello");
     let tunnel_end = tunnel_ends
         .lock()
         .unwrap()
@@ -247,12 +285,5 @@ async fn route_tunnel(
         return;
     };
 
-    let send = FramedWrite::new(send, LengthDelimitedCodec::new());
-    let _ = tunnel_end
-        .send(TunnelStreams {
-            connection,
-            send,
-            receive,
-        })
-        .await;
+    let _ = tunnel_end.send(TunnelStream::new(send, receive)).await;
 }

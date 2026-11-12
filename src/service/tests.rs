@@ -1,9 +1,8 @@
 use std::num::{NonZeroU16, NonZeroU32};
 
-use super::{
-    controller::Controller,
-    tunnel::{TunnelTarget, tests::tunnel_certificate},
-};
+use rmpv::Value;
+
+use super::{controller::Controller, tunnel::tests::tunnel_certificate};
 use crate::{
     coordinator::{Coordinator, registry::WorkerKind},
     storage::database::{
@@ -11,10 +10,11 @@ use crate::{
         leases::{InstanceConfig, ModelRequestHandler, SessionMetadata},
     },
     testing::TestDatabase,
+    util::checkpoint_queue::Sent,
 };
 
 #[tokio::test]
-async fn a_workspace_and_its_agent_send_and_call_each_other_through_a_tunnel() {
+async fn a_workspace_and_its_agent_send_to_each_other_through_a_tunnel() {
     // Setup
     let test_database = TestDatabase::create().await;
     let database = Database::connect(test_database.connect_options.clone()).await;
@@ -69,34 +69,31 @@ async fn a_workspace_and_its_agent_send_and_call_each_other_through_a_tunnel() {
     let harness_worker = harness_coordinator
         .register(WorkerKind::Harness { slots: 1 })
         .await;
-    let workspace_controller = Controller::new(workspace_worker.next().await);
-    let harness_controller = Controller::new(harness_worker.next().await);
+    let mut workspace_controller = Controller::new(workspace_worker.next().await);
+    let mut harness_controller = Controller::new(harness_worker.next().await);
 
     // Execution
-    let (workspace_tunnel, harness_tunnel) = tokio::join!(
-        workspace_controller.tunnel(TunnelTarget::Harness, "tools"),
-        harness_controller.tunnel(TunnelTarget::Workspace, "tools"),
+    let ((mut to_harness, mut from_harness), (mut to_workspace, mut from_workspace)) = tokio::join!(
+        workspace_controller.tunnel("tools"),
+        harness_controller.tunnel("tools"),
     );
 
-    workspace_tunnel
-        .send("from the workspace".to_string())
-        .await;
-    harness_tunnel.send("from the harness".to_string()).await;
-    let heard_by_harness: String = harness_tunnel.receive().await;
-    let heard_by_workspace: String = workspace_tunnel.receive().await;
-
-    let (harness_answer, ()) = tokio::join!(
-        workspace_tunnel.remote::<String, String>("ask the harness".to_string()),
-        harness_tunnel.answer(|request: String| format!("the harness heard: {request}")),
-    );
-    let (workspace_answer, ()) = tokio::join!(
-        harness_tunnel.remote::<String, String>("ask the workspace".to_string()),
-        workspace_tunnel.answer(|request: String| format!("the workspace heard: {request}")),
-    );
+    to_harness.send(Value::from("from the workspace"));
+    to_workspace.send(Value::from("from the harness"));
+    let both_heard = async { tokio::join!(from_workspace.receive(), from_harness.receive()) };
+    let (heard_by_harness, heard_by_workspace) = tokio::select! {
+        heard = both_heard => heard,
+        () = workspace_controller.run() => panic!("The harness holds its tunnel open"),
+        () = harness_controller.run() => panic!("The workspace holds its tunnel open"),
+    };
 
     // Checks
-    assert_eq!(heard_by_harness, "from the workspace");
-    assert_eq!(heard_by_workspace, "from the harness");
-    assert_eq!(harness_answer, "the harness heard: ask the harness");
-    assert_eq!(workspace_answer, "the workspace heard: ask the workspace");
+    assert_eq!(
+        heard_by_harness,
+        Some(Sent::Message(Value::from("from the workspace")))
+    );
+    assert_eq!(
+        heard_by_workspace,
+        Some(Sent::Message(Value::from("from the harness")))
+    );
 }

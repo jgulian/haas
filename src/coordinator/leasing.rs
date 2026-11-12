@@ -14,7 +14,7 @@ use super::{
     transport::StreamFull,
 };
 use crate::{
-    service::tunnel::Tunnel,
+    service::tunnel::{Tunnel, TunnelMessage},
     storage::database::{
         Database,
         leases::{InstanceConfig, LEASE_DURATION, SessionMetadata},
@@ -131,7 +131,10 @@ impl Lease {
         Checkpoint::new(self, id)
     }
 
-    pub(crate) async fn open_stream(&self, name: &str) -> Result<Tunnel, StreamFull> {
+    pub(crate) async fn open_stream<M: TunnelMessage>(
+        &self,
+        name: &str,
+    ) -> Result<Tunnel<M>, StreamFull> {
         let session = self.metadata.session;
         let listened = self.worker.tunnels.listen(session, name);
         match self

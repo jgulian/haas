@@ -8,10 +8,8 @@ use tokio::sync::{Mutex, mpsc};
 use super::{
     controller::Controller,
     participant::{Manager, Participant},
-    tunnel::TunnelTarget,
 };
 use crate::{
-    api::API_STREAM,
     coordinator::leasing::Lease,
     domain::{Capabilities, Domain, Fault, FirecrackerSpecification, FirecrackerVm},
     harness::{
@@ -19,6 +17,7 @@ use crate::{
         open_responses,
     },
     storage::database::leases::ModelRequestHandler,
+    util::checkpoint_queue::Sent,
 };
 
 /// What a harness worker keeps for the agents it runs.
@@ -89,7 +88,7 @@ impl Participant for Harness {
         Ok(())
     }
 
-    async fn run(&self, participant_controller: &Controller) -> Result<(), Fault> {
+    async fn run(&self, participant_controller: &mut Controller) -> Result<(), Fault> {
         let vm = self.vm.as_ref().expect("A harness runs once it's booted");
         let mut codex = self
             .codex
@@ -97,13 +96,8 @@ impl Participant for Harness {
             .expect("A harness runs once it's booted")
             .lock()
             .await;
-        let api = participant_controller
-            .tunnel(TunnelTarget::Api, API_STREAM)
-            .await;
-        let workspace = participant_controller
-            .tunnel(TunnelTarget::Workspace, EXEC_SERVER)
-            .await;
-        workspace.remote::<(), ()>(()).await;
+        let (mut to_workspace, mut from_workspace) =
+            participant_controller.tunnel(EXEC_SERVER).await;
         let (inbox_sender, mut inbox) = mpsc::unbounded_channel();
         let (requests, mut from_harness) = mpsc::unbounded_channel();
         let client = Client::new();
@@ -118,12 +112,15 @@ impl Participant for Harness {
                         .send(ToHarness::ModelAnswer { call, response })
                         .expect("Codex's inbox stays open while it runs");
                 }
-                message = api.receive() => {
-                    inbox_sender
-                        .send(message)
-                        .expect("Codex's inbox stays open while it runs");
+                () = participant_controller.run() => {
+                    return Err(Fault::Tunnel("tunnel: The workspace closed its tunnel"));
                 }
-                message = workspace.receive() => {
+                sent = from_workspace.receive() => {
+                    let Some(Sent::Message(message)) = sent else {
+                        unreachable!("Nothing checkpoints the bridge yet, and it outlives this loop");
+                    };
+                    let message = rmpv::ext::from_value(message)
+                        .expect("The workspace sends what it made from JSON");
                     inbox_sender
                         .send(ToHarness::FromCapability {
                             capability: EXEC_SERVER.into(),
@@ -133,7 +130,11 @@ impl Participant for Harness {
                 }
                 request = from_harness.recv() => {
                     match request.expect("Codex's requests stay open while it runs") {
-                        FromHarness::ToCapability { message, .. } => workspace.send(message).await,
+                        FromHarness::ToCapability { message, .. } => {
+                            let message = rmpv::ext::to_value(message)
+                                .expect("A JSON value is a msgpack value");
+                            to_workspace.send(message);
+                        }
                         FromHarness::ModelCall { call, request, .. } => {
                             match &self.model_request_handler {
                                 ModelRequestHandler::Remote { url, credentials } => model_calls
@@ -147,11 +148,19 @@ impl Participant for Harness {
         }
     }
 
-    async fn pause_and_checkpoint(&self, _remote_checkpoint_root: &str) -> Result<(), Fault> {
+    async fn pause_and_checkpoint(
+        &self,
+        _participant_controller: &mut Controller,
+        _remote_checkpoint_root: &str,
+    ) -> Result<(), Fault> {
         unimplemented!("checkpointing a harness")
     }
 
-    async fn resume(&self, _at: SystemTime) -> Result<(), Fault> {
+    async fn resume(
+        &self,
+        _participant_controller: &mut Controller,
+        _at: SystemTime,
+    ) -> Result<(), Fault> {
         unimplemented!("resuming a harness")
     }
 

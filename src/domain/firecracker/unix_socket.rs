@@ -2,10 +2,11 @@
 //! the guest makes to the host.
 
 use std::{
+    mem,
     net::Shutdown,
     os::fd::OwnedFd,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use socket2::Socket;
@@ -13,11 +14,11 @@ use tokio::{net::UnixListener, sync::mpsc};
 
 use crate::domain::{Fault, channel::Stream};
 
-/// A listener for the guest's connections, which can end the one the guest made last.
+/// A listener for the guest's connections, which can end the ones that are open.
 pub(super) struct UnixSocketListener {
-    /// The host's end of the guest's last connection, which stays open here until
-    /// `end_connection` or the guest's next connection.
-    connection: Arc<Mutex<Option<Socket>>>,
+    /// The host's end of each of the guest's connections since `end_connections`. One whose
+    /// stream was dropped is forgotten at the guest's next connection.
+    connections: Arc<Mutex<Vec<Weak<Socket>>>>,
 }
 
 impl UnixSocketListener {
@@ -28,36 +29,38 @@ impl UnixSocketListener {
     ) -> Result<(UnixSocketListener, mpsc::Receiver<Stream>), Fault> {
         let listener = UnixListener::bind(path)
             .map_err(|_| Fault::Domain("firecracker: Listening on the Unix socket failed"))?;
-        let connection = Arc::new(Mutex::new(None));
-        let (accepted, connections) = mpsc::channel(1);
-        tokio::spawn(accept(listener, connection.clone(), accepted));
+        let connections = Arc::new(Mutex::new(Vec::new()));
+        let (accepted, streams) = mpsc::channel(1);
+        tokio::spawn(accept(listener, connections.clone(), accepted));
 
-        Ok((UnixSocketListener { connection }, connections))
+        Ok((UnixSocketListener { connections }, streams))
     }
 
-    /// Ends the guest's last connection, which its reader sees as the guest closing it. It's for
-    /// a snapshot, which takes the guest's end of the connection away while Firecracker leaves
-    /// the host's end open. Called before the guest runs again, the connection has ended before
-    /// the guest makes its next one.
-    pub(super) fn end_connection(&self) {
-        let connection = self
-            .connection
+    /// Ends every connection of the guest's that's open, which each one's reader sees as the
+    /// guest closing it. It's for a snapshot, which takes the guest's end of each connection away
+    /// while Firecracker leaves the host's end open. Called before the guest runs again, they have
+    /// ended before the guest makes its next ones.
+    pub(super) fn end_connections(&self) {
+        let mut connections = self
+            .connections
             .lock()
-            .expect("Nothing panics with the connection locked")
-            .take();
-        if let Some(connection) = connection {
-            connection
-                .shutdown(Shutdown::Both)
-                .expect("A Unix socket can be shut down");
+            .expect("Nothing panics with the connections locked");
+
+        for connection in mem::take(&mut *connections) {
+            if let Some(connection) = connection.upgrade() {
+                connection
+                    .shutdown(Shutdown::Both)
+                    .expect("A Unix socket can be shut down");
+            }
         }
     }
 }
 
-/// Hands every connection to `listener` to `accepted`, and keeps `connection` the last of them,
-/// until `accepted` is closed.
+/// Hands every connection to `listener` to `accepted`, and keeps each in `connections` while its
+/// stream lives, until `accepted` is closed.
 async fn accept(
     listener: UnixListener,
-    connection: Arc<Mutex<Option<Socket>>>,
+    connections: Arc<Mutex<Vec<Weak<Socket>>>>,
     accepted: mpsc::Sender<Stream>,
 ) {
     loop {
@@ -69,11 +72,14 @@ async fn accept(
         let stream = stream
             .into_std()
             .expect("An accepted socket can be handed on");
-        let socket = Socket::from(OwnedFd::from(stream));
-        let kept = socket.try_clone().expect("A socket's fd can be duplicated");
-        *connection
-            .lock()
-            .expect("Nothing panics with the connection locked") = Some(kept);
+        let socket = Arc::new(Socket::from(OwnedFd::from(stream)));
+        {
+            let mut connections = connections
+                .lock()
+                .expect("Nothing panics with the connections locked");
+            connections.retain(|connection| connection.strong_count() > 0);
+            connections.push(Arc::downgrade(&socket));
+        }
 
         if accepted.send(Stream::new(socket)).await.is_err() {
             return;
