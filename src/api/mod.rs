@@ -28,7 +28,8 @@ impl FromRef<ApiState> for Arc<Database> {
     }
 }
 
-/// Serves the API on `address`. It never returns.
+/// Serves the API on `address`. Once it's listening, it prints `API listening on <address>` to
+/// stdout, with the port it bound when `address`'s port is 0. It never returns.
 pub(crate) async fn serve(address: SocketAddr) {
     let state = ApiState {
         database: Arc::new(Database::connect(database::connect_options_from_env()).await),
@@ -36,6 +37,10 @@ pub(crate) async fn serve(address: SocketAddr) {
     let listener = TcpListener::bind(address)
         .await
         .expect("The API address is free");
+    let address = listener
+        .local_addr()
+        .expect("A bound listener has an address");
+    println!("API listening on {address}");
     let router = Router::new()
         .route("/", get(hello))
         .route("/sessions", post(create_session))

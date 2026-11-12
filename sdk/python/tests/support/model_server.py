@@ -1,0 +1,77 @@
+"""A model server for the integration tests."""
+
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Self
+
+_CURRENT_DATE = re.compile(r"<current_date>\d{4}-\d{2}-\d{2}</current_date>")
+
+
+class ModelServer:
+    """An Open Responses server that answers from `directory`, where the response to each
+    `<key>.request.json` is `<key>.response.json`. A request gets the response whose request has the
+    same `_stable_json`, and any other request gets a 500. It serves while it's entered."""
+
+    def __init__(self, directory: Path):
+        self._responses = {
+            _stable_json(json.loads(request.read_text())): json.loads(
+                (
+                    directory
+                    / f"{request.name.removesuffix('.request.json')}.response.json"
+                ).read_text()
+            )
+            for request in directory.glob("*.request.json")
+        }
+        self._http = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._serving = threading.Thread(target=self._http.serve_forever)
+        self.url = f"http://127.0.0.1:{self._http.server_port}/v1/responses"
+
+    def __enter__(self) -> Self:
+        self._serving.start()
+
+        return self
+
+    def __exit__(self, *exception: object) -> None:
+        self._http.shutdown()
+        self._serving.join()
+        self._http.server_close()
+
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                request = json.loads(
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                )
+                response = server._responses.get(_stable_json(request))
+                if response is None:
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+
+                body = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        return Handler
+
+
+def _stable_json(request: dict) -> str:
+    """`request` as JSON, without what changes from run to run: its prompt cache key, its input
+    items' IDs, and the date in Codex's environment context."""
+    stable = {
+        field: value for field, value in request.items() if field != "prompt_cache_key"
+    }
+    stable["input"] = [
+        {field: value for field, value in item.items() if field != "id"}
+        for item in request["input"]
+    ]
+
+    return _CURRENT_DATE.sub("", json.dumps(stable, sort_keys=True))
