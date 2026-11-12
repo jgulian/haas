@@ -18,7 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::Value;
+use rmpv::Value;
 use tokio::net::UnixStream;
 
 pub(crate) use self::{

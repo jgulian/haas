@@ -1,27 +1,23 @@
-import base64
 import itertools
-import os
 import socket
 import threading
-
-from channel import Channel
 
 ADDRESS = ("127.0.0.1", 8080)
 PIECE = 512 * 1024
 
+# Bound when `channel.py` loads this module, so the relay is listening once the guest's programs
+# are loaded.
+LISTENER = socket.create_server(ADDRESS)
 
-def main():
-    listener = socket.create_server(ADDRESS)
-    if os.fork():
-        os._exit(0)
-    os.setsid()
-    Relay(listener).serve()
+
+def run(channel):
+    Relay(LISTENER, channel).serve()
 
 
 class Relay:
-    def __init__(self, listener):
+    def __init__(self, listener, channel):
         self._listener = listener
-        self._channel = Channel.connect("network")
+        self._channel = channel
         self._lock = threading.Lock()
         self._connections = {}
 
@@ -29,7 +25,7 @@ class Relay:
         threading.Thread(target=self._route, daemon=True).start()
         for number in itertools.count(0, 2):
             sock, _ = self._listener.accept()
-            self._channel.send({"open": {"id": number}})
+            self._channel.send({"type": "open", "id": number})
             self._start(number, sock)
 
     def _start(self, number, sock):
@@ -41,38 +37,40 @@ class Relay:
         try:
             sock = socket.create_connection(("127.0.0.1", port))
         except OSError:
-            self._channel.send({"close": {"id": number}})
+            self._channel.send({"type": "close", "id": number})
             return
         self._start(number, sock)
 
     def _forward(self, number, sock):
         try:
             while data := sock.recv(PIECE):
-                self._channel.send({"data": {"id": number, "data": base64.b64encode(data).decode()}})
+                self._channel.send({"type": "data", "id": number, "data": data})
         except OSError:
             pass
-        self._channel.send({"close": {"id": number}})
+        self._channel.send({"type": "close", "id": number})
         self._finish(number)
 
     def _route(self):
         while True:
-            ((kind, part),) = self._channel.receive().items()
+            message = self._channel.receive()
+            kind = message["type"]
+            number = message["id"]
             if kind == "open":
-                self._dial(part["id"], part["port"])
+                self._dial(number, message["port"])
                 continue
             with self._lock:
-                connection = self._connections.get(part["id"])
+                connection = self._connections.get(number)
             if connection is None:
                 continue
             try:
                 if kind == "data":
-                    connection.sock.sendall(base64.b64decode(part["data"]))
+                    connection.sock.sendall(message["data"])
                 else:
                     connection.sock.shutdown(socket.SHUT_WR)
             except OSError:
                 pass
             if kind == "close":
-                self._finish(part["id"])
+                self._finish(number)
 
     def _finish(self, number):
         with self._lock:
@@ -88,6 +86,3 @@ class Connection:
     def __init__(self, sock):
         self.sock = sock
         self.open_sides = 2
-
-
-main()

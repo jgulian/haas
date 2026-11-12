@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
-use base64::{Engine, prelude::BASE64_STANDARD};
-use serde_json::Value;
+use rmpv::Value;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::{
@@ -150,8 +149,9 @@ impl RelayTask {
         let Sent::Message(message) = message else {
             unreachable!("Nothing checkpoints a channel yet");
         };
-        let message: GuestMessage = serde_json::from_value(message)
-            .map_err(|_| Fault::Guest("network: A message that isn't the expected one"))?;
+        let message = GuestMessage::from_value(&message).ok_or(Fault::Guest(
+            "network: A message that isn't the expected one",
+        ))?;
         match message {
             GuestMessage::Open { id } => {
                 if id % 2 == 1 {
@@ -167,9 +167,6 @@ impl RelayTask {
                 }
             }
             GuestMessage::Data { id, data } => {
-                let data = BASE64_STANDARD
-                    .decode(data)
-                    .map_err(|_| Fault::Guest("network: Data that isn't base64"))?;
                 let connection = self
                     .connections
                     .get_mut(&id)
@@ -326,13 +323,11 @@ impl RelayTask {
 
     fn send(&mut self, id: u64, bytes: &[u8]) {
         for piece in bytes.chunks(PIECE) {
-            let data = BASE64_STANDARD.encode(piece);
-            self.tell_guest(&HostMessage::Data { id, data: &data });
+            self.tell_guest(&HostMessage::Data { id, data: piece });
         }
     }
 
     fn tell_guest(&mut self, message: &HostMessage<'_>) {
-        let message = serde_json::to_value(message).expect("A host message is JSON");
-        self.to_guest.send(message);
+        self.to_guest.send(message.to_value());
     }
 }

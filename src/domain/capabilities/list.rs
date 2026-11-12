@@ -83,6 +83,7 @@ impl Capabilities {
         }
     }
 
+    /// After the guest's channels started.
     pub(crate) async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
         for capability in &self.added {
             capability.start(shell, log).await?;

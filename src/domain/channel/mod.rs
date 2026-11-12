@@ -1,17 +1,20 @@
-//! The sequence-and-acknowledgement protocol between a domain's host and its guest.
+//! The channels between a domain's host and its guest. Every channel shares one path to the
+//! guest, in layers that each know only the one under them:
 //!
-//! Note: Each channel is one stream connection its guest program opens, which sends
-//! `{"channel": "<name>"}` first. Then each side sends newline-delimited JSON lines,
-//! `{"seq": n, "ack": n, "body": <message>}`. `seq` numbers a side's messages from 1, `ack` is the
-//! highest `seq` the sender has taken from the other side, and an ack-only line has no
-//! `body`. Each side starts a connection with an ack-only line, the host first, then sends again
-//! every message after the other's ack. `channel.py` is the guest's side.
+//! ```text
+//! channel    one per capability   the queue pair of values a capability holds
+//! bridge     one per channel      adds a checkpoint's marks: `Bridge`
+//! mux        one per VM           names the channel of each bridge frame: `Mux` and `Demux`
+//! splitter   one per VM           cuts a message into packets, and joins them: `splitter`
+//! link       one per VM           gives the other end each packet once, in order: `Link`
+//! stream     one at a time        the socket the guest connected on: `Stream`
+//! ```
+//!
+//! `Channels` puts the host's layers together, and `channel.py` the guest's.
 
 mod channels;
 mod link;
-mod router;
+mod splitter;
 mod stream;
-pub(super) mod unix;
-pub(super) mod vsock;
 
-pub(super) use self::channels::Channels;
+pub(super) use self::{channels::Channels, stream::Stream};

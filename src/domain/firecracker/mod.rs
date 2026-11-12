@@ -3,6 +3,7 @@ mod tests;
 
 mod api;
 mod image;
+mod unix_socket;
 
 use std::{
     fs::OpenOptions,
@@ -12,7 +13,8 @@ use std::{
     time::SystemTime,
 };
 
-use serde_json::{Value, json};
+use rmpv::Value;
+use serde_json::json;
 use tokio::{
     process::{Child, Command},
     sync::Mutex,
@@ -21,11 +23,12 @@ use tokio::{
 use self::{
     api::{Api, VmState},
     image::Image,
+    unix_socket::UnixSocketListener,
 };
 use super::{
     Domain, DomainControl, DomainDrive, DomainMetadata, DomainSpecification, DomainState, Fault,
     capabilities::{Capabilities, Capability},
-    channel::{Channels, unix},
+    channel::Channels,
     disk::{Drive, copy_file},
     set_clock,
     shell::ConsoleShell,
@@ -59,6 +62,7 @@ struct RunningFirecracker {
     child: Child,
     api: Api,
     shell: Arc<Mutex<ConsoleShell>>,
+    guest_connections: UnixSocketListener,
 }
 
 #[derive(Clone)]
@@ -188,8 +192,9 @@ impl Domain for FirecrackerVm {
         let config = directory.join("firecracker.json");
         let log = directory.join("firecracker.log");
         let vsock = directory.join("vsock.socket");
-        let connections = unix::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))?;
-        self.control.channels.route(connections);
+        let (guest_connections, streams) =
+            UnixSocketListener::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))?;
+        self.control.channels.connect(streams);
         let mut json = image.config(&self.disk);
         json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": vsock });
         let json = serde_json::to_vec(&json).expect("A config is JSON");
@@ -220,13 +225,14 @@ impl Domain for FirecrackerVm {
             .map_err(|_| Fault::Domain("firecracker: Spawning failed"))?;
         let mut shell = ConsoleShell::start(console).await?;
         set_clock(&mut shell, at).await?;
-        Channels::install(&mut shell).await?;
+        self.control.channels.start(&mut shell, GUEST_LOG).await?;
         self.capabilities.start(&mut shell, GUEST_LOG).await?;
 
         self.state = FirecrackerState::Running(RunningFirecracker {
             child,
             api: Api::new(&socket),
             shell: Arc::new(Mutex::new(shell)),
+            guest_connections,
         });
 
         Ok(())
@@ -270,6 +276,7 @@ impl Domain for FirecrackerVm {
     /// Resumes the paused VM, with the guest's clock set to `at`.
     async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
         let running = self.state.running();
+        running.guest_connections.end_connection();
         running.api.set_state(VmState::Resumed).await?;
 
         let mut shell = running.shell.lock().await;

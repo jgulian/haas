@@ -22,8 +22,7 @@ pub(crate) use self::{
 };
 use super::{Capability, SessionControl, SetupKind};
 use crate::domain::{
-    DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS,
-    shell::{GuestCommand, GuestShell},
+    DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS, shell::GuestShell,
 };
 
 const PIECE: usize = 512 * 1024;
@@ -151,7 +150,7 @@ impl Capability for NetworkRelay {
         specification.add_channel(CHANNEL);
         if let SetupKind::Startup(drive) = kind {
             drive.write(
-                &Path::new(PROGRAMS).join("relay.py"),
+                &Path::new(PROGRAMS).join("network.py"),
                 include_bytes!("relay.py"),
             )?;
         }
@@ -178,17 +177,8 @@ impl Capability for NetworkRelay {
         ));
     }
 
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
-        let start = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"python3 -B "$0/relay.py" </dev/null >"$1" 2>&1"#,
-            PROGRAMS,
-            log,
-        ]);
-
-        shell.run(&start).await?.succeeded()?;
-
+    /// Nothing, since the guest's channels start its program.
+    async fn start(&self, _shell: &mut dyn GuestShell, _log: &str) -> Result<(), Fault> {
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! A connected stream socket, and reading one line from it.
+//! A connected stream socket, which is what a guest's link runs over.
 
 use std::{
     io::{self, Read, Write},
@@ -7,28 +7,14 @@ use std::{
 };
 
 use socket2::Socket;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, ReadBuf, unix::AsyncFd};
-
-/// The longest line either end sends or accepts, newline included. A message is parsed whole,
-/// so a channel sends large data as several messages.
-pub(super) const MAX_LINE: usize = 1024 * 1024;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, unix::AsyncFd};
 
 /// A connected, non-blocking stream socket, such as a vsock connection, as the runtime's reader
 /// and writer.
-pub(super) struct Stream(AsyncFd<Socket>);
-
-/// What `read_line` found.
-pub(super) enum LineRead {
-    /// A whole line, newline included.
-    Line,
-    /// The other end closed the stream, perhaps in the middle of a line.
-    Closed,
-    /// More than `MAX_LINE` bytes without a newline.
-    Oversize,
-}
+pub(crate) struct Stream(AsyncFd<Socket>);
 
 impl Stream {
-    pub(super) fn new(socket: Socket) -> Stream {
+    pub(in crate::domain) fn new(socket: Socket) -> Stream {
         Stream(AsyncFd::new(socket).expect("A non-blocking socket registers with the runtime"))
     }
 }
@@ -70,32 +56,5 @@ impl AsyncWrite for Stream {
 
     fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
-    }
-}
-
-/// Reads the rest of the next line of `reader` into `line`. Cancelling it loses nothing, since
-/// what it read stays in `line`, which the caller clears once it has taken the line.
-pub(super) async fn read_line(
-    reader: &mut (impl AsyncBufRead + Unpin),
-    line: &mut Vec<u8>,
-) -> io::Result<LineRead> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            return Ok(LineRead::Closed);
-        }
-
-        let (taken, whole) = match available.iter().position(|byte| *byte == b'\n') {
-            Some(end) => (end + 1, true),
-            None => (available.len(), false),
-        };
-        line.extend_from_slice(&available[..taken]);
-        reader.consume(taken);
-        if whole {
-            return Ok(LineRead::Line);
-        }
-        if line.len() > MAX_LINE {
-            return Ok(LineRead::Oversize);
-        }
     }
 }

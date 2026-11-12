@@ -1,7 +1,7 @@
 use std::{path::Path, time::SystemTime};
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use rmpv::Value;
 use tokio::sync::Mutex;
 
 use super::{
@@ -10,20 +10,15 @@ use super::{
 };
 use crate::{
     domain::{
-        Domain, DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS,
-        shell::{GuestCommand, GuestShell},
+        Domain, DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS, shell::GuestShell,
     },
     testing,
     util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
 };
 
-/// Sends the host's first message back. It then stays connected, since the host drops a message
-/// whose sender closes before the host takes it.
-const ECHO: &str = r#"from channel import Channel
-
-channel = Channel.connect("echo")
-channel.send({"echo": channel.receive()})
-channel.receive()
+/// Sends the host's first message back.
+const ECHO: &str = r#"def run(channel):
+    channel.send({"echo": channel.receive()})
 "#;
 
 #[derive(Default)]
@@ -57,17 +52,7 @@ impl Capability for Echo {
         self.channel = Some(Mutex::new(domain_control.connect_channel("echo")));
     }
 
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
-        let start = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"setsid python3 -B "$0/echo.py" </dev/null >"$1" 2>&1 &"#,
-            PROGRAMS,
-            log,
-        ]);
-
-        shell.run(&start).await?.succeeded()?;
-
+    async fn start(&self, _shell: &mut dyn GuestShell, _log: &str) -> Result<(), Fault> {
         Ok(())
     }
 
@@ -87,14 +72,15 @@ async fn an_added_capability_s_program_echoes_the_host<D: Domain>(specification:
     let (to_guest, from_guest) = &mut *channel;
 
     // Request: the host says hi to the echo program.
-    to_guest.send(json!("hi"));
+    to_guest.send(Value::from("hi"));
 
     // Response: the echo program sends it back.
     let echoed = from_guest.receive().await;
 
     drop(channel);
     vm.kill().await;
-    assert_eq!(echoed, Some(Sent::Message(json!({"echo": "hi"}))));
+    let echo = Value::Map(vec![(Value::from("echo"), Value::from("hi"))]);
+    assert_eq!(echoed, Some(Sent::Message(echo)));
 }
 
 async fn a_file_put_on_the_drive_before_boot_is_in_the_guest<D: Domain>(

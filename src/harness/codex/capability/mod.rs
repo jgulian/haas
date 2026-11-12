@@ -22,18 +22,19 @@ pub(super) struct AppServerProgram;
 
 #[derive(Default)]
 pub(super) struct ExecServerProgram {
-    to_guest: Option<Mutex<CheckpointedSender<Value>>>,
-    from_guest: Option<Mutex<CheckpointedReceiver<Value>>>,
+    to_guest: Option<Mutex<CheckpointedSender<rmpv::Value>>>,
+    from_guest: Option<Mutex<CheckpointedReceiver<rmpv::Value>>>,
 }
 
 impl ExecServerProgram {
+    /// Sends the exec server `message`, which crosses the channel as its JSON text.
     pub(super) async fn send(&self, message: Value) {
         self.to_guest
             .as_ref()
             .expect("The exec server is attached at boot")
             .lock()
             .await
-            .send(message);
+            .send(rmpv::Value::from(message.to_string()));
     }
 
     pub(super) async fn receive(&self) -> Result<Value, Fault> {
@@ -43,7 +44,10 @@ impl ExecServerProgram {
             .expect("The exec server is attached at boot");
 
         match from_guest.lock().await.receive().await {
-            Some(Sent::Message(message)) => Ok(message),
+            Some(Sent::Message(message)) => message
+                .as_str()
+                .and_then(|json| serde_json::from_str(json).ok())
+                .ok_or(Fault::Guest("codex_exec_server: A message that isn't JSON")),
             Some(Sent::Checkpoint) => unreachable!("Nothing checkpoints a channel yet"),
             None => Err(Fault::Guest("codex_exec_server: The channel ended")),
         }
@@ -135,17 +139,8 @@ impl Capability for ExecServerProgram {
         self.from_guest = Some(Mutex::new(from_guest));
     }
 
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
-        let start = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"setsid python3 -B "$0/codex_exec_server.py" </dev/null >"$1" 2>&1 &"#,
-            PROGRAMS,
-            log,
-        ]);
-
-        shell.run(&start).await?.succeeded()?;
-
+    /// Nothing, since the guest's channels start its program.
+    async fn start(&self, _shell: &mut dyn GuestShell, _log: &str) -> Result<(), Fault> {
         Ok(())
     }
 

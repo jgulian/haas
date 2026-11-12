@@ -38,6 +38,7 @@ install() {
 
 if [ "$alpine_ubuntu/cloud.qcow2" -nt "$image/rootfs.ext4" ] || [ "$here/inittab" -nt "$image/rootfs.ext4" ] \
     || [ "$here/stop_processes.py" -nt "$image/rootfs.ext4" ] \
+    || [ "$alpine_ubuntu/msgpack.debugfs" -nt "$image/rootfs.ext4" ] \
     || [ "$image/codex-app-server" -nt "$image/rootfs.ext4" ] || [ "$0" -nt "$image/rootfs.ext4" ]; then
     rm -f "$image/rootfs.ext4.part"
     qemu-img convert -O raw "$alpine_ubuntu/cloud.qcow2" "$image/rootfs.ext4.part"
@@ -48,11 +49,15 @@ if [ "$alpine_ubuntu/cloud.qcow2" -nt "$image/rootfs.ext4" ] || [ "$here/inittab
         install "$here/inittab" /etc/inittab 0100644
         install "$here/stop_processes.py" /usr/local/bin/stop_processes.py 0100644
         install "$image/codex-app-server" /usr/local/bin/codex-app-server 0100755
+        cat "$alpine_ubuntu/msgpack.debugfs"
     } | debugfs -w -f - "$image/rootfs.ext4.part" >/dev/null 2>&1
     debugfs -R "cat /etc/inittab" "$image/rootfs.ext4.part" 2>/dev/null | cmp -s - "$here/inittab"
     debugfs -R "cat /usr/local/bin/stop_processes.py" "$image/rootfs.ext4.part" 2>/dev/null \
         | cmp -s - "$here/stop_processes.py"
     debugfs -R "cat /usr/local/bin/codex-app-server" "$image/rootfs.ext4.part" 2>/dev/null \
         | cmp -s - "$image/codex-app-server"
+    msgpack=$(sed -n 's|^mkdir ||p' "$alpine_ubuntu/msgpack.debugfs")
+    debugfs -R "cat $msgpack/fallback.py" "$image/rootfs.ext4.part" 2>/dev/null \
+        | cmp -s - "$alpine_ubuntu/msgpack/fallback.py"
     mv "$image/rootfs.ext4.part" "$image/rootfs.ext4"
 fi

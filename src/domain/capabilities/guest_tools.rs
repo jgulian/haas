@@ -1,17 +1,21 @@
 //! The tools every guest has, which the rest of the crate runs commands in the guest through. Its
-//! program is put in the guest when the VM is made, and started after each boot.
+//! program is put in the guest when the VM is made, and the guest's channels start it after each
+//! boot.
 //!
-//! Note: The program is `guest_tools.py`, beside this file, and `HostMessage` and the answers are
-//! its messages on the `guest_tools` channel. The host sends one request at a time, and waits for
+//! Note: The program is `guest_tools.py`, beside this file, and these are its messages on the
+//! `guest_tools` channel. The host sends one request at a time, and waits for
 //! its answer, which comes at once, since neither request waits on its command. So between calls
 //! nothing is on its way, and everything about a command stays in the guest, under the ID the
-//! host gave it. Input and output go as base64:
+//! host gave it. Input and output go as bytes:
 //!
 //! ```text
-//! host                    program
-//! shell { id, argv }      started, or refused
-//! io { id, input }        io { output, exit }, or refused
+//! host                                              program
+//! {"type": "shell", "id": 1, "argv": ["ls"]}        {"type": "started"}
+//! {"type": "io", "id": 1, "input": <bytes>}         {"type": "io", "output": <bytes>, "exit": 0}
 //! ```
+//!
+//! An `io` answer's `exit` is nil while the command runs or has output left. Either request can
+//! be answered with `{"type": "refused", "why": "No such file or directory"}` instead.
 //!
 //! Its requests are its own types and have nothing to do with Codex.
 
@@ -27,23 +31,15 @@ use std::{
 };
 
 use async_trait::async_trait;
-use base64::{Engine, prelude::BASE64_STANDARD};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use rmpv::Value;
+use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, time::timeout};
 
 use super::{Capability, SessionControl, SetupKind};
 use crate::{
-    domain::{
-        DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS,
-        shell::{GuestCommand, GuestShell},
-    },
+    domain::{DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS, shell::GuestShell},
     util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
 };
-
-/// The most bytes of input one `io` carries. Base64 makes a line of them about 683 KiB, under the
-/// channel's 1 MiB.
-const MAX_INPUT: usize = 512 * 1024;
 
 /// How long the program has to answer a request before the guest has failed.
 const DEADLINE: Duration = Duration::from_secs(1);
@@ -67,35 +63,57 @@ impl GuestTools {
         assert!(!argv.is_empty(), "A command names its program");
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
-        match self.request(&HostMessage::Shell { id, argv }).await? {
-            ShellAnswer::Started => Ok(Ok(id)),
-            ShellAnswer::Refused(why) => Ok(Err(Refused(why))),
+        let argv = argv.iter().map(|&argument| Value::from(argument)).collect();
+        let request = Value::Map(vec![
+            (Value::from("type"), Value::from("shell")),
+            (Value::from("id"), Value::from(id)),
+            (Value::from("argv"), Value::Array(argv)),
+        ]);
+        let answer = match self.request(request).await? {
+            Ok(answer) => answer,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        if answer["type"].as_str() != Some("started") {
+            return Err(unexpected_answer());
         }
+
+        Ok(Ok(id))
     }
 
     /// Gives command `id` `input`, and answers with what it printed since the last call. Once
     /// that's all of it and the command exited, the answer has its exit, and the program forgets
     /// `id`.
     pub(crate) async fn io(&self, id: u64, input: &[u8]) -> Result<Result<Io, Refused>, Fault> {
-        assert!(
-            input.len() <= MAX_INPUT,
-            "An io's input fits in one message"
-        );
-        let input = BASE64_STANDARD.encode(input);
-
-        match self.request(&HostMessage::Io { id, input: &input }).await? {
-            IoAnswer::Io(IoMessage { output, exit }) => {
-                let output = BASE64_STANDARD
-                    .decode(output)
-                    .map_err(|_| Fault::Guest("guest_tools: Output that isn't base64"))?;
-
-                Ok(Ok(Io { output, exit }))
-            }
-            IoAnswer::Refused(why) => Ok(Err(Refused(why))),
+        let request = Value::Map(vec![
+            (Value::from("type"), Value::from("io")),
+            (Value::from("id"), Value::from(id)),
+            (Value::from("input"), Value::from(input)),
+        ]);
+        let answer = match self.request(request).await? {
+            Ok(answer) => answer,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        if answer["type"].as_str() != Some("io") {
+            return Err(unexpected_answer());
         }
+        let output = answer["output"].as_slice().ok_or_else(unexpected_answer)?;
+        let exit = match &answer["exit"] {
+            Value::Nil => None,
+            Value::Integer(exit) => {
+                let exit = exit.as_i64().ok_or_else(unexpected_answer)?;
+                Some(i32::try_from(exit).map_err(|_| unexpected_answer())?)
+            }
+            _ => return Err(unexpected_answer()),
+        };
+
+        Ok(Ok(Io {
+            output: output.to_vec(),
+            exit,
+        }))
     }
 
-    async fn request<T: DeserializeOwned>(&self, request: &HostMessage<'_>) -> Result<T, Fault> {
+    /// Sends `request`, and gives the program's answer to it, or why the program refused.
+    async fn request(&self, request: Value) -> Result<Result<Value, Refused>, Fault> {
         let mut channel = self
             .channel
             .as_ref()
@@ -104,7 +122,6 @@ impl GuestTools {
             .await;
         let (to_guest, from_guest) = &mut *channel;
         let not_cancelled = NotCancelled;
-        let request = serde_json::to_value(request).expect("A host message is JSON");
         to_guest.send(request);
         let answer = timeout(DEADLINE, from_guest.receive()).await;
         mem::forget(not_cancelled);
@@ -115,8 +132,12 @@ impl GuestTools {
             unreachable!("Nothing checkpoints a channel yet");
         };
 
-        serde_json::from_value(answer)
-            .map_err(|_| Fault::Guest("guest_tools: A message that isn't the expected one"))
+        if answer["type"].as_str() == Some("refused") {
+            let why = answer["why"].as_str().ok_or_else(unexpected_answer)?;
+            return Ok(Err(Refused(why.to_owned())));
+        }
+
+        Ok(Ok(answer))
     }
 }
 
@@ -152,18 +173,8 @@ impl Capability for GuestTools {
         }
     }
 
-    /// Starts the program as root, after a boot.
-    async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
-        let start = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"setsid python3 -B "$0/guest_tools.py" </dev/null >"$1" 2>&1 &"#,
-            PROGRAMS,
-            log,
-        ]);
-
-        shell.run(&start).await?.succeeded()?;
-
+    /// Nothing, since the guest's channels start its program.
+    async fn start(&self, _shell: &mut dyn GuestShell, _log: &str) -> Result<(), Fault> {
         Ok(())
     }
 
@@ -183,7 +194,7 @@ pub(crate) struct GuestToolsSave {
 }
 
 /// What a command printed, stdout and stderr together, and its exit, which is 128 plus the signal
-/// for a command a signal killed.
+/// for a command a signal killed. It's also the program's `io` answer.
 pub(crate) struct Io {
     pub(crate) output: Vec<u8>,
     pub(crate) exit: Option<i32>,
@@ -205,40 +216,7 @@ impl Drop for NotCancelled {
     }
 }
 
-/// What the host asks the program.
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum HostMessage<'a> {
-    Shell {
-        id: u64,
-        argv: &'a [&'a str],
-    },
-    /// Its input is base64.
-    Io {
-        id: u64,
-        input: &'a str,
-    },
-}
-
-/// The answer to a `Shell`.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ShellAnswer {
-    Started,
-    Refused(String),
-}
-
-/// The answer to an `Io`.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum IoAnswer {
-    Io(IoMessage),
-    Refused(String),
-}
-
-/// An `Io` as the program sends it, its output in base64.
-#[derive(Deserialize)]
-struct IoMessage {
-    output: String,
-    exit: Option<i32>,
+/// The fault of a guest whose program answered with something that isn't an answer.
+fn unexpected_answer() -> Fault {
+    Fault::Guest("guest_tools: An answer that isn't the expected one")
 }

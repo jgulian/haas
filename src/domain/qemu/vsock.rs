@@ -9,7 +9,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::domain::Fault;
+use crate::domain::{Fault, channel::Stream};
 
 /// The vsock address that listens on every CID of the host.
 const ANY_CID: u32 = u32::MAX;
@@ -19,14 +19,14 @@ const ANY_CID: u32 = u32::MAX;
 const LOWEST_CID: u32 = 1024;
 
 /// A VM's vsock CID, and a listener that only accepts connections from it.
-pub(crate) struct VsockListener {
-    pub(crate) cid: u32,
+pub(super) struct VsockListener {
+    pub(super) cid: u32,
 }
 
 impl VsockListener {
     /// Before QEMU starts. It draws a CID whose port is free on this host, and listens on it
     /// until the connections it returns are dropped.
-    pub(crate) fn listen() -> Result<(VsockListener, mpsc::Receiver<Socket>), Fault> {
+    pub(super) fn listen() -> Result<(VsockListener, mpsc::Receiver<Stream>), Fault> {
         let (cid, socket) = loop {
             let cid = fastrand::u32(LOWEST_CID..ANY_CID);
             let socket = Socket::new(Domain::VSOCK, Type::STREAM, None)
@@ -54,7 +54,7 @@ impl VsockListener {
 
 /// Hands every connection to `listener` whose peer is `cid` to `accepted`, until `accepted` is
 /// closed, so another guest on the host can't speak for this one.
-async fn accept(listener: AsyncFd<Socket>, cid: u32, accepted: mpsc::Sender<Socket>) {
+async fn accept(listener: AsyncFd<Socket>, cid: u32, accepted: mpsc::Sender<Stream>) {
     loop {
         let connection = tokio::select! {
             connection = listener.async_io(Interest::READABLE, |listener| listener.accept()) => {
@@ -76,7 +76,7 @@ async fn accept(listener: AsyncFd<Socket>, cid: u32, accepted: mpsc::Sender<Sock
         socket
             .set_nonblocking(true)
             .expect("An accepted socket can be made non-blocking");
-        if accepted.send(socket).await.is_err() {
+        if accepted.send(Stream::new(socket)).await.is_err() {
             return;
         }
     }

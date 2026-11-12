@@ -12,10 +12,11 @@ mod qmp;
 mod ram;
 mod save;
 mod specification;
+mod vsock;
 
 use std::{path::Path, sync::Arc, time::SystemTime};
 
-use serde_json::Value;
+use rmpv::Value;
 use tokio::{process::Child, sync::Mutex};
 
 use self::{
@@ -26,6 +27,7 @@ use self::{
     qmp::{Cont, Qmp, QueryStatus, Quit, Stop},
     ram::{GuestRam, RamImage, RamPages},
     save::{QemuVersion, SaveImages, migration},
+    vsock::VsockListener,
 };
 pub(crate) use self::{
     save::SaveManifest,
@@ -34,7 +36,7 @@ pub(crate) use self::{
 use super::{
     Domain, DomainControl, DomainDrive, DomainMetadata, DomainState, Fault,
     capabilities::{Capabilities, Capability},
-    channel::{Channels, vsock::VsockListener},
+    channel::Channels,
     disk::Drive,
     set_clock,
     shell::{ConsoleShell, GuestCommand, GuestShell},
@@ -175,8 +177,8 @@ impl Domain for QemuVm {
         }
         self.disk.drive.set_online(true);
         let ram = GuestRam::create(self.spec.ram_bytes())?;
-        let (vsock, connections) = VsockListener::listen()?;
-        self.control.channels.route(connections);
+        let (vsock, streams) = VsockListener::listen()?;
+        self.control.channels.connect(streams);
         let (qmp, qemus_qmp) = socket_pair();
         let (console, qemus_console) = socket_pair();
         let child = QemuCommand::boot(
@@ -193,7 +195,7 @@ impl Domain for QemuVm {
         self.disk.track(&qmp).await?;
         let mut shell = ConsoleShell::start(console).await?;
         set_clock(&mut shell, at).await?;
-        Channels::install(&mut shell).await?;
+        self.control.channels.start(&mut shell, GUEST_LOG).await?;
         self.capabilities.start(&mut shell, GUEST_LOG).await?;
 
         self.state = QemuState::Running(Box::new(RunningQemu {
