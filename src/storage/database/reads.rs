@@ -78,4 +78,13 @@ impl Database {
 
         config
     }
+
+    /// The session `instance` belongs to.
+    pub(crate) async fn instance_session(&self, instance: i64) -> i64 {
+        query_scalar("SELECT session FROM instances WHERE id = $1")
+            .bind(instance)
+            .fetch_one(&self.pool)
+            .await
+            .expect("Postgres is reachable")
+    }
 }

@@ -10,7 +10,7 @@ use super::{
     participant::{Manager, Participant},
 };
 use crate::{
-    coordinator::leasing::Lease,
+    coordinator::leasing::{AgentId, Lease, LeaseTarget},
     domain::{Capabilities, Domain, Fault, FirecrackerSpecification, FirecrackerVm},
     harness::{
         Codex, EXEC_SERVER, FromHarness, Harness as _, HarnessConfiguration, ToHarness,
@@ -27,6 +27,7 @@ pub(super) struct HarnessManager {
 
 /// An agent's VM and the harness running in it.
 pub(super) struct Harness {
+    agent: AgentId,
     image: PathBuf,
     configuration: HarnessConfiguration,
     model_request_handler: ModelRequestHandler,
@@ -50,9 +51,13 @@ impl Manager for HarnessManager {
     type Participant = Harness;
 
     async fn create(&self, lease: &Lease) -> Harness {
+        let LeaseTarget::Agent(agent) = lease.target() else {
+            unreachable!("A harness worker leases only agents");
+        };
         let metadata = lease.session_metadata().await;
 
         Harness {
+            agent,
             image: self.image.clone(),
             configuration: HarnessConfiguration {
                 model: metadata.harness_model,
@@ -98,6 +103,10 @@ impl Participant for Harness {
             .await;
         let (mut to_workspace, mut from_workspace) =
             participant_controller.tunnel(EXEC_SERVER).await;
+        let database = participant_controller.database();
+        let session = database.instance_session(self.agent.0 as i64).await;
+        // A booted harness hasn't been given any of its session's requests yet.
+        let mut send_message_requests = database.listen_for_send_message_requests(session, 0).await;
         let (inbox_sender, mut inbox) = mpsc::unbounded_channel();
         let (requests, mut from_harness) = mpsc::unbounded_channel();
         let client = Client::new();
@@ -110,6 +119,11 @@ impl Participant for Harness {
                 Some((call, response)) = model_calls.next() => {
                     inbox_sender
                         .send(ToHarness::ModelAnswer { call, response })
+                        .expect("Codex's inbox stays open while it runs");
+                }
+                request = send_message_requests.next() => {
+                    inbox_sender
+                        .send(ToHarness::UserMessage(request.message))
                         .expect("Codex's inbox stays open while it runs");
                 }
                 () = participant_controller.run() => {

@@ -105,6 +105,11 @@ impl Lease {
         self.metadata.target
     }
 
+    /// The database of the worker holding this lease.
+    pub(crate) fn database(&self) -> &Database {
+        &self.worker.database
+    }
+
     pub(crate) async fn session_metadata(&self) -> SessionMetadata {
         self.worker
             .database

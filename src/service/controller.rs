@@ -6,6 +6,7 @@ use rmpv::Value;
 use crate::{
     coordinator::leasing::{EndReason, Lease},
     domain::Fault,
+    storage::database::Database,
     util::{
         bridge::Bridge,
         checkpoint_queue::{self, CheckpointedReceiver, CheckpointedSender},
@@ -24,6 +25,11 @@ impl Controller {
             lease,
             bridges: Vec::new(),
         }
+    }
+
+    /// [`Lease::database`] of the lease this controller holds.
+    pub(super) fn database(&self) -> &Database {
+        self.lease.database()
     }
 
     pub(super) async fn request_checkpoint(&self, frozen: bool) -> Result<(), Fault> {

@@ -8,6 +8,7 @@ use sqlx::{query_as, query_scalar, types::Json};
 use super::{
     Database,
     leases::{InstanceConfig, InstanceKind, ModelRequestHandler, SessionMetadata},
+    send_message_requests::{SendMessageRequest, UserMessage},
     streams::StreamSide,
 };
 use crate::{
@@ -409,4 +410,56 @@ async fn restoring_a_frozen_session_unfreezes_it() {
         .await
         .unwrap();
     assert!(!frozen);
+}
+
+#[tokio::test]
+async fn a_listener_gives_each_request_after_its_own_in_order() {
+    // Setup
+    let test_database = TestDatabase::create().await;
+    let database = Database::connect(test_database.connect_options.clone()).await;
+    let session: i64 = query_scalar(
+        r#"INSERT INTO sessions (metadata) VALUES ('{"harness_model": "open-test-model", "context_window": 272000, "tools": [], "model_request_handler": {"remote": {"url": "http://localhost/v1/responses", "credentials": "test"}}}') RETURNING id"#,
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    let before = database
+        .add_send_message_request(session, &UserMessage::Interrupt)
+        .await
+        .unwrap();
+    let mut listener = database
+        .listen_for_send_message_requests(session, before)
+        .await;
+    let steer = UserMessage::Steer {
+        text: "hello".into(),
+        interrupt: true,
+    };
+
+    // Execution
+    let (heard, (second, third)) = tokio::join!(
+        async { (listener.next().await, listener.next().await) },
+        async {
+            let second = database.add_send_message_request(session, &steer).await;
+            let third = database
+                .add_send_message_request(session, &UserMessage::Interrupt)
+                .await;
+
+            (second.unwrap(), third.unwrap())
+        },
+    );
+
+    // Checks
+    assert_eq!(
+        heard,
+        (
+            SendMessageRequest {
+                id: second,
+                message: steer,
+            },
+            SendMessageRequest {
+                id: third,
+                message: UserMessage::Interrupt,
+            },
+        )
+    );
 }

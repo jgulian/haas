@@ -6,7 +6,10 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use super::open_responses;
-use crate::domain::{Capabilities, Domain, Fault};
+use crate::{
+    domain::{Capabilities, Domain, Fault},
+    storage::database::send_message_requests::UserMessage,
+};
 
 pub(super) const ROOT_AGENT_THREAD: u64 = 0;
 
@@ -86,11 +89,7 @@ pub(crate) enum MetadataUpdate {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum ToHarness {
-    Message {
-        text: String,
-        interrupt: bool,
-    },
-    Interrupt,
+    UserMessage(UserMessage),
     ModelAnswer {
         call: u64,
         response: open_responses::Response,

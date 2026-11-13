@@ -1,6 +1,7 @@
 //! The HTTP API that users reach HaaS through.
 
 mod create_session;
+mod send_message;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -12,6 +13,7 @@ use axum::{
 use tokio::net::TcpListener;
 
 use create_session::create_session;
+use send_message::send_message;
 
 use crate::storage::database::{self, Database};
 
@@ -44,6 +46,7 @@ pub(crate) async fn serve(address: SocketAddr) {
     let router = Router::new()
         .route("/", get(hello))
         .route("/sessions", post(create_session))
+        .route("/sessions/{session}/messages", post(send_message))
         .with_state(state);
 
     axum::serve(listener, router)

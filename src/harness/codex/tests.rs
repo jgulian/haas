@@ -2,9 +2,12 @@ use rstest::{fixture, rstest};
 use serde_json::{Value, json};
 
 use super::Codex;
-use crate::harness::{
-    open_responses,
-    standard::{FromHarness, HarnessFault, ToHarness, tests::RunningHarness},
+use crate::{
+    harness::{
+        open_responses,
+        standard::{FromHarness, HarnessFault, ToHarness, tests::RunningHarness},
+    },
+    storage::database::send_message_requests::UserMessage,
 };
 
 #[fixture]
@@ -41,10 +44,10 @@ async fn a_command_the_model_runs_goes_to_the_exec_server(
     #[future(awt)] mut codex: RunningHarness,
 ) {
     // Request: the user asks Codex to run a command.
-    codex.send(ToHarness::Message {
+    codex.send(ToHarness::UserMessage(UserMessage::Steer {
         text: "Run echo hi".into(),
         interrupt: false,
-    });
+    }));
 
     // Request: Codex calls the model, once its exec server has answered its setup.
     let FromHarness::ModelCall { call, .. } = codex.next_request().await else {
@@ -88,10 +91,10 @@ async fn a_command_the_model_runs_goes_to_the_exec_server(
 #[tokio::test]
 async fn a_model_call_asks_for_the_configured_model(#[future(awt)] mut codex: RunningHarness) {
     // Request: the user asks Codex to say hi.
-    codex.send(ToHarness::Message {
+    codex.send(ToHarness::UserMessage(UserMessage::Steer {
         text: "Say hi".into(),
         interrupt: false,
-    });
+    }));
 
     // Request: Codex calls the model.
     let FromHarness::ModelCall { request, .. } = codex.next_request().await else {

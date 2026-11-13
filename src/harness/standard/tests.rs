@@ -12,6 +12,7 @@ use super::{
 use crate::{
     domain::{Capabilities, Domain, FirecrackerSpecification, FirecrackerVm},
     harness::{codex::tests::codex, open_responses},
+    storage::database::send_message_requests::UserMessage,
     testing,
 };
 
@@ -24,10 +25,10 @@ async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn(
     mut harness: RunningHarness,
 ) {
     // Request: the user asks the harness to say hi.
-    harness.send(ToHarness::Message {
+    harness.send(ToHarness::UserMessage(UserMessage::Steer {
         text: "Say hi".into(),
         interrupt: false,
-    });
+    }));
 
     // Request: the harness calls the model.
     let FromHarness::ModelCall {
@@ -38,7 +39,7 @@ async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn(
     };
 
     // Request: the user interrupts the turn.
-    harness.send(ToHarness::Interrupt);
+    harness.send(ToHarness::UserMessage(UserMessage::Interrupt));
 
     // Response: the harness ends its turn.
     let ended = harness.next_request().await;
@@ -77,10 +78,10 @@ async fn a_second_model_call_carries_the_first_message_and_its_answer(
     let mut model_requests = Vec::new();
     for (message, answer) in [("Say hi", "hi"), ("Say bye", "bye")] {
         // Request: the user sends the message.
-        harness.send(ToHarness::Message {
+        harness.send(ToHarness::UserMessage(UserMessage::Steer {
             text: message.into(),
             interrupt: false,
-        });
+        }));
 
         // Request: the harness calls the model.
         let FromHarness::ModelCall { call, request, .. } = harness.next_request().await else {
@@ -191,10 +192,10 @@ async fn a_client_tool_s_result_goes_back_to_the_model(
     });
 
     // Request: the user asks for a sum.
-    harness.send(ToHarness::Message {
+    harness.send(ToHarness::UserMessage(UserMessage::Steer {
         text: "What's 2 + 3?".into(),
         interrupt: false,
-    });
+    }));
 
     // Request: the harness calls the model.
     let FromHarness::ModelCall { call, .. } = harness.next_request().await else {

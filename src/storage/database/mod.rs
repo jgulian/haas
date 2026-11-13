@@ -8,6 +8,7 @@ mod checkpoints;
 pub(crate) mod leases;
 pub(crate) mod reads;
 mod restores;
+pub(crate) mod send_message_requests;
 pub(crate) mod streams;
 mod workers;
 

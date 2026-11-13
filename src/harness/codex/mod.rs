@@ -25,9 +25,12 @@ use super::{
         ROOT_AGENT_THREAD, ToHarness,
     },
 };
-use crate::domain::{
-    Capabilities, Destination, Domain, Fault, HttpRequest, Match, NetworkRelay, RelayStream, Route,
-    Routed,
+use crate::{
+    domain::{
+        Capabilities, Destination, Domain, Fault, HttpRequest, Match, NetworkRelay, RelayStream,
+        Route, Routed,
+    },
+    storage::database::send_message_requests::UserMessage,
 };
 
 pub(crate) use self::capability::ExecServerProgram;
@@ -222,13 +225,15 @@ impl Harness for Codex {
                     });
                 }
                 message = inbox.recv() => match message {
-                    Some(ToHarness::Message { text, interrupt }) => {
+                    Some(ToHarness::UserMessage(UserMessage::Steer { text, interrupt })) => {
                         if interrupt {
                             self.interrupt().await?;
                         }
                         self.send(&text).await?
                     }
-                    Some(ToHarness::Interrupt) => self.interrupt().await?,
+                    Some(ToHarness::UserMessage(UserMessage::Interrupt)) => {
+                        self.interrupt().await?
+                    }
                     Some(ToHarness::ModelAnswer { call, response }) => {
                         self.answer_model_call(relay, call, response)
                     }
