@@ -20,7 +20,8 @@ CREATE TYPE checkpoint_status AS ENUM ('taking', 'committed', 'abandoned');
 CREATE TABLE checkpoints (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session BIGINT NOT NULL REFERENCES sessions,
-    file_store_base_location TEXT NOT NULL,
+    file_store_base_location TEXT NOT NULL
+        GENERATED ALWAYS AS (session::TEXT || '/checkpoint/' || id::TEXT) STORED,
     status checkpoint_status NOT NULL DEFAULT 'taking',
     resume_at TIMESTAMPTZ
 );

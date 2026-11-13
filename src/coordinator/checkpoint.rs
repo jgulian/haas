@@ -9,16 +9,13 @@ use std::time::SystemTime;
 
 use super::leasing::{CheckpointError, Lease};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct CheckpointId(pub(crate) u64);
-
 pub(crate) struct Checkpoint<'lease> {
     lease: &'lease mut Lease,
-    id: CheckpointId,
+    id: i64,
 }
 
 impl<'lease> Checkpoint<'lease> {
-    pub(super) fn new(lease: &'lease mut Lease, id: CheckpointId) -> Self {
+    pub(super) fn new(lease: &'lease mut Lease, id: i64) -> Self {
         Checkpoint { lease, id }
     }
 
@@ -26,7 +23,7 @@ impl<'lease> Checkpoint<'lease> {
         unimplemented!("frozen: this tree has no storage::database to read it from");
     }
 
-    pub(crate) async fn finish(self) -> Result<Option<SystemTime>, CheckpointError> {
-        self.lease.register_checkpoint(self.id).await
+    pub(crate) async fn finish(self, paused_at: SystemTime) -> Result<(), CheckpointError> {
+        self.lease.register_checkpoint(self.id, paused_at).await
     }
 }

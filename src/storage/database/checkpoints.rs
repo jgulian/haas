@@ -1,9 +1,36 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use sqlx::{Type, postgres::PgListener, query, query_as, query_scalar};
+use futures_util::{Stream, StreamExt};
+use serde::Deserialize;
+use sqlx::{Type, postgres::PgListener, query, query_scalar};
 
-use super::{Database, leases::NOTIFY_SESSION_CHANGED, wait_for_session_notification};
+use super::Database;
 use crate::coordinator::leasing::CheckpointError;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) enum CheckpointEvent {
+    Requested {
+        session: i64,
+        checkpoint: i64,
+        frozen: bool,
+        file_store_base_location: String,
+    },
+    Committed {
+        session: i64,
+        checkpoint: i64,
+        frozen: bool,
+        resume_at: SystemTime,
+    },
+}
+
+impl CheckpointEvent {
+    pub(crate) fn session(&self) -> i64 {
+        match self {
+            CheckpointEvent::Requested { session, .. }
+            | CheckpointEvent::Committed { session, .. } => *session,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Type)]
 #[sqlx(type_name = "checkpoint_status", rename_all = "lowercase")]
@@ -13,46 +40,34 @@ enum CheckpointStatus {
     Abandoned,
 }
 
-/// A listener on one session's changes, such as its checkpoints committing or being abandoned.
-pub(crate) struct SessionListener {
-    listener: PgListener,
-    session: i64,
-}
-
 impl Database {
-    /// A listener on `session`'s changes.
-    pub(crate) async fn listen_for_session_changes(&self, session: i64) -> SessionListener {
-        let mut listener = PgListener::connect_with(&self.pool)
-            .await
-            .expect("Postgres is reachable");
-        listener
-            .listen("session_changed")
-            .await
-            .expect("Postgres is reachable");
-
-        SessionListener { listener, session }
-    }
-
-    pub(crate) async fn request_checkpoint(
-        &self,
-        session: i64,
-        frozen: bool,
-        file_store_base_location: &str,
-    ) {
+    pub(crate) async fn request_checkpoint(&self, session: i64, frozen: bool) {
         query(
             "WITH frozen_session AS (
                  UPDATE sessions SET frozen = TRUE WHERE id = $1 AND $2
              ),
              requested_checkpoint AS (
-                 INSERT INTO checkpoints (session, file_store_base_location)
-                 VALUES ($1, $3)
+                 INSERT INTO checkpoints (session)
+                 VALUES ($1)
                  ON CONFLICT (session) WHERE status = 'taking' DO NOTHING
+                 RETURNING id, file_store_base_location
              )
-             SELECT pg_notify('session_changed', $1::TEXT)",
+             SELECT pg_notify(
+                 'checkpoint',
+                 json_build_object(
+                     'Requested',
+                     json_build_object(
+                         'session', $1::BIGINT,
+                         'checkpoint', id,
+                         'frozen', $2::BOOLEAN,
+                         'file_store_base_location', file_store_base_location
+                     )
+                 )::TEXT
+             )
+             FROM requested_checkpoint",
         )
         .bind(session)
         .bind(frozen)
-        .bind(file_store_base_location)
         .execute(&self.pool)
         .await
         .expect("Postgres is reachable");
@@ -65,7 +80,13 @@ impl Database {
         instance: i64,
         fence: i64,
         checkpoint: i64,
+        paused_at: SystemTime,
     ) -> Result<(), CheckpointError> {
+        let paused_at_micros = paused_at
+            .duration_since(UNIX_EPOCH)
+            .expect("A participant pauses after the Unix epoch")
+            .as_micros() as i64;
+
         let mut transaction = self.pool.begin().await.expect("Postgres is reachable");
 
         let current_fence: i64 =
@@ -97,75 +118,79 @@ impl Database {
             .await
             .expect("Postgres is reachable");
 
-        let committed_session: Option<i64> = query_scalar(
+        query(
             "UPDATE checkpoints
-             SET status = 'committed', resume_at = now()
-             WHERE id = $1
-                 AND status = 'taking'
-                 AND NOT EXISTS (
-                     SELECT FROM instances
-                     WHERE instances.session = checkpoints.session
-                         AND instances.ended_reason IS NULL
-                         AND instances.last_checkpoint IS DISTINCT FROM checkpoints.id
-                 )
-             RETURNING session",
+             SET resume_at = GREATEST(
+                 resume_at,
+                 'epoch'::TIMESTAMPTZ + $2::BIGINT * INTERVAL '1 microsecond'
+             )
+             WHERE id = $1",
         )
         .bind(checkpoint)
-        .fetch_optional(&mut *transaction)
+        .bind(paused_at_micros)
+        .execute(&mut *transaction)
         .await
         .expect("Postgres is reachable");
 
-        if let Some(session) = committed_session {
-            query(NOTIFY_SESSION_CHANGED)
-                .bind(session.to_string())
-                .execute(&mut *transaction)
-                .await
-                .expect("Postgres is reachable");
-        }
+        query(
+            "WITH committed_checkpoint AS (
+                 UPDATE checkpoints
+                 SET status = 'committed'
+                 WHERE id = $1
+                     AND status = 'taking'
+                     AND NOT EXISTS (
+                         SELECT FROM instances
+                         WHERE instances.session = checkpoints.session
+                             AND instances.ended_reason IS NULL
+                             AND instances.last_checkpoint IS DISTINCT FROM checkpoints.id
+                     )
+                 RETURNING session, resume_at
+             )
+             SELECT pg_notify(
+                 'checkpoint',
+                 json_build_object(
+                     'Committed',
+                     json_build_object(
+                         'session', sessions.id,
+                         'checkpoint', $1::BIGINT,
+                         'frozen', sessions.frozen,
+                         'resume_at', json_build_object(
+                             'secs_since_epoch', floor(EXTRACT(EPOCH FROM resume_at))::BIGINT,
+                             'nanos_since_epoch',
+                                 (EXTRACT(EPOCH FROM resume_at) % 1 * 1000000000)::BIGINT
+                         )
+                     )
+                 )::TEXT
+             )
+             FROM committed_checkpoint
+             JOIN sessions ON sessions.id = committed_checkpoint.session",
+        )
+        .bind(checkpoint)
+        .execute(&mut *transaction)
+        .await
+        .expect("Postgres is reachable");
 
         transaction.commit().await.expect("Postgres is reachable");
 
         Ok(())
     }
-}
 
-impl SessionListener {
-    /// Waits until `checkpoint` commits or is abandoned. Once it commits, it answers with when the
-    /// session resumes from it, or with nothing if the session froze at it. It misses neither,
-    /// since it listens before it reads.
-    pub(crate) async fn checkpoint_outcome(
-        &mut self,
-        checkpoint: i64,
-    ) -> Result<Option<SystemTime>, CheckpointError> {
-        loop {
-            let (status, resume_at_micros, frozen): (CheckpointStatus, Option<i64>, bool) =
-                query_as(
-                    "SELECT
-                         checkpoint.status,
-                         (EXTRACT(EPOCH FROM checkpoint.resume_at) * 1000000)::BIGINT,
-                         session.frozen
-                     FROM checkpoints AS checkpoint
-                     JOIN sessions AS session ON session.id = checkpoint.session
-                     WHERE checkpoint.id = $1",
-                )
-                .bind(checkpoint)
-                .fetch_one(&mut self.listener)
-                .await
-                .expect("Postgres is reachable");
+    pub(crate) async fn listen_for_checkpoint_events(
+        &self,
+    ) -> impl Stream<Item = CheckpointEvent> + Unpin + use<> {
+        let mut listener = PgListener::connect_with(&self.pool)
+            .await
+            .expect("Postgres is reachable");
+        listener
+            .listen("checkpoint")
+            .await
+            .expect("Postgres is reachable");
 
-            match status {
-                CheckpointStatus::Taking => {
-                    wait_for_session_notification(&mut self.listener, self.session).await
-                }
-                CheckpointStatus::Committed => {
-                    let resume_at_micros =
-                        resume_at_micros.expect("A committed checkpoint has its resume time");
-                    let resume_at = UNIX_EPOCH + Duration::from_micros(resume_at_micros as u64);
+        listener.into_stream().map(|notification| {
+            let notification = notification.expect("Postgres is reachable");
 
-                    return Ok((!frozen).then_some(resume_at));
-                }
-                CheckpointStatus::Abandoned => return Err(CheckpointError::Abandoned),
-            }
-        }
+            serde_json::from_str(notification.payload())
+                .expect("A checkpoint notification holds a checkpoint event")
+        })
     }
 }

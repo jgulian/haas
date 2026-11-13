@@ -4,19 +4,19 @@
 use std::time::{Duration, SystemTime};
 
 use tokio::{
-    sync::mpsc::{Receiver, Sender},
+    sync::{
+        Mutex,
+        mpsc::{Receiver, Sender},
+    },
     time::{Instant, interval_at},
 };
 
-use super::{
-    checkpoint::{Checkpoint, CheckpointId},
-    registry::WorkerHandle,
-    transport::StreamFull,
-};
+use super::{checkpoint::Checkpoint, registry::WorkerHandle, transport::StreamFull};
 use crate::{
     service::tunnel::{Tunnel, TunnelMessage},
     storage::database::{
         Database,
+        checkpoints::CheckpointEvent,
         leases::{InstanceConfig, LEASE_DURATION, SessionMetadata},
         streams::StreamSide,
     },
@@ -47,12 +47,7 @@ impl LeaseTarget {
 
 pub(crate) enum LeaseEvent {
     /// Take a local checkpoint. Every message before this event is already in the checkpoint state.
-    Checkpoint {
-        id: CheckpointId,
-        frozen: bool,
-    },
-    /// Delete every save up to and including this checkpoint.
-    DeleteSaves(CheckpointId),
+    Checkpoint(CheckpointEvent),
     Lost,
 }
 
@@ -79,7 +74,7 @@ struct LeaseMetadata {
     session: i64,
     target: LeaseTarget,
     fence: u64,
-    events: Receiver<LeaseEvent>,
+    events: Mutex<Receiver<LeaseEvent>>,
 }
 
 impl Lease {
@@ -96,7 +91,7 @@ impl Lease {
                 session,
                 target,
                 fence,
-                events,
+                events: Mutex::new(events),
             },
         }
     }
@@ -124,28 +119,27 @@ impl Lease {
             .await
     }
 
-    pub(crate) async fn next(&mut self) -> LeaseEvent {
-        self.metadata
-            .events
+    pub(crate) async fn next(&self) -> LeaseEvent {
+        let mut events = self.metadata.events.lock().await;
+
+        events
             .recv()
             .await
             .expect("A held lease's events never stop")
     }
 
     /// The checkpoint this lease's session is taking, if there is one.
-    pub(crate) async fn taking_checkpoint(&self) -> Option<CheckpointId> {
+    pub(crate) async fn taking_checkpoint(&self) -> Option<i64> {
         let lease_state = self
             .worker
             .database
             .lease_state(self.metadata.target.instance_id())
             .await;
 
-        lease_state
-            .taking_checkpoint
-            .map(|checkpoint| CheckpointId(checkpoint as u64))
+        lease_state.taking_checkpoint
     }
 
-    pub(crate) fn start_checkpoint(&mut self, id: CheckpointId) -> Checkpoint<'_> {
+    pub(crate) fn start_checkpoint(&mut self, id: i64) -> Checkpoint<'_> {
         Checkpoint::new(self, id)
     }
 
@@ -171,31 +165,27 @@ impl Lease {
         }
     }
 
-    pub(crate) async fn request_checkpoint(&mut self, frozen: bool) {
-        unimplemented!("request_checkpoint: this tree has no storage::database to store it in");
+    pub(crate) async fn request_checkpoint(&self, frozen: bool) {
+        self.worker
+            .database
+            .request_checkpoint(self.metadata.session, frozen)
+            .await;
     }
 
-    /// Registers this lease's part of checkpoint `id`, then waits for its outcome
-    /// ([`checkpoint_outcome`](crate::storage::database::checkpoints::SessionListener::checkpoint_outcome)).
-    pub(super) async fn register_checkpoint(
-        &mut self,
-        id: CheckpointId,
-    ) -> Result<Option<SystemTime>, CheckpointError> {
-        let database = &self.worker.database;
-        let checkpoint = id.0 as i64;
-        let mut session_changes = database
-            .listen_for_session_changes(self.metadata.session)
-            .await;
-
-        database
+    pub(crate) async fn register_checkpoint(
+        &self,
+        id: i64,
+        paused_at: SystemTime,
+    ) -> Result<(), CheckpointError> {
+        self.worker
+            .database
             .register_checkpoint(
                 self.metadata.target.instance_id(),
                 self.metadata.fence as i64,
-                checkpoint,
+                id,
+                paused_at,
             )
-            .await?;
-
-        session_changes.checkpoint_outcome(checkpoint).await
+            .await
     }
 
     pub(crate) async fn end(self, reason: EndReason) {

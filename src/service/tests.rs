@@ -69,8 +69,10 @@ async fn a_workspace_and_its_agent_send_to_each_other_through_a_tunnel() {
     let harness_worker = harness_coordinator
         .register(WorkerKind::Harness { slots: 1 })
         .await;
-    let mut workspace_controller = Controller::new(workspace_worker.next().await);
-    let mut harness_controller = Controller::new(harness_worker.next().await);
+    let workspace_lease = workspace_worker.next().await;
+    let harness_lease = harness_worker.next().await;
+    let mut workspace_controller = Controller::new(&workspace_lease);
+    let mut harness_controller = Controller::new(&harness_lease);
 
     // Execution
     let ((mut to_harness, mut from_harness), (mut to_workspace, mut from_workspace)) = tokio::join!(

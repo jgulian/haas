@@ -13,7 +13,6 @@ use crate::{
 };
 
 const NOTIFY_FREE_LEASE: &str = "SELECT pg_notify('free_lease', '')";
-pub(super) const NOTIFY_SESSION_CHANGED: &str = "SELECT pg_notify('session_changed', $1)";
 
 pub(crate) const LEASE_DURATION: Duration = Duration::from_secs(3 * 60);
 
@@ -112,16 +111,16 @@ pub(crate) struct TakenLease {
 }
 
 impl Database {
-    /// Adds a session, already taking its first checkpoint under `sessions/{session}/checkpoints/0`,
-    /// which each of its instances registers in once it's booted.
+    /// Adds a session, already taking its first checkpoint, which each of its instances registers in
+    /// once it's booted.
     pub(crate) async fn add_session(&self, metadata: &SessionMetadata) -> i64 {
         query_scalar(
             "WITH session AS (
                  INSERT INTO sessions (metadata) VALUES ($1) RETURNING id
              ),
              first_checkpoint AS (
-                 INSERT INTO checkpoints (session, file_store_base_location)
-                 SELECT id, 'sessions/' || id || '/checkpoints/0' FROM session
+                 INSERT INTO checkpoints (session)
+                 SELECT id FROM session
              )
              SELECT id FROM session",
         )
@@ -190,12 +189,6 @@ impl Database {
         .fetch_one(&mut *transaction)
         .await
         .expect("Postgres is reachable");
-
-        query(NOTIFY_SESSION_CHANGED)
-            .bind(session.to_string())
-            .execute(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
 
         transaction.commit().await.expect("Postgres is reachable");
 
@@ -280,12 +273,6 @@ impl Database {
         }
 
         query(NOTIFY_FREE_LEASE)
-            .execute(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
-
-        query(NOTIFY_SESSION_CHANGED)
-            .bind(session.to_string())
             .execute(&mut *transaction)
             .await
             .expect("Postgres is reachable");

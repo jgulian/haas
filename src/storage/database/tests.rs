@@ -3,11 +3,13 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+use futures_util::StreamExt;
 use serde_json::json;
 use sqlx::{query_as, query_scalar, types::Json};
 
 use super::{
     Database,
+    checkpoints::CheckpointEvent,
     leases::{InstanceConfig, InstanceKind, ModelRequestHandler, SessionMetadata},
     send_message_requests::{SendMessageRequest, UserMessage},
     streams::StreamSide,
@@ -289,8 +291,8 @@ async fn the_recovery_line_is_the_sessions_committed_checkpoint() {
     .await
     .unwrap();
     let checkpoint: i64 = query_scalar(
-        "INSERT INTO checkpoints (session, file_store_base_location, status, resume_at)
-         VALUES ($1, 'checkpoints/1', 'committed', to_timestamp(60))
+        "INSERT INTO checkpoints (session, status, resume_at)
+         VALUES ($1, 'committed', to_timestamp(60))
          RETURNING id",
     )
     .bind(session)
@@ -321,20 +323,18 @@ async fn requesting_a_frozen_checkpoint_inserts_it_and_freezes_the_session() {
     .unwrap();
 
     // Execution
-    database
-        .request_checkpoint(session, true, "checkpoints/1")
-        .await;
+    database.request_checkpoint(session, true).await;
 
     // Checks
-    let stored: (String, String, bool) = query_as(
-        "SELECT checkpoints.file_store_base_location, checkpoints.status::TEXT, sessions.frozen
+    let stored: (String, bool) = query_as(
+        "SELECT checkpoints.status::TEXT, sessions.frozen
          FROM checkpoints
          JOIN sessions ON sessions.id = checkpoints.session",
     )
     .fetch_one(&database.pool)
     .await
     .unwrap();
-    assert_eq!(stored, ("checkpoints/1".into(), "taking".into(), true));
+    assert_eq!(stored, ("taking".into(), true));
 }
 
 #[tokio::test]
@@ -370,7 +370,7 @@ async fn registering_the_only_instance_commits_the_checkpoint() {
 
     // Execution
     let registered = database
-        .register_checkpoint(instance, taken.fence, checkpoint)
+        .register_checkpoint(instance, taken.fence, checkpoint, UNIX_EPOCH)
         .await;
 
     // Checks
@@ -384,28 +384,16 @@ async fn registering_the_only_instance_commits_the_checkpoint() {
 }
 
 #[tokio::test]
-async fn a_sessions_first_checkpoint_waits_for_every_instance_to_register() {
+async fn a_checkpoint_is_committed_only_after_every_instance_registers_it() {
     // Setup
     let test_database = TestDatabase::create().await;
     let database = Database::connect(test_database.connect_options.clone()).await;
-    let workspace_worker = database
-        .register_worker(TEST_WORKSPACE_WORKER, "workspace:1")
-        .await;
-    let harness_worker = database
-        .register_worker(WorkerKind::Harness { slots: 1 }, "harness:1")
-        .await;
-    let session = database
-        .add_session(&SessionMetadata {
-            harness_model: "open-test-model".into(),
-            reasoning_effort: None,
-            context_window: 272000,
-            tools: Vec::new(),
-            model_request_handler: ModelRequestHandler::Remote {
-                url: "http://localhost/v1/responses".into(),
-                credentials: "test".into(),
-            },
-        })
-        .await;
+    let session: i64 = query_scalar(
+        r#"INSERT INTO sessions (metadata) VALUES ('{"harness_model": "open-test-model", "context_window": 272000, "tools": [], "model_request_handler": {"remote": {"url": "http://localhost/v1/responses", "credentials": "test"}}}') RETURNING id"#,
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
     let workspace = database
         .add_instance(session, &TEST_WORKSPACE)
         .await
@@ -414,36 +402,59 @@ async fn a_sessions_first_checkpoint_waits_for_every_instance_to_register() {
         .add_instance(session, &InstanceConfig::Agent)
         .await
         .unwrap();
-    let workspace_lease = database.take_lease(workspace_worker).await.unwrap();
-    let agent_lease = database.take_lease(harness_worker).await.unwrap();
+    let mut checkpoint_events = database.listen_for_checkpoint_events().await;
+
+    // Execution
+    database.request_checkpoint(session, false).await;
+    let requested = checkpoint_events.next().await.unwrap();
     let checkpoint: i64 = query_scalar("SELECT id FROM checkpoints WHERE session = $1")
         .bind(session)
         .fetch_one(&database.pool)
         .await
         .unwrap();
-    let mut session_changes = database.listen_for_session_changes(session).await;
 
-    // Execution
     database
-        .register_checkpoint(workspace, workspace_lease.fence, checkpoint)
+        .register_checkpoint(
+            workspace,
+            0,
+            checkpoint,
+            UNIX_EPOCH + Duration::from_secs(120),
+        )
         .await
         .unwrap();
-    let status_before_the_agent_registers: String =
+    let status_after_first_register: String =
         query_scalar("SELECT status::TEXT FROM checkpoints WHERE id = $1")
             .bind(checkpoint)
             .fetch_one(&database.pool)
             .await
             .unwrap();
-    let (outcome, registered) = tokio::join!(
-        session_changes.checkpoint_outcome(checkpoint),
-        database.register_checkpoint(agent, agent_lease.fence, checkpoint),
-    );
+
+    database
+        .register_checkpoint(agent, 0, checkpoint, UNIX_EPOCH + Duration::from_secs(60))
+        .await
+        .unwrap();
+    let committed = checkpoint_events.next().await.unwrap();
 
     // Checks
-    let recovery_line = database.recovery_line(session).await.unwrap();
-    assert_eq!(status_before_the_agent_registers, "taking");
-    assert_eq!(registered, Ok(()));
-    assert_eq!(outcome, Ok(Some(recovery_line.resume_at)));
+    assert_eq!(
+        requested,
+        CheckpointEvent::Requested {
+            session,
+            checkpoint,
+            frozen: false,
+            file_store_base_location: format!("{session}/checkpoint/{checkpoint}"),
+        }
+    );
+    assert_eq!(status_after_first_register, "taking");
+    assert_eq!(
+        committed,
+        CheckpointEvent::Committed {
+            session,
+            checkpoint,
+            frozen: false,
+            resume_at: UNIX_EPOCH + Duration::from_secs(120),
+        }
+    );
 }
 
 #[tokio::test]

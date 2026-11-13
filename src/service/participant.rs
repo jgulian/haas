@@ -24,20 +24,20 @@ pub(super) trait Participant: Sized {
     /// Returns running, with the guest's clock at `at`.
     async fn boot(&mut self, at: SystemTime) -> Result<(), Fault>;
 
-    async fn run(&self, participant_controller: &mut Controller) -> Result<(), Fault>;
+    async fn run(&self, participant_controller: &mut Controller<'_>) -> Result<(), Fault>;
 
     /// Pauses and puts its checkpoint under `remote_checkpoint_root`. It stays paused until
-    /// `resume`.
+    /// `resume`. Returns the time it paused at.
     async fn pause_and_checkpoint(
         &self,
-        participant_controller: &mut Controller,
+        participant_controller: &mut Controller<'_>,
         remote_checkpoint_root: &str,
-    ) -> Result<(), Fault>;
+    ) -> Result<SystemTime, Fault>;
 
     /// Resumes the paused participant, with the guest's clock set to `at`.
     async fn resume(
         &self,
-        participant_controller: &mut Controller,
+        participant_controller: &mut Controller<'_>,
         at: SystemTime,
     ) -> Result<(), Fault>;
 

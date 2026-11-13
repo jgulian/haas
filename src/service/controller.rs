@@ -1,26 +1,25 @@
-use std::future::pending;
+use std::{future::pending, time::SystemTime};
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rmpv::Value;
 
 use crate::{
-    coordinator::leasing::{CheckpointError, EndReason, Lease},
-    domain::Fault,
-    storage::database::Database,
+    coordinator::leasing::{CheckpointError, Lease, LeaseEvent},
+    storage::database::{Database, checkpoints::CheckpointEvent},
     util::{
         bridge::Bridge,
         checkpoint_queue::{self, CheckpointedReceiver, CheckpointedSender},
     },
 };
 
-pub(super) struct Controller {
-    lease: Lease,
+pub(super) struct Controller<'lease> {
+    lease: &'lease Lease,
     /// This end of the channel over each tunnel `tunnel` opened.
     bridges: Vec<Bridge<Value>>,
 }
 
-impl Controller {
-    pub(super) fn new(lease: Lease) -> Controller {
+impl<'lease> Controller<'lease> {
+    pub(super) fn new(lease: &'lease Lease) -> Controller<'lease> {
         Controller {
             lease,
             bridges: Vec::new(),
@@ -40,14 +39,23 @@ impl Controller {
             return Ok(());
         };
 
-        self.lease.start_checkpoint(checkpoint).finish().await?;
+        self.lease
+            .register_checkpoint(checkpoint, SystemTime::now())
+            .await?;
 
-        Ok(())
+        loop {
+            match self.lease.next().await {
+                LeaseEvent::Checkpoint(CheckpointEvent::Committed { .. }) => return Ok(()),
+                LeaseEvent::Checkpoint(CheckpointEvent::Requested { .. }) => {
+                    panic!("A checkpoint is requested after the one being taken commits");
+                }
+                LeaseEvent::Lost => {}
+            }
+        }
     }
 
-    pub(super) async fn request_checkpoint(&self, frozen: bool) -> Result<(), Fault> {
-        // returns immediately but sends request in
-        unimplemented!()
+    pub(super) async fn request_checkpoint(&self, frozen: bool) {
+        self.lease.request_checkpoint(frozen).await;
     }
 
     pub(super) async fn tunnel(
@@ -76,9 +84,5 @@ impl Controller {
         if running.next().await.is_none() {
             pending::<()>().await;
         }
-    }
-
-    pub(super) async fn end(self, reason: EndReason) {
-        self.lease.end(reason).await;
     }
 }

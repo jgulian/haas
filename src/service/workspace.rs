@@ -84,7 +84,7 @@ impl Participant for Workspace {
         Ok(())
     }
 
-    async fn run(&self, participant_controller: &mut Controller) -> Result<(), Fault> {
+    async fn run(&self, participant_controller: &mut Controller<'_>) -> Result<(), Fault> {
         let exec_server = self
             .vm
             .as_ref()
@@ -116,15 +116,15 @@ impl Participant for Workspace {
 
     async fn pause_and_checkpoint(
         &self,
-        _participant_controller: &mut Controller,
+        _participant_controller: &mut Controller<'_>,
         _remote_checkpoint_root: &str,
-    ) -> Result<(), Fault> {
+    ) -> Result<SystemTime, Fault> {
         unimplemented!("checkpointing a workspace")
     }
 
     async fn resume(
         &self,
-        _participant_controller: &mut Controller,
+        _participant_controller: &mut Controller<'_>,
         _at: SystemTime,
     ) -> Result<(), Fault> {
         unimplemented!("resuming a workspace")

@@ -9,10 +9,13 @@ mod workspace;
 
 use std::{sync::Arc, time::SystemTime};
 
-use crate::coordinator::{
-    Coordinator,
-    leasing::{EndReason, Lease},
-    registry::WorkerKind,
+use crate::{
+    coordinator::{
+        Coordinator,
+        leasing::{CheckpointError, EndReason, Lease, LeaseEvent},
+        registry::WorkerKind,
+    },
+    storage::database::checkpoints::CheckpointEvent,
 };
 
 use controller::Controller;
@@ -44,12 +47,54 @@ pub(crate) async fn serve(worker_kind: WorkerKind) {
 
 async fn serve_lease<M: Manager>(manager: Arc<M>, lease: Lease) {
     let mut participant = manager.create(&lease).await;
-    let mut controller = Controller::new(lease);
+    let mut controller = Controller::new(&lease);
     let reason = match participant.boot(SystemTime::now()).await {
         Ok(()) => match controller.wait_until_session_is_ready().await {
-            Ok(()) => match participant.run(&mut controller).await {
-                Ok(()) => unimplemented!("a participant shutting down on its own"),
-                Err(fault) => EndReason::Faulted(format!("{fault:?}")),
+            Ok(()) => loop {
+                let lease_event = tokio::select! {
+                    run_result = participant.run(&mut controller) => match run_result {
+                        Ok(()) => unimplemented!("a participant shutting down on its own"),
+                        Err(fault) => break EndReason::Faulted(format!("{fault:?}")),
+                    },
+                    lease_event = lease.next() => lease_event,
+                };
+
+                match lease_event {
+                    LeaseEvent::Checkpoint(CheckpointEvent::Requested {
+                        checkpoint,
+                        file_store_base_location,
+                        ..
+                    }) => {
+                        let paused_at = match participant
+                            .pause_and_checkpoint(&mut controller, &file_store_base_location)
+                            .await
+                        {
+                            Ok(paused_at) => paused_at,
+                            Err(fault) => break EndReason::Faulted(format!("{fault:?}")),
+                        };
+
+                        match lease.register_checkpoint(checkpoint, paused_at).await {
+                            Ok(()) => {}
+                            Err(CheckpointError::LeaseLost) => break EndReason::Lost,
+                            Err(CheckpointError::Abandoned) => {
+                                unimplemented!("a checkpoint abandoned while it's being taken")
+                            }
+                        }
+                    }
+                    LeaseEvent::Checkpoint(CheckpointEvent::Committed { frozen: true, .. }) => {
+                        break EndReason::Frozen;
+                    }
+                    LeaseEvent::Checkpoint(CheckpointEvent::Committed {
+                        frozen: false,
+                        resume_at,
+                        ..
+                    }) => {
+                        if let Err(fault) = participant.resume(&mut controller, resume_at).await {
+                            break EndReason::Faulted(format!("{fault:?}"));
+                        }
+                    }
+                    LeaseEvent::Lost => {}
+                }
             },
             Err(error) => EndReason::CouldNotStart(format!("{error:?}")),
         },
@@ -57,5 +102,5 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, lease: Lease) {
     };
 
     participant.cleanup().await;
-    controller.end(reason).await;
+    lease.end(reason).await;
 }
