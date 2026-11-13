@@ -4,13 +4,13 @@ use tempfile::TempDir;
 
 use super::{
     controller::Controller,
-    participant::{Manager, Participant},
+    participant::{Manager, Participant, ParticipantCheckpoint},
 };
 use crate::{
     coordinator::leasing::Lease,
-    domain::{Capabilities, Domain, Fault, QemuSpecification, QemuVm, Resources},
+    domain::{Capabilities, Domain, DomainSave, Fault, QemuSpecification, QemuVm, Resources},
     harness::{EXEC_SERVER, ExecServerProgram},
-    storage::database::leases::InstanceConfig,
+    storage::{database::leases::InstanceConfig, file_store::FileStore},
     util::checkpoint_queue::Sent,
 };
 
@@ -77,7 +77,7 @@ impl Participant for Workspace {
         let specification = QemuSpecification::new(self.image.clone(), None, self.resources);
         let mut capabilities = Capabilities::new();
         capabilities.add(ExecServerProgram::default());
-        let mut vm = QemuVm::create(specification, capabilities, self.directory.path()).await?;
+        let vm = QemuVm::create(specification, capabilities, self.directory.path()).await?;
         vm.boot(at).await?;
         self.vm = Some(vm);
 
@@ -116,10 +116,22 @@ impl Participant for Workspace {
 
     async fn pause_and_checkpoint(
         &self,
-        _participant_controller: &mut Controller<'_>,
-        _remote_checkpoint_root: &str,
+        participant_controller: &mut Controller<'_>,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
     ) -> Result<SystemTime, Fault> {
-        unimplemented!("checkpointing a workspace")
+        let vm = self
+            .vm
+            .as_ref()
+            .expect("A workspace checkpoints once it's booted");
+        let domain = vm
+            .checkpoint_and_pause(remote_checkpoint_root, file_store)
+            .await?;
+        let controller = participant_controller.checkpoint().await;
+        let paused_at = domain.system_time();
+        let _checkpoint = ParticipantCheckpoint { domain, controller };
+
+        Ok(paused_at)
     }
 
     async fn resume(

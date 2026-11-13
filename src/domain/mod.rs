@@ -27,15 +27,18 @@ pub(crate) use self::{
         RelayStream, Route, Routed, SessionControl, SetupKind,
     },
     firecracker::{FirecrackerSpecification, FirecrackerVm},
-    qemu::{QemuSpecification, QemuVm, Resources, SaveManifest},
+    qemu::{QemuSpecification, QemuVm, Resources},
     shell::{GuestCommand, GuestShell},
 };
-use crate::util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
+use crate::{
+    storage::file_store::FileStore,
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender},
+};
 
 pub(crate) trait Domain: Sized {
     type Specification: DomainSpecification;
     type Control: DomainControl;
-    type State;
+    type State: DomainSave;
 
     async fn create(
         specification: Self::Specification,
@@ -50,13 +53,17 @@ pub(crate) trait Domain: Sized {
         directory: &Path,
     ) -> Result<Self, Fault>;
 
-    async fn boot(&mut self, at: SystemTime) -> Result<(), Fault>;
+    async fn boot(&self, at: SystemTime) -> Result<(), Fault>;
 
-    async fn shutdown(&mut self) -> Result<(), Fault>;
+    async fn shutdown(&self) -> Result<(), Fault>;
 
-    async fn checkpoint_and_pause(&mut self) -> Result<Self::State, Fault>;
+    async fn checkpoint_and_pause(
+        &self,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+    ) -> Result<Self::State, Fault>;
 
-    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault>;
+    async fn resume(&self, at: SystemTime) -> Result<(), Fault>;
 
     /// What the domain is doing, as its hypervisor reports it while it runs.
     async fn metadata(&self) -> Result<DomainMetadata, Fault>;
@@ -148,6 +155,17 @@ pub(crate) enum DriveError {
 
 pub(crate) trait DomainSpecification {
     fn add_channel(&mut self, name: &str);
+}
+
+pub(crate) trait DomainSave {
+    /// The host's time when the domain paused for this save.
+    fn system_time(&self) -> SystemTime;
+}
+
+impl DomainSave for SystemTime {
+    fn system_time(&self) -> SystemTime {
+        *self
+    }
 }
 
 /// A failure that isn't a bug. Bugs still panic.

@@ -1,8 +1,12 @@
 use std::time::SystemTime;
 
+use rmpv::Value;
+
 use super::controller::Controller;
 use crate::{
     coordinator::{leasing::Lease}, domain::Fault,
+    storage::file_store::FileStore,
+    util::bridge::BridgeState,
 };
 
 /// What a worker keeps for the participants it runs, and what creates the one each lease holds.
@@ -32,6 +36,7 @@ pub(super) trait Participant: Sized {
         &self,
         participant_controller: &mut Controller<'_>,
         remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
     ) -> Result<SystemTime, Fault>;
 
     /// Resumes the paused participant, with the guest's clock set to `at`.
@@ -42,4 +47,10 @@ pub(super) trait Participant: Sized {
     ) -> Result<(), Fault>;
 
     async fn cleanup(self);
+}
+
+/// What a participant saves at a checkpoint: what its domain gave and what its controller gave.
+pub(super) struct ParticipantCheckpoint<Save> {
+    pub(super) domain: Save,
+    pub(super) controller: Vec<BridgeState<Value>>,
 }

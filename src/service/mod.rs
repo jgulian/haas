@@ -15,7 +15,10 @@ use crate::{
         leasing::{CheckpointError, EndReason, Lease, LeaseEvent},
         registry::WorkerKind,
     },
-    storage::database::checkpoints::CheckpointEvent,
+    storage::{
+        database::checkpoints::CheckpointEvent,
+        file_store::{FileStore, local::LocalFileStore},
+    },
 };
 
 use controller::Controller;
@@ -28,24 +31,33 @@ pub(crate) async fn serve(worker_kind: WorkerKind) {
     let worker = coordinator
         .register(worker_kind)
         .await;
+    let file_store = Arc::new(LocalFileStore::from_env());
 
     match worker_kind {
         WorkerKind::Workspace { .. } => {
             let manager = Arc::new(WorkspaceManager::from_env());
             loop {
-                tokio::spawn(serve_lease(manager.clone(), worker.next().await));
+                tokio::spawn(serve_lease(
+                    manager.clone(),
+                    file_store.clone(),
+                    worker.next().await,
+                ));
             }
         }
         WorkerKind::Harness { .. } => {
             let manager = Arc::new(HarnessManager::from_env());
             loop {
-                tokio::spawn(serve_lease(manager.clone(), worker.next().await));
+                tokio::spawn(serve_lease(
+                    manager.clone(),
+                    file_store.clone(),
+                    worker.next().await,
+                ));
             }
         }
     }
 }
 
-async fn serve_lease<M: Manager>(manager: Arc<M>, lease: Lease) {
+async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<impl FileStore>, lease: Lease) {
     let mut participant = manager.create(&lease).await;
     let mut controller = Controller::new(&lease);
     let reason = match participant.boot(SystemTime::now()).await {
@@ -65,8 +77,14 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, lease: Lease) {
                         file_store_base_location,
                         ..
                     }) => {
+                        let instance = lease.target().instance_id();
+                        let remote_checkpoint_root = format!("{file_store_base_location}/{instance}");
                         let paused_at = match participant
-                            .pause_and_checkpoint(&mut controller, &file_store_base_location)
+                            .pause_and_checkpoint(
+                                &mut controller,
+                                &remote_checkpoint_root,
+                                &*file_store,
+                            )
                             .await
                         {
                             Ok(paused_at) => paused_at,

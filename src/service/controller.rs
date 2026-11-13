@@ -1,13 +1,13 @@
 use std::{future::pending, time::SystemTime};
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use rmpv::Value;
 
 use crate::{
     coordinator::leasing::{CheckpointError, Lease, LeaseEvent},
     storage::database::{Database, checkpoints::CheckpointEvent},
     util::{
-        bridge::Bridge,
+        bridge::{Bridge, BridgeState},
         checkpoint_queue::{self, CheckpointedReceiver, CheckpointedSender},
     },
 };
@@ -77,6 +77,10 @@ impl<'lease> Controller<'lease> {
         ));
 
         (to_other_end, from_other_end)
+    }
+    
+    pub(super) async fn checkpoint(&mut self) -> Vec<BridgeState<Value>> {
+        join_all(self.bridges.iter_mut().map(Bridge::checkpoint)).await
     }
 
     pub(super) async fn run(&mut self) {

@@ -7,16 +7,16 @@ use tokio::sync::{Mutex, mpsc};
 
 use super::{
     controller::Controller,
-    participant::{Manager, Participant},
+    participant::{Manager, Participant, ParticipantCheckpoint},
 };
 use crate::{
     coordinator::leasing::{AgentId, Lease, LeaseTarget},
-    domain::{Capabilities, Domain, Fault, FirecrackerSpecification, FirecrackerVm},
+    domain::{Capabilities, Domain, DomainSave, Fault, FirecrackerSpecification, FirecrackerVm},
     harness::{
         Codex, EXEC_SERVER, FromHarness, Harness as _, HarnessConfiguration, MetadataUpdate,
         ToHarness, open_responses,
     },
-    storage::database::leases::ModelRequestHandler,
+    storage::{database::leases::ModelRequestHandler, file_store::FileStore},
     util::checkpoint_queue::Sent,
 };
 
@@ -84,8 +84,7 @@ impl Participant for Harness {
         let specification = FirecrackerSpecification::new(self.image.clone());
         let mut capabilities = Capabilities::new();
         Codex::setup_vm(&self.configuration, &mut capabilities);
-        let mut vm =
-            FirecrackerVm::create(specification, capabilities, self.directory.path()).await?;
+        let vm = FirecrackerVm::create(specification, capabilities, self.directory.path()).await?;
         vm.boot(at).await?;
         let vm = self.vm.insert(vm);
         self.codex = Some(Mutex::new(Codex::start(&self.configuration, vm).await?));
@@ -174,10 +173,22 @@ impl Participant for Harness {
 
     async fn pause_and_checkpoint(
         &self,
-        _participant_controller: &mut Controller<'_>,
-        _remote_checkpoint_root: &str,
+        participant_controller: &mut Controller<'_>,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
     ) -> Result<SystemTime, Fault> {
-        unimplemented!("checkpointing a harness")
+        let vm = self
+            .vm
+            .as_ref()
+            .expect("A harness checkpoints once it's booted");
+        let domain = vm
+            .checkpoint_and_pause(remote_checkpoint_root, file_store)
+            .await?;
+        let controller = participant_controller.checkpoint().await;
+        let paused_at = domain.system_time();
+        let _checkpoint = ParticipantCheckpoint { domain, controller };
+
+        Ok(paused_at)
     }
 
     async fn resume(

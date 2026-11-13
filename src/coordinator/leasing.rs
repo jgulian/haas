@@ -37,7 +37,7 @@ pub(crate) enum LeaseTarget {
 }
 
 impl LeaseTarget {
-    fn instance_id(self) -> i64 {
+    pub(crate) fn instance_id(self) -> i64 {
         match self {
             LeaseTarget::Workspace(WorkspaceId(instance))
             | LeaseTarget::Agent(AgentId(instance)) => instance as i64,

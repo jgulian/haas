@@ -32,7 +32,7 @@ async fn exec_server_vm() -> (TempDir, QemuVm) {
     let specification = QemuSpecification::new(testing::alpine_ubuntu(), Some(archive), resources);
     let mut capabilities = Capabilities::new();
     capabilities.add(ExecServerProgram::default());
-    let mut vm = QemuVm::create(specification, capabilities, &directory)
+    let vm = QemuVm::create(specification, capabilities, &directory)
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();
@@ -65,7 +65,7 @@ async fn exec_server_vm() -> (TempDir, QemuVm) {
 async fn the_harness_image_runs_codex_0_166() {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
+    let vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();

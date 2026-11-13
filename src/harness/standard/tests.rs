@@ -304,7 +304,7 @@ impl RunningHarness {
         };
         let mut capabilities = Capabilities::new();
         H::setup_vm(&setup, &mut capabilities);
-        let mut vm = FirecrackerVm::create(specification, capabilities, scratch.path())
+        let vm = FirecrackerVm::create(specification, capabilities, scratch.path())
             .await
             .unwrap();
         vm.boot(SystemTime::now()).await.unwrap();

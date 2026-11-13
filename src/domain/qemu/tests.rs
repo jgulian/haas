@@ -17,13 +17,15 @@ use crate::testing;
 #[tokio::test]
 async fn a_booted_vm_says_it_runs_over_qmp() {
     let (root, spec) = setup();
-    let mut vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
+    let vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();
 
     let status = vm
         .state
+        .lock()
+        .await
         .running()
         .qmp
         .execute(QueryStatus {})
@@ -39,13 +41,15 @@ async fn a_booted_guest_reads_its_workspace() {
     let (root, mut spec) = setup();
     spec.archive = Some(testing::archive(root.path(), &[("notes.txt", "hi")]));
 
-    let mut vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
+    let vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();
     let notes = GuestCommand::new(&["cat", "/workspace/notes.txt"]);
     let notes = vm
         .state
+        .lock()
+        .await
         .running()
         .shell
         .lock()
@@ -56,6 +60,8 @@ async fn a_booted_guest_reads_its_workspace() {
     let owner = GuestCommand::new(&["stat", "-c", "%u:%g", "/workspace/notes.txt"]);
     let owner = vm
         .state
+        .lock()
+        .await
         .running()
         .shell
         .lock()

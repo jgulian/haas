@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -24,7 +23,6 @@ use tokio::{
     sync::{Mutex, broadcast, oneshot},
 };
 
-use super::save::QemuVersion;
 use crate::domain::Fault;
 
 /// QEMU's control protocol: commands, replies and events.
@@ -44,14 +42,12 @@ type Pending = HashMap<u64, oneshot::Sender<Value>>;
 
 impl Qmp {
     /// Waits for the greeting.
-    pub(super) async fn start(socket: UnixStream) -> Result<(Qmp, QemuVersion), Fault> {
+    pub(super) async fn start(socket: UnixStream) -> Result<Qmp, Fault> {
         let (reader, writer) = socket.into_split();
         let mut lines = BufReader::new(reader).lines();
-        let greeting = next_message(&mut lines)
+        next_message(&mut lines)
             .await
             .ok_or(Fault::Guest("Exited: its QMP socket closed"))?;
-        let version = serde_json::from_value(greeting["QMP"]["version"]["qemu"].clone())
-            .expect("QEMU's greeting names its version");
 
         let (sender, events) = broadcast::channel(EVENTS);
         let qmp = Qmp {
@@ -63,7 +59,7 @@ impl Qmp {
         tokio::spawn(read(lines, qmp.pending.clone(), sender));
         qmp.execute(QmpCapabilities {}).await?;
 
-        Ok((qmp, version))
+        Ok(qmp)
     }
 
     pub(super) async fn execute<C: QmpCommand>(&self, command: C) -> Result<C::Reply, Fault> {
@@ -195,77 +191,6 @@ pub(super) struct Quit {}
 
 impl QmpCommand for Quit {
     const NAME: &'static str = "quit";
-    type Reply = IgnoredAny;
-}
-
-/// Starts tracking what the guest writes to `node`.
-#[derive(Serialize)]
-pub(super) struct BlockDirtyBitmapAdd<'a> {
-    pub(super) node: &'a str,
-    pub(super) name: &'a str,
-}
-
-impl QmpCommand for BlockDirtyBitmapAdd<'_> {
-    const NAME: &'static str = "block-dirty-bitmap-add";
-    type Reply = IgnoredAny;
-}
-
-#[derive(Serialize)]
-pub(super) struct BlockDirtyBitmapClear<'a> {
-    pub(super) node: &'a str,
-    pub(super) name: &'a str,
-}
-
-impl QmpCommand for BlockDirtyBitmapClear<'_> {
-    const NAME: &'static str = "block-dirty-bitmap-clear";
-    type Reply = IgnoredAny;
-}
-
-/// Opens an image file as a node a backup can write to.
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) struct BlockdevAdd<'a> {
-    pub(super) driver: &'a str,
-    pub(super) node_name: &'a str,
-    pub(super) file: BlockdevFile,
-}
-
-impl QmpCommand for BlockdevAdd<'_> {
-    const NAME: &'static str = "blockdev-add";
-    type Reply = IgnoredAny;
-}
-
-#[derive(Serialize)]
-pub(super) struct BlockdevFile {
-    pub(super) driver: &'static str,
-    pub(super) filename: PathBuf,
-}
-
-/// Copies what `bitmap` marks on `device` into `target`, as job `job_id`.
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) struct BlockdevBackup<'a> {
-    pub(super) job_id: &'a str,
-    pub(super) device: &'a str,
-    pub(super) target: &'a str,
-    pub(super) sync: &'a str,
-    pub(super) bitmap: &'a str,
-    pub(super) bitmap_mode: &'a str,
-}
-
-impl QmpCommand for BlockdevBackup<'_> {
-    const NAME: &'static str = "blockdev-backup";
-    type Reply = IgnoredAny;
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) struct BlockdevDel<'a> {
-    pub(super) node_name: &'a str,
-}
-
-impl QmpCommand for BlockdevDel<'_> {
-    const NAME: &'static str = "blockdev-del";
     type Reply = IgnoredAny;
 }
 

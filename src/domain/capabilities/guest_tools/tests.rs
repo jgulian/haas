@@ -13,7 +13,7 @@ use crate::{
 async fn guest_tools_run_a_command_and_give_its_output() {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
+    let vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();
@@ -30,7 +30,7 @@ async fn guest_tools_run_a_command_and_give_its_output() {
 async fn guest_tools_run_commands_in_parallel() {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-    let mut vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
+    let vm = FirecrackerVm::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();

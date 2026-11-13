@@ -34,11 +34,16 @@ use super::{
     shell::ConsoleShell,
     socket_pair,
 };
-use crate::util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
+use crate::{
+    storage::file_store::FileStore,
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender},
+};
 
 const GUEST_CID: u32 = 3;
 
 const GUEST_LOG: &str = "/dev/null";
+
+const FIRECRACKER_LOG: &str = "firecracker.log";
 
 const WORKSPACE_OWNER: u32 = 0;
 
@@ -48,8 +53,7 @@ pub(crate) struct FirecrackerVm {
     image: PathBuf,
     disk: PathBuf,
     directory: PathBuf,
-    saves: u64,
-    state: FirecrackerState,
+    state: Mutex<FirecrackerState>,
 }
 
 enum FirecrackerState {
@@ -69,11 +73,6 @@ struct RunningFirecracker {
 pub(crate) struct FirecrackerSpecification {
     image: PathBuf,
     channels: Vec<String>,
-}
-
-pub(crate) struct FirecrackerSave {
-    snapshot: PathBuf,
-    memory: PathBuf,
 }
 
 impl FirecrackerSpecification {
@@ -131,7 +130,7 @@ impl DomainControl for FirecrackerControl {
 impl Domain for FirecrackerVm {
     type Specification = FirecrackerSpecification;
     type Control = FirecrackerControl;
-    type State = FirecrackerSave;
+    type State = SystemTime;
 
     /// A copy of the image's disk, with an empty /workspace, not yet booted.
     async fn create(
@@ -163,22 +162,22 @@ impl Domain for FirecrackerVm {
             image: specification.image,
             disk,
             directory: directory.to_path_buf(),
-            saves: 0,
-            state: FirecrackerState::Created,
+            state: Mutex::new(FirecrackerState::Created),
         })
     }
 
     async fn restore(
         _specification: FirecrackerSpecification,
         _capabilities: Capabilities,
-        _state: &FirecrackerSave,
+        _state: &SystemTime,
         _directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {
         unimplemented!("Restoring a Firecracker VM")
     }
 
-    async fn boot(&mut self, at: SystemTime) -> Result<(), Fault> {
-        match self.state {
+    async fn boot(&self, at: SystemTime) -> Result<(), Fault> {
+        let mut state = self.state.lock().await;
+        match *state {
             FirecrackerState::Created => {}
             FirecrackerState::Running(_) => panic!("A running Firecracker VM isn't booted"),
             FirecrackerState::ShutDown => {
@@ -190,7 +189,7 @@ impl Domain for FirecrackerVm {
         let directory = &self.directory;
         let socket = directory.join("firecracker.socket");
         let config = directory.join("firecracker.json");
-        let log = directory.join("firecracker.log");
+        let log = directory.join(FIRECRACKER_LOG);
         let vsock = directory.join("vsock.socket");
         let (guest_connections, streams) =
             UnixSocketListener::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))?;
@@ -228,7 +227,7 @@ impl Domain for FirecrackerVm {
         self.control.channels.start(&mut shell, GUEST_LOG).await?;
         self.capabilities.start(&mut shell, GUEST_LOG).await?;
 
-        self.state = FirecrackerState::Running(RunningFirecracker {
+        *state = FirecrackerState::Running(RunningFirecracker {
             child,
             api: Api::new(&socket),
             shell: Arc::new(Mutex::new(shell)),
@@ -239,8 +238,9 @@ impl Domain for FirecrackerVm {
     }
 
     /// Reboots the guest, which ends Firecracker, and waits for it to exit.
-    async fn shutdown(&mut self) -> Result<(), Fault> {
-        let running = self.state.running();
+    async fn shutdown(&self) -> Result<(), Fault> {
+        let mut state = self.state.lock().await;
+        let running = state.running();
         running.api.send_ctrl_alt_del().await?;
         running
             .child
@@ -248,34 +248,54 @@ impl Domain for FirecrackerVm {
             .await
             .map_err(|_| Fault::Domain("firecracker: Waiting failed"))?;
 
-        self.state = FirecrackerState::ShutDown;
+        *state = FirecrackerState::ShutDown;
         self.control.drive.set_online(false);
 
         Ok(())
     }
 
-    /// Pauses the VM and snapshots its devices and memory. The VM stays paused until `resume`.
-    async fn checkpoint_and_pause(&mut self) -> Result<FirecrackerSave, Fault> {
-        let number = self.saves;
-        self.saves += 1;
-        let save = FirecrackerSave {
-            snapshot: self.directory.join(format!("snapshot-{number}")),
-            memory: self.directory.join(format!("memory-{number}")),
-        };
+    /// Pauses the VM, puts its save's files in `file_store` under `remote_checkpoint_root`, and
+    /// returns when it paused. The VM stays paused until `resume`.
+    async fn checkpoint_and_pause(
+        &self,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+    ) -> Result<SystemTime, Fault> {
+        let mut state = self.state.lock().await;
+        let running = state.running();
 
-        let running = self.state.running();
         running.api.set_state(VmState::Paused).await?;
-        running
-            .api
-            .create_snapshot(&save.snapshot, &save.memory)
-            .await?;
+        let paused_at = SystemTime::now();
+        let snapshot = self.directory.join("snapshot");
+        let memory = self.directory.join("memory");
+        running.api.create_snapshot(&snapshot, &memory).await?;
 
-        Ok(save)
+        let saved = [
+            ("disk", self.disk.clone()),
+            ("snapshot", snapshot.clone()),
+            ("memory", memory.clone()),
+            (FIRECRACKER_LOG, self.directory.join(FIRECRACKER_LOG)),
+        ];
+        for (name, path) in saved {
+            let key = format!("{remote_checkpoint_root}/{name}");
+            file_store
+                .put(&key, &path)
+                .await
+                .map_err(|_| Fault::Domain("File store: Putting a save's file failed"))?;
+        }
+        for path in [snapshot, memory] {
+            tokio::fs::remove_file(&path)
+                .await
+                .map_err(|_| Fault::Domain("firecracker: Removing a snapshot file failed"))?;
+        }
+
+        Ok(paused_at)
     }
 
     /// Resumes the paused VM, with the guest's clock set to `at`.
-    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
-        let running = self.state.running();
+    async fn resume(&self, at: SystemTime) -> Result<(), Fault> {
+        let mut state = self.state.lock().await;
+        let running = state.running();
         running.guest_connections.end_connections();
         running.api.set_state(VmState::Resumed).await?;
 
@@ -285,7 +305,8 @@ impl Domain for FirecrackerVm {
     }
 
     async fn metadata(&self) -> Result<DomainMetadata, Fault> {
-        let FirecrackerState::Running(running) = &self.state else {
+        let state = self.state.lock().await;
+        let FirecrackerState::Running(running) = &*state else {
             return Ok(DomainMetadata {
                 state: DomainState { paused: false },
             });
@@ -308,7 +329,7 @@ impl Domain for FirecrackerVm {
     }
 
     async fn kill(self) {
-        if let FirecrackerState::Running(mut running) = self.state {
+        if let FirecrackerState::Running(mut running) = self.state.into_inner() {
             running
                 .child
                 .kill()

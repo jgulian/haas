@@ -4,6 +4,7 @@
 mod tests;
 
 use std::{
+    env,
     fs::{self, File},
     io::{self, ErrorKind},
     panic,
@@ -25,6 +26,13 @@ impl LocalFileStore {
     /// The store in `root`, which its first put makes.
     pub(crate) fn open(root: PathBuf) -> LocalFileStore {
         LocalFileStore { root }
+    }
+
+    pub(crate) fn from_env() -> LocalFileStore {
+        let root =
+            env::var("HAAS_FILE_STORE").expect("HAAS_FILE_STORE names the file store's directory");
+
+        LocalFileStore::open(root.into())
     }
 
     /// Where the file under `key` is.

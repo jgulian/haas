@@ -2,9 +2,7 @@
 
 use std::path::Path;
 
-use super::super::qmp::{
-    Capability, Migrate, MigrateIncoming, MigrateSetCapabilities, Qmp, QmpEvents,
-};
+use super::qmp::{Capability, Migrate, MigrateIncoming, MigrateSetCapabilities, Qmp, QmpEvents};
 use crate::domain::Fault;
 
 /// Writes the stopped guest's device state to `path`. The guest's RAM is shared, so migration

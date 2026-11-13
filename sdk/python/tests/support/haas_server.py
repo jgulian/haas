@@ -47,6 +47,7 @@ def run_haas(postgres: str) -> Iterator[Client]:
                 "HAAS_TUNNEL_KEY": str(key),
                 "HAAS_HARNESS_IMAGE": str(harness_image),
                 "HAAS_WORKSPACE_IMAGE": str(workspace_image),
+                "HAAS_FILE_STORE": str(Path(scratch) / "file-store"),
                 "TMPDIR": scratch,
             },
             stdout=subprocess.PIPE,

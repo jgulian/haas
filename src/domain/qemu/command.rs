@@ -4,7 +4,7 @@
 use std::{
     fs::File,
     os::fd::{AsRawFd, OwnedFd, RawFd},
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
 };
 
@@ -13,11 +13,17 @@ use tokio::process::{Child, Command};
 
 use super::{
     disk::{Disk, FORMAT, NODE},
-    files::{Logs, VmFiles},
     ram::GuestRam,
     specification::QemuSpecification,
 };
 use crate::domain::Fault;
+
+/// The file in the VM's directory QEMU's stderr goes to.
+pub(super) const QEMU_LOG: &str = "qemu.log";
+
+/// The file in the VM's directory the guest's serial port goes to, where its kernel and init
+/// write.
+pub(super) const CONSOLE_LOG: &str = "console.log";
 
 /// The QEMU command line, and the fds the child inherits.
 ///
@@ -25,7 +31,7 @@ use crate::domain::Fault;
 pub(super) struct QemuCommand {
     args: Vec<String>,
     fds: FdTable,
-    logs: Logs,
+    qemu_log: PathBuf,
 }
 
 impl QemuCommand {
@@ -36,9 +42,9 @@ impl QemuCommand {
         cid: u32,
         qmp_end: OwnedFd,
         shell_end: OwnedFd,
-        files: &mut VmFiles,
+        directory: &Path,
     ) -> QemuCommand {
-        let logs = files.logs();
+        let console_log = directory.join(CONSOLE_LOG);
         let mut fds = FdTable { fds: Vec::new() };
         let mut args: Vec<String> = [
             "-machine",
@@ -58,7 +64,7 @@ impl QemuCommand {
         args.push("-drive".into());
         args.push(format!(
             "file={},format={FORMAT},if=virtio,id={NODE}",
-            option_path(&files.path(&disk.live)),
+            option_path(&disk.live),
         ));
 
         let qmp = fds.add(qmp_end);
@@ -78,7 +84,7 @@ impl QemuCommand {
                 "-device",
                 &format!("vhost-vsock-pci,guest-cid={cid}"),
                 "-chardev",
-                &format!("file,id=console,path={}", option_path(&logs.console)),
+                &format!("file,id=console,path={}", option_path(&console_log)),
                 "-serial",
                 "chardev:console",
                 "-display",
@@ -90,7 +96,11 @@ impl QemuCommand {
             .map(String::from),
         );
 
-        QemuCommand { args, fds, logs }
+        QemuCommand {
+            args,
+            fds,
+            qemu_log: directory.join(QEMU_LOG),
+        }
     }
 
     /// Adds `-incoming defer -S`.
@@ -101,9 +111,9 @@ impl QemuCommand {
         cid: u32,
         qmp_end: OwnedFd,
         shell_end: OwnedFd,
-        files: &mut VmFiles,
+        directory: &Path,
     ) -> QemuCommand {
-        let mut command = QemuCommand::boot(spec, disk, ram, cid, qmp_end, shell_end, files);
+        let mut command = QemuCommand::boot(spec, disk, ram, cid, qmp_end, shell_end, directory);
         command
             .args
             .extend(["-incoming", "defer", "-S"].map(String::from));
@@ -112,7 +122,7 @@ impl QemuCommand {
     }
 
     pub(super) fn spawn(self) -> Result<Child, Fault> {
-        let stderr = File::create(&self.logs.qemu)
+        let stderr = File::create(&self.qemu_log)
             .map_err(|_| Fault::Domain("qemu-system-x86_64: Making the log failed"))?;
         let mut command = Command::new("qemu-system-x86_64");
         command

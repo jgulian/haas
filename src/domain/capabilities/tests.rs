@@ -63,7 +63,7 @@ async fn an_added_capability_s_program_echoes_the_host<D: Domain>(specification:
     let scratch = testing::scratch();
     let mut capabilities = Capabilities::new();
     capabilities.add(Echo::default());
-    let mut vm = D::create(specification, capabilities, scratch.path())
+    let vm = D::create(specification, capabilities, scratch.path())
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();

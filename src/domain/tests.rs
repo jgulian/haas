@@ -7,7 +7,7 @@ use super::{
     Capabilities, Domain, DomainMetadata, DomainState, QemuSpecification, Resources,
     capabilities::{GuestTools, guest_tools::tests::run_to_exit},
 };
-use crate::testing;
+use crate::{storage::file_store::local::LocalFileStore, testing};
 
 /// A small specification of the reference Alpine image, with an empty workspace.
 pub(super) fn qemu_specification() -> QemuSpecification {
@@ -24,19 +24,20 @@ async fn a_checkpoint_pauses_the_domain_until_it_resumes<D: Domain>(
     specification: D::Specification,
 ) {
     let scratch = testing::scratch();
-    let mut vm = D::create(specification, Capabilities::new(), scratch.path())
+    let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let vm = D::create(specification, Capabilities::new(), scratch.path())
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();
 
-    vm.checkpoint_and_pause().await.unwrap();
+    vm.checkpoint_and_pause("first", &file_store).await.unwrap();
     let paused = vm.metadata().await.unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
     let write = ["sh", "-c", "echo hi > /workspace/notes.txt && sync"];
     let write = guest_tools.shell(&write).await.unwrap().unwrap();
     let wrote = run_to_exit(guest_tools, write, b"").await;
-    vm.checkpoint_and_pause().await.unwrap();
+    vm.checkpoint_and_pause("next", &file_store).await.unwrap();
     let at = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
     vm.resume(at).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
@@ -72,17 +73,18 @@ async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore<D: D
     D::Specification: Clone,
 {
     let scratch = testing::scratch();
-    let mut vm = D::create(specification.clone(), Capabilities::new(), scratch.path())
+    let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let vm = D::create(specification.clone(), Capabilities::new(), scratch.path())
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
     let reads = ["sh", "-c", r#"read line && echo "got $line""#];
     let reader = guest_tools.shell(&reads).await.unwrap().unwrap();
-    let save = vm.checkpoint_and_pause().await.unwrap();
+    let save = vm.checkpoint_and_pause("first", &file_store).await.unwrap();
     vm.kill().await;
 
-    let mut vm = D::restore(specification, Capabilities::new(), &save, scratch.path())
+    let vm = D::restore(specification, Capabilities::new(), &save, scratch.path())
         .await
         .unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
@@ -101,12 +103,13 @@ async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
     D::Specification: Clone,
 {
     let scratch = testing::scratch();
-    let mut vm = D::create(specification.clone(), Capabilities::new(), scratch.path())
+    let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let vm = D::create(specification.clone(), Capabilities::new(), scratch.path())
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();
     // A domain may build a save on the one before it, so the restore is from the second.
-    vm.checkpoint_and_pause().await.unwrap();
+    vm.checkpoint_and_pause("first", &file_store).await.unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
     let write = "echo disk > /workspace/disk.txt && sync && echo memory > /workspace/memory.txt";
@@ -116,10 +119,10 @@ async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
         .unwrap()
         .unwrap();
     run_to_exit(guest_tools, write, b"").await;
-    let save = vm.checkpoint_and_pause().await.unwrap();
+    let save = vm.checkpoint_and_pause("next", &file_store).await.unwrap();
     vm.kill().await;
 
-    let mut vm = D::restore(specification, Capabilities::new(), &save, scratch.path())
+    let vm = D::restore(specification, Capabilities::new(), &save, scratch.path())
         .await
         .unwrap();
     vm.resume(SystemTime::now()).await.unwrap();

@@ -6,32 +6,30 @@ mod tests;
 
 mod command;
 mod disk;
-mod files;
 mod image;
+mod migration;
 mod qmp;
 mod ram;
-mod save;
 mod specification;
 mod vsock;
 
-use std::{path::Path, sync::Arc, time::SystemTime};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
 
 use rmpv::Value;
-use tokio::{process::Child, sync::Mutex};
+use tokio::{fs, process::Child, sync::Mutex};
 
+pub(crate) use self::specification::{QemuSpecification, Resources};
 use self::{
-    command::QemuCommand,
+    command::{CONSOLE_LOG, QEMU_LOG, QemuCommand},
     disk::Disk,
-    files::{FileKind, VmFiles},
     image::Image,
     qmp::{Cont, Qmp, QueryStatus, Quit, Stop},
-    ram::{GuestRam, RamImage, RamPages},
-    save::{QemuVersion, SaveImages, migration},
+    ram::GuestRam,
     vsock::VsockListener,
-};
-pub(crate) use self::{
-    save::SaveManifest,
-    specification::{QemuSpecification, Resources},
 };
 use super::{
     Domain, DomainControl, DomainDrive, DomainMetadata, DomainState, Fault,
@@ -42,7 +40,10 @@ use super::{
     shell::{ConsoleShell, GuestCommand, GuestShell},
     socket_pair,
 };
-use crate::util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
+use crate::{
+    storage::file_store::FileStore,
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender},
+};
 
 const GUEST_LOG: &str = "/dev/ttyS0";
 
@@ -51,12 +52,9 @@ pub(crate) struct QemuVm {
     control: QemuControl,
     capabilities: Capabilities,
     disk: Disk,
-    /// The last save's images, which the next save starts from.
-    previous: Option<SaveImages>,
     spec: QemuSpecification,
-    files: VmFiles,
-    platform: String,
-    state: QemuState,
+    directory: PathBuf,
+    state: Mutex<QemuState>,
 }
 
 enum QemuState {
@@ -70,13 +68,11 @@ struct RunningQemu {
     ram: GuestRam,
     qmp: Qmp,
     shell: Arc<Mutex<ConsoleShell>>,
-    pages: RamPages,
-    qemu: QemuVersion,
 }
 
 impl QemuVm {
     pub(crate) async fn kill(self) {
-        if let QemuState::Running(mut running) = self.state {
+        if let QemuState::Running(mut running) = self.state.into_inner() {
             running.child.kill().await.expect("QEMU can be killed");
         }
     }
@@ -118,7 +114,7 @@ impl DomainControl for QemuControl {
 impl Domain for QemuVm {
     type Specification = QemuSpecification;
     type Control = QemuControl;
-    type State = SaveManifest;
+    type State = SystemTime;
 
     /// A workspace holding the specification's archive, not yet booted.
     async fn create(
@@ -127,12 +123,11 @@ impl Domain for QemuVm {
         directory: &Path,
     ) -> Result<QemuVm, Fault> {
         let image = Image::open(&specification.image).await?;
-        let mut files = VmFiles::open(directory.to_path_buf(), 0);
         let mut disk = Disk::create(
             &image,
             specification.archive.as_deref(),
             specification.disk_bytes(),
-            &mut files,
+            directory,
         )
         .await?;
         capabilities.setup(&mut specification, &mut disk.drive)?;
@@ -146,26 +141,25 @@ impl Domain for QemuVm {
             control,
             capabilities,
             disk,
-            previous: None,
             spec: specification,
-            files,
-            platform: image.metadata.platform.clone(),
-            state: QemuState::Created,
+            directory: directory.to_path_buf(),
+            state: Mutex::new(QemuState::Created),
         })
     }
 
     async fn restore(
         _specification: QemuSpecification,
         _capabilities: Capabilities,
-        _state: &SaveManifest,
+        _state: &SystemTime,
         _directory: &Path,
     ) -> Result<QemuVm, Fault> {
         unimplemented!("Restoring a QEMU VM")
     }
 
     /// Returns once the guest's shell answers, with its clock at `at`.
-    async fn boot(&mut self, at: SystemTime) -> Result<(), Fault> {
-        match self.state {
+    async fn boot(&self, at: SystemTime) -> Result<(), Fault> {
+        let mut state = self.state.lock().await;
+        match *state {
             QemuState::Created => {}
             QemuState::Running(_) => panic!("A running QEMU VM isn't booted"),
             QemuState::ShutDown => unimplemented!("Booting a QEMU VM again after a shutdown"),
@@ -183,31 +177,29 @@ impl Domain for QemuVm {
             vsock.cid,
             qemus_qmp,
             qemus_console,
-            &mut self.files,
+            &self.directory,
         )
         .spawn()?;
-        let (qmp, qemu) = Qmp::start(qmp).await?;
-        self.disk.track(&qmp).await?;
+        let qmp = Qmp::start(qmp).await?;
         let mut shell = ConsoleShell::start(console).await?;
         set_clock(&mut shell, at).await?;
         self.control.channels.start(&mut shell, GUEST_LOG).await?;
         self.capabilities.start(&mut shell, GUEST_LOG).await?;
 
-        self.state = QemuState::Running(Box::new(RunningQemu {
+        *state = QemuState::Running(Box::new(RunningQemu {
             child,
-            pages: RamPages::zero(&ram),
             ram,
             qmp,
             shell: Arc::new(Mutex::new(shell)),
-            qemu,
         }));
 
         Ok(())
     }
 
     /// Powers the guest off and waits for QEMU to exit, which leaves the disk to the drive.
-    async fn shutdown(&mut self) -> Result<(), Fault> {
-        let running = self.state.running();
+    async fn shutdown(&self) -> Result<(), Fault> {
+        let mut state = self.state.lock().await;
+        let running = state.running();
         let mut events = running.qmp.subscribe();
         let poweroff = GuestCommand::new(&["poweroff"]);
         running
@@ -225,48 +217,52 @@ impl Domain for QemuVm {
             .await
             .map_err(|_| Fault::Domain("qemu-system-x86_64: Waiting failed"))?;
 
-        self.state = QemuState::ShutDown;
+        *state = QemuState::ShutDown;
         self.disk.drive.set_online(false);
 
         Ok(())
     }
 
-    /// Pauses the VM and returns its save. The VM stays paused until `resume`.
-    async fn checkpoint_and_pause(&mut self) -> Result<SaveManifest, Fault> {
-        // Copying the last save's images first leaves the pause only what changed since.
-        let mut copy = None;
-        if let Some(previous) = &self.previous {
-            copy = Some(previous.disk.copy(&mut self.files).await?);
-        }
-        let running = self.state.running();
-        let previous_ram = self.previous.as_ref().map(|previous| &previous.ram);
-        let ram = RamImage::next(previous_ram, self.spec.ram_bytes(), &mut self.files).await?;
+    /// Pauses the VM, puts its save's files in `file_store` under `remote_checkpoint_root`, and
+    /// returns when it paused. The VM stays paused until `resume`.
+    async fn checkpoint_and_pause(
+        &self,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+    ) -> Result<SystemTime, Fault> {
+        let mut state = self.state.lock().await;
+        let running = state.running();
 
         running.qmp.execute(Stop {}).await?;
-        let disk = self.disk.save(copy, &running.qmp, &mut self.files).await?;
-        running.pages.save(&running.ram, &ram, &self.files).await?;
-        let devices = self.files.new_file(FileKind::DeviceState);
-        migration::save_devices(&running.qmp, &self.files.path(&devices)).await?;
+        let paused_at = SystemTime::now();
+        let devices = self.directory.join("devices");
+        migration::save_devices(&running.qmp, &devices).await?;
 
-        self.previous = Some(SaveImages {
-            disk: disk.clone(),
-            ram: ram.clone(),
-        });
+        let saved = [
+            ("disk", self.disk.live.clone()),
+            ("ram", running.ram.path()),
+            ("devices", devices.clone()),
+            (QEMU_LOG, self.directory.join(QEMU_LOG)),
+            (CONSOLE_LOG, self.directory.join(CONSOLE_LOG)),
+        ];
+        for (name, path) in saved {
+            let key = format!("{remote_checkpoint_root}/{name}");
+            file_store
+                .put(&key, &path)
+                .await
+                .map_err(|_| Fault::Domain("File store: Putting a save's file failed"))?;
+        }
+        fs::remove_file(&devices)
+            .await
+            .map_err(|_| Fault::Domain("Device state: Removing the file failed"))?;
 
-        Ok(SaveManifest {
-            disk,
-            ram,
-            devices,
-            spec: self.spec.clone(),
-            qemu: running.qemu,
-            platform: self.platform.clone(),
-            capabilities: self.capabilities.save(),
-        })
+        Ok(paused_at)
     }
 
     /// Resumes the paused VM, with the guest's clock set to `at`.
-    async fn resume(&mut self, at: SystemTime) -> Result<(), Fault> {
-        let running = self.state.running();
+    async fn resume(&self, at: SystemTime) -> Result<(), Fault> {
+        let mut state = self.state.lock().await;
+        let running = state.running();
         running.qmp.execute(Cont {}).await?;
 
         let mut shell = running.shell.lock().await;
@@ -275,7 +271,8 @@ impl Domain for QemuVm {
     }
 
     async fn metadata(&self) -> Result<DomainMetadata, Fault> {
-        let QemuState::Running(running) = &self.state else {
+        let state = self.state.lock().await;
+        let QemuState::Running(running) = &*state else {
             return Ok(DomainMetadata {
                 state: DomainState { paused: false },
             });
