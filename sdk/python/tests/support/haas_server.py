@@ -20,7 +20,7 @@ def run_haas(postgres: str) -> Iterator[Client]:
     process and the VMs it started."""
     subprocess.run(["cargo", "build"], cwd=ROOT, check=True)
     harness_image = _image("alpine-firecracker")
-    workspace_image = _image("alpine-ubuntu")
+    workspace_image = _image("alpine-qemu")
     scratch_root = ROOT / "target/tmp"
     scratch_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch_root) as scratch:

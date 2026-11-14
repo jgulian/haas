@@ -41,5 +41,5 @@ fn qemu_specification() -> QemuSpecification {
         disk_gib: NonZeroU32::MIN,
     };
 
-    QemuSpecification::new(testing::alpine_ubuntu(), None, resources)
+    QemuSpecification::new(testing::alpine_qemu(), None, resources)
 }

@@ -27,7 +27,7 @@ async fn exec_server_vm() -> (TempDir, QemuVm) {
         memory_mib: NonZeroU32::new(256).unwrap(),
         disk_gib: NonZeroU32::MIN,
     };
-    let specification = QemuSpecification::new(testing::alpine_ubuntu(), Some(archive), resources);
+    let specification = QemuSpecification::new(testing::alpine_qemu(), Some(archive), resources);
     let mut capabilities = Capabilities::new();
     capabilities.add(ExecServerProgram::default());
     let vm = QemuVm::create(specification, capabilities, &directory)

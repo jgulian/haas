@@ -1,5 +1,5 @@
 //! What tests share: scratch directories in the worktree's `target/tmp` instead of `/tmp`, the
-//! reference Alpine image `images/alpine-ubuntu/build.sh` builds, workspace archives, and Postgres
+//! reference Alpine image `images/alpine-qemu/build.sh` builds, workspace archives, and Postgres
 //! databases.
 
 use std::{
@@ -78,10 +78,10 @@ pub fn scratch() -> TempDir {
     tempfile::tempdir_in(tmp).unwrap()
 }
 
-/// The reference Alpine image's directory, `target/images/alpine-ubuntu`, built the first time a
+/// The reference Alpine image's directory, `target/images/alpine-qemu`, built the first time a
 /// test asks.
-pub fn alpine_ubuntu() -> PathBuf {
-    image("alpine-ubuntu")
+pub fn alpine_qemu() -> PathBuf {
+    image("alpine-qemu")
 }
 
 pub fn alpine_firecracker() -> PathBuf {
