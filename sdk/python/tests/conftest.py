@@ -25,7 +25,7 @@ def postgres() -> Iterator[str]:
     database = urlsplit(server)._replace(path=f"/{name}").geturl()
     with psycopg.connect(database) as connection:
         for schema in ("coordinator_schema.sql", "api_schema.sql"):
-            connection.execute((ROOT / "src/storage/database" / schema).read_bytes())
+            connection.execute((ROOT / "crates/control/sessions/src" / schema).read_bytes())
 
     yield database
 

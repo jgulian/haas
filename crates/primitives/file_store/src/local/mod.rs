@@ -1,0 +1,163 @@
+//! A file store on a directory of this host, for tests and for a single host.
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, ErrorKind},
+    panic,
+    path::{Component, Path, PathBuf},
+};
+
+use tempfile::NamedTempFile;
+use tokio::task::spawn_blocking;
+
+use super::{FileStore, StoreFault};
+
+/// A file store on a directory: `files/` holds each file at its key's path, and `incoming/`
+/// holds a put's copy until it's whole, so `files/` only ever has whole files.
+pub struct LocalFileStore {
+    root: PathBuf,
+}
+
+impl LocalFileStore {
+    /// The store in `root`, which its first put makes.
+    pub fn open(root: PathBuf) -> LocalFileStore {
+        LocalFileStore { root }
+    }
+
+    pub fn from_env() -> LocalFileStore {
+        let root =
+            env::var("HAAS_FILE_STORE").expect("HAAS_FILE_STORE names the file store's directory");
+
+        LocalFileStore::open(root.into())
+    }
+
+    /// Where the file under `key` is.
+    fn path(&self, key: &str) -> PathBuf {
+        let relative = Path::new(key)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+        assert!(relative, "A key is a relative path: {key}");
+
+        self.root.join("files").join(key)
+    }
+}
+
+impl FileStore for LocalFileStore {
+    async fn put(&self, key: &str, from: &Path) -> Result<(), StoreFault> {
+        let (from, to) = (from.to_path_buf(), self.path(key));
+        let (root, incoming) = (self.root.clone(), self.root.join("incoming"));
+
+        blocking(key, move || {
+            fs::create_dir_all(&incoming)?;
+            fs::create_dir_all(to.parent().expect("A key's file is in a directory"))?;
+            copy_whole(&from, &to, &incoming)?;
+
+            // Syncing each directory up to the root keeps the new name, and any new directory on
+            // its way, through a crash.
+            let directories = to.ancestors().skip(1);
+            for directory in directories.take_while(|directory| directory.starts_with(&root)) {
+                File::open(directory)?.sync_all()?;
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    async fn fetch(&self, key: &str, to: &Path) -> Result<(), StoreFault> {
+        let (from, to) = (self.path(key), to.to_path_buf());
+
+        blocking(key, move || {
+            let directory = to.parent().expect("A fetch writes into a directory");
+            copy_whole(&from, &to, directory)
+        })
+        .await
+    }
+
+    async fn contains(&self, key: &str) -> Result<bool, StoreFault> {
+        let path = self.path(key);
+
+        blocking(key, move || path.try_exists()).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), StoreFault> {
+        let path = self.path(key);
+
+        blocking(key, move || match fs::remove_file(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        })
+        .await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreFault> {
+        let (files, directory) = (self.root.join("files"), self.path(prefix));
+
+        blocking(prefix, move || {
+            let mut keys = Vec::new();
+            keys_under(&files, &directory, &mut keys)?;
+            keys.sort();
+
+            Ok(keys)
+        })
+        .await
+    }
+}
+
+/// Runs `call` on a thread that may block, its failure a fault of the call for `key`.
+async fn blocking<T: Send + 'static>(
+    key: &str,
+    call: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, StoreFault> {
+    match spawn_blocking(call).await {
+        Ok(done) => done.map_err(|error| StoreFault {
+            key: key.to_owned(),
+            error,
+        }),
+        Err(failed) => panic::resume_unwind(failed.into_panic()),
+    }
+}
+
+/// Copies `from` to `to`, where no file is yet, through a temporary file in `through`, which is
+/// on `to`'s file system. The copy is synced before it's named `to`, so `to` is the whole file or
+/// nothing, even after a crash.
+fn copy_whole(from: &Path, to: &Path, through: &Path) -> io::Result<()> {
+    let mut copy = NamedTempFile::new_in(through)?;
+    io::copy(&mut File::open(from)?, copy.as_file_mut())?;
+    copy.as_file().sync_all()?;
+
+    match copy.persist_noclobber(to) {
+        Ok(_) => Ok(()),
+        Err(failed) if failed.error.kind() == ErrorKind::AlreadyExists => {
+            panic!("A file is never written over: {}", to.display())
+        }
+        Err(failed) => Err(failed.error),
+    }
+}
+
+/// Adds the key of every file under `directory` to `keys`, where `files` holds the store's
+/// files.
+fn keys_under(files: &Path, directory: &Path, keys: &mut Vec<String>) -> io::Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            keys_under(files, &path, keys)?;
+        } else {
+            let key = path
+                .strip_prefix(files)
+                .expect("A file is under the store's files");
+            keys.push(key.to_str().expect("A key is UTF-8").to_owned());
+        }
+    }
+
+    Ok(())
+}

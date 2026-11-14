@@ -1,17 +1,48 @@
-[package]
-name = "haas"
+[workspace]
+resolver = "3"
+members = [
+    "crates/haas",
+    "crates/testing",
+    "crates/control/*",
+    "crates/harness/*",
+    "crates/vm/*",
+    "crates/primitives/*",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 publish = false
 
-[lints.rust]
+[workspace.lints.rust]
 unreachable_pub = "deny"
+async_fn_in_trait = "allow"
 
-[dependencies]
+[workspace.dependencies]
+api = { path = "crates/control/api" }
+bridge = { path = "crates/primitives/bridge" }
+channel = { path = "crates/vm/channel" }
+checkpoint_queue = { path = "crates/primitives/checkpoint_queue" }
+codex = { path = "crates/harness/codex" }
+coordinator = { path = "crates/control/coordinator" }
+disk = { path = "crates/vm/disk" }
+domain = { path = "crates/vm/domain" }
+file_store = { path = "crates/primitives/file_store" }
+firecracker = { path = "crates/vm/firecracker" }
+guest_tools = { path = "crates/vm/guest_tools" }
+harness = { path = "crates/harness/harness" }
+link = { path = "crates/primitives/link" }
+network_relay = { path = "crates/vm/network_relay" }
+open_responses = { path = "crates/harness/open_responses" }
+qemu = { path = "crates/vm/qemu" }
+service = { path = "crates/control/service" }
+sessions = { path = "crates/control/sessions" }
+testing = { path = "crates/testing" }
+tunnel = { path = "crates/control/tunnel" }
+
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
 base64 = "0.22"
 async-trait = "0.1.92"
-blake3 = "1.8.2"
 bytes = { version = "1", features = ["serde"] }
 futures-util = "0.3.34"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
@@ -29,23 +60,10 @@ tempfile = "3"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "time", "sync", "fs", "signal"] }
 tokio-tungstenite = "0.29"
 tokio-util = { version = "0.7.19", features = ["codec"] }
-chrono = { version = "0.4", default-features = false, features = ["std", "now", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "json"] }
-url = "2"
 uuid = { version = "1", features = ["v4", "v8"] }
-utoipa = { version = "6", features = ["macros", "uuid"] }
-tls-parser = "0.12.2"
 httparse = "1"
-notify = { version = "8", default-features = false }
-schemars = "1"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-
-[dev-dependencies]
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["multipart"] }
 rstest = "0.28"
-tokio = { version = "1.53.1", features = ["test-util"] }

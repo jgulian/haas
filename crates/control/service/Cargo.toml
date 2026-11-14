@@ -1,0 +1,33 @@
+[package]
+name = "service"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bridge.workspace = true
+checkpoint_queue.workspace = true
+codex.workspace = true
+coordinator.workspace = true
+domain.workspace = true
+file_store.workspace = true
+firecracker.workspace = true
+guest_tools.workspace = true
+harness.workspace = true
+network_relay.workspace = true
+open_responses.workspace = true
+qemu.workspace = true
+sessions.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+rmp-serde.workspace = true
+rmpv.workspace = true
+serde.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+testing.workspace = true

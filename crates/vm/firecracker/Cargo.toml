@@ -1,0 +1,31 @@
+[package]
+name = "firecracker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+channel.workspace = true
+checkpoint_queue.workspace = true
+disk.workspace = true
+domain.workspace = true
+file_store.workspace = true
+bytes.workspace = true
+reqwest.workspace = true
+rmpv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+guest_tools.workspace = true
+network_relay.workspace = true
+qemu.workspace = true
+testing.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

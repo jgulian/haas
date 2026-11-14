@@ -1,0 +1,16 @@
+[package]
+name = "network_relay"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+checkpoint_queue.workspace = true
+domain.workspace = true
+async-trait.workspace = true
+httparse.workspace = true
+rmpv.workspace = true
+tokio.workspace = true
