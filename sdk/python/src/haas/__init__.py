@@ -56,6 +56,12 @@ class Client:
         )
         response.raise_for_status()
 
+    def history(self, session: int) -> list[dict]:
+        """The agent's history, oldest first."""
+        response = self._http.get(f"/sessions/{session}/history")
+        response.raise_for_status()
+        return response.json()
+
     def interrupt(self, session: int) -> None:
         """Ends the agent's running turn."""
         response = self._http.post(f"/sessions/{session}/messages", json="interrupt")

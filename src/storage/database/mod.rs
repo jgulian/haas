@@ -4,7 +4,8 @@
 #[cfg(test)]
 mod tests;
 
-mod checkpoints;
+mod agent_logs;
+pub(crate) mod checkpoints;
 pub(crate) mod leases;
 pub(crate) mod reads;
 mod restores;
@@ -14,7 +15,10 @@ mod workers;
 
 use std::{env, str::FromStr};
 
-use sqlx::{PgPool, postgres::PgConnectOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgListener},
+};
 
 /// The Postgres server `HAAS_POSTGRES_URL` names, which holds the coordinator's tables and the
 /// API's.
@@ -36,5 +40,19 @@ impl Database {
             .expect("Postgres is reachable");
 
         Database { pool }
+    }
+}
+
+/// Waits until `listener` hears a notification for `session`, or loses its connection along with
+/// whatever was sent meanwhile. Either way, the caller reads again, which listens again first.
+async fn wait_for_session_notification(listener: &mut PgListener, session: i64) {
+    loop {
+        let notification = listener.try_recv().await.expect("Postgres is reachable");
+        let Some(notification) = notification else {
+            return;
+        };
+        if notification.payload() == session.to_string() {
+            return;
+        }
     }
 }

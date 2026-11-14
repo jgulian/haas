@@ -13,8 +13,8 @@ use crate::{
     coordinator::leasing::{AgentId, Lease, LeaseTarget},
     domain::{Capabilities, Domain, Fault, FirecrackerSpecification, FirecrackerVm},
     harness::{
-        Codex, EXEC_SERVER, FromHarness, Harness as _, HarnessConfiguration, ToHarness,
-        open_responses,
+        Codex, EXEC_SERVER, FromHarness, Harness as _, HarnessConfiguration, MetadataUpdate,
+        ToHarness, open_responses,
     },
     storage::database::leases::ModelRequestHandler,
     util::checkpoint_queue::Sent,
@@ -103,8 +103,9 @@ impl Participant for Harness {
             .await;
         let (mut to_workspace, mut from_workspace) =
             participant_controller.tunnel(EXEC_SERVER).await;
-        let database = participant_controller.database();
-        let session = database.instance_session(self.agent.0 as i64).await;
+        let database = participant_controller.database().clone();
+        let agent = self.agent.0 as i64;
+        let session = database.instance_session(agent).await;
         // A booted harness hasn't been given any of its session's requests yet.
         let mut send_message_requests = database.listen_for_send_message_requests(session, 0).await;
         let (inbox_sender, mut inbox) = mpsc::unbounded_channel();
@@ -154,6 +155,15 @@ impl Participant for Harness {
                                 ModelRequestHandler::Remote { url, credentials } => model_calls
                                     .push(call_remote_model(&client, url, credentials, call, request)),
                             }
+                        }
+                        // Until checkpoints write the history, it's written each time a turn ends.
+                        FromHarness::Metadata(MetadataUpdate::ThreadEnded(_)) => {
+                            inbox_sender
+                                .send(ToHarness::ReadHistory)
+                                .expect("Codex's inbox stays open while it runs");
+                        }
+                        FromHarness::History(history) => {
+                            database.set_agent_history(agent, &history).await
                         }
                         FromHarness::ClientToolCall { .. } | FromHarness::Metadata(_) => {}
                     }

@@ -1,0 +1,46 @@
+{
+  "object": "response",
+  "id": "resp_write_and_read",
+  "created_at": 1794355200,
+  "completed_at": 1794355201,
+  "status": "completed",
+  "incomplete_details": null,
+  "model": "open-test-model",
+  "previous_response_id": null,
+  "instructions": null,
+  "output": [
+    {
+      "type": "function_call",
+      "id": "fc_write_and_read",
+      "call_id": "call_write_and_read",
+      "name": "exec_command",
+      "arguments": "{\"cmd\": \"echo hello > /tmp/note.txt && cat /tmp/note.txt\"}",
+      "status": "completed"
+    }
+  ],
+  "error": null,
+  "tools": [],
+  "tool_choice": "auto",
+  "truncation": "disabled",
+  "parallel_tool_calls": true,
+  "text": {
+    "format": {
+      "type": "text"
+    }
+  },
+  "top_p": 1.0,
+  "presence_penalty": 0.0,
+  "frequency_penalty": 0.0,
+  "top_logprobs": 0,
+  "temperature": 1.0,
+  "reasoning": null,
+  "usage": null,
+  "max_output_tokens": null,
+  "max_tool_calls": null,
+  "store": false,
+  "background": false,
+  "service_tier": "default",
+  "metadata": {},
+  "safety_identifier": null,
+  "prompt_cache_key": null
+}

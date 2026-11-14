@@ -9,6 +9,7 @@ mod translation;
 
 use std::collections::HashMap;
 
+use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use self::{
@@ -61,6 +62,16 @@ impl Codex {
             .expect("Codex starts its thread before it reads its inbox");
 
         self.app_server.start_turn(thread, message).await
+    }
+
+    /// The thread's turns so far, from [`AppServer::read_turns`].
+    async fn history(&mut self) -> Result<Vec<Value>, Fault> {
+        let thread = self
+            .thread
+            .as_ref()
+            .expect("Codex starts its thread before it reads its inbox");
+
+        self.app_server.read_turns(thread).await
     }
 
     async fn interrupt(&mut self) -> Result<(), Fault> {
@@ -233,6 +244,10 @@ impl Harness for Codex {
                     }
                     Some(ToHarness::UserMessage(UserMessage::Interrupt)) => {
                         self.interrupt().await?
+                    }
+                    Some(ToHarness::ReadHistory) => {
+                        let history = self.history().await?;
+                        let _ = requests.send(FromHarness::History(history));
                     }
                     Some(ToHarness::ModelAnswer { call, response }) => {
                         self.answer_model_call(relay, call, response)

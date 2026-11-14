@@ -60,6 +60,23 @@ pub(super) struct ThreadStarted {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct ThreadRead<'a> {
+    pub(super) thread_id: &'a str,
+    pub(super) include_turns: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ThreadReadResponse {
+    pub(super) thread: ThreadTurns,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ThreadTurns {
+    pub(super) turns: Vec<Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct TurnStart<'a> {
     pub(super) thread_id: &'a str,
     pub(super) input: Vec<UserInput<'a>>,

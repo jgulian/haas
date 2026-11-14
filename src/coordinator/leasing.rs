@@ -132,6 +132,19 @@ impl Lease {
             .expect("A held lease's events never stop")
     }
 
+    /// The checkpoint this lease's session is taking, if there is one.
+    pub(crate) async fn taking_checkpoint(&self) -> Option<CheckpointId> {
+        let lease_state = self
+            .worker
+            .database
+            .lease_state(self.metadata.target.instance_id())
+            .await;
+
+        lease_state
+            .taking_checkpoint
+            .map(|checkpoint| CheckpointId(checkpoint as u64))
+    }
+
     pub(crate) fn start_checkpoint(&mut self, id: CheckpointId) -> Checkpoint<'_> {
         Checkpoint::new(self, id)
     }
@@ -162,11 +175,27 @@ impl Lease {
         unimplemented!("request_checkpoint: this tree has no storage::database to store it in");
     }
 
+    /// Registers this lease's part of checkpoint `id`, then waits for its outcome
+    /// ([`checkpoint_outcome`](crate::storage::database::checkpoints::SessionListener::checkpoint_outcome)).
     pub(super) async fn register_checkpoint(
         &mut self,
         id: CheckpointId,
     ) -> Result<Option<SystemTime>, CheckpointError> {
-        unimplemented!("register_checkpoint: this tree has no storage::database to store it in");
+        let database = &self.worker.database;
+        let checkpoint = id.0 as i64;
+        let mut session_changes = database
+            .listen_for_session_changes(self.metadata.session)
+            .await;
+
+        database
+            .register_checkpoint(
+                self.metadata.target.instance_id(),
+                self.metadata.fence as i64,
+                checkpoint,
+            )
+            .await?;
+
+        session_changes.checkpoint_outcome(checkpoint).await
     }
 
     pub(crate) async fn end(self, reason: EndReason) {

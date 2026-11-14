@@ -3,6 +3,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+use serde_json::json;
 use sqlx::{query_as, query_scalar, types::Json};
 
 use super::{
@@ -256,15 +257,11 @@ async fn an_instances_lease_state_has_its_sessions_taking_checkpoint() {
         .add_instance(session, &TEST_WORKSPACE)
         .await
         .unwrap();
-    let checkpoint: i64 = query_scalar(
-        "INSERT INTO checkpoints (session, file_store_base_location)
-         VALUES ($1, 'checkpoints/1')
-         RETURNING id",
-    )
-    .bind(session)
-    .fetch_one(&database.pool)
-    .await
-    .unwrap();
+    let checkpoint: i64 = query_scalar("SELECT id FROM checkpoints WHERE session = $1")
+        .bind(session)
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
 
     // Execution
     let lease_state = database.lease_state(instance).await;
@@ -365,15 +362,11 @@ async fn registering_the_only_instance_commits_the_checkpoint() {
         .await
         .unwrap();
     let taken = database.take_lease(worker).await.unwrap();
-    let checkpoint: i64 = query_scalar(
-        "INSERT INTO checkpoints (session, file_store_base_location)
-         VALUES ($1, 'checkpoints/1')
-         RETURNING id",
-    )
-    .bind(session)
-    .fetch_one(&database.pool)
-    .await
-    .unwrap();
+    let checkpoint: i64 = query_scalar("SELECT id FROM checkpoints WHERE session = $1")
+        .bind(session)
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
 
     // Execution
     let registered = database
@@ -388,6 +381,69 @@ async fn registering_the_only_instance_commits_the_checkpoint() {
         .unwrap();
     assert_eq!(registered, Ok(()));
     assert_eq!(status, "committed");
+}
+
+#[tokio::test]
+async fn a_sessions_first_checkpoint_waits_for_every_instance_to_register() {
+    // Setup
+    let test_database = TestDatabase::create().await;
+    let database = Database::connect(test_database.connect_options.clone()).await;
+    let workspace_worker = database
+        .register_worker(TEST_WORKSPACE_WORKER, "workspace:1")
+        .await;
+    let harness_worker = database
+        .register_worker(WorkerKind::Harness { slots: 1 }, "harness:1")
+        .await;
+    let session = database
+        .add_session(&SessionMetadata {
+            harness_model: "open-test-model".into(),
+            reasoning_effort: None,
+            context_window: 272000,
+            tools: Vec::new(),
+            model_request_handler: ModelRequestHandler::Remote {
+                url: "http://localhost/v1/responses".into(),
+                credentials: "test".into(),
+            },
+        })
+        .await;
+    let workspace = database
+        .add_instance(session, &TEST_WORKSPACE)
+        .await
+        .unwrap();
+    let agent = database
+        .add_instance(session, &InstanceConfig::Agent)
+        .await
+        .unwrap();
+    let workspace_lease = database.take_lease(workspace_worker).await.unwrap();
+    let agent_lease = database.take_lease(harness_worker).await.unwrap();
+    let checkpoint: i64 = query_scalar("SELECT id FROM checkpoints WHERE session = $1")
+        .bind(session)
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+    let mut session_changes = database.listen_for_session_changes(session).await;
+
+    // Execution
+    database
+        .register_checkpoint(workspace, workspace_lease.fence, checkpoint)
+        .await
+        .unwrap();
+    let status_before_the_agent_registers: String =
+        query_scalar("SELECT status::TEXT FROM checkpoints WHERE id = $1")
+            .bind(checkpoint)
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    let (outcome, registered) = tokio::join!(
+        session_changes.checkpoint_outcome(checkpoint),
+        database.register_checkpoint(agent, agent_lease.fence, checkpoint),
+    );
+
+    // Checks
+    let recovery_line = database.recovery_line(session).await.unwrap();
+    assert_eq!(status_before_the_agent_registers, "taking");
+    assert_eq!(registered, Ok(()));
+    assert_eq!(outcome, Ok(Some(recovery_line.resume_at)));
 }
 
 #[tokio::test]
@@ -461,5 +517,40 @@ async fn a_listener_gives_each_request_after_its_own_in_order() {
                 message: UserMessage::Interrupt,
             },
         )
+    );
+}
+
+#[tokio::test]
+async fn an_agents_history_reads_back_as_it_was_last_set() {
+    // Setup
+    let test_database = TestDatabase::create().await;
+    let database = Database::connect(test_database.connect_options.clone()).await;
+    let session: i64 = query_scalar(
+        r#"INSERT INTO sessions (metadata) VALUES ('{"harness_model": "open-test-model", "context_window": 272000, "tools": [], "model_request_handler": {"remote": {"url": "http://localhost/v1/responses", "credentials": "test"}}}') RETURNING id"#,
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    database
+        .add_instance(session, &TEST_WORKSPACE)
+        .await
+        .unwrap();
+    let agent = database
+        .add_instance(session, &InstanceConfig::Agent)
+        .await
+        .unwrap();
+    database
+        .set_agent_history(agent, &[json!({"turn": 1})])
+        .await;
+
+    // Execution
+    database
+        .set_agent_history(agent, &[json!({"turn": 1}), json!({"turn": 2})])
+        .await;
+
+    // Checks
+    assert_eq!(
+        database.session_history(session).await,
+        [json!({"turn": 1}), json!({"turn": 2})]
     );
 }

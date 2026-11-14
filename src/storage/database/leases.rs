@@ -112,12 +112,23 @@ pub(crate) struct TakenLease {
 }
 
 impl Database {
+    /// Adds a session, already taking its first checkpoint under `sessions/{session}/checkpoints/0`,
+    /// which each of its instances registers in once it's booted.
     pub(crate) async fn add_session(&self, metadata: &SessionMetadata) -> i64 {
-        query_scalar("INSERT INTO sessions (metadata) VALUES ($1) RETURNING id")
-            .bind(Json(metadata))
-            .fetch_one(&self.pool)
-            .await
-            .expect("Postgres is reachable")
+        query_scalar(
+            "WITH session AS (
+                 INSERT INTO sessions (metadata) VALUES ($1) RETURNING id
+             ),
+             first_checkpoint AS (
+                 INSERT INTO checkpoints (session, file_store_base_location)
+                 SELECT id, 'sessions/' || id || '/checkpoints/0' FROM session
+             )
+             SELECT id FROM session",
+        )
+        .bind(Json(metadata))
+        .fetch_one(&self.pool)
+        .await
+        .expect("Postgres is reachable")
     }
 
     pub(crate) async fn add_instance(&self, session: i64, config: &InstanceConfig) -> Option<i64> {
@@ -224,6 +235,8 @@ impl Database {
         renewed.rows_affected() == 1
     }
 
+    /// Ends `instance`'s lease if `fence` is still its fence. An instance that ends with an error
+    /// also abandons its session's taking checkpoint, since its part of it will never come.
     pub(crate) async fn end_lease(&self, instance: i64, fence: i64, reason: &EndReason) {
         let ended_reason = match reason {
             EndReason::CouldNotStart(error) | EndReason::Faulted(error) => Some(error.as_str()),
@@ -255,6 +268,15 @@ impl Database {
                 .execute(&mut *transaction)
                 .await
                 .expect("Postgres is reachable");
+
+            query(
+                "UPDATE checkpoints SET status = 'abandoned'
+                 WHERE session = $1 AND status = 'taking'",
+            )
+            .bind(session)
+            .execute(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
         }
 
         query(NOTIFY_FREE_LEASE)

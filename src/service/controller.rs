@@ -4,7 +4,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use rmpv::Value;
 
 use crate::{
-    coordinator::leasing::{EndReason, Lease},
+    coordinator::leasing::{CheckpointError, EndReason, Lease},
     domain::Fault,
     storage::database::Database,
     util::{
@@ -30,6 +30,19 @@ impl Controller {
     /// [`Lease::database`] of the lease this controller holds.
     pub(super) fn database(&self) -> &Database {
         self.lease.database()
+    }
+
+    /// Waits until every instance in the session is ready. It registers in the session's taking
+    /// checkpoint, if there is one, and waits for it to commit. A session starts out taking one
+    /// ([`Database::add_session`]), so it commits once all of its instances have booted.
+    pub(super) async fn wait_until_session_is_ready(&mut self) -> Result<(), CheckpointError> {
+        let Some(checkpoint) = self.lease.taking_checkpoint().await else {
+            return Ok(());
+        };
+
+        self.lease.start_checkpoint(checkpoint).finish().await?;
+
+        Ok(())
     }
 
     pub(super) async fn request_checkpoint(&self, frozen: bool) -> Result<(), Fault> {

@@ -79,6 +79,7 @@ pub(crate) enum FromHarness {
         message: Value,
     },
     Metadata(MetadataUpdate),
+    History(Vec<Value>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +91,8 @@ pub(crate) enum MetadataUpdate {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum ToHarness {
     UserMessage(UserMessage),
+    /// Asks for the agent's history, which the harness answers with [`FromHarness::History`].
+    ReadHistory,
     ModelAnswer {
         call: u64,
         response: open_responses::Response,

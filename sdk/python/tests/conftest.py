@@ -17,16 +17,15 @@ from support.model_server import ModelServer
 @pytest.fixture
 def postgres() -> Iterator[str]:
     """The URL of a new database on the Postgres server `HAAS_TEST_POSTGRES_URL` names, with
-    `coordinator_schema.sql` applied. It's dropped after the test."""
+    `coordinator_schema.sql` and then `api_schema.sql` applied. It's dropped after the test."""
     server = os.environ["HAAS_TEST_POSTGRES_URL"]
     name = f"haas_test_{uuid.uuid4().hex}"
     with psycopg.connect(server, autocommit=True) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
     database = urlsplit(server)._replace(path=f"/{name}").geturl()
     with psycopg.connect(database) as connection:
-        connection.execute(
-            (ROOT / "src/storage/database/coordinator_schema.sql").read_bytes()
-        )
+        for schema in ("coordinator_schema.sql", "api_schema.sql"):
+            connection.execute((ROOT / "src/storage/database" / schema).read_bytes())
 
     yield database
 

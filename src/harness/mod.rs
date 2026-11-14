@@ -4,5 +4,5 @@ mod standard;
 
 pub(crate) use self::{
     codex::{Codex, EXEC_SERVER, ExecServerProgram},
-    standard::{FromHarness, Harness, HarnessConfiguration, ToHarness},
+    standard::{FromHarness, Harness, HarnessConfiguration, MetadataUpdate, ToHarness},
 };

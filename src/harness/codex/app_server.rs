@@ -10,8 +10,9 @@ use super::{
     json_socket::JsonSocket,
     messages::{
         ApprovalPolicy, Capabilities, ClientInfo, DynamicToolCallResponse, DynamicToolOutput,
-        DynamicToolSpec, Initialize, RequestId, SandboxMode, ServerMessage, ThreadStart,
-        ThreadStarted, TurnEnvironment, TurnInterrupt, TurnStart, UserInput,
+        DynamicToolSpec, Initialize, RequestId, SandboxMode, ServerMessage, ThreadRead,
+        ThreadReadResponse, ThreadStart, ThreadStarted, TurnEnvironment, TurnInterrupt, TurnStart,
+        UserInput,
     },
 };
 use crate::{
@@ -102,6 +103,17 @@ impl AppServer {
         self.send_request("turn/start", turn).await?;
 
         Ok(())
+    }
+
+    /// `thread`'s turns so far, oldest first, as the app server's `thread/read` gives them.
+    pub(super) async fn read_turns(&mut self, thread: &str) -> Result<Vec<Value>, Fault> {
+        let read = ThreadRead {
+            thread_id: thread,
+            include_turns: true,
+        };
+        let response: ThreadReadResponse = self.request("thread/read", read).await?;
+
+        Ok(response.thread.turns)
     }
 
     pub(super) async fn interrupt_turn(&mut self, thread: &str, turn: &str) -> Result<(), Fault> {

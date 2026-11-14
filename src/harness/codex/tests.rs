@@ -105,6 +105,38 @@ async fn a_model_call_asks_for_the_configured_model(#[future(awt)] mut codex: Ru
     assert_eq!(request.model, Some("open-test-model".into()));
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_history_read_gives_the_threads_turns(#[future(awt)] mut codex: RunningHarness) {
+    // Request: the user asks Codex to say hi.
+    codex.send(ToHarness::UserMessage(UserMessage::Steer {
+        text: "Say hi".into(),
+        interrupt: false,
+    }));
+
+    // Request: Codex calls the model, so its turn has started.
+    let FromHarness::ModelCall { .. } = codex.next_request().await else {
+        panic!("Codex calls the model");
+    };
+
+    // Request: the harness participant asks for Codex's history.
+    codex.send(ToHarness::ReadHistory);
+    let FromHarness::History(turns) = codex.next_request().await else {
+        panic!("Codex answers with its history");
+    };
+
+    codex.finish().await.unwrap();
+    let contents: Vec<&Value> = turns
+        .iter()
+        .flat_map(|turn| turn["items"].as_array().unwrap())
+        .map(|item| &item["content"])
+        .collect();
+    assert_eq!(
+        contents,
+        [&json!([{"type": "text", "text": "Say hi", "text_elements": []}])]
+    );
+}
+
 fn answer_exec_server(request: &Value) -> Option<Value> {
     match request["method"].as_str()? {
         "initialize" => Some(json!({

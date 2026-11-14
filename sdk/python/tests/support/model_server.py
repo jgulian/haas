@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Self
 
 _CURRENT_DATE = re.compile(r"<current_date>\d{4}-\d{2}-\d{2}</current_date>")
+_COMMAND_CHUNK_ID = re.compile(r"Chunk ID: [0-9a-f]+")
+_COMMAND_WALL_TIME = re.compile(r"Wall time: [0-9.]+ seconds")
 
 
 class ModelServer:
@@ -65,7 +67,8 @@ class ModelServer:
 
 def _stable_json(request: dict) -> str:
     """`request` as JSON, without what changes from run to run: its prompt cache key, its input
-    items' IDs, and the date in Codex's environment context."""
+    items' IDs, the date in Codex's environment context, and the chunk ID and wall time in a
+    command's output."""
     stable = {
         field: value for field, value in request.items() if field != "prompt_cache_key"
     }
@@ -74,4 +77,8 @@ def _stable_json(request: dict) -> str:
         for item in request["input"]
     ]
 
-    return _CURRENT_DATE.sub("", json.dumps(stable, sort_keys=True))
+    stable_json = json.dumps(stable, sort_keys=True)
+    for changing in (_CURRENT_DATE, _COMMAND_CHUNK_ID, _COMMAND_WALL_TIME):
+        stable_json = changing.sub("", stable_json)
+
+    return stable_json

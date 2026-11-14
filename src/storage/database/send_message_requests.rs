@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, postgres::PgListener, query, query_as, query_scalar, types::Json};
 
-use super::Database;
+use super::{Database, wait_for_session_notification};
 
 const NOTIFY_SEND_MESSAGE_REQUEST: &str = "SELECT pg_notify('send_message_request', $1)";
 
@@ -118,21 +118,7 @@ impl SendMessageListener {
 
             match read.last() {
                 Some(last) => self.after = last.id,
-                None => loop {
-                    let notification = self
-                        .listener
-                        .try_recv()
-                        .await
-                        .expect("Postgres is reachable");
-                    // Without a notification the connection was lost along with whatever was
-                    // sent meanwhile, so it reads again, which listens again first.
-                    let Some(notification) = notification else {
-                        break;
-                    };
-                    if notification.payload() == self.session.to_string() {
-                        break;
-                    }
-                },
+                None => wait_for_session_notification(&mut self.listener, self.session).await,
             }
             self.read.extend(read);
         }

@@ -46,9 +46,12 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, lease: Lease) {
     let mut participant = manager.create(&lease).await;
     let mut controller = Controller::new(lease);
     let reason = match participant.boot(SystemTime::now()).await {
-        Ok(()) => match participant.run(&mut controller).await {
-            Ok(()) => unimplemented!("a participant shutting down on its own"),
-            Err(fault) => EndReason::Faulted(format!("{fault:?}")),
+        Ok(()) => match controller.wait_until_session_is_ready().await {
+            Ok(()) => match participant.run(&mut controller).await {
+                Ok(()) => unimplemented!("a participant shutting down on its own"),
+                Err(fault) => EndReason::Faulted(format!("{fault:?}")),
+            },
+            Err(error) => EndReason::CouldNotStart(format!("{error:?}")),
         },
         Err(fault) => EndReason::CouldNotStart(format!("{fault:?}")),
     };
