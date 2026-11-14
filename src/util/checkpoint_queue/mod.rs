@@ -7,33 +7,43 @@
 #[cfg(test)]
 mod tests;
 
-mod checkpoint;
 mod receiver;
 mod sender;
+mod state;
 
-use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
+use self::state::State;
 pub(crate) use self::{
-    checkpoint::{ReceiverCheckpoint, SenderCheckpoint, open},
-    receiver::CheckpointedReceiver,
-    sender::CheckpointedSender,
+    receiver::CheckpointedReceiver, sender::CheckpointedSender, state::CheckpointState,
 };
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Sent<T> {
-    Message(T),
-    Checkpoint,
+pub(crate) fn channel<T>() -> (CheckpointedSender<T>, CheckpointedReceiver<T>) {
+    ends(State::default())
 }
 
-pub(crate) fn channel<T>() -> (CheckpointedSender<T>, CheckpointedReceiver<T>) {
-    let sender = SenderCheckpoint { sent: 0 };
-    let receiver = ReceiverCheckpoint {
-        unreceived: VecDeque::new(),
-        received: 0,
-    };
+pub(crate) fn open<T>(
+    one: CheckpointState<T>,
+    two: CheckpointState<T>,
+) -> (CheckpointedSender<T>, CheckpointedReceiver<T>) {
+    let state = one
+        .0
+        .or(two.0)
+        .expect("One of the two ends' checkpoints has the channel's state");
 
-    open(sender, receiver)
+    ends(state)
+}
+
+fn ends<T>(state: State<T>) -> (CheckpointedSender<T>, CheckpointedReceiver<T>) {
+    let state = Arc::new(Mutex::new(state));
+    let (arrived, arrivals) = watch::channel(());
+    let sender = CheckpointedSender {
+        state: state.clone(),
+        arrived,
+    };
+    let receiver = CheckpointedReceiver { state, arrivals };
+
+    (sender, receiver)
 }

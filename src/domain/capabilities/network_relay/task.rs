@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     domain::Fault,
-    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender},
 };
 
 const MAX_REQUEST: usize = 64 * 1024 * 1024;
@@ -144,11 +144,8 @@ impl RelayTask {
         }
     }
 
-    fn guest(&mut self, message: Option<Sent<Value>>) -> Result<(), Fault> {
+    fn guest(&mut self, message: Option<Value>) -> Result<(), Fault> {
         let message = message.ok_or(Fault::Guest("network: The channel ended"))?;
-        let Sent::Message(message) = message else {
-            unreachable!("Nothing checkpoints a channel yet");
-        };
         let message = GuestMessage::from_value(&message).ok_or(Fault::Guest(
             "network: A message that isn't the expected one",
         ))?;

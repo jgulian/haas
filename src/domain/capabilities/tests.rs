@@ -13,7 +13,7 @@ use crate::{
         Domain, DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS, shell::GuestShell,
     },
     testing,
-    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender},
 };
 
 /// Sends the host's first message back.
@@ -80,7 +80,7 @@ async fn an_added_capability_s_program_echoes_the_host<D: Domain>(specification:
     drop(channel);
     vm.kill().await;
     let echo = Value::Map(vec![(Value::from("echo"), Value::from("hi"))]);
-    assert_eq!(echoed, Some(Sent::Message(echo)));
+    assert_eq!(echoed, Some(echo));
 }
 
 async fn a_file_put_on_the_drive_before_boot_is_in_the_guest<D: Domain>(

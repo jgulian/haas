@@ -10,7 +10,6 @@ use crate::{
         leases::{InstanceConfig, ModelRequestHandler, SessionMetadata},
     },
     testing::TestDatabase,
-    util::checkpoint_queue::Sent,
 };
 
 #[tokio::test]
@@ -90,12 +89,6 @@ async fn a_workspace_and_its_agent_send_to_each_other_through_a_tunnel() {
     };
 
     // Checks
-    assert_eq!(
-        heard_by_harness,
-        Some(Sent::Message(Value::from("from the workspace")))
-    );
-    assert_eq!(
-        heard_by_workspace,
-        Some(Sent::Message(Value::from("from the harness")))
-    );
+    assert_eq!(heard_by_harness, Some(Value::from("from the workspace")));
+    assert_eq!(heard_by_workspace, Some(Value::from("from the harness")));
 }

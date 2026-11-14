@@ -1,7 +1,7 @@
 use tokio::sync::mpsc;
 
 use super::Bridge;
-use crate::util::checkpoint_queue::{self, Sent};
+use crate::util::checkpoint_queue;
 
 #[tokio::test]
 async fn a_message_that_had_not_crossed_at_a_checkpoint_is_kept_by_the_end_that_sent_it() {
@@ -27,6 +27,6 @@ async fn a_message_that_had_not_crossed_at_a_checkpoint_is_kept_by_the_end_that_
     let (near_state, _far_state) = tokio::join!(near.checkpoint(), far.checkpoint());
     let (_sender, mut kept) = checkpoint_queue::open(near_sender_checkpoint, near_state.outgoing);
 
-    assert_eq!(crossed, Some(Sent::Message(1)));
-    assert_eq!(kept.receive().await, Some(Sent::Message(2)));
+    assert_eq!(crossed, Some(1));
+    assert_eq!(kept.receive().await, Some(2));
 }

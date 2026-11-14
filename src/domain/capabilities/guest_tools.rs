@@ -38,7 +38,7 @@ use tokio::{sync::Mutex, time::timeout};
 use super::{Capability, SessionControl, SetupKind};
 use crate::{
     domain::{DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS, shell::GuestShell},
-    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender},
 };
 
 /// How long the program has to answer a request before the guest has failed.
@@ -128,9 +128,6 @@ impl GuestTools {
         let answer = answer
             .map_err(|_| Fault::Guest("guest_tools: No answer before the deadline"))?
             .ok_or(Fault::Guest("guest_tools: The channel ended"))?;
-        let Sent::Message(answer) = answer else {
-            unreachable!("Nothing checkpoints a channel yet");
-        };
 
         if answer["type"].as_str() == Some("refused") {
             let why = answer["why"].as_str().ok_or_else(unexpected_answer)?;

@@ -15,7 +15,7 @@ use crate::{
         GuestCommand, GuestShell, PROGRAMS, SessionControl, SetupKind,
     },
     harness::HarnessConfiguration,
-    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender, Sent},
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender},
 };
 
 const HOME: &str = "/opt/haas/codex";
@@ -101,11 +101,10 @@ impl ExecServerProgram {
             .expect("The exec server is attached at boot");
 
         match from_guest.lock().await.receive().await {
-            Some(Sent::Message(message)) => message
+            Some(message) => message
                 .as_str()
                 .and_then(|json| serde_json::from_str(json).ok())
                 .ok_or(Fault::Guest("codex_exec_server: A message that isn't JSON")),
-            Some(Sent::Checkpoint) => unreachable!("Nothing checkpoints a channel yet"),
             None => Err(Fault::Guest("codex_exec_server: The channel ended")),
         }
     }

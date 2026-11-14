@@ -1,4 +1,4 @@
-use super::{ReceiverCheckpoint, SenderCheckpoint, Sent, channel, open};
+use super::{CheckpointState, channel, open};
 
 #[tokio::test]
 async fn four_messages_sent_are_received_in_order() {
@@ -12,10 +12,7 @@ async fn four_messages_sent_are_received_in_order() {
         received.push(receiver.receive().await);
     }
 
-    assert_eq!(
-        received,
-        [1, 2, 3, 4].map(|message| Some(Sent::Message(message)))
-    );
+    assert_eq!(received, [1, 2, 3, 4].map(Some));
 }
 
 #[tokio::test]
@@ -28,11 +25,12 @@ async fn a_channel_opened_from_its_checkpoints_gives_what_was_left_and_then_what
     let received = [receiver.receive().await, receiver.receive().await];
 
     let sender_checkpoint = serde_json::to_value(sender.checkpoint()).unwrap();
-    let receiver_checkpoint = serde_json::to_value(receiver.checkpoint().await).unwrap();
+    let receiver_checkpoint = serde_json::to_value(receiver.checkpoint()).unwrap();
     drop((sender, receiver));
 
-    let sender_checkpoint: SenderCheckpoint = serde_json::from_value(sender_checkpoint).unwrap();
-    let receiver_checkpoint: ReceiverCheckpoint<u32> =
+    let sender_checkpoint: CheckpointState<u32> =
+        serde_json::from_value(sender_checkpoint).unwrap();
+    let receiver_checkpoint: CheckpointState<u32> =
         serde_json::from_value(receiver_checkpoint).unwrap();
 
     let (mut sender, mut receiver) = open(sender_checkpoint, receiver_checkpoint);
@@ -43,9 +41,6 @@ async fn a_channel_opened_from_its_checkpoints_gives_what_was_left_and_then_what
         received_after.push(receiver.receive().await);
     }
 
-    assert_eq!(received, [1, 2].map(|message| Some(Sent::Message(message))));
-    assert_eq!(
-        received_after,
-        [3, 4, 5, 6].map(|message| Some(Sent::Message(message)))
-    );
+    assert_eq!(received, [1, 2].map(Some));
+    assert_eq!(received_after, [3, 4, 5, 6].map(Some));
 }

@@ -1,6 +1,8 @@
-use std::time::SystemTime;
+use std::{path::Path, time::SystemTime};
 
 use rmpv::Value;
+use serde::Serialize;
+use tokio::{fs, sync::oneshot};
 
 use super::controller::Controller;
 use crate::{
@@ -8,6 +10,8 @@ use crate::{
     storage::file_store::FileStore,
     util::bridge::BridgeState,
 };
+
+const PARTICIPANT_CHECKPOINT: &str = "participant";
 
 /// What a worker keeps for the participants it runs, and what creates the one each lease holds.
 pub(super) trait Manager: Sized {
@@ -26,31 +30,49 @@ pub(super) trait Participant: Sized {
     type Manager: Manager<Participant = Self>;
 
     /// Returns running, with the guest's clock at `at`.
-    async fn boot(&mut self, at: SystemTime) -> Result<(), Fault>;
-
-    async fn run(&self, participant_controller: &mut Controller<'_>) -> Result<(), Fault>;
-
-    /// Pauses and puts its checkpoint under `remote_checkpoint_root`. It stays paused until
-    /// `resume`. Returns the time it paused at.
-    async fn pause_and_checkpoint(
-        &self,
-        participant_controller: &mut Controller<'_>,
-        remote_checkpoint_root: &str,
-        file_store: &impl FileStore,
-    ) -> Result<SystemTime, Fault>;
-
-    /// Resumes the paused participant, with the guest's clock set to `at`.
-    async fn resume(
-        &self,
+    async fn boot(
+        &mut self,
         participant_controller: &mut Controller<'_>,
         at: SystemTime,
     ) -> Result<(), Fault>;
+
+    async fn run(
+        &mut self,
+        participant_controller: &mut Controller<'_>,
+        checkpoint_requested: oneshot::Receiver<(String, &impl FileStore)>, // remote_checkpoint_root
+        system_time: SystemTime,
+    ) -> Result<SystemTime, Fault>;
 
     async fn cleanup(self);
 }
 
 /// What a participant saves at a checkpoint: what its domain gave and what its controller gave.
+#[derive(Serialize)]
 pub(super) struct ParticipantCheckpoint<Save> {
     pub(super) domain: Save,
     pub(super) controller: Vec<BridgeState<Value>>,
+}
+
+impl<Save: Serialize> ParticipantCheckpoint<Save> {
+    pub(super) async fn put(
+        &self,
+        directory: &Path,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+    ) -> Result<(), Fault> {
+        let serialized =
+            rmp_serde::to_vec_named(self).expect("A participant's checkpoint is msgpack");
+        let file = directory.join(PARTICIPANT_CHECKPOINT);
+        fs::write(&file, serialized)
+            .await
+            .map_err(|_| Fault::Domain("Participant checkpoint: Writing the file failed"))?;
+
+        let key = format!("{remote_checkpoint_root}/{PARTICIPANT_CHECKPOINT}");
+        file_store
+            .put(&key, &file)
+            .await
+            .map_err(|_| Fault::Domain("File store: Putting a participant's checkpoint failed"))?;
+
+        Ok(())
+    }
 }

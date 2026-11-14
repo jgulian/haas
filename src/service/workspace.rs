@@ -1,6 +1,8 @@
 use std::{env, num::NonZeroU32, path::PathBuf, time::SystemTime};
 
+use rmpv::Value;
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 
 use super::{
     controller::Controller,
@@ -11,7 +13,7 @@ use crate::{
     domain::{Capabilities, Domain, DomainSave, Fault, QemuSpecification, QemuVm, Resources},
     harness::{EXEC_SERVER, ExecServerProgram},
     storage::{database::leases::InstanceConfig, file_store::FileStore},
-    util::checkpoint_queue::Sent,
+    util::checkpoint_queue::{CheckpointedReceiver, CheckpointedSender},
 };
 
 const MIB_PER_GIB: NonZeroU32 = NonZeroU32::new(1024).unwrap();
@@ -27,6 +29,7 @@ pub(super) struct Workspace {
     resources: Resources,
     directory: TempDir,
     vm: Option<QemuVm>,
+    harness_tunnel: Option<(CheckpointedSender<Value>, CheckpointedReceiver<Value>)>,
 }
 
 impl WorkspaceManager {
@@ -62,6 +65,7 @@ impl Manager for WorkspaceManager {
             },
             directory: tempfile::tempdir().expect("A temporary directory can be made"),
             vm: None,
+            harness_tunnel: None,
         }
     }
 
@@ -73,33 +77,49 @@ impl Manager for WorkspaceManager {
 impl Participant for Workspace {
     type Manager = WorkspaceManager;
 
-    async fn boot(&mut self, at: SystemTime) -> Result<(), Fault> {
+    async fn boot(
+        &mut self,
+        participant_controller: &mut Controller<'_>,
+        at: SystemTime,
+    ) -> Result<(), Fault> {
         let specification = QemuSpecification::new(self.image.clone(), None, self.resources);
         let mut capabilities = Capabilities::new();
         capabilities.add(ExecServerProgram::default());
         let vm = QemuVm::create(specification, capabilities, self.directory.path()).await?;
         vm.boot(at).await?;
         self.vm = Some(vm);
+        let harness_tunnel = participant_controller.tunnel(EXEC_SERVER).await;
+        self.harness_tunnel = Some(harness_tunnel);
 
         Ok(())
     }
 
-    async fn run(&self, participant_controller: &mut Controller<'_>) -> Result<(), Fault> {
-        let exec_server = self
-            .vm
-            .as_ref()
-            .expect("A workspace runs once it's booted")
+    async fn run(
+        &mut self,
+        participant_controller: &mut Controller<'_>,
+        mut checkpoint_requested: oneshot::Receiver<(String, &impl FileStore)>,
+        system_time: SystemTime,
+    ) -> Result<SystemTime, Fault> {
+        let vm = self.vm.as_ref().expect("A workspace runs once it's booted");
+        if vm.metadata().await?.state.paused {
+            vm.resume(system_time).await?;
+        }
+
+        let exec_server = vm
             .get_capability::<ExecServerProgram>()
             .expect("A workspace VM has the exec server");
-        let (mut to_harness, mut from_harness) = participant_controller.tunnel(EXEC_SERVER).await;
-        loop {
+        let (to_harness, from_harness) = self
+            .harness_tunnel
+            .as_mut()
+            .expect("A workspace runs once it's booted");
+        let (remote_checkpoint_root, file_store) = loop {
             tokio::select! {
                 () = participant_controller.run() => {
                     return Err(Fault::Tunnel("tunnel: The harness closed its tunnel"));
                 }
                 sent = from_harness.receive() => {
-                    let Some(Sent::Message(message)) = sent else {
-                        unreachable!("Nothing checkpoints the bridge yet, and it outlives this loop");
+                    let Some(message) = sent else {
+                        unreachable!("The bridge outlives this loop");
                     };
                     let message = rmpv::ext::from_value(message)
                         .expect("The harness sends what it made from JSON");
@@ -110,36 +130,23 @@ impl Participant for Workspace {
                         .expect("A JSON value is a msgpack value");
                     to_harness.send(message);
                 }
+                request = &mut checkpoint_requested => {
+                    break request.expect("A checkpoint can be requested while a workspace runs");
+                }
             }
-        }
-    }
+        };
 
-    async fn pause_and_checkpoint(
-        &self,
-        participant_controller: &mut Controller<'_>,
-        remote_checkpoint_root: &str,
-        file_store: &impl FileStore,
-    ) -> Result<SystemTime, Fault> {
-        let vm = self
-            .vm
-            .as_ref()
-            .expect("A workspace checkpoints once it's booted");
         let domain = vm
-            .checkpoint_and_pause(remote_checkpoint_root, file_store)
+            .checkpoint_and_pause(&remote_checkpoint_root, file_store)
             .await?;
         let controller = participant_controller.checkpoint().await;
         let paused_at = domain.system_time();
-        let _checkpoint = ParticipantCheckpoint { domain, controller };
+        let checkpoint = ParticipantCheckpoint { domain, controller };
+        checkpoint
+            .put(self.directory.path(), &remote_checkpoint_root, file_store)
+            .await?;
 
         Ok(paused_at)
-    }
-
-    async fn resume(
-        &self,
-        _participant_controller: &mut Controller<'_>,
-        _at: SystemTime,
-    ) -> Result<(), Fault> {
-        unimplemented!("resuming a workspace")
     }
 
     async fn cleanup(self) {

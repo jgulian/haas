@@ -20,6 +20,7 @@ use crate::{
         file_store::{FileStore, local::LocalFileStore},
     },
 };
+use tokio::sync::oneshot;
 
 use controller::Controller;
 use harness::HarnessManager;
@@ -60,59 +61,76 @@ pub(crate) async fn serve(worker_kind: WorkerKind) {
 async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<impl FileStore>, lease: Lease) {
     let mut participant = manager.create(&lease).await;
     let mut controller = Controller::new(&lease);
-    let reason = match participant.boot(SystemTime::now()).await {
+    let mut system_time = SystemTime::now();
+    let reason = match participant.boot(&mut controller, system_time).await {
         Ok(()) => match controller.wait_until_session_is_ready().await {
-            Ok(()) => loop {
-                let lease_event = tokio::select! {
-                    run_result = participant.run(&mut controller) => match run_result {
-                        Ok(()) => unimplemented!("a participant shutting down on its own"),
-                        Err(fault) => break EndReason::Faulted(format!("{fault:?}")),
-                    },
-                    lease_event = lease.next() => lease_event,
+            Ok(()) => 'serving: loop {
+                let (request_checkpoint, checkpoint_requested) = oneshot::channel();
+                let running = participant.run(&mut controller, checkpoint_requested, system_time);
+                tokio::pin!(running);
+
+                let checkpoint = loop {
+                    let lease_event = tokio::select! {
+                        run_result = &mut running => match run_result {
+                            Ok(_) => unreachable!("A participant runs until a checkpoint is requested"),
+                            Err(fault) => break 'serving EndReason::Faulted(format!("{fault:?}")),
+                        },
+                        lease_event = lease.next() => lease_event,
+                    };
+
+                    match lease_event {
+                        LeaseEvent::Checkpoint(CheckpointEvent::Requested {
+                            checkpoint,
+                            file_store_base_location,
+                            ..
+                        }) => {
+                            let instance = lease.target().instance_id();
+                            let remote_checkpoint_root =
+                                format!("{file_store_base_location}/{instance}");
+                            request_checkpoint
+                                .send((remote_checkpoint_root, &*file_store))
+                                .ok()
+                                .expect("A participant takes a checkpoint request while it runs");
+
+                            break checkpoint;
+                        }
+                        LeaseEvent::Checkpoint(CheckpointEvent::Committed { .. }) => {
+                            panic!("A checkpoint commits after this participant registers in it");
+                        }
+                        LeaseEvent::Lost => {}
+                    }
                 };
 
-                match lease_event {
-                    LeaseEvent::Checkpoint(CheckpointEvent::Requested {
-                        checkpoint,
-                        file_store_base_location,
-                        ..
-                    }) => {
-                        let instance = lease.target().instance_id();
-                        let remote_checkpoint_root = format!("{file_store_base_location}/{instance}");
-                        let paused_at = match participant
-                            .pause_and_checkpoint(
-                                &mut controller,
-                                &remote_checkpoint_root,
-                                &*file_store,
-                            )
-                            .await
-                        {
-                            Ok(paused_at) => paused_at,
-                            Err(fault) => break EndReason::Faulted(format!("{fault:?}")),
-                        };
-
-                        match lease.register_checkpoint(checkpoint, paused_at).await {
-                            Ok(()) => {}
-                            Err(CheckpointError::LeaseLost) => break EndReason::Lost,
-                            Err(CheckpointError::Abandoned) => {
-                                unimplemented!("a checkpoint abandoned while it's being taken")
-                            }
-                        }
+                let paused_at = match running.await {
+                    Ok(paused_at) => paused_at,
+                    Err(fault) => break EndReason::Faulted(format!("{fault:?}")),
+                };
+                match lease.register_checkpoint(checkpoint, paused_at).await {
+                    Ok(()) => {}
+                    Err(CheckpointError::LeaseLost) => break EndReason::Lost,
+                    Err(CheckpointError::Abandoned) => {
+                        unimplemented!("a checkpoint abandoned while it's being taken")
                     }
-                    LeaseEvent::Checkpoint(CheckpointEvent::Committed { frozen: true, .. }) => {
-                        break EndReason::Frozen;
-                    }
-                    LeaseEvent::Checkpoint(CheckpointEvent::Committed {
-                        frozen: false,
-                        resume_at,
-                        ..
-                    }) => {
-                        if let Err(fault) = participant.resume(&mut controller, resume_at).await {
-                            break EndReason::Faulted(format!("{fault:?}"));
-                        }
-                    }
-                    LeaseEvent::Lost => {}
                 }
+
+                system_time = loop {
+                    match lease.next().await {
+                        LeaseEvent::Checkpoint(CheckpointEvent::Committed {
+                            frozen: true, ..
+                        }) => {
+                            break 'serving EndReason::Frozen;
+                        }
+                        LeaseEvent::Checkpoint(CheckpointEvent::Committed {
+                            frozen: false,
+                            resume_at,
+                            ..
+                        }) => break resume_at,
+                        LeaseEvent::Checkpoint(CheckpointEvent::Requested { .. }) => {
+                            panic!("A checkpoint is requested after the one being taken commits");
+                        }
+                        LeaseEvent::Lost => {}
+                    }
+                };
             },
             Err(error) => EndReason::CouldNotStart(format!("{error:?}")),
         },

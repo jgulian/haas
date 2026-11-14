@@ -1,21 +1,21 @@
-use tokio::sync::mpsc;
+use std::sync::{Arc, Mutex};
 
-use super::{Sent, checkpoint::SenderCheckpoint};
+use tokio::sync::watch;
+
+use super::state::{CheckpointState, State};
 
 pub(crate) struct CheckpointedSender<T> {
-    pub(super) queue: mpsc::UnboundedSender<Sent<T>>,
-    pub(super) sent: u64,
+    pub(super) state: Arc<Mutex<State<T>>>,
+    pub(super) arrived: watch::Sender<()>,
 }
 
-impl<T> CheckpointedSender<T> {
+impl<T: Clone> CheckpointedSender<T> {
     pub(crate) fn send(&mut self, message: T) {
-        self.sent += 1;
-        let _ = self.queue.send(Sent::Message(message));
+        self.state.lock().unwrap().unreceived.push_back(message);
+        let _ = self.arrived.send(());
     }
 
-    pub(crate) fn checkpoint(&mut self) -> SenderCheckpoint {
-        let _ = self.queue.send(Sent::Checkpoint);
-
-        SenderCheckpoint { sent: self.sent }
+    pub(crate) fn checkpoint(&mut self) -> CheckpointState<T> {
+        self.state.lock().unwrap().checkpoint()
     }
 }
