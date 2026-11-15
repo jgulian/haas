@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+mod database;
 pub mod manager;
 
 use std::future::pending;
@@ -12,6 +13,8 @@ use tokio::sync::mpsc;
 use link::link::Link;
 use link::splitter;
 use manager::{TunnelBytes, TunnelStream};
+
+pub use database::{StreamFull, create_tables};
 
 /// What a tunnel can carry: anything both ends can write as msgpack and read back.
 pub trait TunnelMessage: Serialize + DeserializeOwned + Send + 'static {}

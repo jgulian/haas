@@ -6,8 +6,8 @@ async fn a_message_reaches_the_other_end() {
     let (certificate, key) = testing::tunnel_certificate();
     let listening = TunnelManager::bind(None, &certificate, &key);
     let opening = TunnelManager::bind(None, &certificate, &key);
-    let mut listened = listening.listen(7, "tools");
-    let opened = opening.open(listening.address(), 7, "tools");
+    let mut listened = listening.listen("tools");
+    let opened = opening.open(listening.address(), "tools");
 
     // Execution
     opened.to_other_end.send("hello".to_string()).await.unwrap();
@@ -23,8 +23,8 @@ async fn messages_go_both_ways() {
     let (certificate, key) = testing::tunnel_certificate();
     let listening = TunnelManager::bind(None, &certificate, &key);
     let opening = TunnelManager::bind(None, &certificate, &key);
-    let mut listened = listening.listen(7, "tools");
-    let mut opened = opening.open(listening.address(), 7, "tools");
+    let mut listened = listening.listen("tools");
+    let mut opened = opening.open(listening.address(), "tools");
 
     // Execution
     opened
@@ -51,8 +51,8 @@ async fn messages_arrive_once_and_in_order_across_a_reconnect() {
     let (certificate, key) = testing::tunnel_certificate();
     let listening = TunnelManager::bind(None, &certificate, &key);
     let opening = TunnelManager::bind(None, &certificate, &key);
-    let mut listened = listening.listen(7, "tools");
-    let mut opened = opening.open(listening.address(), 7, "tools");
+    let mut listened = listening.listen("tools");
+    let mut opened = opening.open(listening.address(), "tools");
     opened.to_other_end.send(1u64).await.unwrap();
     let first: u64 = listened.from_other_end.recv().await.unwrap();
 

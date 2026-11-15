@@ -4,5 +4,5 @@
 mod database;
 mod router;
 
-pub use database::{checkpoints, create_tables, leases, reads, streams, workers};
+pub use database::{checkpoints, create_tables, leases, reads, workers};
 pub use router::router;

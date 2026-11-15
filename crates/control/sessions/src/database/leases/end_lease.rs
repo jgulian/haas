@@ -30,12 +30,6 @@ pub async fn end_lease(pool: &PgPool, instance: i64, fence: i64, reason: &EndRea
     };
 
     if ended_reason.is_some() {
-        query("DELETE FROM stream_ends WHERE instance = $1")
-            .bind(instance)
-            .execute(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
-
         query(
             "UPDATE checkpoints SET status = 'abandoned'
              WHERE session = $1 AND status = 'taking'",

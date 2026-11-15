@@ -60,6 +60,7 @@ impl Coordinator {
         key: &PrivateKeyDer<'static>,
     ) -> Coordinator {
         sessions::create_tables(&pool).await;
+        tunnel::create_tables(&pool).await;
         let tunnels = TunnelManager::bind(address, certificate, key);
 
         Coordinator { pool, tunnels }

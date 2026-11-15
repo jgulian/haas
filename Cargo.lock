@@ -2963,7 +2963,6 @@ dependencies = [
  "quinn",
  "rmp-serde",
  "serde",
- "sessions",
  "sqlx",
  "testing",
  "tokio",

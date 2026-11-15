@@ -23,12 +23,13 @@ use tokio::{
     sync::mpsc::{self, Sender},
 };
 
+use super::database;
+use super::database::{StreamFull, StreamSide};
 use super::{Tunnel, TunnelMessage};
-use sessions::streams;
 
 const SERVER_NAME: &str = "haas";
 
-type TunnelEnds = Arc<Mutex<HashMap<(i64, String), Sender<TunnelStream>>>>;
+type TunnelEnds = Arc<Mutex<HashMap<String, Sender<TunnelStream>>>>;
 
 /// Both directions of one QUIC stream, as one thing to read and write.
 pub(super) type TunnelBytes = Join<RecvStream, SendStream>;
@@ -45,7 +46,6 @@ pub struct TunnelManager {
 /// msgpack.
 #[derive(Serialize, Deserialize)]
 struct Hello {
-    session: i64,
     stream: String,
 }
 
@@ -127,44 +127,47 @@ impl TunnelManager {
             .expect("A bound endpoint has an address")
     }
 
-    pub fn listen<M: TunnelMessage>(&self, session: i64, stream: &str) -> Tunnel<M> {
+    /// One end of the tunnel `name`, for `owner`. Whichever owner opens it first listens for the
+    /// other, and the second dials the first's worker.
+    pub async fn open_tunnel<M: TunnelMessage>(
+        &self,
+        pool: &PgPool,
+        owner: i64,
+        name: &str,
+    ) -> Result<Tunnel<M>, StreamFull> {
+        let listened = self.listen(name);
+        let address = self.address().to_string();
+        match database::open_stream(pool, name, owner, &address).await? {
+            StreamSide::First => Ok(listened),
+            StreamSide::Second => {
+                let first_end = database::first_end_address(pool, name).await;
+                let first_end = first_end
+                    .parse()
+                    .expect("A tunnel manager records its socket address");
+
+                Ok(self.open(first_end, name))
+            }
+        }
+    }
+
+    pub(super) fn listen<M: TunnelMessage>(&self, stream: &str) -> Tunnel<M> {
         let (tunnel_end, streams) = mpsc::channel(1);
         self.tunnel_ends
             .lock()
             .unwrap()
-            .insert((session, stream.to_string()), tunnel_end);
+            .insert(stream.to_string(), tunnel_end);
 
         Tunnel::new(streams)
     }
 
-    pub(super) fn open<M: TunnelMessage>(
-        &self,
-        peer: SocketAddr,
-        session: i64,
-        stream: &str,
-    ) -> Tunnel<M> {
+    pub(super) fn open<M: TunnelMessage>(&self, peer: SocketAddr, stream: &str) -> Tunnel<M> {
         let (tunnel_end, streams) = mpsc::channel(1);
         let hello = Hello {
-            session,
             stream: stream.to_string(),
         };
         tokio::spawn(dial(self.clone(), peer, hello, tunnel_end));
 
         Tunnel::new(streams)
-    }
-
-    pub async fn open_to_first_end<M: TunnelMessage>(
-        &self,
-        pool: &PgPool,
-        session: i64,
-        stream: &str,
-    ) -> Option<Tunnel<M>> {
-        let first_end = streams::first_end_address(pool, session, stream).await?;
-        let first_end = first_end
-            .parse()
-            .expect("A worker registers a socket address");
-
-        Some(self.open(first_end, session, stream))
     }
 
     /// A new stream to `peer` that has started with `hello`, and the connection it's on.
@@ -277,11 +280,7 @@ async fn route_tunnel(send: SendStream, mut receive: RecvStream, tunnel_ends: Tu
     let Some(hello) = Hello::read(&mut receive).await else {
         return;
     };
-    let tunnel_end = tunnel_ends
-        .lock()
-        .unwrap()
-        .get(&(hello.session, hello.stream))
-        .cloned();
+    let tunnel_end = tunnel_ends.lock().unwrap().get(&hello.stream).cloned();
     let Some(tunnel_end) = tunnel_end else {
         return;
     };

@@ -57,17 +57,3 @@ CREATE TABLE IF NOT EXISTS instances (
     restore_barrier BIGINT NOT NULL DEFAULT 0,
     ended_reason TEXT
 );
-
-DO $$ BEGIN
-    CREATE TYPE stream_side AS ENUM ('first', 'second');
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-
-CREATE TABLE IF NOT EXISTS stream_ends (
-    session BIGINT NOT NULL REFERENCES sessions,
-    name TEXT NOT NULL,
-    side stream_side NOT NULL,
-    instance BIGINT NOT NULL REFERENCES instances,
-    PRIMARY KEY (session, name, side),
-    UNIQUE (session, name, instance)
-);

@@ -19,9 +19,7 @@ use sessions::checkpoints::{CheckpointError, CheckpointEvent};
 use sessions::leases;
 use sessions::leases::{EndReason, InstanceConfig, LEASE_DURATION, LeaseTarget, SessionMetadata};
 use sessions::reads;
-use sessions::streams;
-use sessions::streams::{StreamFull, StreamSide};
-use tunnel::{Tunnel, TunnelMessage};
+use tunnel::{StreamFull, Tunnel, TunnelMessage};
 
 const RENEW_EVERY: Duration = Duration::from_secs(LEASE_DURATION.as_secs() / 3);
 
@@ -101,19 +99,12 @@ impl Lease {
     }
 
     pub async fn open_stream<M: TunnelMessage>(&self, name: &str) -> Result<Tunnel<M>, StreamFull> {
-        let session = self.metadata.session;
-        let listened = self.worker.tunnels.listen(session, name);
-        match streams::open_stream(&self.worker.pool, self.metadata.target.instance_id(), name)
-            .await?
-        {
-            StreamSide::First => Ok(listened),
-            StreamSide::Second => Ok(self
-                .worker
-                .tunnels
-                .open_to_first_end(&self.worker.pool, session, name)
-                .await
-                .expect("The stream's first end is held by a worker")),
-        }
+        let name = format!("{}/{name}", self.metadata.session);
+
+        self.worker
+            .tunnels
+            .open_tunnel(&self.worker.pool, self.metadata.target.instance_id(), &name)
+            .await
     }
 
     pub async fn request_checkpoint(&self, frozen: bool) {

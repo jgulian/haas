@@ -12,25 +12,24 @@ sequenceDiagram
 
     rect rgba(128, 128, 128, 0.1)
         Note over W,DB: The first end
-        W->>MA: listen(session, name)
-        Note over MA: tunnel_ends[(session, name)] = the Tunnel's stream sender<br/>Tunnel::new spawns split, join, give_streams and a Link with no stream yet
+        W->>MA: open_tunnel(owner, name)
+        Note over MA: listen(name): tunnel_ends[name] = the Tunnel's stream sender<br/>Tunnel::new spawns split, join, give_streams and a Link with no stream yet
+        MA->>DB: open_stream(name, owner, A's address)
+        Note over DB: takes the name's advisory lock and side first
+        DB-->>MA: First
         MA-->>W: Tunnel
-        W->>DB: open_stream(instance, name)
-        Note over DB: locks the session's row and takes side first
-        DB-->>W: First
         Note over W: Controller wraps the Tunnel in a Bridge and gives the participant<br/>a CheckpointedSender and a CheckpointedReceiver
     end
 
     rect rgba(128, 128, 128, 0.1)
         Note over DB,H: The second end
-        H->>MB: listen(session, name)
-        MB-->>H: Tunnel, which this end drops once it learns it's second
-        H->>DB: open_stream(instance, name)
-        DB-->>H: Second
-        H->>DB: first_end_address(session, name)
-        DB-->>H: the workspace worker's address
-        H->>MB: open(address, session, name)
-        Note over MB: spawns dial and Tunnel::new
+        H->>MB: open_tunnel(owner, name)
+        Note over MB: listen(name), a Tunnel this end drops once it learns it's second
+        MB->>DB: open_stream(name, owner, B's address)
+        DB-->>MB: Second
+        MB->>DB: first_end_address(name)
+        DB-->>MB: A's address
+        Note over MB: open(A's address, name) spawns dial and Tunnel::new
         MB-->>H: Tunnel
         Note over H: Controller wraps the Tunnel in a Bridge and gives the participant<br/>a CheckpointedSender and a CheckpointedReceiver
     end
@@ -38,9 +37,9 @@ sequenceDiagram
     rect rgba(128, 128, 128, 0.1)
         Note over MA,MB: The first stream
         MB->>MA: dial: QUIC connect with mutual TLS, or reuse the connection to A
-        MB->>MA: open_bi, then Hello with session and name as a 4-byte length and msgpack
+        MB->>MA: open_bi, then Hello with name as a 4-byte length and msgpack
         Note over MB: dial gives the stream to B's Tunnel and give_streams hands it to the Link
-        Note over MA: accept_tunnels: accept_bi, then route_tunnel reads the Hello, finds<br/>tunnel_ends[(session, name)] and gives the stream to A's Tunnel
+        Note over MA: accept_tunnels: accept_bi, then route_tunnel reads the Hello, finds<br/>tunnel_ends[name] and gives the stream to A's Tunnel
         par each Link starts the stream without waiting
             MA->>MB: ack-only frame
         and
