@@ -60,6 +60,12 @@ pub(super) struct ThreadStarted {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct ThreadResume<'a> {
+    pub(super) thread_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ThreadRead<'a> {
     pub(super) thread_id: &'a str,
     pub(super) include_turns: bool,

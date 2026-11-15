@@ -11,8 +11,8 @@ use super::{
     messages::{
         ApprovalPolicy, Capabilities, ClientInfo, DynamicToolCallResponse, DynamicToolOutput,
         DynamicToolSpec, Initialize, RequestId, SandboxMode, ServerMessage, ThreadRead,
-        ThreadReadResponse, ThreadStart, ThreadStarted, TurnEnvironment, TurnInterrupt, TurnStart,
-        UserInput,
+        ThreadReadResponse, ThreadResume, ThreadStart, ThreadStarted, TurnEnvironment,
+        TurnInterrupt, TurnStart, UserInput,
     },
 };
 use domain::Fault;
@@ -88,6 +88,14 @@ impl AppServer {
         let started: ThreadStarted = self.request("thread/start", thread).await?;
 
         Ok(started.thread.id)
+    }
+
+    pub(super) async fn resume_thread(&mut self, thread: &str) -> Result<(), Fault> {
+        let resume = ThreadResume { thread_id: thread };
+        self.request::<_, IgnoredAny>("thread/resume", resume)
+            .await?;
+
+        Ok(())
     }
 
     pub(super) async fn start_turn(&mut self, thread: &str, message: &str) -> Result<(), Fault> {

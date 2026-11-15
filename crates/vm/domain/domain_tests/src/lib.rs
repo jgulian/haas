@@ -41,6 +41,7 @@ macro_rules! define_domain_tests {
                 a_route_hands_a_guest_s_connection_to_its_stream,
                 a_guest_s_websocket_is_answered_by_the_host,
                 a_host_s_connection_reaches_a_server_in_the_guest,
+                requests_open_at_a_checkpoint_are_answered_the_same_after_a_restore,
             ]
         );
     };

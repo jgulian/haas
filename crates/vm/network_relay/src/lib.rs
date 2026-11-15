@@ -5,11 +5,16 @@ mod stream;
 mod task;
 
 use std::{
+    collections::BTreeSet,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use self::task::RelayTask;
@@ -30,7 +35,14 @@ pub struct NetworkRelay {
     unattached_commands: Option<mpsc::UnboundedReceiver<Command>>,
     next_route: AtomicU64,
     next_connection: AtomicU64,
+    open_connections: Arc<Mutex<BTreeSet<u64>>>,
     task: Option<JoinHandle<Fault>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct NetworkRelaySave {
+    next_connection: u64,
+    open_connections: Vec<u64>,
 }
 
 pub struct HttpRequest {
@@ -72,6 +84,7 @@ impl NetworkRelay {
             unattached_commands: Some(unattached_commands),
             next_route: AtomicU64::new(0),
             next_connection: AtomicU64::new(1),
+            open_connections: Arc::default(),
             task: None,
         }
     }
@@ -136,11 +149,11 @@ impl NetworkRelay {
 
 #[async_trait]
 impl Capability for NetworkRelay {
-    type State = ();
+    type State = NetworkRelaySave;
 
     fn setup(
         &self,
-        kind: SetupKind<'_, ()>,
+        kind: SetupKind<'_, NetworkRelaySave>,
         specification: &mut dyn DomainSpecification,
     ) -> Result<(), DriveError> {
         specification.add_channel(CHANNEL);
@@ -156,7 +169,7 @@ impl Capability for NetworkRelay {
 
     fn attach(
         &mut self,
-        _state: Option<()>,
+        state: Option<NetworkRelaySave>,
         domain_control: Box<dyn DomainControl>,
         _session_control: Box<dyn SessionControl>,
     ) {
@@ -165,11 +178,18 @@ impl Capability for NetworkRelay {
             .unattached_commands
             .take()
             .expect("The relay is attached once");
+        let mut open_at_the_save = Vec::new();
+        if let Some(state) = state {
+            *self.next_connection.get_mut() = state.next_connection;
+            open_at_the_save = state.open_connections;
+        }
         self.task = Some(RelayTask::spawn(
             to_guest,
             from_guest,
             self.commands.clone(),
             commanded,
+            self.open_connections.clone(),
+            open_at_the_save,
         ));
     }
 
@@ -178,7 +198,18 @@ impl Capability for NetworkRelay {
         Ok(())
     }
 
-    fn save(&self) {}
+    fn save(&self) -> NetworkRelaySave {
+        NetworkRelaySave {
+            next_connection: self.next_connection.load(Ordering::Relaxed),
+            open_connections: self
+                .open_connections
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .collect(),
+        }
+    }
 }
 
 impl Drop for NetworkRelay {

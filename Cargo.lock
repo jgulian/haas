@@ -416,6 +416,7 @@ dependencies = [
  "base64 0.22.1",
  "checkpoint_queue",
  "domain",
+ "file_store",
  "firecracker",
  "futures-util",
  "guest_tools",
@@ -1552,6 +1553,7 @@ dependencies = [
  "domain",
  "httparse",
  "rmpv",
+ "serde",
  "tokio",
 ]
 

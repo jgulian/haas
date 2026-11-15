@@ -13,4 +13,5 @@ domain.workspace = true
 async-trait.workspace = true
 httparse.workspace = true
 rmpv.workspace = true
+serde.workspace = true
 tokio.workspace = true

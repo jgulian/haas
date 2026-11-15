@@ -9,6 +9,7 @@ mod translation;
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -45,6 +46,15 @@ pub struct Codex {
     unanswered_tool_calls: HashMap<u64, RequestId>,
     _model_route: Routed,
     _exec_server_route: Routed,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CodexSave {
+    model: String,
+    tools: Vec<open_responses::FunctionTool>,
+    thread: Option<String>,
+    turn: Option<String>,
+    next_call: u64,
 }
 
 impl Codex {
@@ -114,13 +124,25 @@ impl Codex {
 }
 
 impl Harness for Codex {
-    type State = ();
+    type State = CodexSave;
 
     fn setup_vm(setup: &HarnessConfiguration, capabilities: &mut Capabilities) {
         capabilities.add(AppServerProgram::new(setup));
     }
 
     async fn start(setup: &HarnessConfiguration, vm: &impl Domain) -> Result<Codex, HarnessFault> {
+        let never_ran = CodexSave {
+            model: setup.model.clone(),
+            tools: setup.tools.clone(),
+            thread: None,
+            turn: None,
+            next_call: 0,
+        };
+
+        Codex::restore(never_ran, vm).await
+    }
+
+    async fn restore(state: CodexSave, vm: &impl Domain) -> Result<Codex, HarnessFault> {
         let relay = network_relay(vm);
         let (model_requests, model_calls) = mpsc::unbounded_channel();
         let model_route = relay.add(Route {
@@ -133,27 +155,26 @@ impl Harness for Codex {
             to: Destination::Streams(exec_server_streams),
         });
 
-        let app_server = AppServer::connect(relay).await?;
+        let mut app_server = AppServer::connect(relay).await?;
+        if let Some(thread) = &state.thread {
+            app_server.resume_thread(thread).await?;
+        }
 
         Ok(Codex {
             app_server,
             exec_server: None,
             exec_server_connections,
-            model: setup.model.clone(),
-            tools: setup.tools.clone(),
-            thread: None,
-            turn: None,
-            next_call: 0,
+            model: state.model,
+            tools: state.tools,
+            thread: state.thread,
+            turn: state.turn,
+            next_call: state.next_call,
             model_calls,
             unanswered_model_calls: HashMap::new(),
             unanswered_tool_calls: HashMap::new(),
             _model_route: model_route,
             _exec_server_route: exec_server_route,
         })
-    }
-
-    fn restore(_state: (), _vm: &impl Domain) -> Codex {
-        unimplemented!("Restoring Codex")
     }
 
     async fn run(
@@ -262,8 +283,14 @@ impl Harness for Codex {
         }
     }
 
-    async fn checkpoint(&self) -> Result<(), HarnessFault> {
-        unimplemented!("Checkpointing Codex")
+    async fn checkpoint(&self) -> Result<CodexSave, HarnessFault> {
+        Ok(CodexSave {
+            model: self.model.clone(),
+            tools: self.tools.clone(),
+            thread: self.thread.clone(),
+            turn: self.turn.clone(),
+            next_call: self.next_call,
+        })
     }
 }
 

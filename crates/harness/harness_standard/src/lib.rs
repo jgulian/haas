@@ -14,7 +14,7 @@ pub trait Harness: Sized {
 
     async fn start(setup: &HarnessConfiguration, vm: &impl Domain) -> Result<Self, HarnessFault>;
 
-    fn restore(state: Self::State, vm: &impl Domain) -> Self;
+    async fn restore(state: Self::State, vm: &impl Domain) -> Result<Self, HarnessFault>;
 
     async fn run(
         &mut self,

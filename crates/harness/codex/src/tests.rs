@@ -9,7 +9,13 @@ use harness_standard::{FromHarness, HarnessFault, ToHarness, UserMessage};
 
 #[fixture]
 async fn codex(#[default(Vec::new())] tools: Vec<open_responses::FunctionTool>) -> RunningHarness {
-    RunningHarness::start::<Codex>(tools, answer_exec_server).await
+    RunningHarness::start::<Codex>(tools, answer_exec_server, None).await
+}
+
+#[tokio::test]
+async fn a_restored_codex_makes_its_unanswered_model_call_again() {
+    standard::a_restored_harness_makes_its_unanswered_model_call_again::<Codex>(answer_exec_server)
+        .await;
 }
 
 #[rstest]

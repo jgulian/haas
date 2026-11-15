@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+};
 
 use rmpv::Value;
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -21,6 +24,7 @@ pub(super) struct RelayTask {
     commands: mpsc::UnboundedSender<Command>,
     routes: Vec<(u64, Route)>,
     connections: HashMap<u64, Connection>,
+    open_connections: Arc<Mutex<BTreeSet<u64>>>,
 }
 
 struct Connection {
@@ -59,16 +63,34 @@ impl RelayTask {
         from_guest: CheckpointedReceiver<Value>,
         commands: mpsc::UnboundedSender<Command>,
         commanded: mpsc::UnboundedReceiver<Command>,
+        open_connections: Arc<Mutex<BTreeSet<u64>>>,
+        open_at_the_save: Vec<u64>,
     ) -> JoinHandle<Fault> {
-        let task = RelayTask {
+        let mut task = RelayTask {
             to_guest,
             from_guest,
             commands,
             routes: Vec::new(),
             connections: HashMap::new(),
+            open_connections,
         };
+        for id in open_at_the_save {
+            let lost = Connection {
+                reading: Reading::Ignored,
+                owner: Owner::Host,
+                writable: true,
+            };
+            task.open(id, lost);
+            task.close(id);
+        }
 
         tokio::spawn(task.run(commanded))
+    }
+
+    fn open(&mut self, id: u64, connection: Connection) -> Option<Connection> {
+        self.open_connections.lock().unwrap().insert(id);
+
+        self.connections.insert(id, connection)
     }
 
     async fn run(mut self, mut commanded: mpsc::UnboundedReceiver<Command>) -> Fault {
@@ -133,7 +155,7 @@ impl RelayTask {
                     owner: Owner::Host,
                     writable: true,
                 };
-                self.connections.insert(connection, opened);
+                self.open(connection, opened);
                 self.tell_guest(&HostMessage::Open {
                     id: connection,
                     port,
@@ -157,7 +179,7 @@ impl RelayTask {
                     owner: Owner::Unrouted,
                     writable: true,
                 };
-                if self.connections.insert(id, opened).is_some() {
+                if self.open(id, opened).is_some() {
                     return Err(Fault::Guest("network: A connection opened twice"));
                 }
             }
@@ -313,6 +335,7 @@ impl RelayTask {
         let connection = &self.connections[&id];
         if matches!(connection.reading, Reading::Closed) && !connection.writable {
             self.connections.remove(&id);
+            self.open_connections.lock().unwrap().remove(&id);
         }
     }
 
