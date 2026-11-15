@@ -71,6 +71,10 @@ impl Drop for TestDatabase {
 }
 
 /// A directory in `target/tmp`, removed when dropped.
+///
+/// TODO: Delete this when we write a script that runs the tests. The script should set the
+/// temporary directory's path (`TMPDIR`) to `target/tmp`, and the tests should then call
+/// `tempfile::tempdir()` themselves.
 pub fn scratch() -> TempDir {
     let tmp = Path::new(ROOT).join("target/tmp");
     fs::create_dir_all(&tmp).unwrap();
@@ -80,10 +84,15 @@ pub fn scratch() -> TempDir {
 
 /// The reference Alpine image's directory, `target/images/alpine-qemu`, built the first time a
 /// test asks.
+///
+/// TODO: Move building the image to the script that runs the tests, so a test doesn't have to
+/// call this to get it built.
 pub fn alpine_qemu() -> PathBuf {
     image("alpine-qemu")
 }
 
+/// TODO: Move building the image to the script that runs the tests, so a test doesn't have to
+/// call this to get it built.
 pub fn alpine_firecracker() -> PathBuf {
     image("alpine-firecracker")
 }

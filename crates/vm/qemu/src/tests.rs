@@ -6,9 +6,11 @@ use tempfile::TempDir;
 use super::QemuVm;
 use super::qmp::QueryStatus;
 use super::specification::{QemuSpecification, Resources};
-use domain::Domain;
-use domain::capabilities::list::Capabilities;
-use domain::shell::{GuestCommand, GuestShell};
+use ::domain::Domain;
+use ::domain::capabilities::list::Capabilities;
+use ::domain::shell::{GuestCommand, GuestShell};
+
+domain_tests::define_domain_tests!(crate::QemuVm, crate::tests::qemu_specification());
 
 #[tokio::test]
 async fn a_booted_vm_says_it_runs_over_qmp() {

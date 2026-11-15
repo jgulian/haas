@@ -1,11 +1,16 @@
 use std::path::Path;
 
 use bytes::Bytes;
+use futures_util::StreamExt;
+use inotify::{Inotify, WatchMask};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::fs;
 
 use domain::Fault;
+
+const STARTED: &str = "API server started.";
 
 pub(super) struct Api {
     client: reqwest::Client,
@@ -57,6 +62,16 @@ impl Api {
         Ok(())
     }
 
+    pub(super) async fn load_snapshot(&self, snapshot: &Path, memory: &Path) -> Result<(), Fault> {
+        let body = json!({
+            "snapshot_path": snapshot,
+            "mem_backend": { "backend_type": "File", "backend_path": memory },
+        });
+        self.send(Method::PUT, "/snapshot/load", Some(body)).await?;
+
+        Ok(())
+    }
+
     async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Result<Bytes, Fault> {
         let mut request = self
             .client
@@ -78,6 +93,28 @@ impl Api {
         }
 
         Ok(content)
+    }
+}
+
+pub(super) async fn wait_until_started(log: &Path) {
+    let inotify = Inotify::init().expect("inotify can be set up");
+    inotify
+        .watches()
+        .add(log, WatchMask::MODIFY)
+        .expect("Firecracker's log can be watched");
+    let mut writes = inotify
+        .into_event_stream([0; 1024])
+        .expect("inotify's events can be waited on");
+
+    loop {
+        let logged = fs::read_to_string(log)
+            .await
+            .expect("Firecracker's log can be read");
+        if logged.contains(STARTED) {
+            return;
+        }
+
+        writes.next().await;
     }
 }
 

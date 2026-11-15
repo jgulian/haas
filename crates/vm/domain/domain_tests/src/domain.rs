@@ -1,12 +1,12 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::guest_tools::run_to_exit;
+use super::run_to_exit;
 use domain::capabilities::list::Capabilities;
 use domain::{Domain, DomainMetadata, DomainState};
 use file_store::local::LocalFileStore;
 use guest_tools::GuestTools;
 
-async fn a_checkpoint_pauses_the_domain_until_it_resumes<D: Domain>(
+pub async fn a_checkpoint_pauses_the_domain_until_it_resumes<D: Domain>(
     specification: D::Specification,
 ) {
     let scratch = testing::scratch();
@@ -55,7 +55,7 @@ async fn a_checkpoint_pauses_the_domain_until_it_resumes<D: Domain>(
     );
 }
 
-async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore<D: Domain>(
+pub async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore<D: Domain>(
     specification: D::Specification,
 ) where
     D::Specification: Clone,
@@ -74,11 +74,19 @@ async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore<D: D
     let save = vm.checkpoint_and_pause("first", &file_store).await.unwrap();
     vm.kill().await;
 
+    let restored = testing::scratch();
     let mut capabilities = Capabilities::new();
     capabilities.add(GuestTools::default());
-    let vm = D::restore(specification, capabilities, &save, scratch.path())
-        .await
-        .unwrap();
+    let vm = D::restore(
+        specification,
+        capabilities,
+        &save,
+        "first",
+        &file_store,
+        restored.path(),
+    )
+    .await
+    .unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
     let echoed = run_to_exit(guest_tools, reader, b"hi\n").await;
@@ -89,7 +97,7 @@ async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore<D: D
     assert_eq!(next, reader + 1);
 }
 
-async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
+pub async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
     specification: D::Specification,
 ) where
     D::Specification: Clone,
@@ -116,11 +124,19 @@ async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
     let save = vm.checkpoint_and_pause("next", &file_store).await.unwrap();
     vm.kill().await;
 
+    let restored = testing::scratch();
     let mut capabilities = Capabilities::new();
     capabilities.add(GuestTools::default());
-    let vm = D::restore(specification, capabilities, &save, scratch.path())
-        .await
-        .unwrap();
+    let vm = D::restore(
+        specification,
+        capabilities,
+        &save,
+        "next",
+        &file_store,
+        restored.path(),
+    )
+    .await
+    .unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     // Dropping the clean pages reads disk.txt from the restored disk. memory.txt was never
     // written out, so only the restored RAM has it.
@@ -135,63 +151,4 @@ async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
     vm.kill().await;
 
     assert_eq!(read, (b"disk\nmemory\n".to_vec(), 0));
-}
-
-mod firecracker {
-    use crate::{FirecrackerSpecification, FirecrackerVm};
-
-    fn specification() -> FirecrackerSpecification {
-        FirecrackerSpecification::new(testing::alpine_firecracker())
-    }
-
-    #[tokio::test]
-    async fn a_checkpoint_pauses_the_domain_until_it_resumes() {
-        super::a_checkpoint_pauses_the_domain_until_it_resumes::<FirecrackerVm>(specification())
-            .await;
-    }
-
-    #[tokio::test]
-    #[ignore = "Firecracker restore is unimplemented for now"]
-    async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore() {
-        super::a_command_running_at_a_checkpoint_gives_its_output_after_a_restore::<FirecrackerVm>(
-            specification(),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    #[ignore = "Firecracker restore is unimplemented for now"]
-    async fn a_restored_guest_finds_its_files_where_it_left_them() {
-        super::a_restored_guest_finds_its_files_where_it_left_them::<FirecrackerVm>(
-            specification(),
-        )
-        .await;
-    }
-}
-
-mod qemu {
-    use super::super::qemu_specification;
-    use qemu::QemuVm;
-
-    #[tokio::test]
-    async fn a_checkpoint_pauses_the_domain_until_it_resumes() {
-        super::a_checkpoint_pauses_the_domain_until_it_resumes::<QemuVm>(qemu_specification())
-            .await;
-    }
-
-    #[tokio::test]
-    #[ignore = "QEMU restore is unimplemented for now"]
-    async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore() {
-        super::a_command_running_at_a_checkpoint_gives_its_output_after_a_restore::<QemuVm>(
-            qemu_specification(),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    #[ignore = "QEMU restore is unimplemented for now"]
-    async fn a_restored_guest_finds_its_files_where_it_left_them() {
-        super::a_restored_guest_finds_its_files_where_it_left_them::<QemuVm>(qemu_specification())
-            .await;
-    }
 }

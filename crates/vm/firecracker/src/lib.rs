@@ -14,8 +14,11 @@ use std::{
 };
 
 use rmpv::Value;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
+    io::{self, Join},
+    net::unix::pipe::{self, Receiver, Sender},
     process::{Child, Command},
     sync::Mutex,
 };
@@ -28,11 +31,12 @@ use self::{
 use channel::Channels;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use disk::Drive;
-use domain::capabilities::Capability;
-use domain::capabilities::list::Capabilities;
+use domain::capabilities::list::{Capabilities, CapabilitiesSave};
+use domain::capabilities::{Capability, SetupKind};
 use domain::shell::ConsoleShell;
 use domain::{
-    Domain, DomainControl, DomainDrive, DomainMetadata, DomainSpecification, DomainState, Fault,
+    Domain, DomainControl, DomainDrive, DomainMetadata, DomainSave, DomainSpecification,
+    DomainState, Fault,
 };
 use file_store::FileStore;
 
@@ -41,6 +45,12 @@ const GUEST_CID: u32 = 3;
 const GUEST_LOG: &str = "/dev/null";
 
 const FIRECRACKER_LOG: &str = "firecracker.log";
+
+const API_SOCKET: &str = "firecracker.socket";
+
+const DISK: &str = "rootfs.ext4";
+
+const VSOCK: &str = "vsock.socket";
 
 const WORKSPACE_OWNER: u32 = 0;
 
@@ -62,8 +72,14 @@ enum FirecrackerState {
 struct RunningFirecracker {
     child: Child,
     api: Api,
-    shell: Arc<Mutex<ConsoleShell>>,
+    shell: Arc<Mutex<ConsoleShell<Join<Receiver, Sender>>>>,
     guest_connections: UnixSocketListener,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FirecrackerCheckpointState {
+    paused_at: SystemTime,
+    capabilities: CapabilitiesSave,
 }
 
 #[derive(Clone)]
@@ -101,6 +117,12 @@ impl FirecrackerState {
     }
 }
 
+impl DomainSave for FirecrackerCheckpointState {
+    fn system_time(&self) -> SystemTime {
+        self.paused_at
+    }
+}
+
 #[derive(Clone)]
 pub struct FirecrackerControl {
     channels: Arc<Channels>,
@@ -127,7 +149,7 @@ impl DomainControl for FirecrackerControl {
 impl Domain for FirecrackerVm {
     type Specification = FirecrackerSpecification;
     type Control = FirecrackerControl;
-    type State = SystemTime;
+    type State = FirecrackerCheckpointState;
 
     /// A copy of the image's disk, with an empty /workspace, not yet booted.
     async fn create(
@@ -135,7 +157,7 @@ impl Domain for FirecrackerVm {
         mut capabilities: Capabilities,
         directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {
-        let disk = directory.join("rootfs.ext4");
+        let disk = directory.join(DISK);
         let mut drive = Drive::new(disk.clone());
         let filling = drive.clone();
         let (source, target) = (Image::open(&specification.image).rootfs, disk.clone());
@@ -146,12 +168,13 @@ impl Domain for FirecrackerVm {
         .await
         .expect("Filling a disk doesn't panic")?;
 
-        capabilities.setup(&mut specification, &mut drive)?;
+        capabilities.setup(SetupKind::Startup(&mut drive), &mut specification)?;
+        Channels::setup(&mut drive)?;
         let control = FirecrackerControl {
             channels: Arc::new(Channels::new(specification.channels)),
             drive,
         };
-        capabilities.attach(&control);
+        capabilities.attach(None, &control);
 
         Ok(FirecrackerVm {
             control,
@@ -164,12 +187,62 @@ impl Domain for FirecrackerVm {
     }
 
     async fn restore(
-        _specification: FirecrackerSpecification,
-        _capabilities: Capabilities,
-        _state: &SystemTime,
-        _directory: &Path,
+        mut specification: FirecrackerSpecification,
+        mut capabilities: Capabilities,
+        state: &FirecrackerCheckpointState,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+        directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {
-        unimplemented!("Restoring a Firecracker VM")
+        let disk = directory.join(DISK);
+        let snapshot = directory.join("snapshot");
+        let memory = directory.join("memory");
+        for (name, path) in [
+            ("disk", &disk),
+            ("snapshot", &snapshot),
+            ("memory", &memory),
+        ] {
+            let key = format!("{remote_checkpoint_root}/{name}");
+            file_store
+                .fetch(&key, path)
+                .await
+                .map_err(|_| Fault::Domain("File store: Fetching a save's file failed"))?;
+        }
+
+        capabilities.setup(SetupKind::Recover(&state.capabilities), &mut specification)?;
+        let control = FirecrackerControl {
+            channels: Arc::new(Channels::new(specification.channels)),
+            drive: Drive::new(disk.clone()),
+        };
+        capabilities.attach(Some(&state.capabilities), &control);
+        control.drive.set_online(true);
+
+        let (guest_connections, streams) =
+            UnixSocketListener::listen(&directory.join(format!("{VSOCK}_{GUEST_CID}")))?;
+        control.channels.connect(streams);
+        let (child, console) = start_firecracker(directory, None)?;
+        api::wait_until_started(&directory.join(FIRECRACKER_LOG)).await;
+        let api = Api::new(&directory.join(API_SOCKET));
+        api.load_snapshot(&snapshot, &memory).await?;
+        for path in [snapshot, memory] {
+            tokio::fs::remove_file(&path)
+                .await
+                .map_err(|_| Fault::Domain("firecracker: Removing a snapshot file failed"))?;
+        }
+
+        Ok(FirecrackerVm {
+            control,
+            capabilities,
+            image: specification.image,
+            disk,
+            directory: directory.to_path_buf(),
+            state: Mutex::new(FirecrackerState::Running(RunningFirecracker {
+                child,
+                api,
+                shell: Arc::new(Mutex::new(ConsoleShell::attach(console))),
+                guest_connections,
+            })),
+        })
     }
 
     async fn boot(&self, at: SystemTime) -> Result<(), Fault> {
@@ -184,41 +257,17 @@ impl Domain for FirecrackerVm {
         self.control.drive.set_online(true);
         let image = Image::open(&self.image);
         let directory = &self.directory;
-        let socket = directory.join("firecracker.socket");
         let config = directory.join("firecracker.json");
-        let log = directory.join(FIRECRACKER_LOG);
-        let vsock = directory.join("vsock.socket");
         let (guest_connections, streams) =
-            UnixSocketListener::listen(&directory.join(format!("vsock.socket_{GUEST_CID}")))?;
+            UnixSocketListener::listen(&directory.join(format!("{VSOCK}_{GUEST_CID}")))?;
         self.control.channels.connect(streams);
-        let mut json = image.config(&self.disk);
-        json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": vsock });
+        let mut json = image.config(Path::new(DISK));
+        json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": VSOCK });
         let json = serde_json::to_vec(&json).expect("A config is JSON");
         tokio::fs::write(&config, json)
             .await
             .map_err(|_| Fault::Domain("firecracker: Writing the config failed"))?;
-        let stderr = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .map_err(|_| Fault::Domain("firecracker: Opening the log failed"))?;
-        let (console, firecrackers_console) = domain::socket_pair();
-        let firecrackers_input = firecrackers_console
-            .try_clone()
-            .expect("A socket's fd can be duplicated");
-        let child = Command::new("firecracker")
-            .arg("--api-sock")
-            .arg(&socket)
-            .arg("--config-file")
-            .arg(&config)
-            .arg("--log-path")
-            .arg(&log)
-            .stdin(Stdio::from(firecrackers_input))
-            .stdout(Stdio::from(firecrackers_console))
-            .stderr(stderr)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| Fault::Domain("firecracker: Spawning failed"))?;
+        let (child, console) = start_firecracker(directory, Some(&config))?;
         let mut shell = ConsoleShell::start(console).await?;
         domain::set_clock(&mut shell, at).await?;
         self.control.channels.start(&mut shell, GUEST_LOG).await?;
@@ -226,7 +275,7 @@ impl Domain for FirecrackerVm {
 
         *state = FirecrackerState::Running(RunningFirecracker {
             child,
-            api: Api::new(&socket),
+            api: Api::new(&directory.join(API_SOCKET)),
             shell: Arc::new(Mutex::new(shell)),
             guest_connections,
         });
@@ -257,7 +306,7 @@ impl Domain for FirecrackerVm {
         &self,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
-    ) -> Result<SystemTime, Fault> {
+    ) -> Result<FirecrackerCheckpointState, Fault> {
         let mut state = self.state.lock().await;
         let running = state.running();
 
@@ -286,7 +335,10 @@ impl Domain for FirecrackerVm {
                 .map_err(|_| Fault::Domain("firecracker: Removing a snapshot file failed"))?;
         }
 
-        Ok(paused_at)
+        Ok(FirecrackerCheckpointState {
+            paused_at,
+            capabilities: self.capabilities.save(),
+        })
     }
 
     /// Resumes the paused VM, with the guest's clock set to `at`.
@@ -334,4 +386,43 @@ impl Domain for FirecrackerVm {
                 .expect("Firecracker can be killed");
         }
     }
+}
+
+fn start_firecracker(
+    directory: &Path,
+    config: Option<&Path>,
+) -> Result<(Child, Join<Receiver, Sender>), Fault> {
+    let log = directory.join(FIRECRACKER_LOG);
+    let stderr = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .map_err(|_| Fault::Domain("firecracker: Opening the log failed"))?;
+    let (input, firecrackers_input) = pipe::pipe().expect("A pipe can be made");
+    let (firecrackers_output, output) = pipe::pipe().expect("A pipe can be made");
+    let firecrackers_input = firecrackers_input
+        .into_blocking_fd()
+        .expect("A pipe's end can be handed on");
+    let firecrackers_output = firecrackers_output
+        .into_blocking_fd()
+        .expect("A pipe's end can be handed on");
+    let mut firecracker = Command::new("firecracker");
+    firecracker
+        .current_dir(directory)
+        .arg("--api-sock")
+        .arg(directory.join(API_SOCKET))
+        .arg("--log-path")
+        .arg(&log);
+    if let Some(config) = config {
+        firecracker.arg("--config-file").arg(config);
+    }
+    let child = firecracker
+        .stdin(Stdio::from(firecrackers_input))
+        .stdout(Stdio::from(firecrackers_output))
+        .stderr(stderr)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| Fault::Domain("firecracker: Spawning failed"))?;
+
+    Ok((child, io::join(output, input)))
 }

@@ -35,6 +35,8 @@ pub trait Domain: Sized {
         specification: Self::Specification,
         capabilities: Capabilities,
         state: &Self::State,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
         directory: &Path,
     ) -> Result<Self, Fault>;
 
@@ -145,12 +147,6 @@ pub trait DomainSpecification {
 pub trait DomainSave {
     /// The host's time when the domain paused for this save.
     fn system_time(&self) -> SystemTime;
-}
-
-impl DomainSave for SystemTime {
-    fn system_time(&self) -> SystemTime {
-        *self
-    }
 }
 
 /// A failure that isn't a bug. Bugs still panic.

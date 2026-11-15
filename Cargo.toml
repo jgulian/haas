@@ -6,6 +6,7 @@ members = [
     "crates/control/*",
     "crates/harness/*",
     "crates/vm/*",
+    "crates/vm/domain/domain_tests",
     "crates/primitives/*",
 ]
 
@@ -26,6 +27,7 @@ codex = { path = "crates/harness/codex" }
 coordinator = { path = "crates/control/coordinator" }
 disk = { path = "crates/vm/disk" }
 domain = { path = "crates/vm/domain" }
+domain_tests = { path = "crates/vm/domain/domain_tests" }
 file_store = { path = "crates/primitives/file_store" }
 firecracker = { path = "crates/vm/firecracker" }
 guest_tools = { path = "crates/vm/guest_tools" }
@@ -46,6 +48,7 @@ base64 = "0.22"
 async-trait = "0.1.92"
 bytes = { version = "1", features = ["serde"] }
 futures-util = "0.3.34"
+inotify = "0.11.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
 rmp-serde = "1.3.1"
 rmpv = { version = "1.3.1", features = ["with-serde"] }

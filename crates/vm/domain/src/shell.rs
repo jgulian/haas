@@ -1,9 +1,5 @@
 use async_trait::async_trait;
-use base64::{Engine, prelude::BASE64_STANDARD};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::Fault;
 
@@ -11,46 +7,18 @@ const READY: &str = "haas-shell-ready";
 
 const MAX_LINE: usize = 2047;
 
-const WRITE_PIECE: usize = 768;
-
 #[async_trait]
 pub trait GuestShell: Send {
     async fn run(&mut self, command: &GuestCommand) -> Result<CommandOutput, Fault>;
-
-    async fn read(&mut self, path: &str) -> Result<Vec<u8>, Fault> {
-        let read = GuestCommand::new(&["base64", path]);
-        let encoded = self.run(&read).await?.succeeded()?.output;
-
-        BASE64_STANDARD
-            .decode(encoded.replace('\n', ""))
-            .map_err(|_| Fault::Guest("shell: A read that isn't base64"))
-    }
-
-    async fn write(&mut self, path: &str, contents: &[u8]) -> Result<(), Fault> {
-        let create = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"mkdir -p "$(dirname "$0")" && : > "$0""#,
-            path,
-        ]);
-        self.run(&create).await?.succeeded()?;
-        for piece in contents.chunks(WRITE_PIECE) {
-            let append = GuestCommand::new(&["sh", "-c", r#"cat >> "$0""#, path]).stdin(piece);
-            self.run(&append).await?.succeeded()?;
-        }
-
-        Ok(())
-    }
 }
 
-pub struct ConsoleShell {
-    console: UnixStream,
+pub struct ConsoleShell<Console> {
+    console: Console,
     next_id: u64,
 }
 
 pub struct GuestCommand {
     argv: Vec<String>,
-    stdin: Option<Vec<u8>>,
 }
 
 pub struct CommandOutput {
@@ -58,8 +26,8 @@ pub struct CommandOutput {
     pub exit_code: i32,
 }
 
-impl ConsoleShell {
-    pub async fn start(console: UnixStream) -> Result<ConsoleShell, Fault> {
+impl<Console: AsyncRead + AsyncWrite + Send + Unpin> ConsoleShell<Console> {
+    pub async fn start(console: Console) -> Result<ConsoleShell<Console>, Fault> {
         let mut shell = ConsoleShell::attach(console);
         shell
             .read_until(|seen| seen.contains(READY).then_some(()))
@@ -68,7 +36,7 @@ impl ConsoleShell {
         Ok(shell)
     }
 
-    pub(super) fn attach(console: UnixStream) -> ConsoleShell {
+    pub fn attach(console: Console) -> ConsoleShell<Console> {
         ConsoleShell {
             console,
             next_id: 0,
@@ -97,7 +65,7 @@ impl ConsoleShell {
 }
 
 #[async_trait]
-impl GuestShell for ConsoleShell {
+impl<Console: AsyncRead + AsyncWrite + Send + Unpin> GuestShell for ConsoleShell<Console> {
     async fn run(&mut self, command: &GuestCommand) -> Result<CommandOutput, Fault> {
         let id = self.next_id;
         self.next_id += 1;
@@ -141,30 +109,15 @@ impl GuestCommand {
 
         GuestCommand {
             argv: argv.iter().map(|arg| arg.to_string()).collect(),
-            stdin: None,
         }
-    }
-
-    pub(crate) fn stdin(mut self, stdin: &[u8]) -> GuestCommand {
-        self.stdin = Some(stdin.to_vec());
-
-        self
     }
 
     fn line(&self) -> String {
-        let argv = self
-            .argv
+        self.argv
             .iter()
             .map(|arg| format!("'{}'", arg.replace('\'', r"'\''")))
             .collect::<Vec<_>>()
-            .join(" ");
-        match &self.stdin {
-            Some(stdin) => format!(
-                "printf %s '{}' | base64 -d | {argv}",
-                BASE64_STANDARD.encode(stdin)
-            ),
-            None => argv,
-        }
+            .join(" ")
     }
 }
 

@@ -9,9 +9,7 @@ use serde_json::Value;
 
 use super::stored_capability::StoredCapability;
 use super::{Capability, SessionControl, SetupKind, VmStateChange};
-use crate::{
-    DomainControl, DomainDrive, DomainSpecification, DriveError, Fault, PROGRAMS, shell::GuestShell,
-};
+use crate::{DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS, shell::GuestShell};
 
 struct UnwiredSessionControl;
 
@@ -26,7 +24,7 @@ pub struct Capabilities {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct CapabilitiesSave(BTreeMap<String, Value>);
+pub struct CapabilitiesSave(BTreeMap<String, Value>);
 
 impl Capabilities {
     pub fn new() -> Capabilities {
@@ -52,14 +50,26 @@ impl Capabilities {
 
     pub fn setup(
         &self,
+        kind: SetupKind<'_, CapabilitiesSave>,
         specification: &mut dyn DomainSpecification,
-        drive: &mut dyn DomainDrive,
     ) -> Result<(), Fault> {
-        let mut set_up = drive.create_directory(Path::new(PROGRAMS));
-        for capability in &self.added {
-            set_up =
-                set_up.and_then(|()| capability.setup(SetupKind::Startup(drive), specification));
-        }
+        let set_up = match kind {
+            SetupKind::Startup(drive) => {
+                let mut set_up = drive.create_directory(Path::new(PROGRAMS));
+                for capability in &self.added {
+                    set_up = set_up
+                        .and_then(|()| capability.setup(SetupKind::Startup(drive), specification));
+                }
+
+                set_up
+            }
+            SetupKind::Recover(save) => self.added.iter().try_for_each(|capability| {
+                capability.setup(
+                    SetupKind::Recover(&save.0[capability.name()]),
+                    specification,
+                )
+            }),
+        };
 
         set_up.map_err(|error| match error {
             DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for the capabilities"),
@@ -67,10 +77,15 @@ impl Capabilities {
         })
     }
 
-    pub fn attach<C: DomainControl + Clone + 'static>(&mut self, control: &C) {
+    pub fn attach<C: DomainControl + Clone + 'static>(
+        &mut self,
+        save: Option<&CapabilitiesSave>,
+        control: &C,
+    ) {
         for capability in &mut self.added {
+            let state = save.map(|save| save.0[capability.name()].clone());
             capability.attach(
-                None,
+                state,
                 Box::new(control.clone()),
                 Box::new(UnwiredSessionControl),
             );
@@ -86,7 +101,7 @@ impl Capabilities {
         Ok(())
     }
 
-    pub(crate) fn save(&self) -> CapabilitiesSave {
+    pub fn save(&self) -> CapabilitiesSave {
         CapabilitiesSave(
             self.added
                 .iter()

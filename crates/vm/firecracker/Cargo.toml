@@ -14,6 +14,8 @@ disk.workspace = true
 domain.workspace = true
 file_store.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
+inotify.workspace = true
 reqwest.workspace = true
 rmpv.workspace = true
 serde.workspace = true
@@ -22,10 +24,5 @@ socket2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-guest_tools.workspace = true
-network_relay.workspace = true
-qemu.workspace = true
+domain_tests.workspace = true
 testing.workspace = true
-async-trait.workspace = true
-futures-util.workspace = true
-tokio-tungstenite.workspace = true

@@ -634,13 +634,29 @@ name = "domain"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "checkpoint_queue",
  "file_store",
  "rmpv",
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "domain_tests"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "checkpoint_queue",
+ "domain",
+ "file_store",
+ "futures-util",
+ "guest_tools",
+ "network_relay",
+ "rmpv",
+ "testing",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -739,17 +755,15 @@ checksum = "aedcfb3409746eddb02b9e19ebda1c3394f759a152e48ee875a0844d1b955484"
 name = "firecracker"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "bytes",
  "channel",
  "checkpoint_queue",
  "disk",
  "domain",
+ "domain_tests",
  "file_store",
  "futures-util",
- "guest_tools",
- "network_relay",
- "qemu",
+ "inotify",
  "reqwest",
  "rmpv",
  "serde",
@@ -757,7 +771,6 @@ dependencies = [
  "socket2",
  "testing",
  "tokio",
- "tokio-tungstenite",
 ]
 
 [[package]]
@@ -1285,6 +1298,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "inotify"
+version = "0.11.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cc00ea907cab49550b7da656f80ebb97be1b997d931fbcd28d39734e17ce592"
+dependencies = [
+ "bitflags",
+ "futures-util",
+ "inotify-sys",
+ "libc",
+ "tokio",
+]
+
+[[package]]
+name = "inotify-sys"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1696,6 +1731,7 @@ dependencies = [
  "checkpoint_queue",
  "disk",
  "domain",
+ "domain_tests",
  "fastrand",
  "file_store",
  "rmpv",

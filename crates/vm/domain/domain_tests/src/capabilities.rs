@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use rmpv::Value;
 use tokio::sync::Mutex;
 
-use super::guest_tools::run_to_exit;
+use super::run_to_exit;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::capabilities::list::Capabilities;
 use domain::capabilities::{Capability, SessionControl, SetupKind};
@@ -55,7 +55,9 @@ impl Capability for Echo {
     fn save(&self) {}
 }
 
-async fn an_added_capability_s_program_echoes_the_host<D: Domain>(specification: D::Specification) {
+pub async fn an_added_capability_s_program_echoes_the_host<D: Domain>(
+    specification: D::Specification,
+) {
     let scratch = testing::scratch();
     let mut capabilities = Capabilities::new();
     capabilities.add(Echo::default());
@@ -79,7 +81,7 @@ async fn an_added_capability_s_program_echoes_the_host<D: Domain>(specification:
     assert_eq!(echoed, Some(echo));
 }
 
-async fn a_file_put_on_the_drive_before_boot_is_in_the_guest<D: Domain>(
+pub async fn a_file_put_on_the_drive_before_boot_is_in_the_guest<D: Domain>(
     specification: D::Specification,
 ) {
     let scratch = testing::scratch();
@@ -107,7 +109,7 @@ async fn a_file_put_on_the_drive_before_boot_is_in_the_guest<D: Domain>(
     assert_eq!(read, (b"from the host".to_vec(), 0));
 }
 
-async fn a_file_the_guest_writes_is_on_the_drive_after_shutdown<D: Domain>(
+pub async fn a_file_the_guest_writes_is_on_the_drive_after_shutdown<D: Domain>(
     specification: D::Specification,
 ) {
     let scratch = testing::scratch();
@@ -138,7 +140,7 @@ async fn a_file_the_guest_writes_is_on_the_drive_after_shutdown<D: Domain>(
     assert_eq!(read, b"from the guest\n");
 }
 
-async fn reading_a_file_the_drive_doesnt_have_is_not_found<D: Domain>(
+pub async fn reading_a_file_the_drive_doesnt_have_is_not_found<D: Domain>(
     specification: D::Specification,
 ) {
     let scratch = testing::scratch();
@@ -154,62 +156,4 @@ async fn reading_a_file_the_drive_doesnt_have_is_not_found<D: Domain>(
     vm.kill().await;
 
     assert!(matches!(read, Err(DriveError::NotFound)), "{read:?}");
-}
-
-mod firecracker {
-    use crate::{FirecrackerSpecification, FirecrackerVm};
-
-    #[tokio::test]
-    async fn an_added_capability_s_program_echoes_the_host() {
-        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-
-        super::an_added_capability_s_program_echoes_the_host::<FirecrackerVm>(specification).await;
-    }
-
-    #[tokio::test]
-    async fn a_file_put_on_the_drive_before_boot_is_in_the_guest() {
-        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-
-        super::a_file_put_on_the_drive_before_boot_is_in_the_guest::<FirecrackerVm>(specification)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn a_file_the_guest_writes_is_on_the_drive_after_shutdown() {
-        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-
-        super::a_file_the_guest_writes_is_on_the_drive_after_shutdown::<FirecrackerVm>(
-            specification,
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn reading_a_file_the_drive_doesnt_have_is_not_found() {
-        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
-
-        super::reading_a_file_the_drive_doesnt_have_is_not_found::<FirecrackerVm>(specification)
-            .await;
-    }
-}
-
-mod qemu {
-    use super::super::qemu_specification as specification;
-    use qemu::QemuVm;
-
-    #[tokio::test]
-    async fn a_file_put_on_the_drive_before_boot_is_in_the_guest() {
-        super::a_file_put_on_the_drive_before_boot_is_in_the_guest::<QemuVm>(specification()).await;
-    }
-
-    #[tokio::test]
-    async fn a_file_the_guest_writes_is_on_the_drive_after_shutdown() {
-        super::a_file_the_guest_writes_is_on_the_drive_after_shutdown::<QemuVm>(specification())
-            .await;
-    }
-
-    #[tokio::test]
-    async fn reading_a_file_the_drive_doesnt_have_is_not_found() {
-        super::reading_a_file_the_drive_doesnt_have_is_not_found::<QemuVm>(specification()).await;
-    }
 }

@@ -20,7 +20,8 @@ use std::{
 };
 
 use rmpv::Value;
-use tokio::{fs, process::Child, sync::Mutex};
+use serde::{Deserialize, Serialize};
+use tokio::{fs, net::UnixStream, process::Child, sync::Mutex};
 
 pub use self::specification::{QemuSpecification, Resources};
 use self::{
@@ -34,10 +35,10 @@ use self::{
 use ::disk::Drive;
 use channel::Channels;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
-use domain::capabilities::Capability;
-use domain::capabilities::list::Capabilities;
+use domain::capabilities::list::{Capabilities, CapabilitiesSave};
+use domain::capabilities::{Capability, SetupKind};
 use domain::shell::{ConsoleShell, GuestCommand, GuestShell};
-use domain::{Domain, DomainControl, DomainDrive, DomainMetadata, DomainState, Fault};
+use domain::{Domain, DomainControl, DomainDrive, DomainMetadata, DomainSave, DomainState, Fault};
 use file_store::FileStore;
 
 const GUEST_LOG: &str = "/dev/ttyS0";
@@ -62,7 +63,13 @@ struct RunningQemu {
     child: Child,
     ram: GuestRam,
     qmp: Qmp,
-    shell: Arc<Mutex<ConsoleShell>>,
+    shell: Arc<Mutex<ConsoleShell<UnixStream>>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct QemuCheckpointState {
+    paused_at: SystemTime,
+    capabilities: CapabilitiesSave,
 }
 
 impl QemuVm {
@@ -80,6 +87,12 @@ impl QemuState {
         };
 
         running
+    }
+}
+
+impl DomainSave for QemuCheckpointState {
+    fn system_time(&self) -> SystemTime {
+        self.paused_at
     }
 }
 
@@ -109,7 +122,7 @@ impl DomainControl for QemuControl {
 impl Domain for QemuVm {
     type Specification = QemuSpecification;
     type Control = QemuControl;
-    type State = SystemTime;
+    type State = QemuCheckpointState;
 
     /// A workspace holding the specification's archive, not yet booted.
     async fn create(
@@ -125,12 +138,13 @@ impl Domain for QemuVm {
             directory,
         )
         .await?;
-        capabilities.setup(&mut specification, &mut disk.drive)?;
+        capabilities.setup(SetupKind::Startup(&mut disk.drive), &mut specification)?;
+        Channels::setup(&mut disk.drive)?;
         let control = QemuControl {
             channels: Arc::new(Channels::new(specification.channels.clone())),
             drive: disk.drive.clone(),
         };
-        capabilities.attach(&control);
+        capabilities.attach(None, &control);
 
         Ok(QemuVm {
             control,
@@ -143,12 +157,75 @@ impl Domain for QemuVm {
     }
 
     async fn restore(
-        _specification: QemuSpecification,
-        _capabilities: Capabilities,
-        _state: &SystemTime,
-        _directory: &Path,
+        mut specification: QemuSpecification,
+        mut capabilities: Capabilities,
+        state: &QemuCheckpointState,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+        directory: &Path,
     ) -> Result<QemuVm, Fault> {
-        unimplemented!("Restoring a QEMU VM")
+        let live = directory.join("disk");
+        let saved_ram = directory.join("ram");
+        let devices = directory.join("devices");
+        for (name, path) in [("disk", &live), ("ram", &saved_ram), ("devices", &devices)] {
+            let key = format!("{remote_checkpoint_root}/{name}");
+            file_store
+                .fetch(&key, path)
+                .await
+                .map_err(|_| Fault::Domain("File store: Fetching a save's file failed"))?;
+        }
+        let ram = GuestRam::create(specification.ram_bytes())?;
+        fs::copy(&saved_ram, ram.path())
+            .await
+            .map_err(|_| Fault::Domain("memfd: Filling the guest's RAM failed"))?;
+
+        capabilities.setup(SetupKind::Recover(&state.capabilities), &mut specification)?;
+        let disk = Disk {
+            drive: Drive::new(live.clone()),
+            live,
+        };
+        let control = QemuControl {
+            channels: Arc::new(Channels::new(specification.channels.clone())),
+            drive: disk.drive.clone(),
+        };
+        capabilities.attach(Some(&state.capabilities), &control);
+        disk.drive.set_online(true);
+
+        let (vsock, streams) = VsockListener::listen()?;
+        control.channels.connect(streams);
+        let (qmp, qemus_qmp) = domain::socket_pair();
+        let (console, qemus_console) = domain::socket_pair();
+        let child = QemuCommand::restore(
+            &specification,
+            &disk,
+            &ram,
+            vsock.cid,
+            qemus_qmp,
+            qemus_console,
+            directory,
+        )
+        .spawn()?;
+        let qmp = Qmp::start(qmp).await?;
+        migration::load_devices(&qmp, &devices).await?;
+        for path in [saved_ram, devices] {
+            fs::remove_file(&path)
+                .await
+                .map_err(|_| Fault::Domain("qemu: Removing a save's file failed"))?;
+        }
+
+        Ok(QemuVm {
+            control,
+            capabilities,
+            disk,
+            spec: specification,
+            directory: directory.to_path_buf(),
+            state: Mutex::new(QemuState::Running(Box::new(RunningQemu {
+                child,
+                ram,
+                qmp,
+                shell: Arc::new(Mutex::new(ConsoleShell::attach(console))),
+            }))),
+        })
     }
 
     /// Returns once the guest's shell answers, with its clock at `at`.
@@ -224,7 +301,7 @@ impl Domain for QemuVm {
         &self,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
-    ) -> Result<SystemTime, Fault> {
+    ) -> Result<QemuCheckpointState, Fault> {
         let mut state = self.state.lock().await;
         let running = state.running();
 
@@ -251,7 +328,10 @@ impl Domain for QemuVm {
             .await
             .map_err(|_| Fault::Domain("Device state: Removing the file failed"))?;
 
-        Ok(paused_at)
+        Ok(QemuCheckpointState {
+            paused_at,
+            capabilities: self.capabilities.save(),
+        })
     }
 
     /// Resumes the paused VM, with the guest's clock set to `at`.

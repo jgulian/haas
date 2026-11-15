@@ -1,4 +1,4 @@
-use std::{collections::HashMap, future::Future, sync::Mutex};
+use std::{collections::HashMap, future::Future, path::Path, sync::Mutex};
 
 use rmpv::Value;
 use tokio::{io::AsyncReadExt, sync::mpsc, task::JoinHandle};
@@ -7,7 +7,7 @@ use super::stream::Stream;
 use bridge::Bridge;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::shell::{GuestCommand, GuestShell};
-use domain::{Fault, PROGRAMS};
+use domain::{DomainDrive, DriveError, Fault, PROGRAMS};
 use link::link::{Link, ProtocolViolation};
 use link::splitter;
 
@@ -98,16 +98,28 @@ impl Channels {
         self.layers.lock().unwrap().push(router);
     }
 
-    /// Puts the guest's side of the channels in the guest and starts it, which starts each
+    pub fn setup(drive: &mut dyn DomainDrive) -> Result<(), Fault> {
+        for (name, contents) in GUEST_SIDE {
+            let written = drive.write(&Path::new(PROGRAMS).join(name), contents.as_bytes());
+
+            match written {
+                Ok(()) => {}
+                Err(DriveError::NoSpace) => {
+                    return Err(Fault::Guest("Archive: It leaves no room for the channels"));
+                }
+                Err(error) => {
+                    panic!("Putting the channels on the drive only fails on a full disk: {error:?}")
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Starts the guest's side of the channels, which `setup` put on the drive. That starts each
     /// channel's program: `<name>.py` in `PROGRAMS`, which its capability's setup put on the drive.
     /// It returns once every program is loaded. `channel.py` says what a program is.
     pub async fn start(&self, shell: &mut dyn GuestShell, log: &str) -> Result<(), Fault> {
-        for (name, contents) in GUEST_SIDE {
-            shell
-                .write(&format!("{PROGRAMS}/{name}"), contents.as_bytes())
-                .await?;
-        }
-
         let mut start = vec![
             "sh",
             "-c",
