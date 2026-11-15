@@ -17,13 +17,14 @@ use quinn::{
     },
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use tokio::{
     io::Join,
     sync::mpsc::{self, Sender},
 };
 
 use super::{Tunnel, TunnelMessage};
-use sessions::Database;
+use sessions::streams;
 
 const SERVER_NAME: &str = "haas";
 
@@ -154,11 +155,11 @@ impl TunnelManager {
 
     pub async fn open_to_first_end<M: TunnelMessage>(
         &self,
-        database: &Database,
+        pool: &PgPool,
         session: i64,
         stream: &str,
     ) -> Option<Tunnel<M>> {
-        let first_end = database.first_end_address(session, stream).await?;
+        let first_end = streams::first_end_address(pool, session, stream).await?;
         let first_end = first_end
             .parse()
             .expect("A worker registers a socket address");

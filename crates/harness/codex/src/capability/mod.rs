@@ -13,7 +13,7 @@ use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::capabilities::{Capability, SessionControl, SetupKind};
 use domain::shell::{GuestCommand, GuestShell};
 use domain::{DomainControl, DomainDrive, DomainSpecification, DriveError, Fault, PROGRAMS};
-use harness::HarnessConfiguration;
+use harness_standard::HarnessConfiguration;
 
 const HOME: &str = "/opt/haas/codex";
 

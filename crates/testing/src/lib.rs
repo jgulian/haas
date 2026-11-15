@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
-/// A new database on the Postgres server `HAAS_TEST_POSTGRES_URL` names, with
-/// `coordinator_schema.sql` and `api_schema.sql` applied. It's dropped when this is.
+/// A new, empty database on the Postgres server `HAAS_TEST_POSTGRES_URL` names. It's dropped when
+/// this is.
 pub struct TestDatabase {
     server: String,
     name: String,
@@ -40,17 +40,6 @@ impl TestDatabase {
             .unwrap();
 
         let connect_options = PgConnectOptions::from_str(&server).unwrap().database(&name);
-        let mut connection = PgConnection::connect_with(&connect_options).await.unwrap();
-        raw_sql(include_str!(
-            "../../control/sessions/src/coordinator_schema.sql"
-        ))
-        .execute(&mut connection)
-        .await
-        .unwrap();
-        raw_sql(include_str!("../../control/sessions/src/api_schema.sql"))
-            .execute(&mut connection)
-            .await
-            .unwrap();
 
         TestDatabase {
             server,

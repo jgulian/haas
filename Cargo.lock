@@ -68,19 +68,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "api"
-version = "0.1.0"
-dependencies = [
- "axum",
- "serde",
- "serde_json",
- "sessions",
- "sqlx",
- "testing",
- "tokio",
-]
-
-[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -432,7 +419,7 @@ dependencies = [
  "firecracker",
  "futures-util",
  "guest_tools",
- "harness",
+ "harness_standard",
  "network_relay",
  "open_responses",
  "qemu",
@@ -440,7 +427,6 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
- "sessions",
  "sha2 0.10.9",
  "tempfile",
  "testing",
@@ -966,22 +952,51 @@ dependencies = [
 name = "haas"
 version = "0.1.0"
 dependencies = [
- "api",
+ "axum",
  "clap",
- "service",
+ "harness_control",
+ "service_standard",
  "sessions",
+ "sqlx",
+ "tokio",
+ "workspace_control",
+]
+
+[[package]]
+name = "harness_control"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "checkpoint_queue",
+ "codex",
+ "coordinator",
+ "domain",
+ "file_store",
+ "firecracker",
+ "futures-util",
+ "guest_tools",
+ "harness_standard",
+ "network_relay",
+ "open_responses",
+ "reqwest",
+ "rmpv",
+ "serde_json",
+ "service_standard",
+ "sessions",
+ "sqlx",
+ "tempfile",
+ "testing",
  "tokio",
 ]
 
 [[package]]
-name = "harness"
+name = "harness_standard"
 version = "0.1.0"
 dependencies = [
  "domain",
  "open_responses",
  "serde",
  "serde_json",
- "sessions",
  "tokio",
 ]
 
@@ -2251,29 +2266,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "service"
+name = "service_standard"
 version = "0.1.0"
 dependencies = [
  "bridge",
  "checkpoint_queue",
- "codex",
  "coordinator",
  "domain",
  "file_store",
- "firecracker",
  "futures-util",
- "guest_tools",
- "harness",
- "network_relay",
- "open_responses",
- "qemu",
- "reqwest",
  "rmp-serde",
  "rmpv",
  "serde",
  "sessions",
- "tempfile",
- "testing",
+ "sqlx",
  "tokio",
 ]
 
@@ -2281,6 +2287,7 @@ dependencies = [
 name = "sessions"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "futures-util",
  "open_responses",
  "serde",
@@ -2957,6 +2964,7 @@ dependencies = [
  "rmp-serde",
  "serde",
  "sessions",
+ "sqlx",
  "testing",
  "tokio",
 ]
@@ -3302,6 +3310,27 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "workspace_control"
+version = "0.1.0"
+dependencies = [
+ "checkpoint_queue",
+ "codex",
+ "coordinator",
+ "domain",
+ "file_store",
+ "guest_tools",
+ "harness_control",
+ "network_relay",
+ "qemu",
+ "rmpv",
+ "service_standard",
+ "sessions",
+ "sqlx",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "writeable"

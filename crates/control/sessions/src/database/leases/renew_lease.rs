@@ -1,0 +1,83 @@
+use sqlx::{PgPool, query};
+
+use super::LEASE_DURATION;
+
+pub async fn renew_lease(pool: &PgPool, instance: i64, fence: i64) -> bool {
+    let renewed = query(
+        "UPDATE instances
+         SET lease_expires_at = now() + make_interval(secs => $3)
+         WHERE id = $1 AND fence = $2",
+    )
+    .bind(instance)
+    .bind(fence)
+    .bind(LEASE_DURATION.as_secs_f64())
+    .execute(pool)
+    .await
+    .expect("Postgres is reachable");
+
+    renewed.rows_affected() == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    use sqlx::PgPool;
+
+    use crate::leases;
+    use crate::leases::{InstanceConfig, ModelRequestHandler, SessionMetadata};
+    use crate::workers;
+    use crate::workers::WorkerKind;
+    use testing::TestDatabase;
+
+    #[tokio::test]
+    async fn renewing_a_held_lease_succeeds() {
+        // Setup
+        let test_database = TestDatabase::create().await;
+        let pool = PgPool::connect_with(test_database.connect_options.clone())
+            .await
+            .unwrap();
+        crate::database::create_tables(&pool).await;
+        let worker = workers::register_worker(
+            &pool,
+            WorkerKind::Workspace {
+                memory_gbs: 4,
+                cpus: 4,
+            },
+            "workspace:1",
+        )
+        .await;
+        let session = leases::add_session(
+            &pool,
+            &SessionMetadata {
+                harness_model: "open-test-model".into(),
+                reasoning_effort: None,
+                context_window: 272000,
+                tools: Vec::new(),
+                model_request_handler: ModelRequestHandler::Remote {
+                    url: "http://localhost/v1/responses".into(),
+                    credentials: "test".into(),
+                },
+            },
+        )
+        .await;
+        let instance = leases::add_instance(
+            &pool,
+            session,
+            &InstanceConfig::Workspace {
+                memory_gbs: NonZeroU16::new(4).unwrap(),
+                cpus: NonZeroU16::new(4).unwrap(),
+                disk_gbs: NonZeroU32::MIN,
+            },
+        )
+        .await
+        .unwrap();
+        let taken = leases::take_lease(&pool, worker).await.unwrap();
+
+        // Execution
+        let renewed = super::renew_lease(&pool, instance, taken.fence).await;
+
+        // Checks
+        assert!(renewed);
+    }
+}

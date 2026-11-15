@@ -1,0 +1,25 @@
+[package]
+name = "workspace_control"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+checkpoint_queue.workspace = true
+codex.workspace = true
+coordinator.workspace = true
+domain.workspace = true
+file_store.workspace = true
+guest_tools.workspace = true
+harness_control.workspace = true
+network_relay.workspace = true
+qemu.workspace = true
+service_standard.workspace = true
+sessions.workspace = true
+rmpv.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

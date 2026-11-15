@@ -19,7 +19,6 @@ unreachable_pub = "deny"
 async_fn_in_trait = "allow"
 
 [workspace.dependencies]
-api = { path = "crates/control/api" }
 bridge = { path = "crates/primitives/bridge" }
 channel = { path = "crates/vm/channel" }
 checkpoint_queue = { path = "crates/primitives/checkpoint_queue" }
@@ -30,15 +29,17 @@ domain = { path = "crates/vm/domain" }
 file_store = { path = "crates/primitives/file_store" }
 firecracker = { path = "crates/vm/firecracker" }
 guest_tools = { path = "crates/vm/guest_tools" }
-harness = { path = "crates/harness/harness" }
+harness_control = { path = "crates/control/harness_control" }
+harness_standard = { path = "crates/harness/harness_standard" }
 link = { path = "crates/primitives/link" }
 network_relay = { path = "crates/vm/network_relay" }
 open_responses = { path = "crates/harness/open_responses" }
 qemu = { path = "crates/vm/qemu" }
-service = { path = "crates/control/service" }
+service_standard = { path = "crates/control/service_standard" }
 sessions = { path = "crates/control/sessions" }
 testing = { path = "crates/testing" }
 tunnel = { path = "crates/control/tunnel" }
+workspace_control = { path = "crates/control/workspace_control" }
 
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
 base64 = "0.22"

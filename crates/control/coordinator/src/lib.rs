@@ -17,22 +17,24 @@ pub(crate) mod transport;
 use std::{env, net::SocketAddr};
 
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use sqlx::postgres::PgConnectOptions;
+use sqlx::PgPool;
 
 use registry::WorkerHandle;
 
-use sessions::Database;
+use sessions::workers;
 use sessions::workers::WorkerKind;
 use tunnel::manager::TunnelManager;
 
 /// What a service holds to reach the coordinator's tables.
 pub struct Coordinator {
-    database: Database,
+    pool: PgPool,
     tunnels: TunnelManager,
 }
 
 impl Coordinator {
-    pub async fn from_env() -> Coordinator {
+    pub async fn from_env(pool: PgPool) -> Coordinator {
+        // TODO: we should give coordinator the same treatment ultimately as the other
+        // items that use env variables and remove this and craft it in main.
         let address = env::var("HAAS_COORDINATOR_ADDRESS").ok().map(|address| {
             address
                 .parse()
@@ -48,34 +50,25 @@ impl Coordinator {
         )
         .expect("HAAS_TUNNEL_KEY is a PEM private key");
 
-        Coordinator::connect(
-            sessions::connect_options_from_env(),
-            address,
-            &certificate,
-            &key,
-        )
-        .await
+        Coordinator::connect(pool, address, &certificate, &key).await
     }
 
     pub async fn connect(
-        connect_options: PgConnectOptions,
+        pool: PgPool,
         address: Option<SocketAddr>,
         certificate: &CertificateDer<'static>,
         key: &PrivateKeyDer<'static>,
     ) -> Coordinator {
-        let database = Database::connect(connect_options).await;
+        sessions::create_tables(&pool).await;
         let tunnels = TunnelManager::bind(address, certificate, key);
 
-        Coordinator { database, tunnels }
+        Coordinator { pool, tunnels }
     }
 
     pub async fn register(&self, kind: WorkerKind) -> WorkerHandle {
         let address = self.tunnels.address();
-        let worker = self
-            .database
-            .register_worker(kind, &address.to_string())
-            .await;
+        let worker = workers::register_worker(&self.pool, kind, &address.to_string()).await;
 
-        WorkerHandle::new(self.database.clone(), self.tunnels.clone(), worker, kind)
+        WorkerHandle::new(self.pool.clone(), self.tunnels.clone(), worker, kind)
     }
 }

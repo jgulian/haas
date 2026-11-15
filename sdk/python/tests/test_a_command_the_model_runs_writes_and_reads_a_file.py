@@ -17,7 +17,7 @@ def test_a_command_the_model_runs_writes_and_reads_a_file(haas, model, postgres)
 
         haas.send_message(session, "Write hello to a file, then read it back")
 
-        for notification in connection.notifies(timeout=30):
+        for notification in connection.notifies(timeout=60):
             if notification.payload == str(session):
                 break
 

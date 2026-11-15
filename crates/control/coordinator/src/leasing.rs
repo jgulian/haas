@@ -3,6 +3,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use sqlx::PgPool;
 use tokio::{
     sync::{
         Mutex,
@@ -13,9 +14,12 @@ use tokio::{
 
 use super::checkpoint::Checkpoint;
 use super::registry::WorkerHandle;
-use sessions::Database;
+use sessions::checkpoints;
 use sessions::checkpoints::{CheckpointError, CheckpointEvent};
+use sessions::leases;
 use sessions::leases::{EndReason, InstanceConfig, LEASE_DURATION, LeaseTarget, SessionMetadata};
+use sessions::reads;
+use sessions::streams;
 use sessions::streams::{StreamFull, StreamSide};
 use tunnel::{Tunnel, TunnelMessage};
 
@@ -62,23 +66,17 @@ impl Lease {
         self.metadata.target
     }
 
-    /// The database of the worker holding this lease.
-    pub fn database(&self) -> &Database {
-        &self.worker.database
+    /// The session the leased workspace or agent belongs to.
+    pub fn session(&self) -> i64 {
+        self.metadata.session
     }
 
     pub async fn session_metadata(&self) -> SessionMetadata {
-        self.worker
-            .database
-            .session_metadata(self.metadata.session)
-            .await
+        reads::session_metadata(&self.worker.pool, self.metadata.session).await
     }
 
     pub async fn instance_config(&self) -> InstanceConfig {
-        self.worker
-            .database
-            .instance_config(self.metadata.target.instance_id())
-            .await
+        reads::instance_config(&self.worker.pool, self.metadata.target.instance_id()).await
     }
 
     pub async fn next(&self) -> LeaseEvent {
@@ -92,11 +90,8 @@ impl Lease {
 
     /// The checkpoint this lease's session is taking, if there is one.
     pub async fn taking_checkpoint(&self) -> Option<i64> {
-        let lease_state = self
-            .worker
-            .database
-            .lease_state(self.metadata.target.instance_id())
-            .await;
+        let lease_state =
+            reads::lease_state(&self.worker.pool, self.metadata.target.instance_id()).await;
 
         lease_state.taking_checkpoint
     }
@@ -108,27 +103,21 @@ impl Lease {
     pub async fn open_stream<M: TunnelMessage>(&self, name: &str) -> Result<Tunnel<M>, StreamFull> {
         let session = self.metadata.session;
         let listened = self.worker.tunnels.listen(session, name);
-        match self
-            .worker
-            .database
-            .open_stream(self.metadata.target.instance_id(), name)
+        match streams::open_stream(&self.worker.pool, self.metadata.target.instance_id(), name)
             .await?
         {
             StreamSide::First => Ok(listened),
             StreamSide::Second => Ok(self
                 .worker
                 .tunnels
-                .open_to_first_end(&self.worker.database, session, name)
+                .open_to_first_end(&self.worker.pool, session, name)
                 .await
                 .expect("The stream's first end is held by a worker")),
         }
     }
 
     pub async fn request_checkpoint(&self, frozen: bool) {
-        self.worker
-            .database
-            .request_checkpoint(self.metadata.session, frozen)
-            .await;
+        checkpoints::request_checkpoint(&self.worker.pool, self.metadata.session, frozen).await;
     }
 
     pub async fn register_checkpoint(
@@ -136,31 +125,29 @@ impl Lease {
         id: i64,
         paused_at: SystemTime,
     ) -> Result<(), CheckpointError> {
-        self.worker
-            .database
-            .register_checkpoint(
-                self.metadata.target.instance_id(),
-                self.metadata.fence as i64,
-                id,
-                paused_at,
-            )
-            .await
+        checkpoints::register_checkpoint(
+            &self.worker.pool,
+            self.metadata.target.instance_id(),
+            self.metadata.fence as i64,
+            id,
+            paused_at,
+        )
+        .await
     }
 
     pub async fn end(self, reason: EndReason) {
-        self.worker
-            .database
-            .end_lease(
-                self.metadata.target.instance_id(),
-                self.metadata.fence as i64,
-                &reason,
-            )
-            .await;
+        leases::end_lease(
+            &self.worker.pool,
+            self.metadata.target.instance_id(),
+            self.metadata.fence as i64,
+            &reason,
+        )
+        .await;
     }
 }
 
 pub(super) async fn renew(
-    database: Database,
+    pool: PgPool,
     target: LeaseTarget,
     fence: i64,
     events: Sender<LeaseEvent>,
@@ -169,7 +156,7 @@ pub(super) async fn renew(
     loop {
         tokio::select! {
             _ = renewals.tick() => {
-                if !database.renew_lease(target.instance_id(), fence).await {
+                if !leases::renew_lease(&pool, target.instance_id(), fence).await {
                     let _ = events.send(LeaseEvent::Lost).await;
 
                     return;

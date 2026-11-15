@@ -1,0 +1,22 @@
+[package]
+name = "service_standard"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bridge.workspace = true
+checkpoint_queue.workspace = true
+coordinator.workspace = true
+domain.workspace = true
+file_store.workspace = true
+sessions.workspace = true
+futures-util.workspace = true
+rmp-serde.workspace = true
+rmpv.workspace = true
+serde.workspace = true
+sqlx.workspace = true
+tokio.workspace = true

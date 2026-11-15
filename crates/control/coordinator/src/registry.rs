@@ -7,14 +7,16 @@
 use std::sync::Arc;
 
 use futures_util::StreamExt;
+use sqlx::PgPool;
 use tokio::sync::{
     Mutex,
     mpsc::{self, Receiver, Sender},
 };
 
 use super::leasing::{Lease, LeaseEvent, renew};
-use sessions::Database;
+use sessions::checkpoints;
 use sessions::checkpoints::CheckpointEvent;
+use sessions::leases;
 use sessions::workers::WorkerKind;
 use tunnel::manager::TunnelManager;
 
@@ -23,13 +25,13 @@ use tunnel::manager::TunnelManager;
 pub struct WorkerHandle {
     room: Arc<Mutex<WorkerKind>>,
     leases: Arc<Mutex<Receiver<Lease>>>,
-    pub(super) database: Database,
+    pub(super) pool: PgPool,
     pub(super) tunnels: TunnelManager,
 }
 
 impl WorkerHandle {
     pub(super) fn new(
-        database: Database,
+        pool: PgPool,
         tunnels: TunnelManager,
         worker: i64,
         kind: WorkerKind,
@@ -38,7 +40,7 @@ impl WorkerHandle {
         let handle = WorkerHandle {
             room: Arc::new(Mutex::new(kind)),
             leases: Arc::new(Mutex::new(leases)),
-            database,
+            pool,
             tunnels,
         };
         let lease_taker = LeaseTaker {
@@ -71,8 +73,9 @@ struct LeaseTaker {
 
 impl LeaseTaker {
     async fn run(mut self) {
-        let mut free_leases = self.handle.database.listen_for_free_leases().await;
-        let mut checkpoint_events = self.handle.database.listen_for_checkpoint_events().await;
+        let mut free_leases = leases::listen_for_free_leases(&self.handle.pool).await;
+        let mut checkpoint_events =
+            checkpoints::listen_for_checkpoint_events(&self.handle.pool).await;
 
         self.take_free_leases().await;
         loop {
@@ -90,10 +93,10 @@ impl LeaseTaker {
     }
 
     async fn take_free_leases(&mut self) {
-        while let Some(taken) = self.handle.database.take_lease(self.worker).await {
+        while let Some(taken) = leases::take_lease(&self.handle.pool, self.worker).await {
             let (event_sender, events) = mpsc::channel(1);
             tokio::spawn(renew(
-                self.handle.database.clone(),
+                self.handle.pool.clone(),
                 taken.target,
                 taken.fence,
                 event_sender.clone(),

@@ -10,10 +10,9 @@ workspace = true
 [dependencies]
 checkpoint_queue.workspace = true
 domain.workspace = true
-harness.workspace = true
+harness_standard.workspace = true
 network_relay.workspace = true
 open_responses.workspace = true
-sessions.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 rmpv.workspace = true

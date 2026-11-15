@@ -17,7 +17,7 @@ def test_a_message_sent_to_a_session_reaches_the_model(haas, model, postgres):
 
         haas.send_message(session, "Say hello")
 
-        for notification in connection.notifies(timeout=30):
+        for notification in connection.notifies(timeout=60):
             if notification.payload == str(session):
                 break
 

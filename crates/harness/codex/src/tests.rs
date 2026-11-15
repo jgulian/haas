@@ -5,8 +5,7 @@ use serde_json::{Value, json};
 
 use self::standard::RunningHarness;
 use super::Codex;
-use harness::{FromHarness, HarnessFault, ToHarness};
-use sessions::send_message_requests::UserMessage;
+use harness_standard::{FromHarness, HarnessFault, ToHarness, UserMessage};
 
 #[fixture]
 async fn codex(#[default(Vec::new())] tools: Vec<open_responses::FunctionTool>) -> RunningHarness {

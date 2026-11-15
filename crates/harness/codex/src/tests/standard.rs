@@ -9,12 +9,11 @@ use super::codex;
 use domain::Domain;
 use domain::capabilities::list::Capabilities;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use harness::{
+use harness_standard::{
     FromHarness, Harness, HarnessConfiguration, HarnessFault, MetadataUpdate, ROOT_AGENT_THREAD,
-    ToHarness,
+    ToHarness, UserMessage,
 };
 use network_relay::NetworkRelay;
-use sessions::send_message_requests::UserMessage;
 
 #[rstest]
 #[case::codex(codex(Vec::new()))]

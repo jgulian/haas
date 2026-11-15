@@ -16,7 +16,7 @@ use super::{
     },
 };
 use domain::Fault;
-use harness::HarnessFault;
+use harness_standard::HarnessFault;
 use network_relay::NetworkRelay;
 
 pub(super) const PORT: u16 = 4500;

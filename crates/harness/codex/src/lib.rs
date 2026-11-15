@@ -21,12 +21,11 @@ use self::{
 };
 use domain::capabilities::list::Capabilities;
 use domain::{Domain, Fault};
-use harness::{
+use harness_standard::{
     FromHarness, Harness, HarnessConfiguration, HarnessFault, MetadataUpdate, ROOT_AGENT_THREAD,
-    ToHarness,
+    ToHarness, UserMessage,
 };
 use network_relay::{Destination, HttpRequest, Match, NetworkRelay, RelayStream, Route, Routed};
-use sessions::send_message_requests::UserMessage;
 
 pub use self::capability::ExecServerProgram;
 
