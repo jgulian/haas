@@ -19,6 +19,7 @@ use sessions::checkpoints::{CheckpointError, CheckpointEvent};
 use sessions::leases;
 use sessions::leases::{EndReason, InstanceConfig, LEASE_DURATION, LeaseTarget, SessionMetadata};
 use sessions::reads;
+use sessions::reads::RecoveryLine;
 use tunnel::{StreamFull, Tunnel, TunnelMessage};
 
 const RENEW_EVERY: Duration = Duration::from_secs(LEASE_DURATION.as_secs() / 3);
@@ -87,11 +88,15 @@ impl Lease {
     }
 
     /// The checkpoint this lease's session is taking, if there is one.
-    pub async fn taking_checkpoint(&self) -> Option<i64> {
+    pub async fn taking_checkpoint(&self) -> Option<CheckpointEvent> {
         let lease_state =
             reads::lease_state(&self.worker.pool, self.metadata.target.instance_id()).await;
 
         lease_state.taking_checkpoint
+    }
+
+    pub async fn recovery_line(&self) -> Option<RecoveryLine> {
+        reads::recovery_line(&self.worker.pool, self.metadata.session).await
     }
 
     pub(crate) fn start_checkpoint(&mut self, id: i64) -> Checkpoint<'_> {

@@ -24,6 +24,7 @@ axum.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 rmpv.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true

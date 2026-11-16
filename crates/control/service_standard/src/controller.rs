@@ -1,12 +1,11 @@
-use std::{future::pending, time::SystemTime};
+use std::future::pending;
 
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use rmpv::Value;
 
 use bridge::{Bridge, BridgeState};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
-use coordinator::leasing::{Lease, LeaseEvent};
-use sessions::checkpoints::{CheckpointError, CheckpointEvent};
+use coordinator::leasing::Lease;
 
 pub struct Controller<'lease> {
     lease: &'lease Lease,
@@ -19,29 +18,6 @@ impl<'lease> Controller<'lease> {
         Controller {
             lease,
             bridges: Vec::new(),
-        }
-    }
-
-    /// Waits until every instance in the session is ready. It registers in the session's taking
-    /// checkpoint, if there is one, and waits for it to commit. A session starts out taking one
-    /// ([`add_session`](sessions::leases::add_session)), so it commits once all of its instances have booted.
-    pub(super) async fn wait_until_session_is_ready(&mut self) -> Result<(), CheckpointError> {
-        let Some(checkpoint) = self.lease.taking_checkpoint().await else {
-            return Ok(());
-        };
-
-        self.lease
-            .register_checkpoint(checkpoint, SystemTime::now())
-            .await?;
-
-        loop {
-            match self.lease.next().await {
-                LeaseEvent::Checkpoint(CheckpointEvent::Committed { .. }) => return Ok(()),
-                LeaseEvent::Checkpoint(CheckpointEvent::Requested { .. }) => {
-                    panic!("A checkpoint is requested after the one being taken commits");
-                }
-                LeaseEvent::Lost => {}
-            }
         }
     }
 

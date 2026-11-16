@@ -18,10 +18,10 @@ struct SendMessageRequest {
 pub(crate) struct SendMessageListener {
     listener: PgListener,
     session: i64,
-    /// The last request read from the database.
+    /// The last request given out.
     after: i64,
-    /// The messages of requests read from the database and not given out yet.
-    read: VecDeque<UserMessage>,
+    /// Requests read from the database and not given out yet.
+    read: VecDeque<SendMessageRequest>,
 }
 
 impl SendMessageListener {
@@ -52,15 +52,20 @@ impl SendMessageListener {
             let read =
                 send_message_requests_after(&mut self.listener, self.session, self.after).await;
 
-            match read.last() {
-                Some(last) => self.after = last.id,
-                None => wait_for_session_notification(&mut self.listener, self.session).await,
+            if read.is_empty() {
+                wait_for_session_notification(&mut self.listener, self.session).await;
             }
-            self.read
-                .extend(read.into_iter().map(|request| request.message));
+            self.read.extend(read);
         }
 
-        self.read.pop_front().expect("A request was read")
+        let request = self.read.pop_front().expect("A request was read");
+        self.after = request.id;
+
+        request.message
+    }
+
+    pub(crate) fn last_given(&self) -> i64 {
+        self.after
     }
 }
 

@@ -1,10 +1,22 @@
 use sqlx::{PgPool, query_as};
 
 use super::LeaseState;
+use crate::checkpoints::CheckpointEvent;
 
 pub async fn lease_state(pool: &PgPool, instance: i64) -> LeaseState {
-    let (fence, taking_checkpoint, frozen) = query_as(
-        "SELECT instance.fence, checkpoint.id, session.frozen
+    let (fence, session, checkpoint, file_store_base_location, frozen): (
+        i64,
+        i64,
+        Option<i64>,
+        Option<String>,
+        bool,
+    ) = query_as(
+        "SELECT
+             instance.fence,
+             session.id,
+             checkpoint.id,
+             checkpoint.file_store_base_location,
+             session.frozen
          FROM instances AS instance
          JOIN sessions AS session ON session.id = instance.session
          LEFT JOIN checkpoints AS checkpoint
@@ -15,6 +27,17 @@ pub async fn lease_state(pool: &PgPool, instance: i64) -> LeaseState {
     .fetch_one(pool)
     .await
     .expect("Postgres is reachable");
+    let taking_checkpoint =
+        checkpoint
+            .zip(file_store_base_location)
+            .map(
+                |(checkpoint, file_store_base_location)| CheckpointEvent::Requested {
+                    session,
+                    checkpoint,
+                    frozen,
+                    file_store_base_location,
+                },
+            );
 
     LeaseState {
         fence,
@@ -29,6 +52,7 @@ mod tests {
 
     use sqlx::{PgPool, query_scalar};
 
+    use crate::checkpoints::CheckpointEvent;
     use crate::leases;
     use crate::leases::{InstanceConfig, ModelRequestHandler, SessionMetadata};
     use testing::TestDatabase;
@@ -76,13 +100,19 @@ mod tests {
         let lease_state = super::lease_state(&pool, instance).await;
 
         // Checks
+        let taking_checkpoint = CheckpointEvent::Requested {
+            session,
+            checkpoint,
+            frozen: false,
+            file_store_base_location: format!("{session}/checkpoint/{checkpoint}"),
+        };
         assert_eq!(
             (
                 lease_state.fence,
                 lease_state.taking_checkpoint,
                 lease_state.frozen
             ),
-            (0, Some(checkpoint), false)
+            (0, Some(taking_checkpoint), false)
         );
     }
 }

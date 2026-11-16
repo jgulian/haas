@@ -1,8 +1,8 @@
-use std::{path::Path, time::SystemTime};
+use std::time::SystemTime;
 
 use rmpv::Value;
-use serde::Serialize;
-use tokio::{fs, sync::oneshot};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::sync::oneshot;
 
 use super::controller::Controller;
 use bridge::BridgeState;
@@ -21,8 +21,12 @@ pub trait Manager: Sized + Send + Sync + 'static {
 
     fn restore(
         &self,
+        lease: &Lease,
+        participant_controller: &mut Controller<'_>,
         remote_checkpoint_root: &str,
-    ) -> impl Future<Output = Self::Participant> + Send;
+        file_store: &impl FileStore,
+        at: SystemTime,
+    ) -> impl Future<Output = Result<Self::Participant, Fault>> + Send;
 }
 
 /// A workspace or an agent, for as long as one lease holds it. It starts with `boot`, or with
@@ -49,33 +53,38 @@ pub trait Participant: Sized + Send {
     fn cleanup(self) -> impl Future<Output = ()> + Send;
 }
 
-/// What a participant saves at a checkpoint: what its domain gave and what its controller gave.
-#[derive(Serialize)]
+/// What a participant saves at a checkpoint: what it gave itself and what its controller gave.
+#[derive(Serialize, Deserialize)]
 pub struct ParticipantCheckpoint<Save> {
-    pub domain: Save,
+    pub participant: Save,
     pub controller: Vec<BridgeState<Value>>,
 }
 
-impl<Save: Serialize> ParticipantCheckpoint<Save> {
+impl<Save: Serialize + Sync> ParticipantCheckpoint<Save> {
     pub async fn put(
         &self,
-        directory: &Path,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
     ) -> Result<(), Fault> {
-        let serialized =
-            rmp_serde::to_vec_named(self).expect("A participant's checkpoint is msgpack");
-        let file = directory.join(PARTICIPANT_CHECKPOINT);
-        fs::write(&file, serialized)
-            .await
-            .map_err(|_| Fault::Domain("Participant checkpoint: Writing the file failed"))?;
-
         let key = format!("{remote_checkpoint_root}/{PARTICIPANT_CHECKPOINT}");
-        file_store
-            .put(&key, &file)
-            .await
-            .map_err(|_| Fault::Domain("File store: Putting a participant's checkpoint failed"))?;
 
-        Ok(())
+        file_store
+            .put_object(&key, self)
+            .await
+            .map_err(|_| Fault::Domain("File store: Putting a participant's checkpoint failed"))
+    }
+}
+
+impl<Save: DeserializeOwned> ParticipantCheckpoint<Save> {
+    pub async fn fetch(
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+    ) -> Result<ParticipantCheckpoint<Save>, Fault> {
+        let key = format!("{remote_checkpoint_root}/{PARTICIPANT_CHECKPOINT}");
+
+        file_store
+            .fetch_object(&key)
+            .await
+            .map_err(|_| Fault::Domain("File store: Fetching a participant's checkpoint failed"))
     }
 }

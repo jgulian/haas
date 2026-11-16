@@ -6,11 +6,12 @@ mod tests;
 use std::{
     env,
     fs::{self, File},
-    io::{self, ErrorKind},
+    io::{self, Cursor, ErrorKind, Read},
     panic,
     path::{Component, Path, PathBuf},
 };
 
+use serde::{Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use tokio::task::spawn_blocking;
 
@@ -44,17 +45,19 @@ impl LocalFileStore {
 
         self.root.join("files").join(key)
     }
-}
 
-impl FileStore for LocalFileStore {
-    async fn put(&self, key: &str, from: &Path) -> Result<(), StoreFault> {
-        let (from, to) = (from.to_path_buf(), self.path(key));
+    async fn put_contents<Contents: Read>(
+        &self,
+        key: &str,
+        open: impl FnOnce() -> io::Result<Contents> + Send + 'static,
+    ) -> Result<(), StoreFault> {
+        let to = self.path(key);
         let (root, incoming) = (self.root.clone(), self.root.join("incoming"));
 
         blocking(key, move || {
             fs::create_dir_all(&incoming)?;
             fs::create_dir_all(to.parent().expect("A key's file is in a directory"))?;
-            copy_whole(&from, &to, &incoming)?;
+            copy_whole(open()?, &to, &incoming)?;
 
             // Syncing each directory up to the root keeps the new name, and any new directory on
             // its way, through a crash.
@@ -67,15 +70,44 @@ impl FileStore for LocalFileStore {
         })
         .await
     }
+}
+
+impl FileStore for LocalFileStore {
+    async fn put(&self, key: &str, from: &Path) -> Result<(), StoreFault> {
+        let from = from.to_path_buf();
+
+        self.put_contents(key, move || File::open(from)).await
+    }
 
     async fn fetch(&self, key: &str, to: &Path) -> Result<(), StoreFault> {
         let (from, to) = (self.path(key), to.to_path_buf());
 
         blocking(key, move || {
             let directory = to.parent().expect("A fetch writes into a directory");
-            copy_whole(&from, &to, directory)
+            copy_whole(File::open(from)?, &to, directory)
         })
         .await
+    }
+
+    async fn put_object(
+        &self,
+        key: &str,
+        object: &(impl Serialize + Sync),
+    ) -> Result<(), StoreFault> {
+        let serialized = rmp_serde::to_vec_named(object).expect("An object is msgpack");
+
+        self.put_contents(key, move || Ok(Cursor::new(serialized)))
+            .await
+    }
+
+    async fn fetch_object<Object: DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Object, StoreFault> {
+        let path = self.path(key);
+        let serialized = blocking(key, move || fs::read(path)).await?;
+
+        Ok(rmp_serde::from_slice(&serialized).expect("An object is what was put under its key"))
     }
 
     async fn contains(&self, key: &str) -> Result<bool, StoreFault> {
@@ -125,9 +157,9 @@ async fn blocking<T: Send + 'static>(
 /// Copies `from` to `to`, where no file is yet, through a temporary file in `through`, which is
 /// on `to`'s file system. The copy is synced before it's named `to`, so `to` is the whole file or
 /// nothing, even after a crash.
-fn copy_whole(from: &Path, to: &Path, through: &Path) -> io::Result<()> {
+fn copy_whole(mut from: impl Read, to: &Path, through: &Path) -> io::Result<()> {
     let mut copy = NamedTempFile::new_in(through)?;
-    io::copy(&mut File::open(from)?, copy.as_file_mut())?;
+    io::copy(&mut from, copy.as_file_mut())?;
     copy.as_file().sync_all()?;
 
     match copy.persist_noclobber(to) {

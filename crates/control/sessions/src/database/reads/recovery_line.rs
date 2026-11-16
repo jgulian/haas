@@ -4,9 +4,12 @@ use sqlx::{PgPool, query_as};
 
 use super::RecoveryLine;
 
-pub(crate) async fn recovery_line(pool: &PgPool, session: i64) -> Option<RecoveryLine> {
-    let (checkpoint, resume_at_micros): (i64, i64) = query_as(
-        "SELECT id, (EXTRACT(EPOCH FROM resume_at) * 1000000)::BIGINT
+pub async fn recovery_line(pool: &PgPool, session: i64) -> Option<RecoveryLine> {
+    let (checkpoint, file_store_base_location, resume_at_micros): (i64, String, i64) = query_as(
+        "SELECT
+             id,
+             file_store_base_location,
+             (EXTRACT(EPOCH FROM resume_at) * 1000000)::BIGINT
          FROM checkpoints
          WHERE session = $1 AND status = 'committed'
          ORDER BY id DESC
@@ -19,6 +22,7 @@ pub(crate) async fn recovery_line(pool: &PgPool, session: i64) -> Option<Recover
 
     Some(RecoveryLine {
         checkpoint,
+        file_store_base_location,
         resume_at: UNIX_EPOCH + Duration::from_micros(resume_at_micros as u64),
     })
 }

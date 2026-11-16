@@ -3,6 +3,7 @@ use std::{path::PathBuf, time::SystemTime};
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use reqwest::Client;
 use rmpv::Value;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
@@ -11,11 +12,11 @@ use super::database;
 use super::database::SendMessageListener;
 use super::manager::HarnessManager;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
-use codex::{Codex, EXEC_SERVER};
+use codex::{Codex, CodexSave, EXEC_SERVER};
 use domain::capabilities::list::Capabilities;
 use domain::{Domain, DomainSave, Fault};
 use file_store::FileStore;
-use firecracker::{FirecrackerSpecification, FirecrackerVm};
+use firecracker::{FirecrackerCheckpointState, FirecrackerSpecification, FirecrackerVm};
 use guest_tools::GuestTools;
 use harness_standard::{
     FromHarness, Harness as _, HarnessConfiguration, MetadataUpdate, ToHarness,
@@ -42,6 +43,13 @@ pub struct Harness {
     codex_requests: mpsc::UnboundedSender<FromHarness>,
     from_codex: mpsc::UnboundedReceiver<FromHarness>,
     model_calls: FuturesUnordered<BoxFuture<'static, (u64, open_responses::Response)>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HarnessSave {
+    domain: FirecrackerCheckpointState,
+    codex: CodexSave,
+    send_message_requests_given: i64,
 }
 
 impl Harness {
@@ -75,6 +83,58 @@ impl Harness {
             model_calls: FuturesUnordered::new(),
         }
     }
+
+    pub(super) async fn restore(
+        &mut self,
+        participant_controller: &mut Controller<'_>,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+        at: SystemTime,
+    ) -> Result<(), Fault> {
+        let checkpoint: ParticipantCheckpoint<HarnessSave> =
+            ParticipantCheckpoint::fetch(remote_checkpoint_root, file_store).await?;
+        let saved = checkpoint.participant;
+
+        let (specification, capabilities) = self.vm_setup();
+        let vm = FirecrackerVm::restore(
+            specification,
+            capabilities,
+            &saved.domain,
+            remote_checkpoint_root,
+            file_store,
+            self.directory.path(),
+        )
+        .await?;
+        vm.resume(at).await?;
+        let vm = self.vm.insert(vm);
+        self.codex = Some(Codex::restore(saved.codex, vm).await?);
+        self.connect_to_session(participant_controller, saved.send_message_requests_given)
+            .await;
+
+        Ok(())
+    }
+
+    fn vm_setup(&self) -> (FirecrackerSpecification, Capabilities) {
+        let specification = FirecrackerSpecification::new(self.image.clone());
+        let mut capabilities = Capabilities::new();
+        capabilities.add(GuestTools::default());
+        capabilities.add(NetworkRelay::new());
+        Codex::setup_vm(&self.configuration, &mut capabilities);
+
+        (specification, capabilities)
+    }
+
+    async fn connect_to_session(
+        &mut self,
+        participant_controller: &mut Controller<'_>,
+        send_message_requests_given: i64,
+    ) {
+        let workspace_tunnel = participant_controller.tunnel(EXEC_SERVER).await;
+        self.workspace_tunnel = Some(workspace_tunnel);
+        let send_message_requests =
+            SendMessageListener::new(&self.pool, self.session, send_message_requests_given).await;
+        self.send_message_requests = Some(send_message_requests);
+    }
 }
 
 impl Participant for Harness {
@@ -85,20 +145,13 @@ impl Participant for Harness {
         participant_controller: &mut Controller<'_>,
         at: SystemTime,
     ) -> Result<(), Fault> {
-        let specification = FirecrackerSpecification::new(self.image.clone());
-        let mut capabilities = Capabilities::new();
-        capabilities.add(GuestTools::default());
-        capabilities.add(NetworkRelay::new());
-        Codex::setup_vm(&self.configuration, &mut capabilities);
+        let (specification, capabilities) = self.vm_setup();
         let vm = FirecrackerVm::create(specification, capabilities, self.directory.path()).await?;
         vm.boot(at).await?;
         let vm = self.vm.insert(vm);
         self.codex = Some(Codex::start(&self.configuration, vm).await?);
-        let workspace_tunnel = participant_controller.tunnel(EXEC_SERVER).await;
-        self.workspace_tunnel = Some(workspace_tunnel);
         // A booted harness hasn't been given any of its session's requests yet.
-        let send_message_requests = SendMessageListener::new(&self.pool, self.session, 0).await;
-        self.send_message_requests = Some(send_message_requests);
+        self.connect_to_session(participant_controller, 0).await;
 
         Ok(())
     }
@@ -200,15 +253,22 @@ impl Participant for Harness {
         };
         drop(running);
 
+        let codex = codex.checkpoint().await?;
+        let send_message_requests_given = send_message_requests.last_given();
         let domain = vm
             .checkpoint_and_pause(&remote_checkpoint_root, file_store)
             .await?;
         let controller = participant_controller.checkpoint().await;
         let paused_at = domain.system_time();
-        let checkpoint = ParticipantCheckpoint { domain, controller };
-        checkpoint
-            .put(self.directory.path(), &remote_checkpoint_root, file_store)
-            .await?;
+        let checkpoint = ParticipantCheckpoint {
+            participant: HarnessSave {
+                domain,
+                codex,
+                send_message_requests_given,
+            },
+            controller,
+        };
+        checkpoint.put(&remote_checkpoint_root, file_store).await?;
 
         Ok(paused_at)
     }

@@ -12,7 +12,7 @@ use domain::{Domain, DomainSave, Fault};
 use file_store::FileStore;
 use guest_tools::GuestTools;
 use network_relay::NetworkRelay;
-use qemu::{QemuSpecification, QemuVm, Resources};
+use qemu::{QemuCheckpointState, QemuSpecification, QemuVm, Resources};
 use service_standard::{Controller, Participant, ParticipantCheckpoint};
 
 /// A workspace's VM.
@@ -36,6 +36,44 @@ impl Workspace {
             harness_tunnel: None,
         }
     }
+
+    pub(super) async fn restore(
+        &mut self,
+        participant_controller: &mut Controller<'_>,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+        at: SystemTime,
+    ) -> Result<(), Fault> {
+        let checkpoint: ParticipantCheckpoint<QemuCheckpointState> =
+            ParticipantCheckpoint::fetch(remote_checkpoint_root, file_store).await?;
+
+        let (specification, capabilities) = self.vm_setup();
+        let vm = QemuVm::restore(
+            specification,
+            capabilities,
+            &checkpoint.participant,
+            remote_checkpoint_root,
+            file_store,
+            self.directory.path(),
+        )
+        .await?;
+        vm.resume(at).await?;
+        self.vm = Some(vm);
+        let harness_tunnel = participant_controller.tunnel(EXEC_SERVER).await;
+        self.harness_tunnel = Some(harness_tunnel);
+
+        Ok(())
+    }
+
+    fn vm_setup(&self) -> (QemuSpecification, Capabilities) {
+        let specification = QemuSpecification::new(self.image.clone(), None, self.resources);
+        let mut capabilities = Capabilities::new();
+        capabilities.add(GuestTools::default());
+        capabilities.add(NetworkRelay::new());
+        harness_control::configure_workspace(self.session, &mut capabilities);
+
+        (specification, capabilities)
+    }
 }
 
 impl Participant for Workspace {
@@ -46,11 +84,7 @@ impl Participant for Workspace {
         participant_controller: &mut Controller<'_>,
         at: SystemTime,
     ) -> Result<(), Fault> {
-        let specification = QemuSpecification::new(self.image.clone(), None, self.resources);
-        let mut capabilities = Capabilities::new();
-        capabilities.add(GuestTools::default());
-        capabilities.add(NetworkRelay::new());
-        harness_control::configure_workspace(self.session, &mut capabilities);
+        let (specification, capabilities) = self.vm_setup();
         let vm = QemuVm::create(specification, capabilities, self.directory.path()).await?;
         vm.boot(at).await?;
         self.vm = Some(vm);
@@ -107,10 +141,11 @@ impl Participant for Workspace {
             .await?;
         let controller = participant_controller.checkpoint().await;
         let paused_at = domain.system_time();
-        let checkpoint = ParticipantCheckpoint { domain, controller };
-        checkpoint
-            .put(self.directory.path(), &remote_checkpoint_root, file_store)
-            .await?;
+        let checkpoint = ParticipantCheckpoint {
+            participant: domain,
+            controller,
+        };
+        checkpoint.put(&remote_checkpoint_root, file_store).await?;
 
         Ok(paused_at)
     }

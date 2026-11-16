@@ -15,7 +15,6 @@ domain.workspace = true
 file_store.workspace = true
 sessions.workspace = true
 futures-util.workspace = true
-rmp-serde.workspace = true
 rmpv.workspace = true
 serde.workspace = true
 sqlx.workspace = true

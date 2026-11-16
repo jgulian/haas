@@ -42,6 +42,20 @@ impl<T: Clone> Bridge<T> {
         }
     }
 
+    pub fn open(
+        state: BridgeState<T>,
+        sender: CheckpointState<T>,
+        receiver: CheckpointState<T>,
+        to_transport: mpsc::Sender<Frame<T>>,
+        from_transport: mpsc::Receiver<Frame<T>>,
+    ) -> (CheckpointedSender<T>, CheckpointedReceiver<T>, Bridge<T>) {
+        let (to_other_end, outgoing) = checkpoint_queue::open(sender, state.outgoing);
+        let (incoming, from_other_end) = checkpoint_queue::open(state.incoming, receiver);
+        let bridge = Bridge::new(outgoing, to_transport, from_transport, incoming);
+
+        (to_other_end, from_other_end, bridge)
+    }
+
     /// Moves the channel's messages until either side of it is over. It takes nothing the other
     /// end sent after its checkpoint until this end checkpoints too. Dropping it loses nothing.
     pub async fn run(&mut self) {

@@ -741,6 +741,8 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 name = "file_store"
 version = "0.1.0"
 dependencies = [
+ "rmp-serde",
+ "serde",
  "tempfile",
  "testing",
  "tokio",
@@ -994,6 +996,7 @@ dependencies = [
  "open_responses",
  "reqwest",
  "rmpv",
+ "serde",
  "serde_json",
  "service_standard",
  "sessions",
@@ -2313,7 +2316,6 @@ dependencies = [
  "domain",
  "file_store",
  "futures-util",
- "rmp-serde",
  "rmpv",
  "serde",
  "sessions",

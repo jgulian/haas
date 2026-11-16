@@ -1,12 +1,14 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::SystemTime};
 
 use sqlx::PgPool;
 
 use super::database;
 use super::harness::Harness;
 use coordinator::leasing::Lease;
+use domain::Fault;
+use file_store::FileStore;
 use harness_standard::HarnessConfiguration;
-use service_standard::Manager;
+use service_standard::{Controller, Manager};
 use sessions::leases::LeaseTarget;
 
 /// What a harness worker keeps for the agents it runs.
@@ -47,7 +49,24 @@ impl Manager for HarnessManager {
         )
     }
 
-    async fn restore(&self, _remote_checkpoint_root: &str) -> Harness {
-        unimplemented!("restoring a harness")
+    async fn restore(
+        &self,
+        lease: &Lease,
+        participant_controller: &mut Controller<'_>,
+        remote_checkpoint_root: &str,
+        file_store: &impl FileStore,
+        at: SystemTime,
+    ) -> Result<Harness, Fault> {
+        let mut harness = self.create(lease).await;
+        harness
+            .restore(
+                participant_controller,
+                remote_checkpoint_root,
+                file_store,
+                at,
+            )
+            .await?;
+
+        Ok(harness)
     }
 }
