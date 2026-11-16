@@ -66,3 +66,10 @@ class Client:
         """Ends the agent's running turn."""
         response = self._http.post(f"/sessions/{session}/messages", json="interrupt")
         response.raise_for_status()
+
+    def checkpoint(self, session: int, *, frozen: bool = False) -> None:
+        response = self._http.post(
+            f"/sessions/{session}/checkpoints",
+            json={"frozen": frozen},
+        )
+        response.raise_for_status()

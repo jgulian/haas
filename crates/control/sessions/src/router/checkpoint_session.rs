@@ -1,0 +1,22 @@
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use sqlx::PgPool;
+
+use crate::checkpoints;
+
+#[derive(Deserialize)]
+pub(super) struct CheckpointSessionRequest {
+    frozen: bool,
+}
+
+pub(super) async fn checkpoint_session(
+    State(pool): State<PgPool>,
+    Path(session): Path<u64>,
+    Json(request): Json<CheckpointSessionRequest>,
+) -> StatusCode {
+    checkpoints::request_checkpoint(&pool, session as i64, request.frozen).await;
+
+    StatusCode::ACCEPTED
+}
