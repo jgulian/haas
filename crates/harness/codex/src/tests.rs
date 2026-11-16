@@ -13,6 +13,10 @@ async fn codex(#[default(Vec::new())] tools: Vec<open_responses::FunctionTool>) 
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
 async fn a_restored_codex_makes_its_unanswered_model_call_again() {
     standard::a_restored_harness_makes_its_unanswered_model_call_again::<Codex>(answer_exec_server)
         .await;
@@ -20,6 +24,10 @@ async fn a_restored_codex_makes_its_unanswered_model_call_again() {
 
 #[rstest]
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
 async fn a_tool_without_a_description_is_unsupported(
     #[future(awt)]
     #[with(vec![open_responses::FunctionTool {
@@ -41,6 +49,10 @@ async fn a_tool_without_a_description_is_unsupported(
 
 #[rstest]
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
 async fn a_command_the_model_runs_goes_to_the_exec_server(
     #[future(awt)] mut codex: RunningHarness,
 ) {
@@ -90,6 +102,10 @@ async fn a_command_the_model_runs_goes_to_the_exec_server(
 
 #[rstest]
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
 async fn a_model_call_asks_for_the_configured_model(#[future(awt)] mut codex: RunningHarness) {
     // Request: the user asks Codex to say hi.
     codex.send(ToHarness::UserMessage(UserMessage::Steer {
@@ -108,6 +124,10 @@ async fn a_model_call_asks_for_the_configured_model(#[future(awt)] mut codex: Ru
 
 #[rstest]
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
 async fn a_history_read_gives_the_threads_turns(#[future(awt)] mut codex: RunningHarness) {
     // Request: the user asks Codex to say hi.
     codex.send(ToHarness::UserMessage(UserMessage::Steer {

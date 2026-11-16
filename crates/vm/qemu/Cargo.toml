@@ -7,6 +7,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Runs the tests that boot a QEMU VM, which are ignored otherwise.
+qemu = []
+
 [dependencies]
 channel.workspace = true
 checkpoint_queue.workspace = true

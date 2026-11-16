@@ -60,6 +60,10 @@ async fn exec_server_vm() -> (TempDir, QemuVm) {
 /// image, check that `instructions.md` is still the prompt at the new tag, and remove any mentions
 /// of `apply_patch` from it.
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
 async fn the_harness_image_runs_codex_0_166() {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
@@ -98,6 +102,7 @@ async fn the_harness_image_runs_codex_0_166() {
 
 #[rstest]
 #[tokio::test]
+#[cfg_attr(not(feature = "qemu"), ignore = "needs QEMU, run with --features qemu")]
 async fn the_exec_server_reads_a_file_in_the_guest(
     #[future(awt)] exec_server_vm: (TempDir, QemuVm),
 ) {
@@ -122,6 +127,7 @@ async fn the_exec_server_reads_a_file_in_the_guest(
 
 #[rstest]
 #[tokio::test]
+#[cfg_attr(not(feature = "qemu"), ignore = "needs QEMU, run with --features qemu")]
 async fn the_exec_server_runs_a_process_in_the_guest(
     #[future(awt)] exec_server_vm: (TempDir, QemuVm),
 ) {

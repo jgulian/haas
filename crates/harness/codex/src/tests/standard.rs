@@ -19,6 +19,10 @@ use network_relay::NetworkRelay;
 #[rstest]
 #[case::codex(codex(Vec::new()))]
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
 async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn(
     #[future(awt)]
     #[case]
@@ -70,6 +74,10 @@ async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn(
 #[rstest]
 #[case::codex(codex(Vec::new()))]
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
 async fn a_second_model_call_carries_the_first_message_and_its_answer(
     #[future(awt)]
     #[case]
@@ -161,6 +169,10 @@ async fn a_second_model_call_carries_the_first_message_and_its_answer(
 #[rstest]
 #[case::codex(codex(vec![add_tool()]))]
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
 async fn a_client_tool_s_result_goes_back_to_the_model(
     #[future(awt)]
     #[case]

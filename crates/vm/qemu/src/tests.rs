@@ -10,9 +10,14 @@ use ::domain::Domain;
 use ::domain::capabilities::list::Capabilities;
 use ::domain::shell::{GuestCommand, GuestShell};
 
-domain_tests::define_domain_tests!(crate::QemuVm, crate::tests::qemu_specification());
+domain_tests::define_domain_tests!(
+    #[cfg_attr(not(feature = "qemu"), ignore = "needs QEMU, run with --features qemu")]
+    crate::QemuVm,
+    crate::tests::qemu_specification()
+);
 
 #[tokio::test]
+#[cfg_attr(not(feature = "qemu"), ignore = "needs QEMU, run with --features qemu")]
 async fn a_booted_vm_says_it_runs_over_qmp() {
     let (root, spec) = setup();
     let vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
@@ -35,6 +40,7 @@ async fn a_booted_vm_says_it_runs_over_qmp() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "qemu"), ignore = "needs QEMU, run with --features qemu")]
 async fn a_booted_guest_reads_its_workspace() {
     let (root, mut spec) = setup();
     spec.archive = Some(testing::archive(root.path(), &[("notes.txt", "hi")]));

@@ -7,6 +7,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Runs the tests that boot a Firecracker VM, which are ignored otherwise.
+firecracker = []
+
 [dependencies]
 channel.workspace = true
 checkpoint_queue.workspace = true

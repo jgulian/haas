@@ -7,11 +7,13 @@ pub mod network_relay;
 
 use ::guest_tools::GuestTools;
 
+/// Defines every domain test for `$vm`, each booting `$specification`, with the given attributes
+/// on each test, such as the tag that ignores them without the VM's feature.
 #[macro_export]
 macro_rules! define_domain_tests {
-    ($vm:ty, $specification:expr) => {
+    ($(#[$attribute:meta])* $vm:ty, $specification:expr) => {
         $crate::define_domain_tests!(
-            @module $vm, $specification, capabilities,
+            @module [$(#[$attribute])*] $vm, $specification, capabilities,
             [
                 an_added_capability_s_program_echoes_the_host,
                 a_file_put_on_the_drive_before_boot_is_in_the_guest,
@@ -20,7 +22,7 @@ macro_rules! define_domain_tests {
             ]
         );
         $crate::define_domain_tests!(
-            @module $vm, $specification, domain,
+            @module [$(#[$attribute])*] $vm, $specification, domain,
             [
                 a_checkpoint_pauses_the_domain_until_it_resumes,
                 a_command_running_at_a_checkpoint_gives_its_output_after_a_restore,
@@ -28,14 +30,14 @@ macro_rules! define_domain_tests {
             ]
         );
         $crate::define_domain_tests!(
-            @module $vm, $specification, guest_tools,
+            @module [$(#[$attribute])*] $vm, $specification, guest_tools,
             [
                 guest_tools_run_a_command_and_give_its_output,
                 guest_tools_run_commands_in_parallel,
             ]
         );
         $crate::define_domain_tests!(
-            @module $vm, $specification, network_relay,
+            @module [$(#[$attribute])*] $vm, $specification, network_relay,
             [
                 a_guest_s_http_request_is_answered_by_the_host,
                 a_route_hands_a_guest_s_connection_to_its_stream,
@@ -45,14 +47,23 @@ macro_rules! define_domain_tests {
             ]
         );
     };
-    (@module $vm:ty, $specification:expr, $module:ident, [$($test:ident),* $(,)?]) => {
+    (
+        @module $attributes:tt $vm:ty, $specification:expr, $module:ident,
+        [$($test:ident),* $(,)?]
+    ) => {
         mod $module {
             $(
-                #[tokio::test]
-                async fn $test() {
-                    $crate::$module::$test::<$vm>($specification).await;
-                }
+                $crate::define_domain_tests!(@test $attributes $vm, $specification, $module, $test);
             )*
+        }
+    };
+    (
+        @test [$(#[$attribute:meta])*] $vm:ty, $specification:expr, $module:ident, $test:ident
+    ) => {
+        #[tokio::test]
+        $(#[$attribute])*
+        async fn $test() {
+            $crate::$module::$test::<$vm>($specification).await;
         }
     };
 }
