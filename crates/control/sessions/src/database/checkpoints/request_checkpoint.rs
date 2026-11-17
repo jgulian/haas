@@ -1,7 +1,7 @@
-use sqlx::{PgPool, query};
+use sqlx::{PgPool, query_scalar};
 
-pub async fn request_checkpoint(pool: &PgPool, session: i64, frozen: bool) {
-    query(
+pub async fn request_checkpoint(pool: &PgPool, session: i64, frozen: bool) -> i64 {
+    query_scalar(
         "WITH frozen_session AS (
              UPDATE sessions SET frozen = TRUE WHERE id = $1 AND $2
          ),
@@ -10,26 +10,33 @@ pub async fn request_checkpoint(pool: &PgPool, session: i64, frozen: bool) {
              VALUES ($1)
              ON CONFLICT (session) WHERE status = 'taking' DO NOTHING
              RETURNING id, file_store_base_location
-         )
-         SELECT pg_notify(
-             'checkpoint',
-             json_build_object(
-                 'Requested',
-                 json_build_object(
-                     'session', $1::BIGINT,
-                     'checkpoint', id,
-                     'frozen', $2::BOOLEAN,
-                     'file_store_base_location', file_store_base_location
+         ),
+         notified_checkpoint AS (
+             SELECT
+                 id,
+                 pg_notify(
+                     'checkpoint',
+                     json_build_object(
+                         'Requested',
+                         json_build_object(
+                             'session', $1::BIGINT,
+                             'checkpoint', id,
+                             'frozen', $2::BOOLEAN,
+                             'file_store_base_location', file_store_base_location
+                         )
+                     )::TEXT
                  )
-             )::TEXT
+             FROM requested_checkpoint
          )
-         FROM requested_checkpoint",
+         SELECT id FROM notified_checkpoint
+         UNION ALL
+         SELECT id FROM checkpoints WHERE session = $1 AND status = 'taking'",
     )
     .bind(session)
     .bind(frozen)
-    .execute(pool)
+    .fetch_one(pool)
     .await
-    .expect("Postgres is reachable");
+    .expect("Postgres is reachable")
 }
 
 #[cfg(test)]

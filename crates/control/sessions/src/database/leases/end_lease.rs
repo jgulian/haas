@@ -7,7 +7,7 @@ use super::{EndReason, NOTIFY_FREE_LEASE};
 pub async fn end_lease(pool: &PgPool, instance: i64, fence: i64, reason: &EndReason) {
     let ended_reason = match reason {
         EndReason::CouldNotStart(error) | EndReason::Faulted(error) => Some(error.as_str()),
-        EndReason::Frozen | EndReason::Lost => None,
+        EndReason::Frozen | EndReason::Restored | EndReason::Lost => None,
     };
 
     let mut transaction = pool.begin().await.expect("Postgres is reachable");

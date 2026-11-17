@@ -48,6 +48,7 @@ impl LeaseTarget {
 #[derive(Debug, PartialEq)]
 pub enum EndReason {
     Frozen,
+    Restored,
     CouldNotStart(String),
     Faulted(String),
     Lost,

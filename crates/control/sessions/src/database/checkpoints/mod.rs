@@ -31,13 +31,17 @@ pub enum CheckpointEvent {
         frozen: bool,
         resume_at: SystemTime,
     },
+    RestoreRequested {
+        session: i64,
+    },
 }
 
 impl CheckpointEvent {
     pub fn session(&self) -> i64 {
         match self {
             CheckpointEvent::Requested { session, .. }
-            | CheckpointEvent::Committed { session, .. } => *session,
+            | CheckpointEvent::Committed { session, .. }
+            | CheckpointEvent::RestoreRequested { session } => *session,
         }
     }
 }

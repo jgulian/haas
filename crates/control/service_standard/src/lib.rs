@@ -115,6 +115,9 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<impl FileStore
                 LeaseEvent::Checkpoint(CheckpointEvent::Committed { .. }) => {
                     panic!("A checkpoint commits after this participant registers in it");
                 }
+                LeaseEvent::Checkpoint(CheckpointEvent::RestoreRequested { .. }) => {
+                    break 'serving EndReason::Restored;
+                }
                 LeaseEvent::Lost => {}
             }
         };
@@ -143,6 +146,9 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<impl FileStore
                 }) => break resume_at,
                 LeaseEvent::Checkpoint(CheckpointEvent::Requested { .. }) => {
                     panic!("A checkpoint is requested after the one being taken commits");
+                }
+                LeaseEvent::Checkpoint(CheckpointEvent::RestoreRequested { .. }) => {
+                    break 'serving EndReason::Restored;
                 }
                 LeaseEvent::Lost => {}
             }

@@ -3,6 +3,7 @@
 import json
 import re
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Self
@@ -27,6 +28,7 @@ class ModelServer:
             )
             for request in directory.glob("*.request.json")
         }
+        self.before_answering: Callable[[dict], None] = lambda request: None
         self._http = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._serving = threading.Thread(target=self._http.serve_forever)
         self.url = f"http://127.0.0.1:{self._http.server_port}/v1/responses"
@@ -54,6 +56,8 @@ class ModelServer:
                     self.send_response(500)
                     self.end_headers()
                     return
+
+                server.before_answering(request)
 
                 body = json.dumps(response).encode()
                 self.send_response(200)

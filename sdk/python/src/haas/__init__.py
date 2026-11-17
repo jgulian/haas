@@ -67,9 +67,17 @@ class Client:
         response = self._http.post(f"/sessions/{session}/messages", json="interrupt")
         response.raise_for_status()
 
-    def checkpoint(self, session: int, *, frozen: bool = False) -> None:
+    def checkpoint(self, session: int, *, frozen: bool = False) -> int:
         response = self._http.post(
-            f"/sessions/{session}/checkpoints",
+            f"/sessions/{session}/checkpoint",
             json={"frozen": frozen},
+        )
+        response.raise_for_status()
+        return response.json()["checkpoint"]
+
+    def restore(self, session: int, checkpoint: int) -> None:
+        response = self._http.post(
+            f"/sessions/{session}/restore",
+            json={"checkpoint": checkpoint},
         )
         response.raise_for_status()
