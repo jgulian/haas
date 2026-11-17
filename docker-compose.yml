@@ -1,0 +1,60 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: haas
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "postgres"]
+      interval: 1s
+
+  tunnel-certificate:
+    image: haas
+    build: .
+    entrypoint: ["sh", "-c"]
+    command:
+      - >
+        test -e /var/lib/haas/tunnel/key.pem
+        || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc
+        -subj /CN=haas -addext subjectAltName=DNS:haas -addext basicConstraints=critical,CA:FALSE
+        -keyout /var/lib/haas/tunnel/key.pem -out /var/lib/haas/tunnel/certificate.pem
+    volumes:
+      - tunnel:/var/lib/haas/tunnel
+
+  haas:
+    image: haas
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      tunnel-certificate:
+        condition: service_completed_successfully
+    command:
+      - --api
+      - --api-address=0.0.0.0:8080
+      - --harness
+      - --harness-slots=4
+      - --workspaces
+      - --workspace-memory-gbs=8
+      - --workspace-cpus=4
+    environment:
+      HAAS_POSTGRES_URL: postgres://postgres:haas@postgres/postgres
+      HAAS_TUNNEL_CERTIFICATE: /var/lib/haas/tunnel/certificate.pem
+      HAAS_TUNNEL_KEY: /var/lib/haas/tunnel/key.pem
+      HAAS_FILE_STORE: /var/lib/haas/file-store
+    devices:
+      - /dev/kvm
+      - /dev/vhost-vsock
+    security_opt:
+      - seccomp=unconfined
+    ports:
+      - 127.0.0.1:8080:8080
+    volumes:
+      - tunnel:/var/lib/haas/tunnel
+      - file-store:/var/lib/haas/file-store
+
+volumes:
+  postgres:
+  tunnel:
+  file-store:
