@@ -31,11 +31,8 @@ class Client:
         response = self._http.post(
             "/sessions",
             json={
-                "memory_gbs": memory_gbs,
-                "cpus": cpus,
-                "disk_gbs": disk_gbs,
-                "metadata": {
-                    "harness_model": model,
+                "harness": {
+                    "model": model,
                     "reasoning_effort": reasoning_effort,
                     "context_window": context_window,
                     "tools": list(tools),
@@ -43,6 +40,7 @@ class Client:
                         "remote": {"url": model_url, "credentials": model_credentials},
                     },
                 },
+                "workspace": {"memory_gbs": memory_gbs, "cpus": cpus, "disk_gbs": disk_gbs},
             },
         )
         response.raise_for_status()

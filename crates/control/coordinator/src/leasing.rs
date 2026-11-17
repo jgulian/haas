@@ -16,8 +16,9 @@ use super::checkpoint::Checkpoint;
 use super::registry::WorkerHandle;
 use sessions::checkpoints;
 use sessions::checkpoints::{CheckpointError, CheckpointEvent};
+use sessions::config::InstanceConfig;
 use sessions::leases;
-use sessions::leases::{EndReason, InstanceConfig, LEASE_DURATION, LeaseTarget, SessionMetadata};
+use sessions::leases::{EndReason, LEASE_DURATION, LeaseTarget};
 use sessions::reads;
 use sessions::reads::RecoveryLine;
 use tunnel::{StreamFull, Tunnel, TunnelMessage};
@@ -68,10 +69,6 @@ impl Lease {
     /// The session the leased workspace or agent belongs to.
     pub fn session(&self) -> i64 {
         self.metadata.session
-    }
-
-    pub async fn session_metadata(&self) -> SessionMetadata {
-        reads::session_metadata(&self.worker.pool, self.metadata.session).await
     }
 
     pub async fn instance_config(&self) -> InstanceConfig {

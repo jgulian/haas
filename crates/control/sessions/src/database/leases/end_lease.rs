@@ -54,8 +54,9 @@ mod tests {
 
     use sqlx::{PgPool, query_scalar};
 
+    use crate::config::{InstanceConfig, WorkspaceConfig};
     use crate::leases;
-    use crate::leases::{EndReason, InstanceConfig, ModelRequestHandler, SessionMetadata};
+    use crate::leases::EndReason;
     use crate::workers;
     use crate::workers::WorkerKind;
     use testing::TestDatabase;
@@ -77,28 +78,15 @@ mod tests {
             "workspace:1",
         )
         .await;
-        let session = leases::add_session(
-            &pool,
-            &SessionMetadata {
-                harness_model: "open-test-model".into(),
-                reasoning_effort: None,
-                context_window: 272000,
-                tools: Vec::new(),
-                model_request_handler: ModelRequestHandler::Remote {
-                    url: "http://localhost/v1/responses".into(),
-                    credentials: "test".into(),
-                },
-            },
-        )
-        .await;
+        let session = leases::add_session(&pool).await;
         let instance = leases::add_instance(
             &pool,
             session,
-            &InstanceConfig::Workspace {
+            &InstanceConfig::Workspace(WorkspaceConfig {
                 memory_gbs: NonZeroU16::new(4).unwrap(),
                 cpus: NonZeroU16::new(4).unwrap(),
                 disk_gbs: NonZeroU32::MIN,
-            },
+            }),
         )
         .await
         .unwrap();

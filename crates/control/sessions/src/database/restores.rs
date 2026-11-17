@@ -40,7 +40,7 @@ mod tests {
             .await
             .unwrap();
         crate::database::create_tables(&pool).await;
-        let session: i64 = query_scalar(r#"INSERT INTO sessions (frozen, metadata) VALUES (TRUE, '{"harness_model": "open-test-model", "context_window": 272000, "tools": [], "model_request_handler": {"remote": {"url": "http://localhost/v1/responses", "credentials": "test"}}}') RETURNING id"#)
+        let session: i64 = query_scalar("INSERT INTO sessions (frozen) VALUES (TRUE) RETURNING id")
             .fetch_one(&pool)
             .await
             .unwrap();

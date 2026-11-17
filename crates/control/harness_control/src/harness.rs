@@ -23,7 +23,8 @@ use harness_standard::{
 };
 use network_relay::NetworkRelay;
 use service_standard::{Controller, Participant, ParticipantCheckpoint};
-use sessions::leases::{AgentId, ModelRequestHandler};
+use sessions::config::ModelRequestHandler;
+use sessions::leases::AgentId;
 
 /// An agent's VM and the harness running in it.
 pub struct Harness {

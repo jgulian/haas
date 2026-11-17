@@ -115,8 +115,8 @@ mod tests {
 
     use crate::checkpoints;
     use crate::checkpoints::CheckpointEvent;
+    use crate::config::{HarnessConfig, InstanceConfig, ModelRequestHandler, WorkspaceConfig};
     use crate::leases;
-    use crate::leases::{InstanceConfig, ModelRequestHandler, SessionMetadata};
     use crate::workers;
     use crate::workers::WorkerKind;
     use testing::TestDatabase;
@@ -138,28 +138,15 @@ mod tests {
             "workspace:1",
         )
         .await;
-        let session = leases::add_session(
-            &pool,
-            &SessionMetadata {
-                harness_model: "open-test-model".into(),
-                reasoning_effort: None,
-                context_window: 272000,
-                tools: Vec::new(),
-                model_request_handler: ModelRequestHandler::Remote {
-                    url: "http://localhost/v1/responses".into(),
-                    credentials: "test".into(),
-                },
-            },
-        )
-        .await;
+        let session = leases::add_session(&pool).await;
         let instance = leases::add_instance(
             &pool,
             session,
-            &InstanceConfig::Workspace {
+            &InstanceConfig::Workspace(WorkspaceConfig {
                 memory_gbs: NonZeroU16::new(4).unwrap(),
                 cpus: NonZeroU16::new(4).unwrap(),
                 disk_gbs: NonZeroU32::MIN,
-            },
+            }),
         )
         .await
         .unwrap();
@@ -192,26 +179,37 @@ mod tests {
             .await
             .unwrap();
         crate::database::create_tables(&pool).await;
-        let session: i64 = query_scalar(
-            r#"INSERT INTO sessions (metadata) VALUES ('{"harness_model": "open-test-model", "context_window": 272000, "tools": [], "model_request_handler": {"remote": {"url": "http://localhost/v1/responses", "credentials": "test"}}}') RETURNING id"#,
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let session: i64 = query_scalar("INSERT INTO sessions DEFAULT VALUES RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         let workspace = leases::add_instance(
             &pool,
             session,
-            &InstanceConfig::Workspace {
+            &InstanceConfig::Workspace(WorkspaceConfig {
                 memory_gbs: NonZeroU16::new(4).unwrap(),
                 cpus: NonZeroU16::new(4).unwrap(),
                 disk_gbs: NonZeroU32::MIN,
-            },
+            }),
         )
         .await
         .unwrap();
-        let agent = leases::add_instance(&pool, session, &InstanceConfig::Agent)
-            .await
-            .unwrap();
+        let agent = leases::add_instance(
+            &pool,
+            session,
+            &InstanceConfig::Agent(HarnessConfig {
+                model: "open-test-model".into(),
+                reasoning_effort: None,
+                context_window: 272000,
+                tools: Vec::new(),
+                model_request_handler: ModelRequestHandler::Remote {
+                    url: "http://localhost/v1/responses".into(),
+                    credentials: "test".into(),
+                },
+            }),
+        )
+        .await
+        .unwrap();
         let mut checkpoint_events = checkpoints::listen_for_checkpoint_events(&pool).await;
 
         // Execution

@@ -3,10 +3,9 @@ use std::num::{NonZeroU16, NonZeroU32};
 use sqlx::PgPool;
 
 use super::Coordinator;
+use sessions::config::{InstanceConfig, WorkspaceConfig};
 use sessions::leases;
-use sessions::leases::{
-    InstanceConfig, LeaseTarget, ModelRequestHandler, SessionMetadata, WorkspaceId,
-};
+use sessions::leases::{LeaseTarget, WorkspaceId};
 use sessions::workers::WorkerKind;
 use testing::TestDatabase;
 
@@ -19,28 +18,15 @@ async fn a_registered_worker_takes_the_lease_of_a_free_workspace() {
         .await
         .unwrap();
     let coordinator = Coordinator::connect(pool, None, &certificate, &key).await;
-    let session = leases::add_session(
-        &coordinator.pool,
-        &SessionMetadata {
-            harness_model: "open-test-model".into(),
-            reasoning_effort: None,
-            context_window: 272000,
-            tools: Vec::new(),
-            model_request_handler: ModelRequestHandler::Remote {
-                url: "http://localhost/v1/responses".into(),
-                credentials: "test".into(),
-            },
-        },
-    )
-    .await;
+    let session = leases::add_session(&coordinator.pool).await;
     let instance = leases::add_instance(
         &coordinator.pool,
         session,
-        &InstanceConfig::Workspace {
+        &InstanceConfig::Workspace(WorkspaceConfig {
             memory_gbs: NonZeroU16::new(4).unwrap(),
             cpus: NonZeroU16::new(4).unwrap(),
             disk_gbs: NonZeroU32::MIN,
-        },
+        }),
     )
     .await
     .unwrap();

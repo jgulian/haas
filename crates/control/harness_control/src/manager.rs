@@ -9,6 +9,7 @@ use domain::Fault;
 use file_store::FileStore;
 use harness_standard::HarnessConfiguration;
 use service_standard::{Controller, Manager};
+use sessions::config::InstanceConfig;
 use sessions::leases::LeaseTarget;
 
 /// What a harness worker keeps for the agents it runs.
@@ -31,12 +32,14 @@ impl Manager for HarnessManager {
             unreachable!("A harness worker leases only agents");
         };
         database::create_tables(&self.pool).await;
-        let metadata = lease.session_metadata().await;
+        let InstanceConfig::Agent(config) = lease.instance_config().await else {
+            unreachable!("An agent's instance config is a harness config");
+        };
         let configuration = HarnessConfiguration {
-            model: metadata.harness_model,
-            reasoning_effort: metadata.reasoning_effort,
-            context_window: metadata.context_window,
-            tools: metadata.tools,
+            model: config.model,
+            reasoning_effort: config.reasoning_effort,
+            context_window: config.context_window,
+            tools: config.tools,
         };
 
         Harness::new(
@@ -45,7 +48,7 @@ impl Manager for HarnessManager {
             self.pool.clone(),
             self.image.clone(),
             configuration,
-            metadata.model_request_handler,
+            config.model_request_handler,
         )
     }
 

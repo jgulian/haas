@@ -1,7 +1,8 @@
 use sqlx::types::Json;
 use sqlx::{PgPool, query, query_scalar};
 
-use super::{InstanceConfig, NOTIFY_FREE_LEASE};
+use super::NOTIFY_FREE_LEASE;
+use crate::config::InstanceConfig;
 
 pub async fn add_instance(pool: &PgPool, session: i64, config: &InstanceConfig) -> Option<i64> {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
@@ -42,8 +43,9 @@ mod tests {
     use sqlx::types::Json;
     use sqlx::{PgPool, query_as};
 
+    use crate::config::{InstanceConfig, WorkspaceConfig};
     use crate::leases;
-    use crate::leases::{InstanceConfig, InstanceKind, ModelRequestHandler, SessionMetadata};
+    use crate::leases::InstanceKind;
     use testing::TestDatabase;
 
     #[tokio::test]
@@ -54,25 +56,12 @@ mod tests {
             .await
             .unwrap();
         crate::database::create_tables(&pool).await;
-        let session = leases::add_session(
-            &pool,
-            &SessionMetadata {
-                harness_model: "open-test-model".into(),
-                reasoning_effort: None,
-                context_window: 272000,
-                tools: Vec::new(),
-                model_request_handler: ModelRequestHandler::Remote {
-                    url: "http://localhost/v1/responses".into(),
-                    credentials: "test".into(),
-                },
-            },
-        )
-        .await;
-        let workspace = InstanceConfig::Workspace {
+        let session = leases::add_session(&pool).await;
+        let workspace = InstanceConfig::Workspace(WorkspaceConfig {
             memory_gbs: NonZeroU16::new(4).unwrap(),
             cpus: NonZeroU16::new(4).unwrap(),
             disk_gbs: NonZeroU32::MIN,
-        };
+        });
 
         // Execution
         let instance = super::add_instance(&pool, session, &workspace)

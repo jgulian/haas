@@ -5,13 +5,9 @@ mod listen_for_free_leases;
 mod renew_lease;
 mod take_lease;
 
-use std::num::{NonZeroU16, NonZeroU32};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
 use sqlx::Type;
-
-use open_responses::{FunctionTool, ReasoningEffort};
 
 pub use add_instance::add_instance;
 pub use add_session::add_session;
@@ -68,41 +64,6 @@ impl InstanceKind {
             InstanceKind::Agent => LeaseTarget::Agent(AgentId(instance as u64)),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum InstanceConfig {
-    Workspace {
-        memory_gbs: NonZeroU16,
-        cpus: NonZeroU16,
-        disk_gbs: NonZeroU32,
-    },
-    Agent,
-}
-
-impl InstanceConfig {
-    fn kind(&self) -> InstanceKind {
-        match self {
-            InstanceConfig::Workspace { .. } => InstanceKind::Workspace,
-            InstanceConfig::Agent => InstanceKind::Agent,
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct SessionMetadata {
-    pub harness_model: String,
-    pub reasoning_effort: Option<ReasoningEffort>,
-    pub context_window: u64,
-    pub tools: Vec<FunctionTool>,
-    pub model_request_handler: ModelRequestHandler,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelRequestHandler {
-    Remote { url: String, credentials: String },
 }
 
 pub struct TakenLease {

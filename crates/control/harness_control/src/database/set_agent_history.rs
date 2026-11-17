@@ -29,8 +29,8 @@ mod tests {
     use serde_json::json;
     use sqlx::PgPool;
 
+    use sessions::config::{HarnessConfig, InstanceConfig, ModelRequestHandler, WorkspaceConfig};
     use sessions::leases;
-    use sessions::leases::InstanceConfig;
     use testing::TestDatabase;
 
     #[tokio::test]
@@ -42,23 +42,34 @@ mod tests {
             .unwrap();
         sessions::create_tables(&pool).await;
         crate::database::create_tables(&pool).await;
-        let session: i64 = sqlx::query_scalar(
-            r#"INSERT INTO sessions (metadata) VALUES ('{"harness_model": "open-test-model", "context_window": 272000, "tools": [], "model_request_handler": {"remote": {"url": "http://localhost/v1/responses", "credentials": "test"}}}') RETURNING id"#,
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let workspace = InstanceConfig::Workspace {
+        let session: i64 = sqlx::query_scalar("INSERT INTO sessions DEFAULT VALUES RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let workspace = InstanceConfig::Workspace(WorkspaceConfig {
             memory_gbs: NonZeroU16::MIN,
             cpus: NonZeroU16::MIN,
             disk_gbs: NonZeroU32::MIN,
-        };
+        });
         leases::add_instance(&pool, session, &workspace)
             .await
             .unwrap();
-        let agent = leases::add_instance(&pool, session, &InstanceConfig::Agent)
-            .await
-            .unwrap();
+        let agent = leases::add_instance(
+            &pool,
+            session,
+            &InstanceConfig::Agent(HarnessConfig {
+                model: "open-test-model".into(),
+                reasoning_effort: None,
+                context_window: 272000,
+                tools: Vec::new(),
+                model_request_handler: ModelRequestHandler::Remote {
+                    url: "http://localhost/v1/responses".into(),
+                    credentials: "test".into(),
+                },
+            }),
+        )
+        .await
+        .unwrap();
         super::set_agent_history(&pool, agent, &[json!({"turn": 1})]).await;
 
         // Execution

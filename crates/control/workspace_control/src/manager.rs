@@ -10,7 +10,7 @@ use domain::Fault;
 use file_store::FileStore;
 use qemu::Resources;
 use service_standard::{Controller, Manager};
-use sessions::leases::InstanceConfig;
+use sessions::config::InstanceConfig;
 
 const MIB_PER_GIB: NonZeroU32 = NonZeroU32::new(1024).unwrap();
 
@@ -29,18 +29,13 @@ impl Manager for WorkspaceManager {
     type Participant = Workspace;
 
     async fn create(&self, lease: &Lease) -> Workspace {
-        let InstanceConfig::Workspace {
-            memory_gbs,
-            cpus,
-            disk_gbs,
-        } = lease.instance_config().await
-        else {
+        let InstanceConfig::Workspace(config) = lease.instance_config().await else {
             panic!("A workspace worker's lease is on a workspace");
         };
         let resources = Resources {
-            cpus,
-            memory_mib: NonZeroU32::from(memory_gbs).saturating_mul(MIB_PER_GIB),
-            disk_gib: disk_gbs,
+            cpus: config.cpus,
+            memory_mib: NonZeroU32::from(config.memory_gbs).saturating_mul(MIB_PER_GIB),
+            disk_gib: config.disk_gbs,
         };
 
         Workspace::new(lease.session(), self.image.clone(), resources)

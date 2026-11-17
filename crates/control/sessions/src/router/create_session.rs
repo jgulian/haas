@@ -1,22 +1,11 @@
-use std::num::{NonZeroU16, NonZeroU32};
-
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::PgPool;
 
+use crate::config::{InstanceConfig, SessionConfig};
 use crate::leases;
-use crate::leases::{InstanceConfig, SessionMetadata};
-
-/// The room a new session's workspace needs, and the session's metadata.
-#[derive(Deserialize)]
-pub(super) struct CreateSessionRequest {
-    memory_gbs: NonZeroU16,
-    cpus: NonZeroU16,
-    disk_gbs: NonZeroU32,
-    metadata: SessionMetadata,
-}
 
 #[derive(Serialize)]
 pub(super) struct CreateSessionResponse {
@@ -28,19 +17,16 @@ pub(super) struct CreateSessionResponse {
 /// it and it can't start.
 pub(super) async fn create_session(
     State(pool): State<PgPool>,
-    Json(request): Json<CreateSessionRequest>,
+    Json(config): Json<SessionConfig>,
 ) -> Result<Json<CreateSessionResponse>, StatusCode> {
-    let session = leases::add_session(&pool, &request.metadata).await;
-    let workspace = InstanceConfig::Workspace {
-        memory_gbs: request.memory_gbs,
-        cpus: request.cpus,
-        disk_gbs: request.disk_gbs,
-    };
+    let session = leases::add_session(&pool).await;
+    let workspace = InstanceConfig::Workspace(config.workspace);
     leases::add_instance(&pool, session, &workspace)
         .await
         .expect("A new session always takes its first instance");
 
-    let agent = leases::add_instance(&pool, session, &InstanceConfig::Agent).await;
+    let agent = InstanceConfig::Agent(config.harness);
+    let agent = leases::add_instance(&pool, session, &agent).await;
     if agent.is_none() {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -59,8 +45,11 @@ mod tests {
     use sqlx::PgPool;
     use sqlx::types;
 
-    use super::{CreateSessionRequest, create_session};
-    use crate::leases::{InstanceConfig, InstanceKind, ModelRequestHandler, SessionMetadata};
+    use super::create_session;
+    use crate::config::{
+        HarnessConfig, InstanceConfig, ModelRequestHandler, SessionConfig, WorkspaceConfig,
+    };
+    use crate::leases::InstanceKind;
     use testing::TestDatabase;
 
     #[tokio::test]
@@ -71,28 +60,28 @@ mod tests {
             .await
             .unwrap();
         crate::database::create_tables(&pool).await;
-
-        // Execution
-        let Json(created) = create_session(
-            State(pool.clone()),
-            Json(CreateSessionRequest {
+        let config = SessionConfig {
+            harness: HarnessConfig {
+                model: "open-test-model".into(),
+                reasoning_effort: None,
+                context_window: 272000,
+                tools: Vec::new(),
+                model_request_handler: ModelRequestHandler::Remote {
+                    url: "http://localhost/v1/responses".into(),
+                    credentials: "test".into(),
+                },
+            },
+            workspace: WorkspaceConfig {
                 memory_gbs: NonZeroU16::new(4).unwrap(),
                 cpus: NonZeroU16::new(2).unwrap(),
                 disk_gbs: NonZeroU32::new(8).unwrap(),
-                metadata: SessionMetadata {
-                    harness_model: "open-test-model".into(),
-                    reasoning_effort: None,
-                    context_window: 272000,
-                    tools: Vec::new(),
-                    model_request_handler: ModelRequestHandler::Remote {
-                        url: "http://localhost/v1/responses".into(),
-                        credentials: "test".into(),
-                    },
-                },
-            }),
-        )
-        .await
-        .unwrap();
+            },
+        };
+
+        // Execution
+        let Json(created) = create_session(State(pool.clone()), Json(config.clone()))
+            .await
+            .unwrap();
 
         // Checks
         let instances: Vec<(InstanceKind, types::Json<InstanceConfig>)> =
@@ -110,13 +99,9 @@ mod tests {
             vec![
                 (
                     InstanceKind::Workspace,
-                    InstanceConfig::Workspace {
-                        memory_gbs: NonZeroU16::new(4).unwrap(),
-                        cpus: NonZeroU16::new(2).unwrap(),
-                        disk_gbs: NonZeroU32::new(8).unwrap(),
-                    }
+                    InstanceConfig::Workspace(config.workspace)
                 ),
-                (InstanceKind::Agent, InstanceConfig::Agent),
+                (InstanceKind::Agent, InstanceConfig::Agent(config.harness)),
             ]
         );
     }
