@@ -1,9 +1,13 @@
-use std::num::{NonZeroU16, NonZeroU32};
+use std::{
+    collections::HashMap,
+    num::{NonZeroU16, NonZeroU32},
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::leases::InstanceKind;
-use open_responses::{FunctionTool, ReasoningEffort};
+use harness_standard::McpServer;
+use open_responses::ReasoningEffort;
 
 /// Everything a new session runs with: its agent's harness and its workspace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -18,7 +22,7 @@ pub struct HarnessConfig {
     pub model: String,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub context_window: u64,
-    pub tools: Vec<FunctionTool>,
+    pub mcp_servers: HashMap<String, McpServer>,
     pub model_request_handler: ModelRequestHandler,
 }
 

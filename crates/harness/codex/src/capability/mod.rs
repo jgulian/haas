@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
-use super::{EXEC_SERVER, app_server::PORT};
+use super::{EXEC_SERVER, app_server::PORT, mcp};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::capabilities::{Capability, SessionControl, SetupKind};
 use domain::shell::{GuestCommand, GuestShell};
@@ -72,6 +72,8 @@ impl CodexBinary {
 
 pub(super) struct AppServerProgram {
     model_catalog: Value,
+    /// A `-c` override that gives Codex each server at its address on the relay.
+    mcp_servers: String,
 }
 
 #[derive(Default)]
@@ -118,8 +120,19 @@ impl AppServerProgram {
         model["max_context_window"] = json!(setup.context_window);
         model["model_messages"] = json!({"instructions_template": include_str!("instructions.md")});
 
+        // Names and URLs as JSON strings are TOML strings too.
+        let mcp_servers: Vec<String> = setup
+            .mcp_servers
+            .keys()
+            .map(|name| {
+                let url = format!("http://127.0.0.1:8080{}{name}", mcp::PATH);
+                format!(r#"{} = {{ url = {} }}"#, json!(name), json!(url))
+            })
+            .collect();
+
         AppServerProgram {
             model_catalog: json!({"models": [model]}),
+            mcp_servers: format!("mcp_servers={{ {} }}", mcp_servers.join(", ")),
         }
     }
 }
@@ -175,6 +188,8 @@ impl Capability for AppServerProgram {
             "tools.experimental_request_user_input.enabled=false",
             "-c",
             &format!(r#"model_catalog_json="{HOME}/model_catalog.json""#),
+            "-c",
+            &self.mcp_servers,
             "-c",
             r#"model_provider="haas""#,
             "-c",

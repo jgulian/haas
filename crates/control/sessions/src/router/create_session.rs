@@ -38,6 +38,7 @@ pub(super) async fn create_session(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::num::{NonZeroU16, NonZeroU32};
 
     use axum::Json;
@@ -50,6 +51,7 @@ mod tests {
         HarnessConfig, InstanceConfig, ModelRequestHandler, SessionConfig, WorkspaceConfig,
     };
     use crate::leases::InstanceKind;
+    use harness_standard::McpServer;
     use testing::TestDatabase;
 
     #[tokio::test]
@@ -65,7 +67,13 @@ mod tests {
                 model: "open-test-model".into(),
                 reasoning_effort: None,
                 context_window: 272000,
-                tools: Vec::new(),
+                mcp_servers: HashMap::from([(
+                    "docs".into(),
+                    McpServer {
+                        url: "http://localhost/mcp".into(),
+                        credentials: Some("test".into()),
+                    },
+                )]),
                 model_request_handler: ModelRequestHandler::Remote {
                     url: "http://localhost/v1/responses".into(),
                     credentials: "test".into(),

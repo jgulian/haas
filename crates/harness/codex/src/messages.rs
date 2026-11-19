@@ -26,7 +26,6 @@ pub(super) struct ThreadStart<'a> {
     pub(super) model: &'a str,
     pub(super) approval_policy: ApprovalPolicy,
     pub(super) sandbox: SandboxMode,
-    pub(super) dynamic_tools: Vec<DynamicToolSpec<'a>>,
     pub(super) environments: Vec<TurnEnvironment<'a>>,
 }
 
@@ -40,17 +39,6 @@ pub(super) enum ApprovalPolicy {
 #[serde(rename_all = "kebab-case")]
 pub(super) enum SandboxMode {
     DangerFullAccess,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub(super) enum DynamicToolSpec<'a> {
-    #[serde(rename_all = "camelCase")]
-    Function {
-        name: &'a str,
-        description: &'a str,
-        input_schema: &'a Value,
-    },
 }
 
 #[derive(Deserialize)]
@@ -122,43 +110,10 @@ pub(super) struct Identified {
 #[derive(Deserialize)]
 #[serde(tag = "method")]
 pub(super) enum ServerMessage {
-    #[serde(rename = "item/tool/call")]
-    ToolCall {
-        id: RequestId,
-        params: DynamicToolCall,
-    },
     #[serde(rename = "turn/started")]
     TurnStarted { params: TurnStarted },
     #[serde(rename = "turn/completed")]
     TurnCompleted,
     #[serde(other)]
     Unhandled,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct DynamicToolCall {
-    pub(super) call_id: String,
-    pub(super) tool: String,
-    pub(super) arguments: Value,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(untagged)]
-pub(super) enum RequestId {
-    Number(i64),
-    Text(String),
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct DynamicToolCallResponse<'a> {
-    pub(super) content_items: Vec<DynamicToolOutput<'a>>,
-    pub(super) success: bool,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub(super) enum DynamicToolOutput<'a> {
-    InputText { text: &'a str },
 }

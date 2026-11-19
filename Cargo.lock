@@ -413,6 +413,7 @@ name = "codex"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "checkpoint_queue",
  "domain",
@@ -424,6 +425,7 @@ dependencies = [
  "network_relay",
  "open_responses",
  "qemu",
+ "reqwest",
  "rmpv",
  "rstest",
  "serde",
@@ -2329,6 +2331,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "harness_standard",
  "open_responses",
  "serde",
  "serde_json",

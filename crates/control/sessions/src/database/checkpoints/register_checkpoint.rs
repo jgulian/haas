@@ -107,6 +107,7 @@ pub async fn register_checkpoint(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::num::{NonZeroU16, NonZeroU32};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -201,7 +202,7 @@ mod tests {
                 model: "open-test-model".into(),
                 reasoning_effort: None,
                 context_window: 272000,
-                tools: Vec::new(),
+                mcp_servers: HashMap::new(),
                 model_request_handler: ModelRequestHandler::Remote {
                     url: "http://localhost/v1/responses".into(),
                     credentials: "test".into(),

@@ -39,7 +39,7 @@ impl Manager for HarnessManager {
             model: config.model,
             reasoning_effort: config.reasoning_effort,
             context_window: config.context_window,
-            tools: config.tools,
+            mcp_servers: config.mcp_servers,
         };
 
         Harness::new(

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -53,7 +55,14 @@ pub struct HarnessConfiguration {
     pub model: String,
     pub reasoning_effort: Option<open_responses::ReasoningEffort>,
     pub context_window: u64,
-    pub tools: Vec<open_responses::FunctionTool>,
+    pub mcp_servers: HashMap<String, McpServer>,
+}
+
+/// A remote MCP server. `credentials`, for a server that takes them, are sent as a bearer token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub url: String,
+    pub credentials: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,11 +71,6 @@ pub enum FromHarness {
         call: u64,
         thread: u64,
         request: open_responses::Request,
-    },
-    ClientToolCall {
-        call: u64,
-        thread: u64,
-        tool_call: open_responses::FunctionCall,
     },
     ToCapability {
         capability: String,
@@ -90,10 +94,6 @@ pub enum ToHarness {
     ModelAnswer {
         call: u64,
         response: open_responses::Response,
-    },
-    ToolAnswer {
-        call: u64,
-        result: open_responses::FunctionCallOutput,
     },
     FromCapability {
         capability: String,

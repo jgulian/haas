@@ -24,6 +24,7 @@ pub(crate) async fn set_agent_history(pool: &PgPool, agent: i64, history: &[Valu
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::num::{NonZeroU16, NonZeroU32};
 
     use serde_json::json;
@@ -61,7 +62,7 @@ mod tests {
                 model: "open-test-model".into(),
                 reasoning_effort: None,
                 context_window: 272000,
-                tools: Vec::new(),
+                mcp_servers: HashMap::new(),
                 model_request_handler: ModelRequestHandler::Remote {
                     url: "http://localhost/v1/responses".into(),
                     credentials: "test".into(),

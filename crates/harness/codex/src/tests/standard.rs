@@ -1,7 +1,7 @@
-use std::{pin::Pin, time::SystemTime};
+use std::{collections::HashMap, pin::Pin, time::SystemTime};
 
 use rstest::rstest;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
@@ -11,13 +11,13 @@ use domain::capabilities::list::Capabilities;
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerCheckpointState, FirecrackerSpecification, FirecrackerVm};
 use harness_standard::{
-    FromHarness, Harness, HarnessConfiguration, HarnessFault, MetadataUpdate, ROOT_AGENT_THREAD,
-    ToHarness, UserMessage,
+    FromHarness, Harness, HarnessConfiguration, HarnessFault, McpServer, MetadataUpdate,
+    ROOT_AGENT_THREAD, ToHarness, UserMessage,
 };
 use network_relay::NetworkRelay;
 
 #[rstest]
-#[case::codex(codex(Vec::new()))]
+#[case::codex(codex())]
 #[tokio::test]
 #[cfg_attr(
     not(feature = "firecracker"),
@@ -72,7 +72,7 @@ async fn a_message_makes_a_model_call_and_an_interrupt_ends_its_turn(
 }
 
 #[rstest]
-#[case::codex(codex(Vec::new()))]
+#[case::codex(codex())]
 #[tokio::test]
 #[cfg_attr(
     not(feature = "firecracker"),
@@ -166,120 +166,6 @@ async fn a_second_model_call_carries_the_first_message_and_its_answer(
     );
 }
 
-#[rstest]
-#[case::codex(codex(vec![add_tool()]))]
-#[tokio::test]
-#[cfg_attr(
-    not(feature = "firecracker"),
-    ignore = "needs Firecracker, run with --features firecracker"
-)]
-async fn a_client_tool_s_result_goes_back_to_the_model(
-    #[future(awt)]
-    #[case]
-    mut harness: RunningHarness,
-) {
-    let call_add = open_responses::FunctionCall {
-        id: None,
-        call_id: "call_add".into(),
-        name: "add".into(),
-        arguments: r#"{"a":2,"b":3}"#.into(),
-        status: None,
-    };
-    let added = open_responses::FunctionCallOutput {
-        id: None,
-        call_id: "call_add".into(),
-        output: open_responses::Content::Text("5".into()),
-        status: None,
-    };
-    let say_sum = open_responses::Item::Message(open_responses::Message {
-        id: None,
-        role: open_responses::Role::Assistant,
-        content: open_responses::Content::Parts(vec![open_responses::ContentPart::OutputText {
-            text: "2 + 3 is 5".into(),
-            annotations: Vec::new(),
-            logprobs: None,
-        }]),
-        status: None,
-        phase: None,
-    });
-
-    // Request: the user asks for a sum.
-    harness.send(ToHarness::UserMessage(UserMessage::Steer {
-        text: "What's 2 + 3?".into(),
-        interrupt: false,
-    }));
-
-    // Request: the harness calls the model.
-    let FromHarness::ModelCall { call, .. } = harness.next_request().await else {
-        panic!("A message makes a model call");
-    };
-
-    // Response: the model calls the client's `add`.
-    let response = open_responses::Response {
-        id: "response_0".into(),
-        status: "completed".into(),
-        output: vec![open_responses::Item::FunctionCall(call_add.clone())],
-        ..open_responses::Response::default()
-    };
-    harness.send(ToHarness::ModelAnswer { call, response });
-
-    // Request: the harness calls the client's `add`.
-    let FromHarness::ClientToolCall {
-        call, tool_call, ..
-    } = harness.next_request().await
-    else {
-        panic!("The model's tool call goes to the client");
-    };
-
-    // Response: the client's `add` gives 5.
-    harness.send(ToHarness::ToolAnswer {
-        call,
-        result: added.clone(),
-    });
-
-    // Request: the harness calls the model with the tool's result.
-    let FromHarness::ModelCall { call, request, .. } = harness.next_request().await else {
-        panic!("A tool's result makes a model call");
-    };
-
-    // Response: the model says the sum.
-    let response = open_responses::Response {
-        id: "response_1".into(),
-        status: "completed".into(),
-        output: vec![say_sum],
-        ..open_responses::Response::default()
-    };
-    harness.send(ToHarness::ModelAnswer { call, response });
-
-    // Response: the harness ends its turn.
-    assert_eq!(
-        harness.next_request().await,
-        FromHarness::Metadata(MetadataUpdate::ThreadEnded(ROOT_AGENT_THREAD))
-    );
-
-    harness.finish().await.unwrap();
-    assert_eq!(tool_call, call_add);
-    let Some(open_responses::Input::Items(input)) = &request.input else {
-        panic!("The harness sends its input as items");
-    };
-    let mut replayed = input[input.len() - 2..].to_vec();
-    if let [
-        open_responses::Item::FunctionCall(called),
-        open_responses::Item::FunctionCallOutput(answered),
-    ] = &mut replayed[..]
-    {
-        called.id = None;
-        answered.id = None;
-    }
-    assert_eq!(
-        replayed,
-        [
-            open_responses::Item::FunctionCall(call_add),
-            open_responses::Item::FunctionCallOutput(added)
-        ]
-    );
-}
-
 pub(super) async fn a_restored_harness_makes_its_unanswered_model_call_again<
     H: Harness + 'static,
 >(
@@ -303,7 +189,7 @@ pub(super) async fn a_restored_harness_makes_its_unanswered_model_call_again<
         })],
         ..open_responses::Response::default()
     };
-    let mut harness = RunningHarness::start::<H>(Vec::new(), answer_capability, None).await;
+    let mut harness = RunningHarness::start::<H>(HashMap::new(), answer_capability, None).await;
 
     // Request: the user asks the harness to say hi.
     harness.send(ToHarness::UserMessage(UserMessage::Steer {
@@ -334,7 +220,7 @@ pub(super) async fn a_restored_harness_makes_its_unanswered_model_call_again<
 
     // Request: the restored harness calls the model again.
     let mut restored =
-        RunningHarness::start::<H>(Vec::new(), answer_capability, Some(checkpoint)).await;
+        RunningHarness::start::<H>(HashMap::new(), answer_capability, Some(checkpoint)).await;
     let FromHarness::ModelCall {
         call,
         request: asked_again,
@@ -373,19 +259,6 @@ pub(super) async fn a_restored_harness_makes_its_unanswered_model_call_again<
     assert_eq!(turns_again[0]["items"][1]["text"], "hi");
 }
 
-fn add_tool() -> open_responses::FunctionTool {
-    open_responses::FunctionTool {
-        name: "add".into(),
-        description: Some("Adds two numbers".into()),
-        parameters: Some(json!({
-            "type": "object",
-            "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
-            "required": ["a", "b"],
-        })),
-        strict: None,
-    }
-}
-
 pub(super) struct RunningHarness {
     to_harness: mpsc::UnboundedSender<ToHarness>,
     from_harness: mpsc::UnboundedReceiver<FromHarness>,
@@ -405,7 +278,7 @@ const CHECKPOINT_ROOT: &str = "checkpoint";
 
 impl RunningHarness {
     pub(super) async fn start<H: Harness + 'static>(
-        tools: Vec<open_responses::FunctionTool>,
+        mcp_servers: HashMap<String, McpServer>,
         answer_capability: fn(&Value) -> Option<Value>,
         checkpoint: Option<HarnessCheckpoint>,
     ) -> RunningHarness {
@@ -415,7 +288,7 @@ impl RunningHarness {
             model: "open-test-model".into(),
             reasoning_effort: None,
             context_window: 272000,
-            tools,
+            mcp_servers,
         };
         let mut capabilities = Capabilities::new();
         capabilities.add(NetworkRelay::new());

@@ -1,11 +1,18 @@
 """Python client for the HaaS API."""
 
-from collections.abc import Sequence
-from typing import Literal
+from collections.abc import Mapping
+from typing import Literal, TypedDict
 
 import httpx
 
 ReasoningEffort = Literal["none", "low", "medium", "high", "xhigh"]
+
+
+class McpServer(TypedDict):
+    """A remote MCP server. `credentials`, for a server that takes them, are sent as a bearer token."""
+
+    url: str
+    credentials: str | None
 
 
 class Client:
@@ -25,7 +32,7 @@ class Client:
         cpus: int,
         disk_gbs: int,
         reasoning_effort: ReasoningEffort | None = None,
-        tools: Sequence[dict] = (),
+        mcp_servers: Mapping[str, McpServer] | None = None,
     ) -> int:
         """Creates a session with its workspace and one agent. Returns the session's ID."""
         response = self._http.post(
@@ -35,7 +42,7 @@ class Client:
                     "model": model,
                     "reasoning_effort": reasoning_effort,
                     "context_window": context_window,
-                    "tools": list(tools),
+                    "mcp_servers": dict(mcp_servers or {}),
                     "model_request_handler": {
                         "remote": {"url": model_url, "credentials": model_credentials},
                     },

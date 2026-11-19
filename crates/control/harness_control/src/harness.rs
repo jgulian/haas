@@ -244,7 +244,7 @@ impl Participant for Harness {
                         FromHarness::History(history) => {
                             database::set_agent_history(&self.pool, agent, &history).await
                         }
-                        FromHarness::ClientToolCall { .. } | FromHarness::Metadata(_) => {}
+                        FromHarness::Metadata(_) => {}
                     }
                 }
                 request = &mut checkpoint_requested => {

@@ -49,7 +49,7 @@ pub struct HttpRequest {
     pub id: u64,
     pub method: String,
     pub path: String,
-    pub(crate) headers: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 

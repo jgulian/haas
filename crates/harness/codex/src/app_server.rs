@@ -9,14 +9,12 @@ use serde_json::{Value, json};
 use super::{
     json_socket::JsonSocket,
     messages::{
-        ApprovalPolicy, Capabilities, ClientInfo, DynamicToolCallResponse, DynamicToolOutput,
-        DynamicToolSpec, Initialize, RequestId, SandboxMode, ServerMessage, ThreadRead,
-        ThreadReadResponse, ThreadResume, ThreadStart, ThreadStarted, TurnEnvironment,
+        ApprovalPolicy, Capabilities, ClientInfo, Initialize, SandboxMode, ServerMessage,
+        ThreadRead, ThreadReadResponse, ThreadResume, ThreadStart, ThreadStarted, TurnEnvironment,
         TurnInterrupt, TurnStart, UserInput,
     },
 };
 use domain::Fault;
-use harness_standard::HarnessFault;
 use network_relay::NetworkRelay;
 
 pub(super) const PORT: u16 = 4500;
@@ -59,30 +57,11 @@ impl AppServer {
         Ok(app_server)
     }
 
-    pub(super) async fn start_thread(
-        &mut self,
-        model: &str,
-        tools: &[open_responses::FunctionTool],
-    ) -> Result<String, HarnessFault> {
-        let dynamic_tools = tools
-            .iter()
-            .map(|tool| match (&tool.description, &tool.parameters) {
-                (Some(description), Some(input_schema)) => Ok(DynamicToolSpec::Function {
-                    name: &tool.name,
-                    description,
-                    input_schema,
-                }),
-                _ => Err(HarnessFault::Unsupported(format!(
-                    "Codex needs a description and parameters for the tool {:?}",
-                    tool.name
-                ))),
-            })
-            .collect::<Result<_, _>>()?;
+    pub(super) async fn start_thread(&mut self, model: &str) -> Result<String, Fault> {
         let thread = ThreadStart {
             model,
             approval_policy: ApprovalPolicy::Never,
             sandbox: SandboxMode::DangerFullAccess,
-            dynamic_tools,
             environments: Vec::new(),
         };
         let started: ThreadStarted = self.request("thread/start", thread).await?;
@@ -131,33 +110,6 @@ impl AppServer {
         self.send_request("turn/interrupt", interrupt).await?;
 
         Ok(())
-    }
-
-    pub(super) async fn answer_tool_call(
-        &mut self,
-        request: RequestId,
-        result: &open_responses::FunctionCallOutput,
-    ) -> Result<(), Fault> {
-        let content_items = match &result.output {
-            open_responses::Content::Text(text) => vec![DynamicToolOutput::InputText { text }],
-            open_responses::Content::Parts(parts) => parts
-                .iter()
-                .map(|part| match part {
-                    open_responses::ContentPart::InputText { text } => {
-                        DynamicToolOutput::InputText { text }
-                    }
-                    other => panic!("Codex's tool answers carry only text, not {other:?}"),
-                })
-                .collect(),
-        };
-        let answer = DynamicToolCallResponse {
-            content_items,
-            success: true,
-        };
-
-        self.socket
-            .send(json!({"id": request, "result": answer}))
-            .await
     }
 
     async fn request<P: Serialize, R: DeserializeOwned>(

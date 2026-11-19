@@ -1,15 +1,24 @@
 mod standard;
 
+use std::collections::HashMap;
+
+use axum::{
+    Json, Router,
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    response::{IntoResponse, Response},
+    routing::post,
+};
 use rstest::{fixture, rstest};
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
 
 use self::standard::RunningHarness;
 use super::Codex;
-use harness_standard::{FromHarness, HarnessFault, ToHarness, UserMessage};
+use harness_standard::{FromHarness, McpServer, ToHarness, UserMessage};
 
 #[fixture]
-async fn codex(#[default(Vec::new())] tools: Vec<open_responses::FunctionTool>) -> RunningHarness {
-    RunningHarness::start::<Codex>(tools, answer_exec_server, None).await
+async fn codex() -> RunningHarness {
+    RunningHarness::start::<Codex>(HashMap::new(), answer_exec_server, None).await
 }
 
 #[tokio::test]
@@ -20,31 +29,6 @@ async fn codex(#[default(Vec::new())] tools: Vec<open_responses::FunctionTool>) 
 async fn a_restored_codex_makes_its_unanswered_model_call_again() {
     standard::a_restored_harness_makes_its_unanswered_model_call_again::<Codex>(answer_exec_server)
         .await;
-}
-
-#[rstest]
-#[tokio::test]
-#[cfg_attr(
-    not(feature = "firecracker"),
-    ignore = "needs Firecracker, run with --features firecracker"
-)]
-async fn a_tool_without_a_description_is_unsupported(
-    #[future(awt)]
-    #[with(vec![open_responses::FunctionTool {
-        name: "add".into(),
-        description: None,
-        parameters: Some(json!({"type": "object", "properties": {}})),
-        strict: None,
-    }])]
-    codex: RunningHarness,
-) {
-    let Err(HarnessFault::Unsupported(detail)) = codex.finish().await else {
-        panic!("Codex doesn't run with a tool it can't take");
-    };
-    assert_eq!(
-        detail,
-        r#"Codex needs a description and parameters for the tool "add""#
-    );
 }
 
 #[rstest]
@@ -156,6 +140,139 @@ async fn a_history_read_gives_the_threads_turns(#[future(awt)] mut codex: Runnin
         contents,
         [&json!([{"type": "text", "text": "Say hi", "text_elements": []}])]
     );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
+async fn an_mcp_server_s_tools_reach_the_model_and_its_calls_reach_the_server() {
+    // Setup
+    let calculator = McpServer {
+        url: serve_calculator().await,
+        credentials: Some("test".into()),
+    };
+    let mut codex = RunningHarness::start::<Codex>(
+        HashMap::from([("calculator".into(), calculator)]),
+        answer_exec_server,
+        None,
+    )
+    .await;
+    let add = open_responses::FunctionTool {
+        name: "mcp__calculator__add".into(),
+        description: Some("Adds two numbers".into()),
+        parameters: Some(json!({
+            "type": "object",
+            "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+            "required": ["a", "b"],
+        })),
+        strict: Some(false),
+    };
+
+    // Request: the user asks for a sum.
+    codex.send(ToHarness::UserMessage(UserMessage::Steer {
+        text: "What's 2 + 3?".into(),
+        interrupt: false,
+    }));
+
+    // Request: Codex calls the model with the calculator's tools.
+    let FromHarness::ModelCall { call, request, .. } = codex.next_request().await else {
+        panic!("A message makes a model call");
+    };
+
+    // Response: the model calls the calculator's `add`.
+    let call_add = open_responses::Item::FunctionCall(open_responses::FunctionCall {
+        id: None,
+        call_id: "call_add".into(),
+        name: add.name.clone(),
+        arguments: r#"{"a":2,"b":3}"#.into(),
+        status: None,
+    });
+    let response = open_responses::Response {
+        id: "response".into(),
+        status: "completed".into(),
+        output: vec![call_add],
+        ..open_responses::Response::default()
+    };
+    codex.send(ToHarness::ModelAnswer { call, response });
+
+    // Request: Codex calls the model with what the calculator's `add` gave.
+    let FromHarness::ModelCall {
+        request: answered, ..
+    } = codex.next_request().await
+    else {
+        panic!("A tool's result makes a model call");
+    };
+
+    // Checks
+    codex.finish().await.unwrap();
+    let tools = request.tools.unwrap();
+    assert_eq!(tools.iter().find(|tool| tool.name == add.name), Some(&add));
+    let Some(open_responses::Input::Items(items)) = answered.input else {
+        panic!("Codex gives the model its history as items");
+    };
+    let Some(open_responses::Item::FunctionCallOutput(added)) = items.last() else {
+        panic!("The tool's result is the last thing the model sees");
+    };
+    // Codex puts how long the call took before the result.
+    let open_responses::Content::Parts(parts) = &added.output else {
+        panic!("Codex gives an MCP tool's result as parts");
+    };
+    assert_eq!(
+        (added.call_id.as_str(), parts.last()),
+        (
+            "call_add",
+            Some(&open_responses::ContentPart::InputText { text: "5".into() })
+        )
+    );
+}
+
+/// Serves an MCP server whose one tool, `add`, answers 5, to clients with the bearer token `test`.
+/// Returns its URL.
+async fn serve_calculator() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let calculator = Router::new().route("/mcp", post(answer_calculator));
+    tokio::spawn(async move { axum::serve(listener, calculator).await.unwrap() });
+
+    url
+}
+
+async fn answer_calculator(headers: HeaderMap, Json(request): Json<Value>) -> Response {
+    if headers
+        .get(AUTHORIZATION)
+        .is_none_or(|token| token != "Bearer test")
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if request.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let result = match request["method"].as_str() {
+        Some("initialize") => json!({
+            "protocolVersion": request["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "calculator", "version": "1"},
+        }),
+        Some("tools/list") => json!({"tools": [{
+            "name": "add",
+            "description": "Adds two numbers",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                "required": ["a", "b"],
+            },
+        }]}),
+        Some("tools/call") => json!({"content": [{"type": "text", "text": "5"}]}),
+        _ => {
+            let error = json!({"code": -32601, "message": "Method not found"});
+            return Json(json!({"jsonrpc": "2.0", "id": request["id"], "error": error}))
+                .into_response();
+        }
+    };
+
+    Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})).into_response()
 }
 
 fn answer_exec_server(request: &Value) -> Option<Value> {
