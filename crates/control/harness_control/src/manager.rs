@@ -6,7 +6,6 @@ use super::database;
 use super::harness::Harness;
 use coordinator::leasing::Lease;
 use domain::Fault;
-use file_store::FileStore;
 use harness_standard::HarnessConfiguration;
 use service_standard::{Controller, Manager};
 use sessions::config::InstanceConfig;
@@ -57,17 +56,11 @@ impl Manager for HarnessManager {
         lease: &Lease,
         participant_controller: &mut Controller<'_>,
         remote_checkpoint_root: &str,
-        file_store: &impl FileStore,
         at: SystemTime,
     ) -> Result<Harness, Fault> {
         let mut harness = self.create(lease).await;
         harness
-            .restore(
-                participant_controller,
-                remote_checkpoint_root,
-                file_store,
-                at,
-            )
+            .restore(participant_controller, remote_checkpoint_root, at)
             .await?;
 
         Ok(harness)

@@ -8,7 +8,6 @@ use std::{sync::Arc, time::SystemTime};
 
 use coordinator::Coordinator;
 use coordinator::leasing::{Lease, LeaseEvent};
-use file_store::FileStore;
 use file_store::local::LocalFileStore;
 use sessions::checkpoints::{CheckpointError, CheckpointEvent};
 use sessions::leases::EndReason;
@@ -36,8 +35,8 @@ pub async fn serve(worker_kind: WorkerKind, manager: impl Manager, pool: PgPool)
     }
 }
 
-async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<impl FileStore>, lease: Lease) {
-    let mut controller = Controller::new(&lease);
+async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<LocalFileStore>, lease: Lease) {
+    let mut controller = Controller::new(&lease, &file_store);
     let mut system_time = SystemTime::now();
     let started = match lease.recovery_line().await {
         Some(recovery_line) => {
@@ -52,7 +51,6 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<impl FileStore
                     &lease,
                     &mut controller,
                     &remote_checkpoint_root,
-                    &*file_store,
                     system_time,
                 )
                 .await
@@ -106,7 +104,7 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<impl FileStore
                         lease.target().instance_id(),
                     );
                     request_checkpoint
-                        .send((remote_checkpoint_root, &*file_store))
+                        .send(remote_checkpoint_root)
                         .ok()
                         .expect("A participant takes a checkpoint request while it runs");
 

@@ -15,7 +15,6 @@ use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use codex::{Codex, CodexSave, EXEC_SERVER};
 use domain::capabilities::list::Capabilities;
 use domain::{Domain, DomainSave, Fault};
-use file_store::FileStore;
 use firecracker::{FirecrackerCheckpointState, FirecrackerSpecification, FirecrackerVm};
 use guest_tools::GuestTools;
 use harness_standard::{
@@ -89,9 +88,9 @@ impl Harness {
         &mut self,
         participant_controller: &mut Controller<'_>,
         remote_checkpoint_root: &str,
-        file_store: &impl FileStore,
         at: SystemTime,
     ) -> Result<(), Fault> {
+        let file_store = participant_controller.file_store();
         let checkpoint: ParticipantCheckpoint<HarnessSave> =
             ParticipantCheckpoint::fetch(remote_checkpoint_root, file_store).await?;
         let saved = checkpoint.participant;
@@ -160,7 +159,7 @@ impl Participant for Harness {
     async fn run(
         &mut self,
         participant_controller: &mut Controller<'_>,
-        mut checkpoint_requested: oneshot::Receiver<(String, &impl FileStore)>,
+        mut checkpoint_requested: oneshot::Receiver<String>,
         system_time: SystemTime,
     ) -> Result<SystemTime, Fault> {
         let vm = self.vm.as_ref().expect("A harness runs once it's booted");
@@ -183,7 +182,7 @@ impl Participant for Harness {
         let agent = self.agent.0 as i64;
         let client = Client::new();
         let mut running = Box::pin(codex.run(vm, &mut self.codex_inbox, &self.codex_requests));
-        let (remote_checkpoint_root, file_store) = loop {
+        let remote_checkpoint_root = loop {
             tokio::select! {
                 ran = &mut running => {
                     ran?;
@@ -254,6 +253,7 @@ impl Participant for Harness {
         };
         drop(running);
 
+        let file_store = participant_controller.file_store();
         let codex = codex.checkpoint().await?;
         let send_message_requests_given = send_message_requests.last_given();
         let domain = vm

@@ -73,6 +73,7 @@ mod tests {
                 memory_gbs: NonZeroU16::new(4).unwrap(),
                 cpus: NonZeroU16::new(4).unwrap(),
                 disk_gbs: NonZeroU32::MIN,
+                workspace_path: None,
             }),
         )
         .await

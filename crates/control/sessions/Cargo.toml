@@ -11,11 +11,13 @@ workspace = true
 harness_standard.workspace = true
 open_responses.workspace = true
 axum.workspace = true
+file_store.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 testing.workspace = true
-tokio.workspace = true

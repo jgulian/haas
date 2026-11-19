@@ -51,6 +51,7 @@ mod tests {
             memory_gbs: NonZeroU16::MIN,
             cpus: NonZeroU16::MIN,
             disk_gbs: NonZeroU32::MIN,
+            workspace_path: None,
         });
         leases::add_instance(&pool, session, &workspace)
             .await

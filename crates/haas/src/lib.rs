@@ -2,18 +2,21 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::Router;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 
+use file_store::local::LocalFileStore;
 use harness_control::HarnessManager;
 use sessions::workers::WorkerKind;
 use workspace_control::WorkspaceManager;
 
 pub async fn serve_api(address: SocketAddr, pool: PgPool) {
     // Setup routers and call database setup scripts
-    let sessions_router = sessions::router(pool.clone()).await;
+    let file_store = Arc::new(LocalFileStore::from_env());
+    let sessions_router = sessions::router(pool.clone(), file_store).await;
     let harness_router = harness_control::router(pool.clone()).await;
     // future routers. like tunnel router
 

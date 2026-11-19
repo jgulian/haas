@@ -34,11 +34,14 @@ pub enum ModelRequestHandler {
 }
 
 /// The room a session's workspace VM gets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
     pub memory_gbs: NonZeroU16,
     pub cpus: NonZeroU16,
     pub disk_gbs: NonZeroU32,
+    /// The file store key of the tar.gz unpacked into the workspace. Only the API sets it, from the
+    /// archive a session is created with.
+    pub workspace_path: Option<String>,
 }
 
 /// The config an instance runs with, stored on its row. [`take_lease`](crate::leases::take_lease)

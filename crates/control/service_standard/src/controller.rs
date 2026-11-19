@@ -6,19 +6,28 @@ use rmpv::Value;
 use bridge::{Bridge, BridgeState};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use coordinator::leasing::Lease;
+use file_store::local::LocalFileStore;
 
 pub struct Controller<'lease> {
     lease: &'lease Lease,
-    /// This end of the channel over each tunnel `tunnel` opened.
+    file_store: &'lease LocalFileStore,
     bridges: Vec<Bridge<Value>>,
 }
 
 impl<'lease> Controller<'lease> {
-    pub(super) fn new(lease: &'lease Lease) -> Controller<'lease> {
+    pub(super) fn new(
+        lease: &'lease Lease,
+        file_store: &'lease LocalFileStore,
+    ) -> Controller<'lease> {
         Controller {
             lease,
+            file_store,
             bridges: Vec::new(),
         }
+    }
+
+    pub fn file_store(&self) -> &'lease LocalFileStore {
+        self.file_store
     }
 
     pub(super) async fn request_checkpoint(&self, frozen: bool) {

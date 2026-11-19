@@ -24,7 +24,6 @@ pub trait Manager: Sized + Send + Sync + 'static {
         lease: &Lease,
         participant_controller: &mut Controller<'_>,
         remote_checkpoint_root: &str,
-        file_store: &impl FileStore,
         at: SystemTime,
     ) -> impl Future<Output = Result<Self::Participant, Fault>> + Send;
 }
@@ -46,7 +45,7 @@ pub trait Participant: Sized + Send {
     fn run(
         &mut self,
         participant_controller: &mut Controller<'_>,
-        checkpoint_requested: oneshot::Receiver<(String, &impl FileStore)>, // remote_checkpoint_root
+        checkpoint_requested: oneshot::Receiver<String>, // remote_checkpoint_root
         system_time: SystemTime,
     ) -> impl Future<Output = Result<SystemTime, Fault>> + Send;
 

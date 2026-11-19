@@ -12,14 +12,13 @@ use super::manager::WorkspaceManager;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use codex::{EXEC_SERVER, ExecServerProgram};
 use domain::capabilities::list::Capabilities;
-use domain::{Domain, DomainControl, DomainSave, Fault};
+use domain::{Domain, DomainControl, DomainSave, DriveError, Fault, PROGRAMS};
 use file_store::FileStore;
 use guest_tools::GuestTools;
 use network_relay::NetworkRelay;
 use qemu::{QemuCheckpointState, QemuSpecification, QemuVm, Resources};
 use service_standard::{Controller, Participant, ParticipantCheckpoint};
 
-/// Where the agent's files are in the guest.
 const WORKSPACE: &str = "/workspace";
 
 /// A workspace's VM.
@@ -27,17 +26,25 @@ pub struct Workspace {
     session: i64,
     image: PathBuf,
     resources: Resources,
+    /// The file store key of the tar.gz unpacked into the workspace when it boots.
+    archive: Option<String>,
     directory: TempDir,
     vm: Option<QemuVm>,
     harness_tunnel: Option<(CheckpointedSender<Value>, CheckpointedReceiver<Value>)>,
 }
 
 impl Workspace {
-    pub(super) fn new(session: i64, image: PathBuf, resources: Resources) -> Workspace {
+    pub(super) fn new(
+        session: i64,
+        image: PathBuf,
+        resources: Resources,
+        archive: Option<String>,
+    ) -> Workspace {
         Workspace {
             session,
             image,
             resources,
+            archive,
             directory: tempfile::tempdir().expect("A temporary directory can be made"),
             vm: None,
             harness_tunnel: None,
@@ -48,9 +55,9 @@ impl Workspace {
         &mut self,
         participant_controller: &mut Controller<'_>,
         remote_checkpoint_root: &str,
-        file_store: &impl FileStore,
         at: SystemTime,
     ) -> Result<(), Fault> {
+        let file_store = participant_controller.file_store();
         let checkpoint: ParticipantCheckpoint<QemuCheckpointState> =
             ParticipantCheckpoint::fetch(remote_checkpoint_root, file_store).await?;
 
@@ -91,8 +98,13 @@ impl Participant for Workspace {
         participant_controller: &mut Controller<'_>,
         at: SystemTime,
     ) -> Result<(), Fault> {
+        let file_store = participant_controller.file_store();
         let (specification, capabilities) = self.vm_setup();
         let (uid, gid) = guest_user(&self.image).await?;
+        let archive = match &self.archive {
+            Some(key) => Some(fetch_archive(file_store, key, self.directory.path()).await?),
+            None => None,
+        };
         let mut vm = QemuVm::create(specification, capabilities, self.directory.path()).await?;
         let drive = vm
             .control()
@@ -105,8 +117,35 @@ impl Participant for Workspace {
         drive
             .set_owner(workspace, uid, gid)
             .expect("The workspace was just made");
+        // Outside the workspace, so the agent never sees it.
+        let guest_archive = format!("{PROGRAMS}/workspace.tar.gz");
+        if let Some(archive) = archive {
+            drive
+                .write(Path::new(&guest_archive), &archive)
+                .map_err(|error| match error {
+                    DriveError::NoSpace => Fault::Guest("Archive: It doesn't fit on the disk"),
+                    error => panic!("Putting an archive on a new VM's drive only fails on a full disk: {error:?}"),
+                })?;
+        }
+
         vm.boot(at).await?;
-        self.vm = Some(vm);
+        let vm = self.vm.insert(vm);
+        if self.archive.is_some() {
+            let unpack = format!(
+                "tar -xzf {guest_archive} -C {WORKSPACE} && chown -R {uid}:{gid} {WORKSPACE} && rm {guest_archive}"
+            );
+            let guest_tools = vm
+                .get_capability::<GuestTools>()
+                .expect("A workspace VM has guest tools");
+            let (_, exit) = guest_tools
+                .run(&["sh", "-c", &unpack])
+                .await?
+                .map_err(|_| Fault::Guest("guest_tools: The guest refused to run sh"))?;
+            if exit != 0 {
+                return Err(Fault::Guest("Archive: tar can't extract it"));
+            }
+        }
+
         let harness_tunnel = participant_controller.tunnel(EXEC_SERVER).await;
         self.harness_tunnel = Some(harness_tunnel);
 
@@ -116,7 +155,7 @@ impl Participant for Workspace {
     async fn run(
         &mut self,
         participant_controller: &mut Controller<'_>,
-        mut checkpoint_requested: oneshot::Receiver<(String, &impl FileStore)>,
+        mut checkpoint_requested: oneshot::Receiver<String>,
         system_time: SystemTime,
     ) -> Result<SystemTime, Fault> {
         let vm = self.vm.as_ref().expect("A workspace runs once it's booted");
@@ -131,7 +170,7 @@ impl Participant for Workspace {
             .harness_tunnel
             .as_mut()
             .expect("A workspace runs once it's booted");
-        let (remote_checkpoint_root, file_store) = loop {
+        let remote_checkpoint_root = loop {
             tokio::select! {
                 () = participant_controller.run() => {
                     return Err(Fault::Tunnel("tunnel: The harness closed its tunnel"));
@@ -155,6 +194,7 @@ impl Participant for Workspace {
             }
         };
 
+        let file_store = participant_controller.file_store();
         let domain = vm
             .checkpoint_and_pause(&remote_checkpoint_root, file_store)
             .await?;
@@ -190,4 +230,26 @@ async fn guest_user(image: &Path) -> Result<(u32, u32), Fault> {
     };
 
     Ok((id("uid")?, id("gid")?))
+}
+
+/// The tar.gz under `key` in `file_store`. It's fetched to a file in `directory`, which is gone
+/// once this returns.
+async fn fetch_archive(
+    file_store: &impl FileStore,
+    key: &str,
+    directory: &Path,
+) -> Result<Vec<u8>, Fault> {
+    let fetched = directory.join("workspace.tar.gz");
+    file_store
+        .fetch(key, &fetched)
+        .await
+        .map_err(|_| Fault::Domain("File store: Fetching the workspace's archive failed"))?;
+    let archive = tokio::fs::read(&fetched)
+        .await
+        .expect("A fetched file can be read");
+    tokio::fs::remove_file(&fetched)
+        .await
+        .expect("A fetched file can be removed");
+
+    Ok(archive)
 }

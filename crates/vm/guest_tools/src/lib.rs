@@ -32,7 +32,10 @@ use std::{
 use async_trait::async_trait;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, time::timeout};
+use tokio::{
+    sync::Mutex,
+    time::{interval, timeout},
+};
 
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::capabilities::{Capability, SessionControl, SetupKind};
@@ -43,6 +46,9 @@ use domain::{DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS};
 const DEADLINE: Duration = Duration::from_secs(1);
 
 const CHANNEL: &str = "guest_tools";
+
+/// How often `run` asks after the command it waits on.
+const RUN_ASKS_EVERY: Duration = Duration::from_millis(100);
 
 /// The host end of the guest's tools. Its calls are never cancelled: one dropped before its answer
 /// panics.
@@ -76,6 +82,28 @@ impl GuestTools {
         }
 
         Ok(Ok(id))
+    }
+
+    /// Runs `argv` as root until it exits, and answers with everything it printed and its exit, or
+    /// why it wasn't started.
+    ///
+    /// TODO: Have the program send a message when a command exits, so this waits on that instead
+    /// of asking every 100ms.
+    pub async fn run(&self, argv: &[&str]) -> Result<Result<(Vec<u8>, i32), Refused>, Fault> {
+        let id = match self.shell(argv).await? {
+            Ok(id) => id,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        let mut output = Vec::new();
+        let mut asks = interval(RUN_ASKS_EVERY);
+        loop {
+            asks.tick().await;
+            let io = self.io(id, b"").await?.map_err(|_| unexpected_answer())?;
+            output.extend(io.output);
+            if let Some(exit) = io.exit {
+                return Ok(Ok((output, exit)));
+            }
+        }
     }
 
     /// Gives command `id` `input`, and answers with what it printed since the last call. Once

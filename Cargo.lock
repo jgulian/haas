@@ -972,6 +972,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "file_store",
  "harness_control",
  "service_standard",
  "sessions",
@@ -2330,12 +2331,14 @@ name = "sessions"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "file_store",
  "futures-util",
  "harness_standard",
  "open_responses",
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "testing",
  "tokio",
 ]

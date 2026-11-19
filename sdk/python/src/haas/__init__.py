@@ -1,5 +1,6 @@
 """Python client for the HaaS API."""
 
+import json
 from collections.abc import Mapping
 from typing import Literal, TypedDict
 
@@ -33,23 +34,30 @@ class Client:
         disk_gbs: int,
         reasoning_effort: ReasoningEffort | None = None,
         mcp_servers: Mapping[str, McpServer] | None = None,
+        workspace_archive: bytes | None = None,
     ) -> int:
-        """Creates a session with its workspace and one agent. Returns the session's ID."""
-        response = self._http.post(
-            "/sessions",
-            json={
-                "harness": {
-                    "model": model,
-                    "reasoning_effort": reasoning_effort,
-                    "context_window": context_window,
-                    "mcp_servers": dict(mcp_servers or {}),
-                    "model_request_handler": {
-                        "remote": {"url": model_url, "credentials": model_credentials},
-                    },
+        """Creates a session with its workspace and one agent. Returns the session's ID.
+        `workspace_archive` is a tar.gz unpacked into the workspace."""
+        config = {
+            "harness": {
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+                "context_window": context_window,
+                "mcp_servers": dict(mcp_servers or {}),
+                "model_request_handler": {
+                    "remote": {"url": model_url, "credentials": model_credentials},
                 },
-                "workspace": {"memory_gbs": memory_gbs, "cpus": cpus, "disk_gbs": disk_gbs},
             },
-        )
+            "workspace": {"memory_gbs": memory_gbs, "cpus": cpus, "disk_gbs": disk_gbs},
+        }
+        parts = {"config": (None, json.dumps(config), "application/json")}
+        if workspace_archive is not None:
+            parts["workspace_archive"] = (
+                "workspace.tar.gz",
+                workspace_archive,
+                "application/gzip",
+            )
+        response = self._http.post("/sessions", files=parts)
         response.raise_for_status()
         return response.json()["session"]
 
