@@ -52,8 +52,6 @@ const DISK: &str = "rootfs.ext4";
 
 const VSOCK: &str = "vsock.socket";
 
-const WORKSPACE_OWNER: u32 = 0;
-
 pub struct FirecrackerVm {
     control: FirecrackerControl,
     capabilities: Capabilities,
@@ -151,7 +149,7 @@ impl Domain for FirecrackerVm {
     type Control = FirecrackerControl;
     type State = FirecrackerCheckpointState;
 
-    /// A copy of the image's disk, with an empty /workspace, not yet booted.
+    /// A copy of the image's disk, not yet booted.
     async fn create(
         mut specification: FirecrackerSpecification,
         mut capabilities: Capabilities,
@@ -159,14 +157,10 @@ impl Domain for FirecrackerVm {
     ) -> Result<FirecrackerVm, Fault> {
         let disk = directory.join(DISK);
         let mut drive = Drive::new(disk.clone());
-        let filling = drive.clone();
         let (source, target) = (Image::open(&specification.image).rootfs, disk.clone());
-        tokio::task::spawn_blocking(move || {
-            disk::copy_file(&source, &target)?;
-            filling.add_workspace(None, WORKSPACE_OWNER, WORKSPACE_OWNER)
-        })
-        .await
-        .expect("Filling a disk doesn't panic")?;
+        tokio::task::spawn_blocking(move || disk::copy_file(&source, &target))
+            .await
+            .expect("Filling a disk doesn't panic")?;
 
         capabilities.setup(SetupKind::Startup(&mut drive), &mut specification)?;
         Channels::setup(&mut drive)?;

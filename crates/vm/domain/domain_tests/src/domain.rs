@@ -22,7 +22,7 @@ pub async fn a_checkpoint_pauses_the_domain_until_it_resumes<D: Domain>(
     let paused = vm.metadata().await.unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
-    let write = ["sh", "-c", "echo hi > /workspace/notes.txt && sync"];
+    let write = ["sh", "-c", "echo hi > /root/notes.txt && sync"];
     let write = guest_tools.shell(&write).await.unwrap().unwrap();
     let wrote = run_to_exit(guest_tools, write, b"").await;
     vm.checkpoint_and_pause("next", &file_store).await.unwrap();
@@ -114,7 +114,7 @@ pub async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
     vm.checkpoint_and_pause("first", &file_store).await.unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
-    let write = "echo disk > /workspace/disk.txt && sync && echo memory > /workspace/memory.txt";
+    let write = "echo disk > /root/disk.txt && sync && echo memory > /root/memory.txt";
     let write = guest_tools
         .shell(&["sh", "-c", write])
         .await
@@ -140,7 +140,7 @@ pub async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
     vm.resume(SystemTime::now()).await.unwrap();
     // Dropping the clean pages reads disk.txt from the restored disk. memory.txt was never
     // written out, so only the restored RAM has it.
-    let read = "echo 3 > /proc/sys/vm/drop_caches && cat /workspace/disk.txt /workspace/memory.txt";
+    let read = "echo 3 > /proc/sys/vm/drop_caches && cat /root/disk.txt /root/memory.txt";
     let guest_tools = vm.get_capability::<GuestTools>().unwrap();
     let read = guest_tools
         .shell(&["sh", "-c", read])

@@ -2,7 +2,7 @@ use std::{
     ffi::OsString,
     fs,
     io::Write,
-    os::unix::{ffi::OsStringExt, fs::MetadataExt},
+    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     process::Command,
     str,
@@ -11,8 +11,6 @@ use std::{
 
 use super::debugfs::{Debugfs, InodeField, Request};
 use domain::{DomainDrive, DriveEntry, DriveEntryKind, DriveError, DriveMetadata, Fault};
-
-const WORKSPACE: &str = "/workspace";
 
 const FILE_TYPE: u32 = 0o170000;
 
@@ -63,94 +61,6 @@ impl Drive {
         }
 
         Ok(())
-    }
-
-    pub fn add_workspace(&self, archive: Option<&Path>, uid: u32, gid: u32) -> Result<(), Fault> {
-        let directory = self.debugfs.directory();
-        let staging = tempfile::Builder::new()
-            .prefix(".workspace-")
-            .tempdir_in(directory)
-            .map_err(|_| Fault::Domain("disk: Making the workspace's staging directory failed"))?;
-        if let Some(archive) = archive {
-            let mut extract = Command::new("tar");
-            extract
-                .arg("-xpzf")
-                .arg(archive)
-                .arg("-C")
-                .arg(staging.path());
-            let output = extract
-                .output()
-                .map_err(|_| Fault::Domain("tar: Spawning failed"))?;
-            if !output.status.success() {
-                return Err(Fault::Guest("Archive: tar can't extract it"));
-            }
-        }
-
-        let workspace = PathBuf::from(WORKSPACE);
-        let mut requests = vec![
-            Request::Mkdir(workspace.clone()),
-            Request::SetInodeField {
-                path: workspace.clone(),
-                field: InodeField::Uid,
-                value: uid,
-            },
-            Request::SetInodeField {
-                path: workspace.clone(),
-                field: InodeField::Gid,
-                value: gid,
-            },
-        ];
-        let mut directories = vec![(staging.path().to_path_buf(), workspace)];
-        while let Some((source_directory, destination_directory)) = directories.pop() {
-            let entries = fs::read_dir(&source_directory)
-                .map_err(|_| Fault::Domain("disk: Reading a staged directory failed"))?;
-            for entry in entries {
-                let entry =
-                    entry.map_err(|_| Fault::Domain("disk: Reading a staged directory failed"))?;
-                let source = entry.path();
-                let metadata = entry
-                    .metadata()
-                    .map_err(|_| Fault::Domain("disk: Reading a staged file's metadata failed"))?;
-                let destination = destination_directory.join(entry.file_name());
-                if metadata.is_dir() {
-                    requests.push(Request::Mkdir(destination.clone()));
-                    directories.push((source, destination.clone()));
-                } else if metadata.is_file() {
-                    requests.push(Request::Write {
-                        source,
-                        destination: destination.clone(),
-                    });
-                } else {
-                    return Err(Fault::Guest(
-                        "Archive: An entry that's neither a file nor a directory",
-                    ));
-                }
-
-                requests.extend([
-                    Request::SetInodeField {
-                        path: destination.clone(),
-                        field: InodeField::Uid,
-                        value: uid,
-                    },
-                    Request::SetInodeField {
-                        path: destination.clone(),
-                        field: InodeField::Gid,
-                        value: gid,
-                    },
-                    Request::SetInodeField {
-                        path: destination,
-                        field: InodeField::Mode,
-                        value: metadata.mode(),
-                    },
-                ]);
-            }
-        }
-
-        self.run(&requests).map(drop).map_err(|error| match error {
-            DriveError::NoSpace => Fault::Guest("Archive: It doesn't fit on the disk"),
-            DriveError::InvalidPath => Fault::Guest("Archive: A path debugfs can't take"),
-            error => panic!("Writing a new workspace only fails on a fault: {error:?}"),
-        })
     }
 
     fn run(&self, requests: &[Request]) -> Result<Vec<u8>, DriveError> {

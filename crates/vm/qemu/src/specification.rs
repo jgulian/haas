@@ -18,7 +18,6 @@ use domain::DomainSpecification;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QemuSpecification {
     pub(super) image: PathBuf,
-    pub(super) archive: Option<PathBuf>,
     pub(super) resources: Resources,
     pub(super) accelerator: String,
     pub(super) machine: String,
@@ -30,14 +29,9 @@ pub struct QemuSpecification {
 
 impl QemuSpecification {
     /// q35 on KVM.
-    pub fn new(
-        image: PathBuf,
-        archive: Option<PathBuf>,
-        resources: Resources,
-    ) -> QemuSpecification {
+    pub fn new(image: PathBuf, resources: Resources) -> QemuSpecification {
         QemuSpecification {
             image,
-            archive,
             resources,
             accelerator: "kvm".into(),
             machine: "q35".into(),

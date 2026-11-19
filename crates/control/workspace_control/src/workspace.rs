@@ -1,6 +1,10 @@
-use std::{path::PathBuf, time::SystemTime};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use rmpv::Value;
+use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
@@ -8,12 +12,15 @@ use super::manager::WorkspaceManager;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use codex::{EXEC_SERVER, ExecServerProgram};
 use domain::capabilities::list::Capabilities;
-use domain::{Domain, DomainSave, Fault};
+use domain::{Domain, DomainControl, DomainSave, Fault};
 use file_store::FileStore;
 use guest_tools::GuestTools;
 use network_relay::NetworkRelay;
 use qemu::{QemuCheckpointState, QemuSpecification, QemuVm, Resources};
 use service_standard::{Controller, Participant, ParticipantCheckpoint};
+
+/// Where the agent's files are in the guest.
+const WORKSPACE: &str = "/workspace";
 
 /// A workspace's VM.
 pub struct Workspace {
@@ -66,7 +73,7 @@ impl Workspace {
     }
 
     fn vm_setup(&self) -> (QemuSpecification, Capabilities) {
-        let specification = QemuSpecification::new(self.image.clone(), None, self.resources);
+        let specification = QemuSpecification::new(self.image.clone(), self.resources);
         let mut capabilities = Capabilities::new();
         capabilities.add(GuestTools::default());
         capabilities.add(NetworkRelay::new());
@@ -85,7 +92,19 @@ impl Participant for Workspace {
         at: SystemTime,
     ) -> Result<(), Fault> {
         let (specification, capabilities) = self.vm_setup();
-        let vm = QemuVm::create(specification, capabilities, self.directory.path()).await?;
+        let (uid, gid) = guest_user(&self.image).await?;
+        let mut vm = QemuVm::create(specification, capabilities, self.directory.path()).await?;
+        let drive = vm
+            .control()
+            .drive()
+            .expect("A VM's drive is offline until it boots");
+        let workspace = Path::new(WORKSPACE);
+        drive
+            .create_directory(workspace)
+            .expect("A new VM's disk has room for an empty workspace");
+        drive
+            .set_owner(workspace, uid, gid)
+            .expect("The workspace was just made");
         vm.boot(at).await?;
         self.vm = Some(vm);
         let harness_tunnel = participant_controller.tunnel(EXEC_SERVER).await;
@@ -155,4 +174,20 @@ impl Participant for Workspace {
             vm.kill().await;
         }
     }
+}
+
+/// The uid and gid of the guest user, who owns the workspace's files, from the `metadata.json` in
+/// the image directory `image`.
+async fn guest_user(image: &Path) -> Result<(u32, u32), Fault> {
+    let metadata = tokio::fs::read(image.join("metadata.json"))
+        .await
+        .map_err(|_| Fault::Domain("image: Reading metadata.json failed"))?;
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata)
+        .map_err(|_| Fault::Domain("image: metadata.json isn't valid"))?;
+    let id = |name| {
+        u32::deserialize(&metadata[name])
+            .map_err(|_| Fault::Domain("image: metadata.json isn't valid"))
+    };
+
+    Ok((id("uid")?, id("gid")?))
 }

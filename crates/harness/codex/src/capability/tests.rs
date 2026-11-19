@@ -1,6 +1,7 @@
 use std::{
     fs,
     num::{NonZeroU16, NonZeroU32},
+    path::Path,
     time::SystemTime,
 };
 
@@ -10,8 +11,8 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::ExecServerProgram;
-use domain::Domain;
 use domain::capabilities::list::Capabilities;
+use domain::{Domain, DomainControl};
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use guest_tools::GuestTools;
 use qemu::{QemuSpecification, QemuVm, Resources};
@@ -19,7 +20,6 @@ use qemu::{QemuSpecification, QemuVm, Resources};
 #[fixture]
 async fn exec_server_vm() -> (TempDir, QemuVm) {
     let scratch = testing::scratch();
-    let archive = testing::archive(scratch.path(), &[("notes.txt", "hi")]);
     let directory = scratch.path().join("vm");
     fs::create_dir(&directory).unwrap();
     let resources = Resources {
@@ -27,11 +27,16 @@ async fn exec_server_vm() -> (TempDir, QemuVm) {
         memory_mib: NonZeroU32::new(256).unwrap(),
         disk_gib: NonZeroU32::MIN,
     };
-    let specification = QemuSpecification::new(testing::alpine_qemu(), Some(archive), resources);
+    let specification = QemuSpecification::new(testing::alpine_qemu(), resources);
     let mut capabilities = Capabilities::new();
     capabilities.add(ExecServerProgram::default());
-    let vm = QemuVm::create(specification, capabilities, &directory)
+    let mut vm = QemuVm::create(specification, capabilities, &directory)
         .await
+        .unwrap();
+    vm.control()
+        .drive()
+        .unwrap()
+        .write(Path::new("/root/notes.txt"), b"hi")
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();
     let exec_server = vm.get_capability::<ExecServerProgram>().unwrap();
@@ -109,12 +114,12 @@ async fn the_exec_server_reads_a_file_in_the_guest(
     let (_scratch, vm) = exec_server_vm;
     let exec_server = vm.get_capability::<ExecServerProgram>().unwrap();
 
-    // Request: the host reads the workspace's notes.
+    // Request: the host reads the notes.
     exec_server
         .send(json!({
             "id": 1,
             "method": "fs/readFile",
-            "params": {"path": "file:///workspace/notes.txt"},
+            "params": {"path": "file:///root/notes.txt"},
         }))
         .await;
 

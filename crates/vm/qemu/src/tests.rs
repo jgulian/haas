@@ -8,7 +8,6 @@ use super::qmp::QueryStatus;
 use super::specification::{QemuSpecification, Resources};
 use ::domain::Domain;
 use ::domain::capabilities::list::Capabilities;
-use ::domain::shell::{GuestCommand, GuestShell};
 
 domain_tests::define_domain_tests!(
     #[cfg_attr(not(feature = "qemu"), ignore = "needs QEMU, run with --features qemu")]
@@ -39,47 +38,7 @@ async fn a_booted_vm_says_it_runs_over_qmp() {
     assert_eq!(status.status, "running");
 }
 
-#[tokio::test]
-#[cfg_attr(not(feature = "qemu"), ignore = "needs QEMU, run with --features qemu")]
-async fn a_booted_guest_reads_its_workspace() {
-    let (root, mut spec) = setup();
-    spec.archive = Some(testing::archive(root.path(), &[("notes.txt", "hi")]));
-
-    let vm = QemuVm::create(spec, Capabilities::new(), &root.path().join("vm"))
-        .await
-        .unwrap();
-    vm.boot(SystemTime::now()).await.unwrap();
-    let notes = GuestCommand::new(&["cat", "/workspace/notes.txt"]);
-    let notes = vm
-        .state
-        .lock()
-        .await
-        .running()
-        .shell
-        .lock()
-        .await
-        .run(&notes)
-        .await
-        .unwrap();
-    let owner = GuestCommand::new(&["stat", "-c", "%u:%g", "/workspace/notes.txt"]);
-    let owner = vm
-        .state
-        .lock()
-        .await
-        .running()
-        .shell
-        .lock()
-        .await
-        .run(&owner)
-        .await
-        .unwrap();
-    vm.kill().await;
-
-    assert_eq!((notes.output.as_str(), notes.exit_code), ("hi", 0));
-    assert_eq!((owner.output.as_str(), owner.exit_code), ("1001:1001\n", 0));
-}
-
-/// A small specification of the reference Alpine image, with an empty workspace.
+/// A small specification of the reference Alpine image.
 fn qemu_specification() -> QemuSpecification {
     let resources = Resources {
         cpus: NonZeroU16::MIN,
@@ -87,7 +46,7 @@ fn qemu_specification() -> QemuSpecification {
         disk_gib: NonZeroU32::MIN,
     };
 
-    QemuSpecification::new(testing::alpine_qemu(), None, resources)
+    QemuSpecification::new(testing::alpine_qemu(), resources)
 }
 
 /// A scratch directory holding an empty VM directory, and a small specification of the reference

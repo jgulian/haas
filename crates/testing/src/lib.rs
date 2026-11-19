@@ -1,6 +1,5 @@
 //! What tests share: scratch directories in the worktree's `target/tmp` instead of `/tmp`, the
-//! reference Alpine image `images/alpine-qemu/build.sh` builds, workspace archives, and Postgres
-//! databases.
+//! reference Alpine image `images/alpine-qemu/build.sh` builds, and Postgres databases.
 
 use std::{
     env, fs,
@@ -105,26 +104,6 @@ fn image(name: &str) -> PathBuf {
     assert!(built.unwrap().success(), "The {name} image builds");
 
     image
-}
-
-/// A tar.gz in `root` holding `files`, by name and contents.
-pub fn archive(root: &Path, files: &[(&str, &str)]) -> PathBuf {
-    let source = root.join("source");
-    fs::create_dir(&source).unwrap();
-    for (name, contents) in files {
-        fs::write(source.join(name), contents).unwrap();
-    }
-    let archive = root.join("source.tar.gz");
-    let archived = Command::new("tar")
-        .arg("-czf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&source)
-        .arg(".")
-        .status();
-    assert!(archived.unwrap().success());
-
-    archive
 }
 
 pub fn tunnel_certificate() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {

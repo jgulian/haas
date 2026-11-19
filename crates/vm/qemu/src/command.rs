@@ -11,12 +11,12 @@ use std::{
 use rustix::io::{FdFlags, fcntl_setfd};
 use tokio::process::{Child, Command};
 
-use super::{
-    disk::{Disk, FORMAT, NODE},
-    ram::GuestRam,
-    specification::QemuSpecification,
-};
+use super::{ram::GuestRam, specification::QemuSpecification};
 use domain::Fault;
+
+const NODE: &str = "disk";
+
+const FORMAT: &str = "raw";
 
 /// The file in the VM's directory QEMU's stderr goes to.
 pub(super) const QEMU_LOG: &str = "qemu.log";
@@ -37,7 +37,7 @@ pub(super) struct QemuCommand {
 impl QemuCommand {
     pub(super) fn boot(
         spec: &QemuSpecification,
-        disk: &Disk,
+        disk: &Path,
         ram: &GuestRam,
         cid: u32,
         qmp_end: OwnedFd,
@@ -64,7 +64,7 @@ impl QemuCommand {
         args.push("-drive".into());
         args.push(format!(
             "file={},format={FORMAT},if=virtio,id={NODE}",
-            option_path(&disk.live),
+            option_path(disk),
         ));
 
         let qmp = fds.add(qmp_end);
@@ -106,7 +106,7 @@ impl QemuCommand {
     /// Adds `-incoming defer -S`.
     pub(super) fn restore(
         spec: &QemuSpecification,
-        disk: &Disk,
+        disk: &Path,
         ram: &GuestRam,
         cid: u32,
         qmp_end: OwnedFd,

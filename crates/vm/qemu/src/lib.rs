@@ -5,8 +5,6 @@
 mod tests;
 
 mod command;
-mod disk;
-mod image;
 mod migration;
 mod qmp;
 mod ram;
@@ -26,8 +24,6 @@ use tokio::{fs, net::UnixStream, process::Child, sync::Mutex};
 pub use self::specification::{QemuSpecification, Resources};
 use self::{
     command::{CONSOLE_LOG, QEMU_LOG, QemuCommand},
-    disk::Disk,
-    image::Image,
     qmp::{Cont, Qmp, QueryStatus, Quit, Stop},
     ram::GuestRam,
     vsock::VsockListener,
@@ -43,11 +39,16 @@ use file_store::FileStore;
 
 const GUEST_LOG: &str = "/dev/ttyS0";
 
+/// The OS disk in an image's directory. Another layer builds and caches images.
+const IMAGE_DISK: &str = "base.raw";
+
+/// The live disk file in the VM's directory.
+const DISK: &str = "disk";
+
 /// A QEMU machine.
 pub struct QemuVm {
     control: QemuControl,
     capabilities: Capabilities,
-    disk: Disk,
     spec: QemuSpecification,
     directory: PathBuf,
     state: Mutex<QemuState>,
@@ -124,32 +125,35 @@ impl Domain for QemuVm {
     type Control = QemuControl;
     type State = QemuCheckpointState;
 
-    /// A workspace holding the specification's archive, not yet booted.
+    /// A copy of the image's disk, grown by the specification's disk size, not yet booted.
     async fn create(
         mut specification: QemuSpecification,
         mut capabilities: Capabilities,
         directory: &Path,
     ) -> Result<QemuVm, Fault> {
-        let image = Image::open(&specification.image).await?;
-        let mut disk = Disk::create(
-            &image,
-            specification.archive.as_deref(),
-            specification.disk_bytes(),
-            directory,
-        )
-        .await?;
-        capabilities.setup(SetupKind::Startup(&mut disk.drive), &mut specification)?;
-        Channels::setup(&mut disk.drive)?;
+        let disk = directory.join(DISK);
+        let mut drive = Drive::new(disk.clone());
+        let filling = drive.clone();
+        let (source, target) = (specification.image.join(IMAGE_DISK), disk);
+        let extra_bytes = specification.disk_bytes();
+        tokio::task::spawn_blocking(move || {
+            ::disk::copy_file(&source, &target)?;
+            filling.grow(extra_bytes)
+        })
+        .await
+        .expect("Filling a disk doesn't panic")?;
+
+        capabilities.setup(SetupKind::Startup(&mut drive), &mut specification)?;
+        Channels::setup(&mut drive)?;
         let control = QemuControl {
             channels: Arc::new(Channels::new(specification.channels.clone())),
-            drive: disk.drive.clone(),
+            drive,
         };
         capabilities.attach(None, &control);
 
         Ok(QemuVm {
             control,
             capabilities,
-            disk,
             spec: specification,
             directory: directory.to_path_buf(),
             state: Mutex::new(QemuState::Created),
@@ -164,10 +168,10 @@ impl Domain for QemuVm {
         file_store: &impl FileStore,
         directory: &Path,
     ) -> Result<QemuVm, Fault> {
-        let live = directory.join("disk");
+        let disk = directory.join(DISK);
         let saved_ram = directory.join("ram");
         let devices = directory.join("devices");
-        for (name, path) in [("disk", &live), ("ram", &saved_ram), ("devices", &devices)] {
+        for (name, path) in [("disk", &disk), ("ram", &saved_ram), ("devices", &devices)] {
             let key = format!("{remote_checkpoint_root}/{name}");
             file_store
                 .fetch(&key, path)
@@ -180,16 +184,12 @@ impl Domain for QemuVm {
             .map_err(|_| Fault::Domain("memfd: Filling the guest's RAM failed"))?;
 
         capabilities.setup(SetupKind::Recover(&state.capabilities), &mut specification)?;
-        let disk = Disk {
-            drive: Drive::new(live.clone()),
-            live,
-        };
         let control = QemuControl {
             channels: Arc::new(Channels::new(specification.channels.clone())),
-            drive: disk.drive.clone(),
+            drive: Drive::new(disk.clone()),
         };
         capabilities.attach(Some(&state.capabilities), &control);
-        disk.drive.set_online(true);
+        control.drive.set_online(true);
 
         let (vsock, streams) = VsockListener::listen()?;
         control.channels.connect(streams);
@@ -216,7 +216,6 @@ impl Domain for QemuVm {
         Ok(QemuVm {
             control,
             capabilities,
-            disk,
             spec: specification,
             directory: directory.to_path_buf(),
             state: Mutex::new(QemuState::Running(Box::new(RunningQemu {
@@ -236,7 +235,7 @@ impl Domain for QemuVm {
             QemuState::Running(_) => panic!("A running QEMU VM isn't booted"),
             QemuState::ShutDown => unimplemented!("Booting a QEMU VM again after a shutdown"),
         }
-        self.disk.drive.set_online(true);
+        self.control.drive.set_online(true);
         let ram = GuestRam::create(self.spec.ram_bytes())?;
         let (vsock, streams) = VsockListener::listen()?;
         self.control.channels.connect(streams);
@@ -244,7 +243,7 @@ impl Domain for QemuVm {
         let (console, qemus_console) = domain::socket_pair();
         let child = QemuCommand::boot(
             &self.spec,
-            &self.disk,
+            &self.directory.join(DISK),
             &ram,
             vsock.cid,
             qemus_qmp,
@@ -290,7 +289,7 @@ impl Domain for QemuVm {
             .map_err(|_| Fault::Domain("qemu-system-x86_64: Waiting failed"))?;
 
         *state = QemuState::ShutDown;
-        self.disk.drive.set_online(false);
+        self.control.drive.set_online(false);
 
         Ok(())
     }
@@ -311,7 +310,7 @@ impl Domain for QemuVm {
         migration::save_devices(&running.qmp, &devices).await?;
 
         let saved = [
-            ("disk", self.disk.live.clone()),
+            ("disk", self.directory.join(DISK)),
             ("ram", running.ram.path()),
             ("devices", devices.clone()),
             (QEMU_LOG, self.directory.join(QEMU_LOG)),
