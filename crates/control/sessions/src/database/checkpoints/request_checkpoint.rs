@@ -2,14 +2,17 @@ use sqlx::{PgPool, query_scalar};
 
 pub async fn request_checkpoint(pool: &PgPool, session: i64, frozen: bool) -> i64 {
     query_scalar(
-        "WITH frozen_session AS (
-             UPDATE sessions SET frozen = TRUE WHERE id = $1 AND $2
-         ),
-         requested_checkpoint AS (
+        "WITH requested_checkpoint AS (
              INSERT INTO checkpoints (session)
              VALUES ($1)
              ON CONFLICT (session) WHERE status = 'taking' DO NOTHING
              RETURNING id, file_store_base_location
+         ),
+         updated_session AS (
+             UPDATE sessions
+             SET frozen = frozen OR $2,
+                 barrier = barrier + (SELECT COUNT(*) FROM requested_checkpoint)
+             WHERE id = $1
          ),
          notified_checkpoint AS (
              SELECT

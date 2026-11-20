@@ -2,8 +2,6 @@ mod listen_for_checkpoint_events;
 mod register_checkpoint;
 mod request_checkpoint;
 
-use std::time::SystemTime;
-
 use serde::Deserialize;
 use sqlx::Type;
 
@@ -25,13 +23,10 @@ pub enum CheckpointEvent {
         frozen: bool,
         file_store_base_location: String,
     },
-    Committed {
-        session: i64,
-        checkpoint: i64,
-        frozen: bool,
-        resume_at: SystemTime,
-    },
     RestoreRequested {
+        session: i64,
+    },
+    BarrierRelease {
         session: i64,
     },
 }
@@ -40,8 +35,8 @@ impl CheckpointEvent {
     pub fn session(&self) -> i64 {
         match self {
             CheckpointEvent::Requested { session, .. }
-            | CheckpointEvent::Committed { session, .. }
-            | CheckpointEvent::RestoreRequested { session } => *session,
+            | CheckpointEvent::RestoreRequested { session }
+            | CheckpointEvent::BarrierRelease { session } => *session,
         }
     }
 }

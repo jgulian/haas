@@ -1,10 +1,7 @@
-//! What a VM is given, as values saved with every save, and the PCI slot each device always sits
-//! in.
+//! What a VM is given, as values saved with every save.
 
 use std::{
-    collections::HashMap,
     num::{NonZeroU16, NonZeroU32},
-    os::fd::OwnedFd,
     path::PathBuf,
 };
 
@@ -22,8 +19,6 @@ pub struct QemuSpecification {
     pub(super) accelerator: String,
     pub(super) machine: String,
     pub(super) cpu: String,
-    /// For the caller's capabilities.
-    devices: Vec<Device>,
     pub(super) channels: Vec<String>,
 }
 
@@ -36,14 +31,8 @@ impl QemuSpecification {
             accelerator: "kvm".into(),
             machine: "q35".into(),
             cpu: "host".into(),
-            devices: Vec::new(),
             channels: Vec::new(),
         }
-    }
-
-    /// The one place devices are added.
-    pub(super) fn add(&mut self, devices: Vec<Device>) {
-        self.devices.extend(devices);
     }
 
     pub(super) fn ram_bytes(&self) -> u64 {
@@ -71,44 +60,4 @@ pub struct Resources {
     pub cpus: NonZeroU16,
     pub memory_mib: NonZeroU32,
     pub disk_gib: NonZeroU32,
-}
-
-/// One QEMU `-device` a capability adds, at a fixed PCI slot.
-///
-/// Note: Its backend is the `-netdev`, `-chardev` or `-blockdev` it plugs into.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum Device {
-    VirtioNet {
-        slot: PciSlot,
-        mac: String,
-        backend: BackendId,
-    },
-}
-
-impl Device {
-    pub(super) fn options(&self, backends: &DeviceBackends) -> Vec<String> {
-        unimplemented!()
-    }
-}
-
-/// The PCI slot a device always sits in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct PciSlot(u8);
-
-/// Which of a launch's host ends a device plugs into.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(super) struct BackendId(String);
-
-/// The host ends one launch hands to devices.
-///
-/// Note: It's apart from the spec, since an fd can't be saved.
-#[derive(Default)]
-pub(super) struct DeviceBackends {
-    fds: HashMap<BackendId, OwnedFd>,
-}
-
-impl DeviceBackends {
-    pub(super) fn insert(&mut self, id: BackendId, fd: OwnedFd) {
-        unimplemented!()
-    }
 }

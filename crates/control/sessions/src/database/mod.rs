@@ -1,3 +1,4 @@
+pub mod barriers;
 pub mod checkpoints;
 mod create_tables;
 pub mod leases;

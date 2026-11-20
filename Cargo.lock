@@ -459,7 +459,6 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "quinn",
- "serde_json",
  "sessions",
  "sqlx",
  "testing",
@@ -2323,6 +2322,7 @@ dependencies = [
  "serde",
  "sessions",
  "sqlx",
+ "testing",
  "tokio",
 ]
 

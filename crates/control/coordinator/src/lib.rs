@@ -12,7 +12,6 @@ mod tests;
 pub(crate) mod checkpoint;
 pub mod leasing;
 pub mod registry;
-pub(crate) mod transport;
 
 use std::{env, net::SocketAddr};
 

@@ -10,11 +10,13 @@ use domain::capabilities::list::Capabilities;
 use domain::capabilities::{Capability, SessionControl, SetupKind};
 use domain::shell::GuestShell;
 use domain::{Domain, DomainControl, DomainSpecification, DriveError, Fault, PROGRAMS};
+use file_store::local::LocalFileStore;
 use guest_tools::GuestTools;
 
-/// Sends the host's first message back.
+/// Sends each of the host's messages back.
 const ECHO: &str = r#"def run(channel):
-    channel.send({"echo": channel.receive()})
+    while True:
+        channel.send({"echo": channel.receive()})
 "#;
 
 #[derive(Default)]
@@ -79,6 +81,62 @@ pub async fn an_added_capability_s_program_echoes_the_host<D: Domain>(
     vm.kill().await;
     let echo = Value::Map(vec![(Value::from("echo"), Value::from("hi"))]);
     assert_eq!(echoed, Some(echo));
+}
+
+pub async fn a_message_sent_before_a_checkpoint_is_echoed_first_after_a_restore<D: Domain>(
+    specification: D::Specification,
+) where
+    D::Specification: Clone,
+{
+    let scratch = testing::scratch();
+    let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let mut capabilities = Capabilities::new();
+    capabilities.add(Echo::default());
+    let vm = D::create(specification.clone(), capabilities, scratch.path())
+        .await
+        .unwrap();
+    vm.boot(SystemTime::now()).await.unwrap();
+    let echo = vm.get_capability::<Echo>().unwrap();
+    let mut channel = echo.channel.as_ref().unwrap().lock().await;
+    let (to_guest, from_guest) = &mut *channel;
+
+    // Thing: the host sends a message, and its echo hasn't come when the domain is saved.
+    to_guest.send(Value::from("before"));
+    let save = vm.checkpoint_and_pause("first", &file_store).await.unwrap();
+
+    // Other thing: the host sends another message and takes the next echo.
+    vm.resume(SystemTime::now()).await.unwrap();
+    to_guest.send(Value::from("after"));
+    let echoed = from_guest.receive().await;
+    drop(channel);
+    vm.kill().await;
+
+    // Other thing again: the same with the restored domain.
+    let restored = testing::scratch();
+    let mut capabilities = Capabilities::new();
+    capabilities.add(Echo::default());
+    let vm = D::restore(
+        specification,
+        capabilities,
+        &save,
+        "first",
+        &file_store,
+        restored.path(),
+    )
+    .await
+    .unwrap();
+    vm.resume(SystemTime::now()).await.unwrap();
+    let echo = vm.get_capability::<Echo>().unwrap();
+    let mut channel = echo.channel.as_ref().unwrap().lock().await;
+    let (to_guest, from_guest) = &mut *channel;
+    to_guest.send(Value::from("after"));
+    let echoed_again = from_guest.receive().await;
+    drop(channel);
+    vm.kill().await;
+
+    let echo = Value::Map(vec![(Value::from("echo"), Value::from("before"))]);
+    assert_eq!(echoed, Some(echo));
+    assert_eq!(echoed_again, echoed);
 }
 
 pub async fn a_file_put_on_the_drive_before_boot_is_in_the_guest<D: Domain>(

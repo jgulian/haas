@@ -30,20 +30,20 @@ def test_a_session_restored_to_a_checkpoint_finishes_its_turn_the_same_way(
         psycopg.connect(postgres, autocommit=True) as checkpoint_events,
     ):
         history_changes.execute("LISTEN agent_history_changed")
-        checkpoint_events.execute("LISTEN checkpoint")
 
         try:
             # Do the thing: start a turn, and hold it at its model call
             haas.send_message(session, "Say hello")
             assert model_asked.wait(timeout=60)
+            checkpoint_events.execute("LISTEN checkpoint")
 
             # Checkpoint
             checkpoint = haas.checkpoint(session)
             next(
                 event
                 for event in checkpoint_events.notifies(timeout=60)
-                if json.loads(event.payload).get("Committed", {}).get("checkpoint")
-                == checkpoint
+                if json.loads(event.payload).get("BarrierRelease", {}).get("session")
+                == session
             )
         finally:
             model_may_answer.set()

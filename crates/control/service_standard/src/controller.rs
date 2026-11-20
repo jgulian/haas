@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::future::pending;
 
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
@@ -30,7 +33,7 @@ impl<'lease> Controller<'lease> {
         self.file_store
     }
 
-    pub(super) async fn request_checkpoint(&self, frozen: bool) {
+    pub async fn request_checkpoint(&self, frozen: bool) {
         self.lease.request_checkpoint(frozen).await;
     }
 

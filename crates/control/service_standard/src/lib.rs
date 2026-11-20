@@ -75,27 +75,35 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<LocalFileStore
             return;
         }
     };
-    let mut taking_checkpoint = lease.taking_checkpoint().await;
+    let mut session_frozen = false;
     let reason = 'serving: loop {
+        if let Err(reason) = lease.wait_at_barrier().await {
+            break reason;
+        }
+        if session_frozen {
+            break EndReason::Frozen;
+        }
+        if let Some(recovery_line) = lease.recovery_line().await {
+            system_time = recovery_line.resume_at;
+        }
+
         let (request_checkpoint, checkpoint_requested) = oneshot::channel();
         let running = participant.run(&mut controller, checkpoint_requested, system_time);
         tokio::pin!(running);
 
         let checkpoint = loop {
-            let lease_event = match taking_checkpoint.take() {
-                Some(taking_checkpoint) => LeaseEvent::Checkpoint(taking_checkpoint),
-                None => tokio::select! {
-                    run_result = &mut running => match run_result {
-                        Ok(_) => unreachable!("A participant runs until a checkpoint is requested"),
-                        Err(fault) => break 'serving EndReason::Faulted(format!("{fault:?}")),
-                    },
-                    lease_event = lease.next() => lease_event,
+            let lease_event = tokio::select! {
+                run_result = &mut running => match run_result {
+                    Ok(_) => unreachable!("A participant runs until a checkpoint is requested"),
+                    Err(fault) => break 'serving EndReason::Faulted(format!("{fault:?}")),
                 },
+                lease_event = lease.next() => lease_event,
             };
 
             match lease_event {
                 LeaseEvent::Checkpoint(CheckpointEvent::Requested {
                     checkpoint,
+                    frozen,
                     file_store_base_location,
                     ..
                 }) => {
@@ -107,16 +115,15 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<LocalFileStore
                         .send(remote_checkpoint_root)
                         .ok()
                         .expect("A participant takes a checkpoint request while it runs");
+                    session_frozen = frozen;
 
                     break checkpoint;
-                }
-                LeaseEvent::Checkpoint(CheckpointEvent::Committed { .. }) => {
-                    panic!("A checkpoint commits after this participant registers in it");
                 }
                 LeaseEvent::Checkpoint(CheckpointEvent::RestoreRequested { .. }) => {
                     break 'serving EndReason::Restored;
                 }
-                LeaseEvent::Lost => {}
+                LeaseEvent::Checkpoint(CheckpointEvent::BarrierRelease { .. })
+                | LeaseEvent::Lost => {}
             }
         };
 
@@ -131,26 +138,6 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<LocalFileStore
                 unimplemented!("a checkpoint abandoned while it's being taken")
             }
         }
-
-        system_time = loop {
-            match lease.next().await {
-                LeaseEvent::Checkpoint(CheckpointEvent::Committed { frozen: true, .. }) => {
-                    break 'serving EndReason::Frozen;
-                }
-                LeaseEvent::Checkpoint(CheckpointEvent::Committed {
-                    frozen: false,
-                    resume_at,
-                    ..
-                }) => break resume_at,
-                LeaseEvent::Checkpoint(CheckpointEvent::Requested { .. }) => {
-                    panic!("A checkpoint is requested after the one being taken commits");
-                }
-                LeaseEvent::Checkpoint(CheckpointEvent::RestoreRequested { .. }) => {
-                    break 'serving EndReason::Restored;
-                }
-                LeaseEvent::Lost => {}
-            }
-        };
     };
 
     participant.cleanup().await;

@@ -181,6 +181,7 @@ impl Participant for Harness {
             .expect("A harness runs once it's booted");
         let agent = self.agent.0 as i64;
         let client = Client::new();
+        let mut turn_ended = false;
         let mut running = Box::pin(codex.run(vm, &mut self.codex_inbox, &self.codex_requests));
         let remote_checkpoint_root = loop {
             tokio::select! {
@@ -234,11 +235,9 @@ impl Participant for Harness {
                                 }
                             }
                         }
-                        // Until checkpoints write the history, it's written each time a turn ends.
                         FromHarness::Metadata(MetadataUpdate::ThreadEnded(_)) => {
-                            self.to_codex
-                                .send(ToHarness::ReadHistory)
-                                .expect("Codex's inbox stays open while it runs");
+                            turn_ended = true;
+                            participant_controller.request_checkpoint(false).await;
                         }
                         FromHarness::History(history) => {
                             database::set_agent_history(&self.pool, agent, &history).await
@@ -270,6 +269,11 @@ impl Participant for Harness {
             controller,
         };
         checkpoint.put(&remote_checkpoint_root, file_store).await?;
+        if turn_ended { // TODO: race condition?
+            self.to_codex
+                .send(ToHarness::ReadHistory)
+                .expect("Codex's inbox stays open while it runs");
+        }
 
         Ok(paused_at)
     }

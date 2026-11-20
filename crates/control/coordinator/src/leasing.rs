@@ -14,6 +14,7 @@ use tokio::{
 
 use super::checkpoint::Checkpoint;
 use super::registry::WorkerHandle;
+use sessions::barriers;
 use sessions::checkpoints;
 use sessions::checkpoints::{CheckpointError, CheckpointEvent};
 use sessions::config::InstanceConfig;
@@ -84,12 +85,21 @@ impl Lease {
             .expect("A held lease's events never stop")
     }
 
-    /// The checkpoint this lease's session is taking, if there is one.
-    pub async fn taking_checkpoint(&self) -> Option<CheckpointEvent> {
-        let lease_state =
-            reads::lease_state(&self.worker.pool, self.metadata.target.instance_id()).await;
+    pub async fn wait_at_barrier(&self) -> Result<(), EndReason> {
+        barriers::reach_barrier(&self.worker.pool, self.metadata.target.instance_id()).await;
 
-        lease_state.taking_checkpoint
+        loop {
+            match self.next().await {
+                LeaseEvent::Checkpoint(CheckpointEvent::BarrierRelease { .. }) => return Ok(()),
+                LeaseEvent::Checkpoint(CheckpointEvent::RestoreRequested { .. }) => {
+                    return Err(EndReason::Restored);
+                }
+                LeaseEvent::Checkpoint(CheckpointEvent::Requested { .. }) => {
+                    panic!("A checkpoint is requested while its session waits at a barrier");
+                }
+                LeaseEvent::Lost => {}
+            }
+        }
     }
 
     pub async fn recovery_line(&self) -> Option<RecoveryLine> {

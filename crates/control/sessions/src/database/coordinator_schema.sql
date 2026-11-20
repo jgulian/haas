@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS sessions (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     frozen BOOLEAN NOT NULL DEFAULT FALSE,
-    restore_barrier BIGINT NOT NULL DEFAULT 0
+    barrier BIGINT NOT NULL DEFAULT 0
 );
 
 -- Postgres has no CREATE TYPE IF NOT EXISTS, so each type is made in a block that ignores one
@@ -52,7 +52,6 @@ CREATE TABLE IF NOT EXISTS instances (
     fence BIGINT NOT NULL DEFAULT 0,
     lease_expires_at TIMESTAMPTZ,
 
-    last_checkpoint BIGINT REFERENCES checkpoints,
-    restore_barrier BIGINT NOT NULL DEFAULT 0,
+    reached_barrier BIGINT,
     ended_reason TEXT
 );

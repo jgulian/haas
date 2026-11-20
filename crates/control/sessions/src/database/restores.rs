@@ -1,6 +1,10 @@
 use sqlx::{PgPool, query};
 
+use super::barriers;
+
 pub(crate) async fn restore(pool: &PgPool, session: i64, checkpoint: i64) {
+    barriers::raise_barrier(pool, session).await;
+
     query(
         "WITH unfrozen_session AS (
              UPDATE sessions SET frozen = FALSE WHERE id = $1

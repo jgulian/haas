@@ -4,8 +4,7 @@ use sqlx::{PgPool, query, query_scalar};
 
 use super::{CheckpointError, CheckpointStatus};
 
-/// Records that `instance`, under the lease `fence`, has its part of `checkpoint`. The checkpoint
-/// commits once every live instance in its session has registered in it.
+/// Records that `instance`, under the lease `fence`, has its part of `checkpoint`.
 pub async fn register_checkpoint(
     pool: &PgPool,
     instance: i64,
@@ -41,13 +40,6 @@ pub async fn register_checkpoint(
         return Err(CheckpointError::Abandoned);
     }
 
-    query("UPDATE instances SET last_checkpoint = $2 WHERE id = $1")
-        .bind(instance)
-        .bind(checkpoint)
-        .execute(&mut *transaction)
-        .await
-        .expect("Postgres is reachable");
-
     query(
         "UPDATE checkpoints
          SET resume_at = GREATEST(
@@ -58,44 +50,6 @@ pub async fn register_checkpoint(
     )
     .bind(checkpoint)
     .bind(paused_at_micros)
-    .execute(&mut *transaction)
-    .await
-    .expect("Postgres is reachable");
-
-    query(
-        "WITH committed_checkpoint AS (
-             UPDATE checkpoints
-             SET status = 'committed'
-             WHERE id = $1
-                 AND status = 'taking'
-                 AND NOT EXISTS (
-                     SELECT FROM instances
-                     WHERE instances.session = checkpoints.session
-                         AND instances.ended_reason IS NULL
-                         AND instances.last_checkpoint IS DISTINCT FROM checkpoints.id
-                 )
-             RETURNING session, resume_at
-         )
-         SELECT pg_notify(
-             'checkpoint',
-             json_build_object(
-                 'Committed',
-                 json_build_object(
-                     'session', sessions.id,
-                     'checkpoint', $1::BIGINT,
-                     'frozen', sessions.frozen,
-                     'resume_at', json_build_object(
-                         'secs_since_epoch', floor(EXTRACT(EPOCH FROM resume_at))::BIGINT,
-                         'nanos_since_epoch',
-                             (EXTRACT(EPOCH FROM resume_at) % 1 * 1000000000)::BIGINT
-                     )
-                 )
-             )::TEXT
-         )
-         FROM committed_checkpoint
-         JOIN sessions ON sessions.id = committed_checkpoint.session",
-    )
-    .bind(checkpoint)
     .execute(&mut *transaction)
     .await
     .expect("Postgres is reachable");
@@ -114,10 +68,12 @@ mod tests {
     use futures_util::StreamExt;
     use sqlx::{PgPool, query_scalar};
 
+    use crate::barriers;
     use crate::checkpoints;
     use crate::checkpoints::CheckpointEvent;
     use crate::config::{HarnessConfig, InstanceConfig, ModelRequestHandler, WorkspaceConfig};
     use crate::leases;
+    use crate::reads;
     use crate::workers;
     use crate::workers::WorkerKind;
     use testing::TestDatabase;
@@ -153,15 +109,12 @@ mod tests {
         .await
         .unwrap();
         let taken = leases::take_lease(&pool, worker).await.unwrap();
-        let checkpoint: i64 = query_scalar("SELECT id FROM checkpoints WHERE session = $1")
-            .bind(session)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let checkpoint = checkpoints::request_checkpoint(&pool, session, false).await;
 
         // Execution
         let registered =
             super::register_checkpoint(&pool, instance, taken.fence, checkpoint, UNIX_EPOCH).await;
+        barriers::reach_barrier(&pool, instance).await;
 
         // Checks
         let status: String = query_scalar("SELECT status::TEXT FROM checkpoints WHERE id = $1")
@@ -233,6 +186,7 @@ mod tests {
         )
         .await
         .unwrap();
+        barriers::reach_barrier(&pool, workspace).await;
         let status_after_first_register: String =
             query_scalar("SELECT status::TEXT FROM checkpoints WHERE id = $1")
                 .bind(checkpoint)
@@ -249,7 +203,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let committed = checkpoint_events.next().await.unwrap();
+        barriers::reach_barrier(&pool, agent).await;
+        let released = checkpoint_events.next().await.unwrap();
+        let recovery_line = reads::recovery_line(&pool, session).await.unwrap();
 
         // Checks
         assert_eq!(
@@ -262,14 +218,10 @@ mod tests {
             }
         );
         assert_eq!(status_after_first_register, "taking");
+        assert_eq!(released, CheckpointEvent::BarrierRelease { session });
         assert_eq!(
-            committed,
-            CheckpointEvent::Committed {
-                session,
-                checkpoint,
-                frozen: false,
-                resume_at: UNIX_EPOCH + Duration::from_secs(120),
-            }
+            recovery_line.resume_at,
+            UNIX_EPOCH + Duration::from_secs(120)
         );
     }
 }

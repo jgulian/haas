@@ -16,6 +16,7 @@ macro_rules! define_domain_tests {
             @module [$(#[$attribute])*] $vm, $specification, capabilities,
             [
                 an_added_capability_s_program_echoes_the_host,
+                a_message_sent_before_a_checkpoint_is_echoed_first_after_a_restore,
                 a_file_put_on_the_drive_before_boot_is_in_the_guest,
                 a_file_the_guest_writes_is_on_the_drive_after_shutdown,
                 reading_a_file_the_drive_doesnt_have_is_not_found,
