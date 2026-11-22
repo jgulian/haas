@@ -15,6 +15,7 @@ domain.workspace = true
 file_store.workspace = true
 guest_tools.workspace = true
 harness_control.workspace = true
+harness_standard.workspace = true
 network_relay.workspace = true
 qemu.workspace = true
 service_standard.workspace = true

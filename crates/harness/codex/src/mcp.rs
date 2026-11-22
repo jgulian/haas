@@ -2,6 +2,9 @@
 //! the host forwards its requests to the server with the server's credentials, so they never enter
 //! the VM.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 
 use reqwest::{Client, Method};
@@ -43,7 +46,9 @@ impl McpAnswer {
         McpAnswer::forward(client.clone(), server, request)
     }
 
-    /// The server's answer is read whole before Codex gets any of it.
+    /// The server's answer is read whole before Codex gets any of it, so a GET, which asks the
+    /// server for a stream it may never end, is answered 405 instead, which Codex hears as the
+    /// server having no stream.
     async fn forward(client: Client, server: Option<McpServer>, request: HttpRequest) -> McpAnswer {
         let refused = |status| McpAnswer {
             request: request.id,
@@ -54,6 +59,9 @@ impl McpAnswer {
         let Some(server) = server else {
             return refused(404);
         };
+        if request.method == "GET" {
+            return refused(405);
+        }
         let Ok(method) = Method::from_bytes(request.method.as_bytes()) else {
             return refused(400);
         };

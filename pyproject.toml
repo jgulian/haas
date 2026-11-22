@@ -8,17 +8,19 @@ dependencies = []
 package = false
 
 [tool.uv.workspace]
-members = ["sdk/python"]
+members = ["sdk/python", "audit/redteam"]
 
 [dependency-groups]
 dev = [
     "datamodel-code-generator>=0.83,<1",
+    "mcp>=2.3,<3",
     "mkdocs-material>=9.6,<10",
     "mkdocstrings[python]>=1,<2",
     "psycopg[binary]>=3.2,<4",
     "pyright>=1.1.400,<2",
     "pytest>=8,<9",
     "ruff>=0.11,<1",
+    "uvicorn>=0.54,<1",
 ]
 
 [tool.pyright]

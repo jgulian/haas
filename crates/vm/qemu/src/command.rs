@@ -91,6 +91,10 @@ impl QemuCommand {
                 "none",
                 "-monitor",
                 "none",
+                // Otherwise QEMU adds a NIC on its user-mode network, which reaches the internet and
+                // the host's loopback.
+                "-nic",
+                "none",
                 "-no-shutdown",
             ]
             .map(String::from),

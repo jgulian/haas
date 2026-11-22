@@ -15,11 +15,10 @@ use domain::capabilities::list::Capabilities;
 use domain::{Domain, DomainControl, DomainSave, DriveError, Fault, PROGRAMS};
 use file_store::FileStore;
 use guest_tools::GuestTools;
+use harness_standard::WORKSPACE;
 use network_relay::NetworkRelay;
 use qemu::{QemuCheckpointState, QemuSpecification, QemuVm, Resources};
 use service_standard::{Controller, Participant, ParticipantCheckpoint};
-
-const WORKSPACE: &str = "/workspace";
 
 /// A workspace's VM.
 pub struct Workspace {

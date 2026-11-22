@@ -1,0 +1,16 @@
+[project]
+name = "redteam"
+version = "0.1.0"
+description = "Tests where an agent in haas tries to break haas"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.3,<3",
+    "openhaas",
+    "uvicorn>=0.54,<1",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+openhaas = { workspace = true }

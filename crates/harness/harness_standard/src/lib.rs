@@ -9,6 +9,10 @@ use domain::{Domain, Fault};
 
 pub const ROOT_AGENT_THREAD: u64 = 0;
 
+/// The directory in the workspace VM that an agent works in. It's empty, or holds the session's
+/// workspace archive.
+pub const WORKSPACE: &str = "/workspace";
+
 pub trait Harness: Sized {
     type State: Serialize + DeserializeOwned;
 

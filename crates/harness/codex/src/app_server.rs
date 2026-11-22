@@ -15,14 +15,12 @@ use super::{
     },
 };
 use domain::Fault;
+use harness_standard::WORKSPACE;
 use network_relay::NetworkRelay;
 
 pub(super) const PORT: u16 = 4500;
 
 const EXEC_SERVER_ENVIRONMENT: &str = "remote";
-
-// TODO: remove when we have official workspace
-const EXEC_SERVER_CWD: &str = "/";
 
 pub(super) struct AppServer {
     socket: JsonSocket,
@@ -83,7 +81,7 @@ impl AppServer {
             input: vec![UserInput::Text { text: message }],
             environments: vec![TurnEnvironment {
                 environment_id: EXEC_SERVER_ENVIRONMENT,
-                cwd: EXEC_SERVER_CWD,
+                cwd: WORKSPACE,
             }],
         };
         self.send_request("turn/start", turn).await?;

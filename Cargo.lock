@@ -3367,6 +3367,7 @@ dependencies = [
  "file_store",
  "guest_tools",
  "harness_control",
+ "harness_standard",
  "network_relay",
  "qemu",
  "rmpv",
