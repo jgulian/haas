@@ -1,9 +1,9 @@
-use sqlx::{PgPool, query, query_as, query_scalar};
+use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
-pub(crate) async fn raise_barrier(pool: &PgPool, session: i64) {
+pub(crate) async fn raise_barrier(connection: &mut PgConnection, session: i64) {
     query("UPDATE sessions SET barrier = barrier + 1 WHERE id = $1")
         .bind(session)
-        .execute(pool)
+        .execute(connection)
         .await
         .expect("Postgres is reachable");
 }

@@ -41,6 +41,12 @@ impl CheckpointEvent {
     }
 }
 
+/// Where `instance`'s part of a checkpoint is in the file store, under the checkpoint's
+/// `file_store_base_location`.
+pub fn instance_checkpoint_root(file_store_base_location: &str, instance: i64) -> String {
+    format!("{file_store_base_location}/{instance}")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Type)]
 #[sqlx(type_name = "checkpoint_status", rename_all = "lowercase")]
 enum CheckpointStatus {

@@ -17,6 +17,10 @@ pub trait FileStore: Send + Sync {
     /// Copies the file under `key` to `to`, where no file is yet.
     fn fetch(&self, key: &str, to: &Path) -> impl Future<Output = Result<(), StoreFault>> + Send;
 
+    /// Stores a copy of the file under `from` under `to`, which isn't put yet. Once it returns,
+    /// the copy survives a crash.
+    fn copy(&self, from: &str, to: &str) -> impl Future<Output = Result<(), StoreFault>> + Send;
+
     fn contains(&self, key: &str) -> impl Future<Output = Result<bool, StoreFault>> + Send;
 
     /// Deletes the file under `key`, if there is one.

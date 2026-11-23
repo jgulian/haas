@@ -1,7 +1,9 @@
 use sqlx::{PgPool, query_scalar};
 
-pub async fn add_session(pool: &PgPool) -> i64 {
-    query_scalar("INSERT INTO sessions DEFAULT VALUES RETURNING id")
+/// Adds a session. A `frozen` one has none of its instances taken until it's restored.
+pub async fn add_session(pool: &PgPool, frozen: bool) -> i64 {
+    query_scalar("INSERT INTO sessions (frozen) VALUES ($1) RETURNING id")
+        .bind(frozen)
         .fetch_one(pool)
         .await
         .expect("Postgres is reachable")

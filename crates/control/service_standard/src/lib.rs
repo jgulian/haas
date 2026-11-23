@@ -9,7 +9,7 @@ use std::{sync::Arc, time::SystemTime};
 use coordinator::Coordinator;
 use coordinator::leasing::{Lease, LeaseEvent};
 use file_store::local::LocalFileStore;
-use sessions::checkpoints::{CheckpointError, CheckpointEvent};
+use sessions::checkpoints::{CheckpointError, CheckpointEvent, instance_checkpoint_root};
 use sessions::leases::EndReason;
 use sessions::workers::WorkerKind;
 use sqlx::PgPool;
@@ -142,8 +142,4 @@ async fn serve_lease<M: Manager>(manager: Arc<M>, file_store: Arc<LocalFileStore
 
     participant.cleanup().await;
     lease.end(reason).await;
-}
-
-fn instance_checkpoint_root(file_store_base_location: &str, instance: i64) -> String {
-    format!("{file_store_base_location}/{instance}")
 }

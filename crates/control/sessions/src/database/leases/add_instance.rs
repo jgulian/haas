@@ -56,7 +56,7 @@ mod tests {
             .await
             .unwrap();
         crate::database::create_tables(&pool).await;
-        let session = leases::add_session(&pool).await;
+        let session = leases::add_session(&pool, false).await;
         let workspace = InstanceConfig::Workspace(WorkspaceConfig {
             memory_gbs: NonZeroU16::new(4).unwrap(),
             cpus: NonZeroU16::new(4).unwrap(),

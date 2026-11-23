@@ -51,13 +51,27 @@ impl LocalFileStore {
         key: &str,
         open: impl FnOnce() -> io::Result<Contents> + Send + 'static,
     ) -> Result<(), StoreFault> {
-        let to = self.path(key);
-        let (root, incoming) = (self.root.clone(), self.root.join("incoming"));
+        let incoming = self.root.join("incoming");
+
+        self.place(key, move |to| {
+            fs::create_dir_all(&incoming)?;
+            copy_whole(open()?, to, &incoming)
+        })
+        .await
+    }
+
+    /// Puts a file under `key` with `make`, which makes the whole file at the path it's given, or
+    /// nothing. The file's name survives a crash once this returns.
+    async fn place(
+        &self,
+        key: &str,
+        make: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
+    ) -> Result<(), StoreFault> {
+        let (root, to) = (self.root.clone(), self.path(key));
 
         blocking(key, move || {
-            fs::create_dir_all(&incoming)?;
             fs::create_dir_all(to.parent().expect("A key's file is in a directory"))?;
-            copy_whole(open()?, &to, &incoming)?;
+            make(&to)?;
 
             // Syncing each directory up to the root keeps the new name, and any new directory on
             // its way, through a crash.
@@ -85,6 +99,20 @@ impl FileStore for LocalFileStore {
         blocking(key, move || {
             let directory = to.parent().expect("A fetch writes into a directory");
             copy_whole(File::open(from)?, &to, directory)
+        })
+        .await
+    }
+
+    /// Links the file under `from` to `to`, since a stored file never changes, so the copy takes
+    /// no time or space.
+    async fn copy(&self, from: &str, to: &str) -> Result<(), StoreFault> {
+        let from = self.path(from);
+
+        self.place(to, move |to| match fs::hard_link(&from, to) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                panic!("A file is never written over: {}", to.display())
+            }
+            linked => linked,
         })
         .await
     }

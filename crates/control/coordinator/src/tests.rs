@@ -18,7 +18,7 @@ async fn a_registered_worker_takes_the_lease_of_a_free_workspace() {
         .await
         .unwrap();
     let coordinator = Coordinator::connect(pool, None, &certificate, &key).await;
-    let session = leases::add_session(&coordinator.pool).await;
+    let session = leases::add_session(&coordinator.pool, false).await;
     let instance = leases::add_instance(
         &coordinator.pool,
         session,

@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 
 use super::{super::FileStore, LocalFileStore};
 
@@ -31,4 +32,22 @@ async fn a_put_file_is_fetched_whole_listed_under_its_prefix_and_gone_once_delet
     assert_eq!(listed, ["workspaces/1/disk", "workspaces/1/saves/ram"]);
     assert_eq!((contained, still_contained), (true, false));
     assert_eq!(left, ["workspaces/1/saves/ram"]);
+}
+
+#[tokio::test]
+async fn a_copied_file_is_the_same_file_under_both_keys() {
+    let scratch = testing::scratch();
+    let store = LocalFileStore::open(scratch.path().join("store"));
+    let file = scratch.path().join("file");
+    fs::write(&file, "hi").unwrap();
+    store.put("workspaces/1/disk", &file).await.unwrap();
+
+    store
+        .copy("workspaces/1/disk", "workspaces/2/disk")
+        .await
+        .unwrap();
+
+    let original = fs::metadata(store.path("workspaces/1/disk")).unwrap();
+    let copy = fs::metadata(store.path("workspaces/2/disk")).unwrap();
+    assert_eq!(copy.ino(), original.ino());
 }

@@ -35,9 +35,11 @@ class Client:
         reasoning_effort: ReasoningEffort | None = None,
         mcp_servers: Mapping[str, McpServer] | None = None,
         workspace_archive: bytes | None = None,
+        frozen: bool = False,
     ) -> int:
         """Creates a session with its workspace and one agent. Returns the session's ID.
-        `workspace_archive` is a tar.gz unpacked into the workspace."""
+        `workspace_archive` is a tar.gz unpacked into the workspace. A `frozen` session runs nothing
+        until it's restored."""
         config = {
             "harness": {
                 "model": model,
@@ -57,7 +59,9 @@ class Client:
                 workspace_archive,
                 "application/gzip",
             )
-        response = self._http.post("/sessions", files=parts)
+        response = self._http.post(
+            "/sessions", params={"frozen": json.dumps(frozen)}, files=parts
+        )
         response.raise_for_status()
         return response.json()["session"]
 
@@ -88,9 +92,13 @@ class Client:
         response.raise_for_status()
         return response.json()["checkpoint"]
 
-    def restore(self, session: int, checkpoint: int) -> None:
+    def restore(
+        self, session: int, checkpoint: int, *, from_session: int | None = None
+    ) -> None:
+        """Restores `session` to `checkpoint`, which is `from_session`'s when it's set. Then
+        `session`'s instances are replaced by copies of `from_session`'s."""
         response = self._http.post(
             f"/sessions/{session}/restore",
-            json={"checkpoint": checkpoint},
+            json={"checkpoint": checkpoint, "from_session": from_session},
         )
         response.raise_for_status()

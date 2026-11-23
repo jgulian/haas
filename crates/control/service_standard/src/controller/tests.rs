@@ -24,7 +24,7 @@ async fn a_message_sent_before_a_checkpoint_comes_first_through_the_tunnel_after
     let workspaces = Coordinator::connect(pool.clone(), None, &certificate, &key).await;
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
-    let session = leases::add_session(&pool).await;
+    let session = leases::add_session(&pool, false).await;
     let workspace = InstanceConfig::Workspace(WorkspaceConfig {
         memory_gbs: NonZeroU16::new(4).unwrap(),
         cpus: NonZeroU16::new(4).unwrap(),

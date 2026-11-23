@@ -58,7 +58,7 @@ pub async fn router<F: FileStore + 'static>(pool: PgPool, file_store: Arc<F>) ->
         )
         .route(
             "/sessions/{session}/restore",
-            routing::post(restore_session),
+            routing::post(restore_session::<F>),
         )
         .with_state(RouterState { pool, file_store })
 }

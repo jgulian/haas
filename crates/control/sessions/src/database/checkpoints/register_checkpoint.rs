@@ -95,7 +95,7 @@ mod tests {
             "workspace:1",
         )
         .await;
-        let session = leases::add_session(&pool).await;
+        let session = leases::add_session(&pool, false).await;
         let instance = leases::add_instance(
             &pool,
             session,

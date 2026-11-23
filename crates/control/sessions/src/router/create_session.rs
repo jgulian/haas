@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Multipart, State};
+use axum::extract::{Multipart, Query, State};
 use axum::http::StatusCode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
@@ -14,6 +14,13 @@ use file_store::FileStore;
 
 /// The most a create-session request can carry, almost all of it its workspace archive.
 pub(super) const MAX_CREATE_SESSION_BYTES: usize = 1 << 30;
+
+#[derive(Deserialize)]
+pub(super) struct CreateSessionQuery {
+    /// Whether the session is added frozen, by [`leases::add_session`].
+    #[serde(default)]
+    frozen: bool,
+}
 
 #[derive(Serialize)]
 pub(super) struct CreateSessionResponse {
@@ -31,6 +38,7 @@ pub(super) struct CreateSessionResponse {
 pub(super) async fn create_session<F: FileStore>(
     State(pool): State<PgPool>,
     State(file_store): State<Arc<F>>,
+    Query(query): Query<CreateSessionQuery>,
     mut request: Multipart,
 ) -> Result<Json<CreateSessionResponse>, StatusCode> {
     let received = tempfile::tempdir().expect("A temporary directory can be made");
@@ -70,7 +78,7 @@ pub(super) async fn create_session<F: FileStore>(
         return Err(StatusCode::BAD_REQUEST);
     };
 
-    let session = leases::add_session(&pool).await;
+    let session = leases::add_session(&pool, query.frozen).await;
     config.workspace.workspace_path = match archive {
         Some(archive) => {
             let key = format!("{session}/workspace.tar.gz");
@@ -107,13 +115,13 @@ mod tests {
 
     use axum::Json;
     use axum::body::Body;
-    use axum::extract::{FromRequest, Multipart, State};
+    use axum::extract::{FromRequest, Multipart, Query, State};
     use axum::http::Request;
     use axum::http::header::CONTENT_TYPE;
     use sqlx::PgPool;
     use sqlx::types;
 
-    use super::create_session;
+    use super::{CreateSessionQuery, create_session};
     use crate::config::{
         HarnessConfig, InstanceConfig, ModelRequestHandler, SessionConfig, WorkspaceConfig,
     };
@@ -175,9 +183,14 @@ mod tests {
         let request = Multipart::from_request(request, &()).await.unwrap();
 
         // Execution
-        let Json(created) = create_session(State(pool.clone()), State(file_store.clone()), request)
-            .await
-            .unwrap();
+        let Json(created) = create_session(
+            State(pool.clone()),
+            State(file_store.clone()),
+            Query(CreateSessionQuery { frozen: false }),
+            request,
+        )
+        .await
+        .unwrap();
 
         // Checks
         let key = format!("{}/workspace.tar.gz", created.session);
