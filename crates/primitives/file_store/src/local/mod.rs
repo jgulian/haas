@@ -79,7 +79,7 @@ impl LocalFileStore {
     ) -> Result<(), StoreFault> {
         let (root, to) = (self.root.clone(), self.path(key));
 
-        blocking(key, move || {
+        blocking(move || {
             fs::create_dir_all(to.parent().expect("A key's file is in a directory"))?;
             make(&to)?;
 
@@ -106,7 +106,7 @@ impl FileStore for LocalFileStore {
     async fn fetch(&self, key: &str, to: &Path) -> Result<(), StoreFault> {
         let (from, to) = (self.path(key), to.to_path_buf());
 
-        blocking(key, move || {
+        blocking(move || {
             let directory = to.parent().expect("A fetch writes into a directory");
             copy_whole(File::open(from)?, &to, directory)
         })
@@ -143,7 +143,7 @@ impl FileStore for LocalFileStore {
         key: &str,
     ) -> Result<Object, StoreFault> {
         let path = self.path(key);
-        let serialized = blocking(key, move || fs::read(path)).await?;
+        let serialized = blocking(move || fs::read(path)).await?;
 
         Ok(rmp_serde::from_slice(&serialized).expect("An object is what was put under its key"))
     }
@@ -151,13 +151,13 @@ impl FileStore for LocalFileStore {
     async fn contains(&self, key: &str) -> Result<bool, StoreFault> {
         let path = self.path(key);
 
-        blocking(key, move || path.try_exists()).await
+        blocking(move || path.try_exists()).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreFault> {
         let path = self.path(key);
 
-        blocking(key, move || match fs::remove_file(path) {
+        blocking(move || match fs::remove_file(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             removed => removed,
         })
@@ -167,7 +167,7 @@ impl FileStore for LocalFileStore {
     async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreFault> {
         let (files, directory) = (self.root.join("files"), self.path(prefix));
 
-        blocking(prefix, move || {
+        blocking(move || {
             let mut keys = Vec::new();
             keys_under(&files, &directory, &mut keys)?;
             keys.sort();
@@ -178,16 +178,12 @@ impl FileStore for LocalFileStore {
     }
 }
 
-/// Runs `call` on a thread that may block, its failure a fault of the call for `key`.
+/// Runs `call` on a thread that may block, its failure a fault of the store.
 async fn blocking<T: Send + 'static>(
-    key: &str,
     call: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, StoreFault> {
     match spawn_blocking(call).await {
-        Ok(done) => done.map_err(|error| StoreFault {
-            key: key.to_owned(),
-            error,
-        }),
+        Ok(done) => done.map_err(|_| StoreFault),
         Err(failed) => panic::resume_unwind(failed.into_panic()),
     }
 }

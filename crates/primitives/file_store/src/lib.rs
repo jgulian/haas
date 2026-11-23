@@ -3,7 +3,7 @@
 
 pub mod local;
 
-use std::{io, path::Path};
+use std::path::Path;
 
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -41,9 +41,6 @@ pub trait FileStore: Send + Sync {
     ) -> impl Future<Output = Result<Object, StoreFault>> + Send;
 }
 
-/// A failure on the store's side, with the key or prefix of the call it failed.
+/// A failure on the store's side.
 #[derive(Debug)]
-pub struct StoreFault {
-    key: String,
-    error: io::Error,
-}
+pub struct StoreFault;

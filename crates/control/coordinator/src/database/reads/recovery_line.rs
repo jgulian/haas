@@ -5,9 +5,8 @@ use sqlx::{PgPool, query_as};
 use super::RecoveryLine;
 
 pub(crate) async fn recovery_line(pool: &PgPool, session: i64) -> Option<RecoveryLine> {
-    let (checkpoint, file_store_base_location, resume_at_micros): (i64, String, i64) = query_as(
+    let (file_store_base_location, resume_at_micros): (String, i64) = query_as(
         "SELECT
-             id,
              file_store_base_location,
              (EXTRACT(EPOCH FROM resume_at) * 1000000)::BIGINT
          FROM checkpoints
@@ -21,7 +20,6 @@ pub(crate) async fn recovery_line(pool: &PgPool, session: i64) -> Option<Recover
     .expect("Postgres is reachable")?;
 
     Some(RecoveryLine {
-        checkpoint,
         file_store_base_location,
         resume_at: UNIX_EPOCH + Duration::from_micros(resume_at_micros as u64),
     })
@@ -31,7 +29,7 @@ pub(crate) async fn recovery_line(pool: &PgPool, session: i64) -> Option<Recover
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
-    use sqlx::{PgPool, query_scalar};
+    use sqlx::{PgPool, query, query_scalar};
 
     use testing::TestDatabase;
 
@@ -47,13 +45,12 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        let checkpoint: i64 = query_scalar(
+        query(
             "INSERT INTO checkpoints (session, status, resume_at)
-             VALUES ($1, 'committed', to_timestamp(60))
-             RETURNING id",
+             VALUES ($1, 'committed', to_timestamp(60))",
         )
         .bind(session)
-        .fetch_one(&pool)
+        .execute(&pool)
         .await
         .unwrap();
 
@@ -62,8 +59,8 @@ mod tests {
 
         // Checks
         assert_eq!(
-            (recovery_line.checkpoint, recovery_line.resume_at),
-            (checkpoint, UNIX_EPOCH + Duration::from_secs(60))
+            recovery_line.resume_at,
+            UNIX_EPOCH + Duration::from_secs(60)
         );
     }
 }

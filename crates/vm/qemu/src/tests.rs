@@ -26,7 +26,7 @@ async fn a_booted_vm_says_it_runs_over_qmp() {
         .unwrap();
     vm.shutdown(true).await.unwrap();
 
-    assert_eq!(status.status, "running");
+    assert!(status.running);
 }
 
 /// A small specification of the reference Alpine image.

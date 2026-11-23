@@ -160,10 +160,9 @@ impl QmpCommand for QueryStatus {
     type Reply = Status;
 }
 
-/// The VM's run state, like `running` or `paused`.
+/// The VM's run state.
 #[derive(Deserialize)]
 pub(super) struct Status {
-    pub(super) status: String,
     /// Whether the guest's CPUs run, which they don't from a `Stop` until a `Cont`.
     pub(super) running: bool,
 }
