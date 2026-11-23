@@ -29,5 +29,5 @@ impl<T: Clone> State<T> {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CheckpointState<T>(pub(super) Option<State<T>>);

@@ -28,7 +28,7 @@ use self::{
     image::Image,
     unix_socket::UnixSocketListener,
 };
-use channel::Channels;
+use channel::{Channels, ChannelsState};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use disk::Drive;
 use domain::capabilities::list::{Capabilities, CapabilitiesSave};
@@ -78,6 +78,7 @@ struct RunningFirecracker {
 pub struct FirecrackerCheckpointState {
     paused_at: SystemTime,
     capabilities: CapabilitiesSave,
+    channels: ChannelsState,
 }
 
 #[derive(Clone)]
@@ -165,7 +166,7 @@ impl Domain for FirecrackerVm {
         capabilities.setup(SetupKind::Startup(&mut drive), &mut specification)?;
         Channels::setup(&mut drive)?;
         let control = FirecrackerControl {
-            channels: Arc::new(Channels::new(specification.channels)),
+            channels: Arc::new(Channels::new(specification.channels, None)),
             drive,
         };
         capabilities.attach(None, &control);
@@ -205,7 +206,10 @@ impl Domain for FirecrackerVm {
 
         capabilities.setup(SetupKind::Recover(&state.capabilities), &mut specification)?;
         let control = FirecrackerControl {
-            channels: Arc::new(Channels::new(specification.channels)),
+            channels: Arc::new(Channels::new(
+                specification.channels,
+                Some(state.channels.clone()),
+            )),
             drive: Drive::new(disk.clone()),
         };
         capabilities.attach(Some(&state.capabilities), &control);
@@ -304,6 +308,7 @@ impl Domain for FirecrackerVm {
         let mut state = self.state.lock().await;
         let running = state.running();
 
+        let channels = self.control.channels.checkpoint_and_pause().await?;
         running.api.set_state(VmState::Paused).await?;
         let paused_at = SystemTime::now();
         let snapshot = self.directory.join("snapshot");
@@ -332,6 +337,7 @@ impl Domain for FirecrackerVm {
         Ok(FirecrackerCheckpointState {
             paused_at,
             capabilities: self.capabilities.save(),
+            channels,
         })
     }
 
@@ -341,6 +347,7 @@ impl Domain for FirecrackerVm {
         let running = state.running();
         running.guest_connections.end_connections();
         running.api.set_state(VmState::Resumed).await?;
+        self.control.channels.resume();
 
         let mut shell = running.shell.lock().await;
 

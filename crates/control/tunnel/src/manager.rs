@@ -25,7 +25,7 @@ use tokio::{
 
 use super::database;
 use super::database::{StreamFull, StreamSide};
-use super::{Tunnel, TunnelMessage};
+use super::{Tunnel, TunnelMessage, TunnelState};
 
 const SERVER_NAME: &str = "haas";
 
@@ -134,40 +134,46 @@ impl TunnelManager {
         pool: &PgPool,
         owner: i64,
         name: &str,
+        state: Option<TunnelState<M>>,
     ) -> Result<Tunnel<M>, StreamFull> {
         let listened = self.listen(name);
         let address = self.address().to_string();
-        match database::open_stream(pool, name, owner, &address).await? {
-            StreamSide::First => Ok(listened),
+        let streams = match database::open_stream(pool, name, owner, &address).await? {
+            StreamSide::First => listened,
             StreamSide::Second => {
                 let first_end = database::first_end_address(pool, name).await;
                 let first_end = first_end
                     .parse()
                     .expect("A tunnel manager records its socket address");
 
-                Ok(self.open(first_end, name))
+                self.open(first_end, name)
             }
-        }
+        };
+
+        Ok(match state {
+            Some(state) => Tunnel::restore(state, streams),
+            None => Tunnel::new(streams),
+        })
     }
 
-    pub(super) fn listen<M: TunnelMessage>(&self, stream: &str) -> Tunnel<M> {
+    pub(super) fn listen(&self, stream: &str) -> mpsc::Receiver<TunnelStream> {
         let (tunnel_end, streams) = mpsc::channel(1);
         self.tunnel_ends
             .lock()
             .unwrap()
             .insert(stream.to_string(), tunnel_end);
 
-        Tunnel::new(streams)
+        streams
     }
 
-    pub(super) fn open<M: TunnelMessage>(&self, peer: SocketAddr, stream: &str) -> Tunnel<M> {
+    pub(super) fn open(&self, peer: SocketAddr, stream: &str) -> mpsc::Receiver<TunnelStream> {
         let (tunnel_end, streams) = mpsc::channel(1);
         let hello = Hello {
             stream: stream.to_string(),
         };
         tokio::spawn(dial(self.clone(), peer, hello, tunnel_end));
 
-        Tunnel::new(streams)
+        streams
     }
 
     /// A new stream to `peer` that has started with `hello`, and the connection it's on.

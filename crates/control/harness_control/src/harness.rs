@@ -11,7 +11,6 @@ use tokio::sync::{mpsc, oneshot};
 use super::database;
 use super::database::SendMessageListener;
 use super::manager::HarnessManager;
-use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use codex::{Codex, CodexSave, EXEC_SERVER};
 use domain::capabilities::list::Capabilities;
 use domain::{Domain, DomainSave, Fault};
@@ -24,6 +23,7 @@ use network_relay::NetworkRelay;
 use service_standard::{Controller, Participant, ParticipantCheckpoint};
 use sessions::config::ModelRequestHandler;
 use sessions::leases::AgentId;
+use tunnel::{Tunnel, TunnelState};
 
 /// An agent's VM and the harness running in it.
 pub struct Harness {
@@ -36,7 +36,7 @@ pub struct Harness {
     directory: TempDir,
     vm: Option<FirecrackerVm>,
     codex: Option<Codex>,
-    workspace_tunnel: Option<(CheckpointedSender<Value>, CheckpointedReceiver<Value>)>,
+    workspace_tunnel: Option<Tunnel<Value>>,
     send_message_requests: Option<SendMessageListener>,
     to_codex: mpsc::UnboundedSender<ToHarness>,
     codex_inbox: mpsc::UnboundedReceiver<ToHarness>,
@@ -108,8 +108,12 @@ impl Harness {
         vm.resume(at).await?;
         let vm = self.vm.insert(vm);
         self.codex = Some(Codex::restore(saved.codex, vm).await?);
-        self.connect_to_session(participant_controller, saved.send_message_requests_given)
-            .await;
+        self.connect_to_session(
+            participant_controller,
+            Some(checkpoint.tunnel),
+            saved.send_message_requests_given,
+        )
+        .await;
 
         Ok(())
     }
@@ -127,9 +131,12 @@ impl Harness {
     async fn connect_to_session(
         &mut self,
         participant_controller: &mut Controller<'_>,
+        workspace_tunnel: Option<TunnelState<Value>>,
         send_message_requests_given: i64,
     ) {
-        let workspace_tunnel = participant_controller.tunnel(EXEC_SERVER).await;
+        let workspace_tunnel = participant_controller
+            .tunnel(EXEC_SERVER, workspace_tunnel)
+            .await;
         self.workspace_tunnel = Some(workspace_tunnel);
         let send_message_requests =
             SendMessageListener::new(&self.pool, self.session, send_message_requests_given).await;
@@ -151,7 +158,8 @@ impl Participant for Harness {
         let vm = self.vm.insert(vm);
         self.codex = Some(Codex::start(&self.configuration, vm).await?);
         // A booted harness hasn't been given any of its session's requests yet.
-        self.connect_to_session(participant_controller, 0).await;
+        self.connect_to_session(participant_controller, None, 0)
+            .await;
 
         Ok(())
     }
@@ -171,7 +179,7 @@ impl Participant for Harness {
             .codex
             .as_mut()
             .expect("A harness runs once it's booted");
-        let (to_workspace, from_workspace) = self
+        let workspace_tunnel = self
             .workspace_tunnel
             .as_mut()
             .expect("A harness runs once it's booted");
@@ -199,12 +207,9 @@ impl Participant for Harness {
                         .send(ToHarness::UserMessage(message))
                         .expect("Codex's inbox stays open while it runs");
                 }
-                () = participant_controller.run() => {
-                    return Err(Fault::Tunnel("tunnel: The workspace closed its tunnel"));
-                }
-                sent = from_workspace.receive() => {
+                sent = workspace_tunnel.from_other_end.receive() => {
                     let Some(message) = sent else {
-                        unreachable!("The bridge outlives this loop");
+                        return Err(Fault::Tunnel("tunnel: The workspace closed its tunnel"));
                     };
                     let message = rmpv::ext::from_value(message)
                         .expect("The workspace sends what it made from JSON");
@@ -220,20 +225,15 @@ impl Participant for Harness {
                         FromHarness::ToCapability { message, .. } => {
                             let message = rmpv::ext::to_value(message)
                                 .expect("A JSON value is a msgpack value");
-                            to_workspace.send(message);
+                            workspace_tunnel.to_other_end.send(message);
                         }
                         FromHarness::ModelCall { call, request, .. } => {
-                            match &self.model_request_handler {
-                                ModelRequestHandler::Remote { url, credentials } => {
-                                    self.model_calls.push(Box::pin(call_remote_model(
-                                        client.clone(),
-                                        url.clone(),
-                                        credentials.clone(),
-                                        call,
-                                        request,
-                                    )));
-                                }
-                            }
+                            self.model_calls.push(call_model(
+                                &self.model_request_handler,
+                                &client,
+                                call,
+                                request,
+                            ));
                         }
                         FromHarness::Metadata(MetadataUpdate::ThreadEnded(_)) => {
                             turn_ended = true;
@@ -258,7 +258,7 @@ impl Participant for Harness {
         let domain = vm
             .checkpoint_and_pause(&remote_checkpoint_root, file_store)
             .await?;
-        let controller = participant_controller.checkpoint().await;
+        let tunnel = workspace_tunnel.checkpoint().await;
         let paused_at = domain.system_time();
         let checkpoint = ParticipantCheckpoint {
             participant: HarnessSave {
@@ -266,7 +266,7 @@ impl Participant for Harness {
                 codex,
                 send_message_requests_given,
             },
-            controller,
+            tunnel,
         };
         checkpoint.put(&remote_checkpoint_root, file_store).await?;
         if turn_ended { // TODO: race condition?
@@ -282,6 +282,23 @@ impl Participant for Harness {
         if let Some(vm) = self.vm {
             vm.kill().await;
         }
+    }
+}
+
+fn call_model(
+    model_request_handler: &ModelRequestHandler,
+    client: &Client,
+    call: u64,
+    request: open_responses::Request,
+) -> BoxFuture<'static, (u64, open_responses::Response)> {
+    match model_request_handler {
+        ModelRequestHandler::Remote { url, credentials } => Box::pin(call_remote_model(
+            client.clone(),
+            url.clone(),
+            credentials.clone(),
+            call,
+            request,
+        )),
     }
 }
 

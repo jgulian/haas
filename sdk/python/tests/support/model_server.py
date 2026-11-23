@@ -11,12 +11,15 @@ from typing import Self
 _CURRENT_DATE = re.compile(r"<current_date>\d{4}-\d{2}-\d{2}</current_date>")
 _COMMAND_CHUNK_ID = re.compile(r"Chunk ID: [0-9a-f]+")
 _COMMAND_WALL_TIME = re.compile(r"Wall time: [0-9.]+ seconds")
+_COMMAND_SESSION_ID = re.compile(r"session ID (\d+)")
+_WRITE_STDIN_SESSION_ID = re.compile(r'session_id\\": \d+')
 
 
 class ModelServer:
     """An Open Responses server that answers from `directory`, where the response to each
     `<key>.request.json` is `<key>.response.json`. A request gets the response whose request has the
-    same `_stable_json`, and any other request gets a 500. It serves while it's entered."""
+    same `_stable_json`, and any other request gets a 500. `<session ID>` in a response becomes the
+    session ID of the running command in the request's last input. It serves while it's entered."""
 
     def __init__(self, directory: Path):
         self._responses = {
@@ -59,7 +62,11 @@ class ModelServer:
 
                 server.before_answering(request)
 
-                body = json.dumps(response).encode()
+                running = _COMMAND_SESSION_ID.search(json.dumps(request["input"][-1]))
+                body = json.dumps(response)
+                if running is not None:
+                    body = body.replace("<session ID>", running.group(1))
+                body = body.encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -71,8 +78,8 @@ class ModelServer:
 
 def _stable_json(request: dict) -> str:
     """`request` as JSON, without what changes from run to run: its prompt cache key, its input
-    items' IDs, the date in Codex's environment context, and the chunk ID and wall time in a
-    command's output."""
+    items' IDs, the date in Codex's environment context, the chunk ID and wall time in a command's
+    output, and a running command's session ID."""
     stable = {
         field: value for field, value in request.items() if field != "prompt_cache_key"
     }
@@ -82,7 +89,13 @@ def _stable_json(request: dict) -> str:
     ]
 
     stable_json = json.dumps(stable, sort_keys=True)
-    for changing in (_CURRENT_DATE, _COMMAND_CHUNK_ID, _COMMAND_WALL_TIME):
+    for changing in (
+        _CURRENT_DATE,
+        _COMMAND_CHUNK_ID,
+        _COMMAND_WALL_TIME,
+        _COMMAND_SESSION_ID,
+        _WRITE_STDIN_SESSION_ID,
+    ):
         stable_json = changing.sub("", stable_json)
 
     return stable_json

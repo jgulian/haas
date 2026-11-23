@@ -73,6 +73,10 @@ enum Command {
         port: u16,
         incoming: mpsc::UnboundedSender<Vec<u8>>,
     },
+    Resume {
+        connection: u64,
+        incoming: mpsc::UnboundedSender<Vec<u8>>,
+    },
 }
 
 impl NetworkRelay {
@@ -105,6 +109,16 @@ impl NetworkRelay {
         let _ = self.commands.send(Command::Connect {
             connection,
             port,
+            incoming,
+        });
+
+        stream
+    }
+
+    pub fn resume_stream(&self, connection: u64) -> RelayStream {
+        let (stream, incoming) = RelayStream::new(connection, self.commands.clone());
+        let _ = self.commands.send(Command::Resume {
+            connection,
             incoming,
         });
 

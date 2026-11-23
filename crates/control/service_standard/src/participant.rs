@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::oneshot;
 
 use super::controller::Controller;
-use bridge::BridgeState;
 use coordinator::leasing::Lease;
 use domain::Fault;
 use file_store::FileStore;
+use tunnel::TunnelState;
 
 const PARTICIPANT_CHECKPOINT: &str = "participant";
 
@@ -52,11 +52,11 @@ pub trait Participant: Sized + Send {
     fn cleanup(self) -> impl Future<Output = ()> + Send;
 }
 
-/// What a participant saves at a checkpoint: what it gave itself and what its controller gave.
+/// What a participant saves at a checkpoint: what it gave itself and what its tunnel gave.
 #[derive(Serialize, Deserialize)]
 pub struct ParticipantCheckpoint<Save> {
     pub participant: Save,
-    pub controller: Vec<BridgeState<Value>>,
+    pub tunnel: TunnelState<Value>,
 }
 
 impl<Save: Serialize + Sync> ParticipantCheckpoint<Save> {

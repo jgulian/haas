@@ -44,7 +44,8 @@ pub struct Codex {
     turn: Option<String>,
     next_call: u64,
     model_calls: mpsc::UnboundedReceiver<HttpRequest>,
-    unanswered_model_calls: HashMap<u64, (u64, CodexTools)>,
+    unanswered_model_calls: HashMap<u64, (u64, CodexTools, open_responses::Request)>,
+    model_calls_to_make_again: Vec<u64>,
     mcp_calls: mpsc::UnboundedReceiver<HttpRequest>,
     mcp_answers: JoinSet<McpAnswer>,
     _model_route: Routed,
@@ -59,6 +60,8 @@ pub struct CodexSave {
     thread: Option<String>,
     turn: Option<String>,
     next_call: u64,
+    unanswered_model_calls: HashMap<u64, (u64, CodexTools, open_responses::Request)>,
+    exec_server_connection: Option<u64>,
 }
 
 impl Codex {
@@ -95,15 +98,15 @@ impl Codex {
         call: u64,
         response: open_responses::Response,
     ) {
-        let (request, tools) = self
+        let (connection, tools, _) = self
             .unanswered_model_calls
             .remove(&call)
             .expect("A model answer is for a model call Codex made");
         let stream = translation::model_answer(&tools, response);
 
-        relay.respond(request, 200, &[("content-type", "text/event-stream")]);
-        relay.body(request, stream.as_bytes());
-        relay.end(request);
+        relay.respond(connection, 200, &[("content-type", "text/event-stream")]);
+        relay.body(connection, stream.as_bytes());
+        relay.end(connection);
     }
 
     fn next_call(&mut self) -> u64 {
@@ -128,6 +131,8 @@ impl Harness for Codex {
             thread: None,
             turn: None,
             next_call: 0,
+            unanswered_model_calls: HashMap::new(),
+            exec_server_connection: None,
         };
 
         Codex::restore(never_ran, vm).await
@@ -155,10 +160,14 @@ impl Harness for Codex {
         if let Some(thread) = &state.thread {
             app_server.resume_thread(thread).await?;
         }
+        let exec_server = match state.exec_server_connection {
+            Some(connection) => Some(JsonSocket::resume(relay.resume_stream(connection)).await),
+            None => None,
+        };
 
         Ok(Codex {
             app_server,
-            exec_server: None,
+            exec_server,
             exec_server_connections,
             model: state.model,
             mcp_servers: state.mcp_servers,
@@ -166,7 +175,8 @@ impl Harness for Codex {
             turn: state.turn,
             next_call: state.next_call,
             model_calls,
-            unanswered_model_calls: HashMap::new(),
+            model_calls_to_make_again: state.unanswered_model_calls.keys().copied().collect(),
+            unanswered_model_calls: state.unanswered_model_calls,
             mcp_calls,
             mcp_answers: JoinSet::new(),
             _model_route: model_route,
@@ -185,6 +195,14 @@ impl Harness for Codex {
         let client = Client::new();
         if self.thread.is_none() {
             self.thread = Some(self.app_server.start_thread(&self.model).await?);
+        }
+        for call in self.model_calls_to_make_again.drain(..) {
+            let (_, _, request) = &self.unanswered_model_calls[&call];
+            let _ = requests.send(FromHarness::ModelCall {
+                call,
+                thread: ROOT_AGENT_THREAD,
+                request: request.clone(),
+            });
         }
         loop {
             tokio::select! {
@@ -222,7 +240,8 @@ impl Harness for Codex {
                             Fault::Guest("codex app server: A model call we can't read")
                         })?;
                     let call = self.next_call();
-                    self.unanswered_model_calls.insert(call, (model_call.id, tools));
+                    self.unanswered_model_calls
+                        .insert(call, (model_call.id, tools, request.clone()));
                     let _ = requests.send(FromHarness::ModelCall {
                         call,
                         thread: ROOT_AGENT_THREAD,
@@ -273,6 +292,8 @@ impl Harness for Codex {
             thread: self.thread.clone(),
             turn: self.turn.clone(),
             next_call: self.next_call,
+            unanswered_model_calls: self.unanswered_model_calls.clone(),
+            exec_server_connection: self.exec_server.as_ref().map(JsonSocket::connection),
         })
     }
 }

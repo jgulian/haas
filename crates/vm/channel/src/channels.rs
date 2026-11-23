@@ -1,25 +1,31 @@
-use std::{collections::HashMap, future::Future, path::Path, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    path::Path,
+    sync::Mutex,
+};
 
 use rmpv::Value;
-use tokio::{io::AsyncReadExt, sync::mpsc, task::JoinHandle};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::AsyncReadExt,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
+use super::channel::{Channel, ChannelCheckpoint, ChannelState};
 use super::stream::Stream;
-use bridge::Bridge;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::shell::{GuestCommand, GuestShell};
 use domain::{DomainDrive, DriveError, Fault, PROGRAMS};
-use link::link::{Link, ProtocolViolation};
-use link::splitter;
-
-/// How many messages or packets wait between two layers, each way.
-const BETWEEN_LAYERS: usize = 8;
+use link::link::ProtocolViolation;
 
 /// What a guest that starts a stream for a channel nothing recorded has done.
 const UNRECORDED: ProtocolViolation =
     ProtocolViolation("channel: A stream for an unrecorded channel");
 
 /// The guest's side of the channels: `channel.py`, and what it imports from beside it.
-const GUEST_SIDE: [(&str, &str); 4] = [
+const GUEST_SIDE: [(&str, &str); 3] = [
     ("channel.py", include_str!("channel.py")),
     (
         "link.py",
@@ -29,14 +35,10 @@ const GUEST_SIDE: [(&str, &str); 4] = [
         "splitter.py",
         include_str!("../../../primitives/link/src/splitter/splitter.py"),
     ),
-    (
-        "bridge.py",
-        include_str!("../../../primitives/bridge/src/bridge.py"),
-    ),
 ];
 
-/// The host side of every channel to one guest. Each channel has a `Bridge`, a splitter and a
-/// joiner, and a `Link` to the guest, all of its own.
+/// The host side of every channel to one guest. Each channel has a splitter and a joiner, and a
+/// `Link` to the guest, all of its own.
 pub struct Channels {
     recorded: Vec<String>,
     /// Each channel's ends for whoever opens it, until it's opened.
@@ -44,6 +46,8 @@ pub struct Channels {
     /// Where each channel's link takes its streams from, until `connect` routes the guest's
     /// streams to them.
     links: Mutex<Option<HashMap<String, mpsc::Sender<Stream>>>>,
+    checkpoints: HashMap<String, mpsc::Sender<ChannelCheckpoint>>,
+    paused: Mutex<Vec<oneshot::Sender<()>>>,
     /// The task of each layer.
     layers: Mutex<Vec<JoinHandle<()>>>,
     faults: mpsc::UnboundedSender<Fault>,
@@ -51,41 +55,69 @@ pub struct Channels {
     ended: mpsc::UnboundedReceiver<Fault>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChannelsState {
+    channels: BTreeMap<String, ChannelState>,
+}
+
 impl Channels {
     /// With a channel for each of `recorded`, and every layer of each running. A channel's link
     /// has no stream until `connect`.
-    pub fn new(recorded: Vec<String>) -> Channels {
+    pub fn new(recorded: Vec<String>, state: Option<ChannelsState>) -> Channels {
+        let mut saved = state.map(|state| state.channels);
         let (faults, ended) = mpsc::unbounded_channel();
         let mut unopened = HashMap::new();
         let mut links = HashMap::new();
+        let mut checkpoints = HashMap::new();
         let mut layers = Vec::new();
 
         for name in &recorded {
-            let (to_guest, outgoing) = checkpoint_queue::channel();
-            let (incoming, from_guest) = checkpoint_queue::channel();
-            let (to_splitter, from_bridge) = mpsc::channel(BETWEEN_LAYERS);
-            let (to_link, from_splitter) = mpsc::channel(BETWEEN_LAYERS);
-            let (to_joiner, from_link) = mpsc::channel(BETWEEN_LAYERS);
-            let (to_bridge, from_joiner) = mpsc::channel(BETWEEN_LAYERS);
+            let state = saved.as_mut().map(|saved| {
+                let state = saved.remove(name);
+                state.expect("A saved domain has the state of each of its channels")
+            });
+            let (to_guest, from_guest, channel) = Channel::open(state);
             let (routed, streams) = mpsc::channel(1);
-            let mut bridge = Bridge::new(outgoing, to_splitter, from_joiner, incoming);
-            let link = Link::new(from_splitter, to_joiner);
+            let (requested, requests) = mpsc::channel(1);
 
-            layers.push(tokio::spawn(async move { bridge.run().await }));
-            layers.push(tokio::spawn(splitter::split(from_bridge, to_link)));
-            layers.push(report(splitter::join(from_link, to_bridge), faults.clone()));
-            layers.push(report(link.run(streams), faults.clone()));
+            layers.push(report(channel.run(streams, requests), faults.clone()));
             unopened.insert(name.clone(), (to_guest, from_guest));
             links.insert(name.clone(), routed);
+            checkpoints.insert(name.clone(), requested);
         }
 
         Channels {
             recorded,
             unopened: Mutex::new(unopened),
             links: Mutex::new(Some(links)),
+            checkpoints,
+            paused: Mutex::new(Vec::new()),
             layers: Mutex::new(layers),
             faults,
             ended,
+        }
+    }
+
+    pub async fn checkpoint_and_pause(&self) -> Result<ChannelsState, Fault> {
+        let mut channels = BTreeMap::new();
+
+        for (name, checkpoints) in &self.checkpoints {
+            let (saved, state) = oneshot::channel();
+            let (resume, resumed) = oneshot::channel();
+            self.paused.lock().unwrap().push(resume);
+            let _ = checkpoints.send(ChannelCheckpoint { saved, resumed }).await;
+            let state = state
+                .await
+                .map_err(|_| Fault::Guest("channel: It ended before its checkpoint"))?;
+            channels.insert(name.clone(), state);
+        }
+
+        Ok(ChannelsState { channels })
+    }
+
+    pub fn resume(&self) {
+        for resume in self.paused.lock().unwrap().drain(..) {
+            let _ = resume.send(());
         }
     }
 

@@ -9,7 +9,6 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 
 use super::manager::WorkspaceManager;
-use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use codex::{EXEC_SERVER, ExecServerProgram};
 use domain::capabilities::list::Capabilities;
 use domain::{Domain, DomainControl, DomainSave, DriveError, Fault, PROGRAMS};
@@ -19,6 +18,7 @@ use harness_standard::WORKSPACE;
 use network_relay::NetworkRelay;
 use qemu::{QemuCheckpointState, QemuSpecification, QemuVm, Resources};
 use service_standard::{Controller, Participant, ParticipantCheckpoint};
+use tunnel::Tunnel;
 
 /// A workspace's VM.
 pub struct Workspace {
@@ -29,7 +29,7 @@ pub struct Workspace {
     archive: Option<String>,
     directory: TempDir,
     vm: Option<QemuVm>,
-    harness_tunnel: Option<(CheckpointedSender<Value>, CheckpointedReceiver<Value>)>,
+    harness_tunnel: Option<Tunnel<Value>>,
 }
 
 impl Workspace {
@@ -72,7 +72,9 @@ impl Workspace {
         .await?;
         vm.resume(at).await?;
         self.vm = Some(vm);
-        let harness_tunnel = participant_controller.tunnel(EXEC_SERVER).await;
+        let harness_tunnel = participant_controller
+            .tunnel(EXEC_SERVER, Some(checkpoint.tunnel))
+            .await;
         self.harness_tunnel = Some(harness_tunnel);
 
         Ok(())
@@ -145,7 +147,7 @@ impl Participant for Workspace {
             }
         }
 
-        let harness_tunnel = participant_controller.tunnel(EXEC_SERVER).await;
+        let harness_tunnel = participant_controller.tunnel(EXEC_SERVER, None).await;
         self.harness_tunnel = Some(harness_tunnel);
 
         Ok(())
@@ -165,18 +167,15 @@ impl Participant for Workspace {
         let exec_server = vm
             .get_capability::<ExecServerProgram>()
             .expect("A workspace VM has the exec server");
-        let (to_harness, from_harness) = self
+        let harness_tunnel = self
             .harness_tunnel
             .as_mut()
             .expect("A workspace runs once it's booted");
         let remote_checkpoint_root = loop {
             tokio::select! {
-                () = participant_controller.run() => {
-                    return Err(Fault::Tunnel("tunnel: The harness closed its tunnel"));
-                }
-                sent = from_harness.receive() => {
+                sent = harness_tunnel.from_other_end.receive() => {
                     let Some(message) = sent else {
-                        unreachable!("The bridge outlives this loop");
+                        return Err(Fault::Tunnel("tunnel: The harness closed its tunnel"));
                     };
                     let message = rmpv::ext::from_value(message)
                         .expect("The harness sends what it made from JSON");
@@ -185,7 +184,7 @@ impl Participant for Workspace {
                 message = exec_server.receive() => {
                     let message = rmpv::ext::to_value(message?)
                         .expect("A JSON value is a msgpack value");
-                    to_harness.send(message);
+                    harness_tunnel.to_other_end.send(message);
                 }
                 request = &mut checkpoint_requested => {
                     break request.expect("A checkpoint can be requested while a workspace runs");
@@ -197,11 +196,11 @@ impl Participant for Workspace {
         let domain = vm
             .checkpoint_and_pause(&remote_checkpoint_root, file_store)
             .await?;
-        let controller = participant_controller.checkpoint().await;
+        let tunnel = harness_tunnel.checkpoint().await;
         let paused_at = domain.system_time();
         let checkpoint = ParticipantCheckpoint {
             participant: domain,
-            controller,
+            tunnel,
         };
         checkpoint.put(&remote_checkpoint_root, file_store).await?;
 

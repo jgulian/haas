@@ -8,7 +8,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-checkpoint_queue.workspace = true
 codex.workspace = true
 coordinator.workspace = true
 domain.workspace = true
@@ -20,6 +19,7 @@ network_relay.workspace = true
 open_responses.workspace = true
 service_standard.workspace = true
 sessions.workspace = true
+tunnel.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true

@@ -81,7 +81,6 @@ impl RelayTask {
                 writable: true,
             };
             task.open(id, lost);
-            task.close(id);
         }
 
         tokio::spawn(task.run(commanded))
@@ -160,6 +159,19 @@ impl RelayTask {
                     id: connection,
                     port,
                 });
+            }
+            Command::Resume {
+                connection,
+                incoming,
+            } => {
+                let reading = &mut self
+                    .connections
+                    .get_mut(&connection)
+                    .expect("A resumed stream's connection was open at the save")
+                    .reading;
+                if matches!(reading, Reading::Ignored) {
+                    *reading = Reading::Stream(incoming);
+                }
             }
         }
     }

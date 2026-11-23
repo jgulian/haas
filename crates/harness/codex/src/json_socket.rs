@@ -1,5 +1,6 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
+use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::{WebSocketStream, accept_async, client_async, tungstenite::Message};
 
 use domain::Fault;
@@ -25,6 +26,16 @@ impl JsonSocket {
             .map_err(|_| Fault::Guest("WebSocket: The handshake failed"))?;
 
         Ok(JsonSocket { socket })
+    }
+
+    pub(super) async fn resume(stream: RelayStream) -> JsonSocket {
+        let socket = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+
+        JsonSocket { socket }
+    }
+
+    pub(super) fn connection(&self) -> u64 {
+        self.socket.get_ref().connection()
     }
 
     pub(super) async fn send(&mut self, message: Value) -> Result<(), Fault> {

@@ -20,7 +20,6 @@ unreachable_pub = "deny"
 async_fn_in_trait = "allow"
 
 [workspace.dependencies]
-bridge = { path = "crates/primitives/bridge" }
 channel = { path = "crates/vm/channel" }
 checkpoint_queue = { path = "crates/primitives/checkpoint_queue" }
 codex = { path = "crates/harness/codex" }

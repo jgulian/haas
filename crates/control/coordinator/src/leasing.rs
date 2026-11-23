@@ -22,7 +22,7 @@ use sessions::leases;
 use sessions::leases::{EndReason, LEASE_DURATION, LeaseTarget};
 use sessions::reads;
 use sessions::reads::RecoveryLine;
-use tunnel::{StreamFull, Tunnel, TunnelMessage};
+use tunnel::{StreamFull, Tunnel, TunnelMessage, TunnelState};
 
 const RENEW_EVERY: Duration = Duration::from_secs(LEASE_DURATION.as_secs() / 3);
 
@@ -110,12 +110,17 @@ impl Lease {
         Checkpoint::new(self, id)
     }
 
-    pub async fn open_stream<M: TunnelMessage>(&self, name: &str) -> Result<Tunnel<M>, StreamFull> {
+    pub async fn open_stream<M: TunnelMessage>(
+        &self,
+        name: &str,
+        state: Option<TunnelState<M>>,
+    ) -> Result<Tunnel<M>, StreamFull> {
         let name = format!("{}/{name}", self.metadata.session);
+        let owner = self.metadata.target.instance_id();
 
         self.worker
             .tunnels
-            .open_tunnel(&self.worker.pool, self.metadata.target.instance_id(), &name)
+            .open_tunnel(&self.worker.pool, owner, &name, state)
             .await
     }
 

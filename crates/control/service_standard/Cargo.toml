@@ -8,13 +8,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-bridge.workspace = true
-checkpoint_queue.workspace = true
 coordinator.workspace = true
 domain.workspace = true
 file_store.workspace = true
 sessions.workspace = true
-futures-util.workspace = true
+tunnel.workspace = true
 rmpv.workspace = true
 serde.workspace = true
 sqlx.workspace = true

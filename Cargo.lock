@@ -267,15 +267,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bridge"
-version = "0.1.0"
-dependencies = [
- "checkpoint_queue",
- "serde",
- "tokio",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -335,11 +326,11 @@ dependencies = [
 name = "channel"
 version = "0.1.0"
 dependencies = [
- "bridge",
  "checkpoint_queue",
  "domain",
  "link",
  "rmpv",
+ "serde",
  "socket2",
  "tokio",
 ]
@@ -985,7 +976,6 @@ name = "harness_control"
 version = "0.1.0"
 dependencies = [
  "axum",
- "checkpoint_queue",
  "codex",
  "coordinator",
  "domain",
@@ -1006,6 +996,7 @@ dependencies = [
  "tempfile",
  "testing",
  "tokio",
+ "tunnel",
 ]
 
 [[package]]
@@ -2312,18 +2303,16 @@ dependencies = [
 name = "service_standard"
 version = "0.1.0"
 dependencies = [
- "bridge",
- "checkpoint_queue",
  "coordinator",
  "domain",
  "file_store",
- "futures-util",
  "rmpv",
  "serde",
  "sessions",
  "sqlx",
  "testing",
  "tokio",
+ "tunnel",
 ]
 
 [[package]]
@@ -3004,6 +2993,7 @@ dependencies = [
 name = "tunnel"
 version = "0.1.0"
 dependencies = [
+ "checkpoint_queue",
  "futures-util",
  "link",
  "quinn",
@@ -3360,7 +3350,6 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "workspace_control"
 version = "0.1.0"
 dependencies = [
- "checkpoint_queue",
  "codex",
  "coordinator",
  "domain",
@@ -3378,6 +3367,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tunnel",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@
 the host, and runs each channel's program.
 
 `crates/vm/channel/src/lib.rs` names the layers a channel is made of. This program has the guest's
-end of each, for every channel: a `Bridge`, a `Splitter` and a `Joiner`, and a `Link`. The host
+end of each, for every channel: a `Splitter` and a `Joiner`, and a `Link`. The host
 starts it after each boot with the channels' names:
 
     python3 -B channel.py guest_tools network
@@ -17,7 +17,7 @@ of its own:
 
 `send` is thread-safe, and `receive` is called from one thread.
 
-It needs `bridge.py`, `splitter.py` and `link.py`, which are put beside it.
+It needs `splitter.py` and `link.py`, which are put beside it.
 """
 
 import importlib
@@ -25,7 +25,6 @@ import os
 import sys
 import threading
 
-from bridge import CHECKPOINT, Bridge
 from link import Link, log
 from splitter import Joiner, Splitter
 
@@ -41,7 +40,7 @@ def main(names):
     links = []
     for name in names:
         link = Link(name)
-        channel = Channel(Bridge(Splitter(link), Joiner(link)))
+        channel = Channel(Splitter(link), Joiner(link))
         program = importlib.import_module(name)
         threading.Thread(target=program.run, args=(channel,), daemon=True).start()
         links.append(link)
@@ -57,23 +56,17 @@ def main(names):
 class Channel:
     """One channel's guest end, which its program sends and receives on."""
 
-    def __init__(self, bridge):
-        self._bridge = bridge
+    def __init__(self, to_link, from_link):
+        self._to_link = to_link
+        self._from_link = from_link
 
     def send(self, message):
         """Sends `message`, anything msgpack carries."""
-        self._bridge.send(message)
+        self._to_link.put(message)
 
     def receive(self):
-        """The host's next message, waiting for it.
-
-        When the host checkpoints, this end checkpoints with it before waiting on. It saves
-        nothing of its own, since a checkpoint of the VM keeps this program's memory."""
-        while True:
-            message = self._bridge.receive()
-            if message is not CHECKPOINT:
-                return message
-            self._bridge.checkpoint()
+        """The host's next message, waiting for it."""
+        return self._from_link.get()
 
 
 if __name__ == "__main__":

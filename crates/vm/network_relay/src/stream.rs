@@ -36,6 +36,10 @@ impl RelayStream {
         (stream, incoming)
     }
 
+    pub fn connection(&self) -> u64 {
+        self.connection
+    }
+
     fn close(&mut self) {
         if !self.closed {
             self.closed = true;

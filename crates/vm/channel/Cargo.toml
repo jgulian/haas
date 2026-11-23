@@ -8,10 +8,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-bridge.workspace = true
 checkpoint_queue.workspace = true
 domain.workspace = true
 link.workspace = true
 rmpv.workspace = true
+serde.workspace = true
 socket2.workspace = true
 tokio.workspace = true

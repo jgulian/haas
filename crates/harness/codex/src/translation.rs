@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const NAMESPACE_SEPARATOR: &str = "__";
@@ -12,7 +12,7 @@ const NAMESPACE_SEPARATOR: &str = "__";
 pub(super) type CodexTools = HashMap<String, CodexTool>;
 
 /// How Codex names and calls one of its tools.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CodexTool {
     namespace: Option<String>,
     name: String,

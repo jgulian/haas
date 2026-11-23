@@ -20,6 +20,15 @@ pub trait Harness: Sized {
 
     async fn start(setup: &HarnessConfiguration, vm: &impl Domain) -> Result<Self, HarnessFault>;
 
+    /// Makes the harness that was saved as `state`, in the restored `vm`.
+    ///
+    /// The implementor is responsible for the requests it made that weren't answered at the save,
+    /// so whoever runs the harness keeps none of them:
+    /// - It makes each unanswered [`FromHarness::ModelCall`] again once it runs, with the same
+    ///   `call`.
+    /// - It keeps its [`FromHarness::ToCapability`] messages consistent with what its capability
+    ///   was already sent, so it sends one again only if its capability doesn't keep it across a
+    ///   restore.
     async fn restore(state: Self::State, vm: &impl Domain) -> Result<Self, HarnessFault>;
 
     async fn run(

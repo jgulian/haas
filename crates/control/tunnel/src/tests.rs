@@ -1,3 +1,4 @@
+use super::Tunnel;
 use super::manager::TunnelManager;
 
 #[tokio::test]
@@ -6,12 +7,12 @@ async fn a_message_reaches_the_other_end() {
     let (certificate, key) = testing::tunnel_certificate();
     let listening = TunnelManager::bind(None, &certificate, &key);
     let opening = TunnelManager::bind(None, &certificate, &key);
-    let mut listened = listening.listen("tools");
-    let opened = opening.open(listening.address(), "tools");
+    let mut listened = Tunnel::new(listening.listen("tools"));
+    let mut opened = Tunnel::new(opening.open(listening.address(), "tools"));
 
     // Execution
-    opened.to_other_end.send("hello".to_string()).await.unwrap();
-    let heard: String = listened.from_other_end.recv().await.unwrap();
+    opened.to_other_end.send("hello".to_string());
+    let heard: String = listened.from_other_end.receive().await.unwrap();
 
     // Checks
     assert_eq!(heard, "hello");
@@ -23,22 +24,14 @@ async fn messages_go_both_ways() {
     let (certificate, key) = testing::tunnel_certificate();
     let listening = TunnelManager::bind(None, &certificate, &key);
     let opening = TunnelManager::bind(None, &certificate, &key);
-    let mut listened = listening.listen("tools");
-    let mut opened = opening.open(listening.address(), "tools");
+    let mut listened = Tunnel::new(listening.listen("tools"));
+    let mut opened = Tunnel::new(opening.open(listening.address(), "tools"));
 
     // Execution
-    opened
-        .to_other_end
-        .send("to the listener".to_string())
-        .await
-        .unwrap();
-    listened
-        .to_other_end
-        .send("to the opener".to_string())
-        .await
-        .unwrap();
-    let heard_by_listener: String = listened.from_other_end.recv().await.unwrap();
-    let heard_by_opener: String = opened.from_other_end.recv().await.unwrap();
+    opened.to_other_end.send("to the listener".to_string());
+    listened.to_other_end.send("to the opener".to_string());
+    let heard_by_listener: String = listened.from_other_end.receive().await.unwrap();
+    let heard_by_opener: String = opened.from_other_end.receive().await.unwrap();
 
     // Checks
     assert_eq!(heard_by_listener, "to the listener");
@@ -51,21 +44,21 @@ async fn messages_arrive_once_and_in_order_across_a_reconnect() {
     let (certificate, key) = testing::tunnel_certificate();
     let listening = TunnelManager::bind(None, &certificate, &key);
     let opening = TunnelManager::bind(None, &certificate, &key);
-    let mut listened = listening.listen("tools");
-    let mut opened = opening.open(listening.address(), "tools");
-    opened.to_other_end.send(1u64).await.unwrap();
-    let first: u64 = listened.from_other_end.recv().await.unwrap();
+    let mut listened = Tunnel::new(listening.listen("tools"));
+    let mut opened = Tunnel::new(opening.open(listening.address(), "tools"));
+    opened.to_other_end.send(1u64);
+    let first: u64 = listened.from_other_end.receive().await.unwrap();
 
     // Execution
-    opened.to_other_end.send(2u64).await.unwrap();
+    opened.to_other_end.send(2u64);
     let closed = opening.connections.lock().unwrap()[&listening.address()].clone();
     closed.close(0u32.into(), b"test");
-    opened.to_other_end.send(3u64).await.unwrap();
-    listened.to_other_end.send(4u64).await.unwrap();
+    opened.to_other_end.send(3u64);
+    listened.to_other_end.send(4u64);
 
-    let second: u64 = listened.from_other_end.recv().await.unwrap();
-    let third: u64 = listened.from_other_end.recv().await.unwrap();
-    let fourth: u64 = opened.from_other_end.recv().await.unwrap();
+    let second: u64 = listened.from_other_end.receive().await.unwrap();
+    let third: u64 = listened.from_other_end.receive().await.unwrap();
+    let fourth: u64 = opened.from_other_end.receive().await.unwrap();
     let reconnected = opening.connections.lock().unwrap()[&listening.address()].clone();
 
     // Checks

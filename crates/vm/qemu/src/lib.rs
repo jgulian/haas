@@ -29,7 +29,7 @@ use self::{
     vsock::VsockListener,
 };
 use ::disk::Drive;
-use channel::Channels;
+use channel::{Channels, ChannelsState};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::capabilities::list::{Capabilities, CapabilitiesSave};
 use domain::capabilities::{Capability, SetupKind};
@@ -71,6 +71,7 @@ struct RunningQemu {
 pub struct QemuCheckpointState {
     paused_at: SystemTime,
     capabilities: CapabilitiesSave,
+    channels: ChannelsState,
 }
 
 impl QemuVm {
@@ -146,7 +147,7 @@ impl Domain for QemuVm {
         capabilities.setup(SetupKind::Startup(&mut drive), &mut specification)?;
         Channels::setup(&mut drive)?;
         let control = QemuControl {
-            channels: Arc::new(Channels::new(specification.channels.clone())),
+            channels: Arc::new(Channels::new(specification.channels.clone(), None)),
             drive,
         };
         capabilities.attach(None, &control);
@@ -185,7 +186,10 @@ impl Domain for QemuVm {
 
         capabilities.setup(SetupKind::Recover(&state.capabilities), &mut specification)?;
         let control = QemuControl {
-            channels: Arc::new(Channels::new(specification.channels.clone())),
+            channels: Arc::new(Channels::new(
+                specification.channels.clone(),
+                Some(state.channels.clone()),
+            )),
             drive: Drive::new(disk.clone()),
         };
         capabilities.attach(Some(&state.capabilities), &control);
@@ -304,6 +308,7 @@ impl Domain for QemuVm {
         let mut state = self.state.lock().await;
         let running = state.running();
 
+        let channels = self.control.channels.checkpoint_and_pause().await?;
         running.qmp.execute(Stop {}).await?;
         let paused_at = SystemTime::now();
         let devices = self.directory.join("devices");
@@ -330,6 +335,7 @@ impl Domain for QemuVm {
         Ok(QemuCheckpointState {
             paused_at,
             capabilities: self.capabilities.save(),
+            channels,
         })
     }
 
@@ -338,6 +344,7 @@ impl Domain for QemuVm {
         let mut state = self.state.lock().await;
         let running = state.running();
         running.qmp.execute(Cont {}).await?;
+        self.control.channels.resume();
 
         let mut shell = running.shell.lock().await;
 

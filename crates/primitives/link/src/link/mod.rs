@@ -84,30 +84,57 @@ pub struct Link<S> {
     incoming: mpsc::Sender<Vec<u8>>,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct LinkState {
+    acked: u64,
+    unacked: VecDeque<Vec<u8>>,
+    received: u64,
+    undelivered: VecDeque<Vec<u8>>,
+}
+
 impl<S: AsyncRead + AsyncWrite> Link<S> {
     /// A link before its first stream. It sends the other end the packets from `outgoing`, each
     /// at most `MAX_PACKET` bytes, and puts the other end's on `incoming`.
-    pub fn new(outgoing: mpsc::Receiver<Vec<u8>>, incoming: mpsc::Sender<Vec<u8>>) -> Link<S> {
+    pub fn new(
+        state: Option<LinkState>,
+        outgoing: mpsc::Receiver<Vec<u8>>,
+        incoming: mpsc::Sender<Vec<u8>>,
+    ) -> Link<S> {
+        let state = state.unwrap_or_default();
+
         Link {
             reader: None,
             writer: None,
             outbox: Vec::new(),
             handshaken: false,
-            acked: 0,
-            unacked: VecDeque::new(),
-            received: 0,
+            acked: state.acked,
+            unacked: state.unacked,
+            received: state.received,
             read: 0,
             advertised: 0,
-            undelivered: VecDeque::new(),
+            undelivered: state.undelivered,
             outgoing,
             incoming,
+        }
+    }
+
+    pub fn checkpoint(&mut self) -> LinkState {
+        while let Ok(packet) = self.outgoing.try_recv() {
+            self.number(packet);
+        }
+
+        LinkState {
+            acked: self.acked,
+            unacked: self.unacked.clone(),
+            received: self.received,
+            undelivered: self.undelivered.clone(),
         }
     }
 
     /// Moves packets over the newest of `streams`, until the other end breaks the protocol or
     /// nothing takes from `incoming` anymore. It's also over once its stream ended and `streams`
     /// has no more, and by then `incoming` has every packet it took from the other end.
-    pub async fn run(mut self, mut streams: mpsc::Receiver<S>) -> Result<(), ProtocolViolation> {
+    pub async fn run(&mut self, streams: &mut mpsc::Receiver<S>) -> Result<(), ProtocolViolation> {
         let mut more_streams = true;
 
         loop {
