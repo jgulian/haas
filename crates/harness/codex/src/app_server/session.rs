@@ -1,4 +1,5 @@
-use std::{collections::VecDeque, mem};
+use std::collections::VecDeque;
+use std::mem;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,10 +11,11 @@ use domain::Fault;
 use harness::{AgentEvent, HarnessCapability, UserMessage};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
 
-/// The host's side of the agent's Codex session: its thread, the [`Client`] of the app server in
-/// the guest, and the turn running there. It's driven by events, one at a time, and never waits
-/// for the guest within one, so the capability's hooks can hand it each event as it comes. It's
-/// plain data, saved whole between events, so it matches the guest's app server in any
+/// The host's side of the agent's Codex session: its thread, the [`Client`] of
+/// the app server in the guest, and the turn running there. It's driven by
+/// events, one at a time, and never waits for the guest within one, so the
+/// capability's hooks can hand it each event as it comes. It's plain data,
+/// saved whole between events, so it matches the guest's app server in any
 /// checkpoint.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Session {
@@ -25,16 +27,16 @@ pub(super) struct Session {
     phase: Phase,
     /// The user messages the turn hasn't taken yet, oldest first.
     waiting: VecDeque<UserMessage>,
-    /// The steers the turn refused because it was ending, in the order they were sent. They go
-    /// before the waiting messages once it has ended.
+    /// The steers the turn refused because it was ending, in the order they
+    /// were sent. They go before the waiting messages once it has ended.
     refused: Vec<String>,
 }
 
 /// Where the agent is in its turns.
 #[derive(Clone, Default, Serialize, Deserialize)]
 enum Phase {
-    /// The app server is starting, from a boot until its thread is open. The agent is in it
-    /// before its first boot too.
+    /// The app server is starting, from a boot until its thread is open. The
+    /// agent is in it before its first boot too.
     #[default]
     Opening,
     /// No turn is running.
@@ -43,8 +45,8 @@ enum Phase {
     Starting,
     /// Turn `turn` is running and takes steers and interrupts.
     Running { turn: String },
-    /// Turn `turn` is running and takes no more user messages: it was interrupted, or it refused
-    /// a steer because it was ending.
+    /// Turn `turn` is running and takes no more user messages: it was
+    /// interrupted, or it refused a steer because it was ending.
     Stopping { turn: String },
     /// The turn ended, and a steer sent to it is unanswered.
     Ending,
@@ -53,23 +55,24 @@ enum Phase {
 }
 
 impl Session {
-    /// Starts the client on the app server a boot just launched: the client starts over, since
-    /// the app server is a new process, and initializes it. The thread is opened when it's
-    /// initialized.
+    /// Starts the client on the app server a boot just launched: the client
+    /// starts over, since the app server is a new process, and initializes
+    /// it. The thread is opened when it's initialized.
     pub(super) fn on_boot(&mut self, control: &Control) {
         self.client = Client::default();
         self.phase = Phase::Opening;
         self.client.initialize(control);
     }
 
-    /// Takes a user message from the harness. It's handed to the turn now if the turn takes
-    /// messages, and after the messages that came before it.
+    /// Takes a user message from the harness. It's handed to the turn now if
+    /// the turn takes messages, and after the messages that came before it.
     pub(super) fn on_user_message(&mut self, control: &Control, message: UserMessage) {
         self.waiting.push_back(message);
         self.hand_over_waiting(control);
     }
 
-    /// Takes one JSON-RPC message from the app server, read by [`Client::on_message`].
+    /// Takes one JSON-RPC message from the app server, read by
+    /// [`Client::on_message`].
     pub(super) fn on_app_server_message(
         &mut self,
         control: &Control,
@@ -86,10 +89,12 @@ impl Session {
         }
     }
 
-    /// Moves on when the app server answers `request`. An opened thread makes the agent ready,
-    /// and a steer the turn refused waits for the next turn. Once the ended turn's steers are
-    /// answered and the thread's turns are read, the waiting messages are handed over; if none
-    /// starts a turn, the agent tells the harness its turn ended, with all its history.
+    /// Moves on when the app server answers `request`. An opened thread makes
+    /// the agent ready, and a steer the turn refused waits for the next
+    /// turn. Once the ended turn's steers are answered and the thread's
+    /// turns are read, the waiting messages are handed over; if none starts
+    /// a turn, the agent tells the harness its turn ended, with all its
+    /// history.
     fn on_answer(
         &mut self,
         control: &Control,
@@ -145,8 +150,8 @@ impl Session {
         Ok(())
     }
 
-    /// Follows the turn the agent started: it runs from `turn/started`, and ends at
-    /// `turn/completed`, whether it finished or was interrupted.
+    /// Follows the turn the agent started: it runs from `turn/started`, and
+    /// ends at `turn/completed`, whether it finished or was interrupted.
     fn on_notification(&mut self, control: &Control, notification: ServerMessage) {
         match notification {
             ServerMessage::TurnStarted { params } => {
@@ -170,17 +175,18 @@ impl Session {
         }
     }
 
-    /// Makes the agent, whose thread is open, ready: the harness is told, and the messages that
-    /// waited for the thread are handed over.
+    /// Makes the agent, whose thread is open, ready: the harness is told, and
+    /// the messages that waited for the thread are handed over.
     fn become_ready(&mut self, control: &Control) {
         self.phase = Phase::Idle;
         tell_harness(control, AgentEvent::Ready);
         self.hand_over_waiting(control);
     }
 
-    /// Hands the waiting messages, oldest first, to the turn for as long as it takes them. An
-    /// idle agent starts a turn with a steer and drops an interrupt. A running turn is steered
-    /// or interrupted. Interrupting waits for `turn/started`, before which Codex has no turn to
+    /// Hands the waiting messages, oldest first, to the turn for as long as it
+    /// takes them. An idle agent starts a turn with a steer and drops an
+    /// interrupt. A running turn is steered or interrupted. Interrupting
+    /// waits for `turn/started`, before which Codex has no turn to
     /// interrupt.
     fn hand_over_waiting(&mut self, control: &Control) {
         while matches!(self.phase, Phase::Idle | Phase::Running { .. })
@@ -208,8 +214,9 @@ impl Session {
         }
     }
 
-    /// Reads the thread's turns once the ended turn's steers are all answered, since a steer
-    /// the turn refused has to start the next turn before the agent can report its turn ended.
+    /// Reads the thread's turns once the ended turn's steers are all answered,
+    /// since a steer the turn refused has to start the next turn before the
+    /// agent can report its turn ended.
     fn read_turns_once_steers_answered(&mut self, control: &Control) {
         if matches!(self.phase, Phase::Ending) && !self.client.steering() {
             let thread = self

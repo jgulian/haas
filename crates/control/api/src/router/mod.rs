@@ -9,10 +9,9 @@ mod unfreeze_session;
 
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::FromRef;
 use axum::http::StatusCode;
-use axum::routing;
+use axum::{Router, routing};
 use sqlx::PgPool;
 
 use add_instance::add_instance;
@@ -26,8 +25,8 @@ use freeze_session::freeze_session;
 use restore_session::restore_session;
 use unfreeze_session::unfreeze_session;
 
-/// What the coordinator's routes take their services from, each handler taking each service as
-/// its own `State`.
+/// What the coordinator's routes take their services from, each handler taking
+/// each service as its own `State`.
 struct CoordinatorRoutesState<F> {
     /// The coordinator every route calls.
     coordinator: CoordinatorClient,
@@ -56,8 +55,9 @@ impl<F> FromRef<CoordinatorRoutesState<F>> for Arc<F> {
     }
 }
 
-/// The API's routes: `coordinator`'s calls under `/coordinator`, with restores copying files in
-/// `file_store`, and the harness's routes over `pool` ([`harness::router`]) under `/harness`.
+/// The API's routes: `coordinator`'s calls under `/coordinator`, with restores
+/// copying files in `file_store`, and the harness's routes over `pool`
+/// ([`harness::router`]) under `/harness`.
 pub async fn router<F: FileStore + 'static>(
     coordinator: CoordinatorClient,
     file_store: Arc<F>,
@@ -94,8 +94,9 @@ pub async fn router<F: FileStore + 'static>(
         .nest("/harness", harness::router(pool).await)
 }
 
-/// The status a call failing with `error` answers with: a 404 when its session or instance isn't
-/// there, and a 409 when its session's state doesn't allow the call.
+/// The status a call failing with `error` answers with: a 404 when its session
+/// or instance isn't there, and a 409 when its session's state doesn't allow
+/// the call.
 fn session_error_status(error: SessionError) -> StatusCode {
     match error {
         SessionError::NotFound => StatusCode::NOT_FOUND,

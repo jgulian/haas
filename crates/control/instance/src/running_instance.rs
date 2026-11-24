@@ -3,10 +3,8 @@ use std::sync::Arc;
 use coordinator::{InstanceCommand, InstanceHandle};
 use file_store::FileStore;
 use instance_config::InstanceConfig;
-use tokio::{
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::Instance;
 
@@ -20,8 +18,8 @@ pub(crate) struct RunningInstance {
 }
 
 impl RunningInstance {
-    /// Spawns a task that creates or restores `instance_id`, reaches `barrier` once that is done,
-    /// and processes commands forwarded to it.
+    /// Spawns a task that creates or restores `instance_id`, reaches `barrier`
+    /// once that is done, and processes commands forwarded to it.
     pub(crate) fn spawn<F: FileStore + 'static>(
         instance_id: usize,
         config: InstanceConfig,
@@ -48,8 +46,8 @@ impl RunningInstance {
         }
     }
 
-    /// Starts running the instance, creating a stop channel that pauses it on the next control
-    /// command.
+    /// Starts running the instance, creating a stop channel that pauses it on
+    /// the next control command.
     pub(crate) fn run(&mut self, instance_id: usize, command: InstanceCommand) {
         let (stop_tx, stop_rx) = oneshot::channel();
         assert!(
@@ -59,7 +57,8 @@ impl RunningInstance {
         let _ = self.commands.send((command, Some(stop_rx)));
     }
 
-    /// Signals any active run loop to pause and forwards `command` to the instance task.
+    /// Signals any active run loop to pause and forwards `command` to the
+    /// instance task.
     pub(crate) fn pause_and_save(&mut self, command: InstanceCommand) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -67,8 +66,8 @@ impl RunningInstance {
         let _ = self.commands.send((command, None));
     }
 
-    /// Signals any active run loop to stop, closes the command channel, and waits for the task to
-    /// finish.
+    /// Signals any active run loop to stop, closes the command channel, and
+    /// waits for the task to finish.
     pub(crate) async fn stop(mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -80,7 +79,8 @@ impl RunningInstance {
     }
 }
 
-/// Drives a single instance's lifecycle in its own task, receiving commands from [`crate::manage`].
+/// Drives a single instance's lifecycle in its own task, receiving commands
+/// from [`crate::manage`].
 async fn run_instance<F: FileStore>(
     instance_id: usize,
     config: InstanceConfig,

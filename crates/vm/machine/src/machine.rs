@@ -1,11 +1,9 @@
-use std::{
-    any::Any,
-    collections::BTreeMap,
-    future::pending,
-    path::Path,
-    sync::{Arc, Mutex as StdMutex},
-    time::SystemTime,
-};
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::future::pending;
+use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::SystemTime;
 
 use rmpv::Value;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -22,7 +20,8 @@ use stream::Stream;
 pub(crate) struct MachineState<D: Domain> {
     pub(crate) vm: D,
     pub(crate) capabilities: Vec<(&'static str, Arc<dyn Capability>)>,
-    /// Saved state waiting for each capability to be added after [`Machine::restore`].
+    /// Saved state waiting for each capability to be added after
+    /// [`Machine::restore`].
     pub(crate) saved_capabilities: Option<BTreeMap<String, Value>>,
     pub(crate) channel: Option<Channel>,
     pub(crate) streams: Option<mpsc::Receiver<Stream>>,
@@ -82,7 +81,8 @@ impl<D: Domain> Machine<D> {
         })
     }
 
-    /// The VM restored from `save`, as [`Domain::restore`] does, with its channel as it was saved.
+    /// The VM restored from `save`, as [`Domain::restore`] does, with its
+    /// channel as it was saved.
     pub async fn restore(
         id: usize,
         specification: D::Specification,
@@ -131,9 +131,9 @@ impl<D: Domain> Machine<D> {
         })
     }
 
-    /// Registers capability `C` on this machine, loading it from `state` and preparing it on a
-    /// created VM or loading its saved state on a restored VM. Each capability name may be added
-    /// once.
+    /// Registers capability `C` on this machine, loading it from `state` and
+    /// preparing it on a created VM or loading its saved state on a
+    /// restored VM. Each capability name may be added once.
     pub async fn add_capability<C: Capability>(&self, state: Value) -> Result<(), Fault> {
         let name = C::name();
         let saved = {
@@ -170,8 +170,8 @@ impl<D: Domain> Machine<D> {
         Ok(())
     }
 
-    /// Boots the VM, as [`Domain::boot`] does, then starts the guest's side of the channel and
-    /// each registered capability.
+    /// Boots the VM, as [`Domain::boot`] does, then starts the guest's side of
+    /// the channel and each registered capability.
     pub async fn boot(&self, at: SystemTime) -> Result<(), Fault> {
         let capabilities = {
             let mut state = self.state().lock().await;
@@ -191,8 +191,8 @@ impl<D: Domain> Machine<D> {
         Ok(())
     }
 
-    /// Checkpoints the channel and outgoing capability messages, then pauses the VM, as
-    /// [`Domain::checkpoint_and_pause`] does.
+    /// Checkpoints the channel and outgoing capability messages, then pauses
+    /// the VM, as [`Domain::checkpoint_and_pause`] does.
     pub async fn checkpoint_and_pause(
         &self,
         remote_checkpoint_root: &str,
@@ -276,8 +276,9 @@ impl<D: Domain> Machine<D> {
         Control::new(&self.state, C::name())
     }
 
-    /// Drives the guest channel and dispatches guest messages, capability messages, and checkpoint
-    /// requests until `stop` fires or a fault occurs.
+    /// Drives the guest channel and dispatches guest messages, capability
+    /// messages, and checkpoint requests until `stop` fires or a fault
+    /// occurs.
     pub async fn run(
         &self,
         mut stop: oneshot::Receiver<()>,
@@ -421,7 +422,8 @@ impl<D: Domain> Machine<D> {
             .await
     }
 
-    /// Stops the VM, as [`Domain::shutdown`] does, and resets its guest channel for the next boot.
+    /// Stops the VM, as [`Domain::shutdown`] does, and resets its guest channel
+    /// for the next boot.
     pub async fn shutdown(&self, forceful: bool) -> Result<(), Fault> {
         let mut state = self.state().lock().await;
         state.vm.shutdown(forceful).await?;
@@ -437,8 +439,10 @@ impl<D: Domain> Machine<D> {
 
 /// Creates [`PROGRAMS`] on `drive`, failing only on a full disk.
 fn create_programs_directory(drive: &mut dyn DomainDrive) -> Result<(), Fault> {
-    drive.create_directory(Path::new(PROGRAMS)).map_err(|error| match error {
-        DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for the channels"),
-        error => panic!("Creating the programs directory only fails on a full disk: {error:?}"),
-    })
+    drive
+        .create_directory(Path::new(PROGRAMS))
+        .map_err(|error| match error {
+            DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for the channels"),
+            error => panic!("Creating the programs directory only fails on a full disk: {error:?}"),
+        })
 }

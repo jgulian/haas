@@ -3,8 +3,9 @@ use sqlx::types::Json;
 
 use super::HistoryEntry;
 
-/// Adds `entries` after `agent`'s entries in `history_entries`, one row per entry in order, and
-/// notifies `agent_history_changed` with the agent's session.
+/// Adds `entries` after `agent`'s entries in `history_entries`, one row per
+/// entry in order, and notifies `agent_history_changed` with the agent's
+/// session.
 pub(crate) async fn add_history_entries(pool: &PgPool, agent: i64, entries: &[HistoryEntry]) {
     sqlx::query(
         "WITH agent AS (

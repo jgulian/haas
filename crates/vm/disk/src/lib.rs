@@ -1,19 +1,21 @@
 mod debugfs;
 mod drive;
 
-use std::{fs::File, io, os::unix::fs::FileExt, path::Path};
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 
-use rustix::{
-    fs::{SeekFrom, ioctl_ficlone, seek},
-    io::Errno,
-};
+use rustix::fs::{SeekFrom, ioctl_ficlone, seek};
+use rustix::io::Errno;
 
 pub use self::drive::Drive;
 use domain::Fault;
 
-// File system utilities: copying a file the way `cp --reflink=auto --sparse=always` does, as a
-// reflink where the file system allows and otherwise keeping the source's holes. Nothing we
-// depend on does this: std's `fs::copy` uses `copy_file_range`, which writes holes out as zeros.
+// File system utilities: copying a file the way `cp --reflink=auto
+// --sparse=always` does, as a reflink where the file system allows and
+// otherwise keeping the source's holes. Nothing we depend on does this: std's
+// `fs::copy` uses `copy_file_range`, which writes holes out as zeros.
 
 /// How much of a file is copied at once.
 const CHUNK: usize = 1024 * 1024;
@@ -36,8 +38,8 @@ pub fn copy_file(source: &Path, target: &Path) -> Result<(), Fault> {
     copy_data(&from, &to).map_err(|_| Fault::Domain("copy: Copying the data failed"))
 }
 
-/// Writes what `from` holds into `to` at the same offsets, skipping `from`'s holes, which `to`
-/// already reads as zeros.
+/// Writes what `from` holds into `to` at the same offsets, skipping `from`'s
+/// holes, which `to` already reads as zeros.
 fn copy_data(from: &File, to: &File) -> io::Result<()> {
     let length = from.metadata()?.len();
     let mut buffer = vec![0; CHUNK];

@@ -246,8 +246,11 @@ async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
     )
     .await;
 
-    let (exit, _) =
-        run_command(&mut instance, &["sh", "-c", "echo persisted > /root/note.txt"]).await;
+    let (exit, _) = run_command(
+        &mut instance,
+        &["sh", "-c", "echo persisted > /root/note.txt"],
+    )
+    .await;
     assert_eq!(exit, 0);
 
     instance

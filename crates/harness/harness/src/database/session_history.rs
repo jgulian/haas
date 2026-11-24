@@ -3,8 +3,8 @@ use sqlx::types::Json;
 
 use super::HistoryEntry;
 
-/// The entries of `session`'s agent from `history_entries`, oldest first, which is empty until
-/// its history is first set.
+/// The entries of `session`'s agent from `history_entries`, oldest first, which
+/// is empty until its history is first set.
 pub(crate) async fn session_history(pool: &PgPool, session: i64) -> Vec<HistoryEntry> {
     let entries: Vec<Json<HistoryEntry>> =
         sqlx::query_scalar("SELECT entry FROM history_entries WHERE session = $1 ORDER BY id")

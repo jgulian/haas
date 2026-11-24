@@ -1,4 +1,5 @@
-use std::{any::type_name, path::Path};
+use std::any::type_name;
+use std::path::Path;
 
 use async_trait::async_trait;
 use rmpv::Value;
@@ -12,12 +13,12 @@ use machine::{Capability, CapabilityAddress, Control, MessageTarget};
 const CHANNEL: &str = "network";
 const SCRIPT: &[u8] = include_bytes!("relay.py");
 
-/// Host end of the `network` capability, forwarding stream packets between the guest's `network`
-/// channel and peer machines' `NetworkRelay` capabilities.
+/// Host end of the `network` capability, forwarding stream packets between the
+/// guest's `network` channel and peer machines' `NetworkRelay` capabilities.
 ///
-/// Eventually it will probably make sense to use `smoltcp` (or similar) to build the network stack
-/// by hand if that is better for performance; that would mainly add the needed guest/VM network
-/// setup in `on_prepare`.
+/// Eventually it will probably make sense to use `smoltcp` (or similar) to
+/// build the network stack by hand if that is better for performance; that
+/// would mainly add the needed guest/VM network setup in `on_prepare`.
 pub struct NetworkRelay {
     config: NetworkRelayConfig,
     control: Control,
@@ -102,9 +103,7 @@ impl Capability for NetworkRelay {
                 ..
             } => {
                 if !self.config.allows_machine(*machine) {
-                    return Err(Fault::Guest(
-                        "network: A packet to an unconfigured machine",
-                    ));
+                    return Err(Fault::Guest("network: A packet to an unconfigured machine"));
                 }
             }
             Packet::Data {
@@ -133,8 +132,10 @@ impl Capability for NetworkRelay {
         let mut packet: Packet = rmpv::ext::from_value(message)
             .expect("A capability message to NetworkRelay is a Packet");
         packet.set_machine(from.machine);
-        self.control
-            .send_message(MessageTarget::Channel(CHANNEL.to_owned()), packet.to_value());
+        self.control.send_message(
+            MessageTarget::Channel(CHANNEL.to_owned()),
+            packet.to_value(),
+        );
 
         Ok(())
     }

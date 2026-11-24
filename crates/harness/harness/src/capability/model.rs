@@ -1,5 +1,5 @@
-//! Handles Open Responses model requests arriving at [`MODEL_PATH`] using the configured
-//! [`ModelRequestHandler`].
+//! Handles Open Responses model requests arriving at [`MODEL_PATH`] using the
+//! configured [`ModelRequestHandler`].
 
 use std::future::Future;
 
@@ -11,8 +11,8 @@ use domain::Fault;
 
 pub const MODEL_PATH: &str = "/v1/";
 
-/// Parses a model request from `body` via `T`, and gives the future that executes it via
-/// `handler` and answers it.
+/// Parses a model request from `body` via `T`, and gives the future that
+/// executes it via `handler` and answers it.
 pub(crate) fn handle_request<T: ModelTranslator>(
     client: Client,
     handler: ModelRequestHandler,

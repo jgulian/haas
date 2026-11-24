@@ -1,7 +1,8 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 
-use super::{super::FileStore, LocalFileStore};
+use super::super::FileStore;
+use super::LocalFileStore;
 
 #[tokio::test]
 async fn a_put_file_is_fetched_whole_listed_under_its_prefix_and_gone_once_deleted() {

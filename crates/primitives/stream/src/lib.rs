@@ -1,21 +1,21 @@
 //! A connected stream socket, which is what a guest's link runs over.
 
-use std::{
-    io::{self, Read, Write},
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll, ready},
-};
+use std::io::{self, Read, Write};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
 use socket2::Socket;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, unix::AsyncFd};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// A connected, non-blocking stream socket, such as a vsock connection, as the runtime's reader
-/// and writer.
+/// A connected, non-blocking stream socket, such as a vsock connection, as the
+/// runtime's reader and writer.
 pub struct Stream(AsyncFd<Arc<Socket>>);
 
 impl Stream {
-    /// The socket is shared, so that whoever made the stream can still shut it down.
+    /// The socket is shared, so that whoever made the stream can still shut it
+    /// down.
     pub fn new(socket: Arc<Socket>) -> Stream {
         Stream(AsyncFd::new(socket).expect("A non-blocking socket registers with the runtime"))
     }

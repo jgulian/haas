@@ -1,4 +1,5 @@
-use std::{path::Path, sync::Mutex};
+use std::path::Path;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use rmpv::Value;
@@ -18,8 +19,8 @@ pub struct GuestTools {
 }
 
 impl GuestTools {
-    /// Starts `command` in the guest as root without waiting for it to exit, returning its command
-    /// ID or why the guest refused to start it.
+    /// Starts `command` in the guest as root without waiting for it to exit,
+    /// returning its command ID or why the guest refused to start it.
     pub async fn start(&self, command: &[&str]) -> Result<u64, Refused> {
         assert!(!command.is_empty(), "A command names its program");
         let (id, receiver) = self.state.lock().unwrap().allocate_start();
@@ -34,9 +35,9 @@ impl GuestTools {
         Ok(id)
     }
 
-    /// Sends `stdin` to command `id` and returns any output produced so far. When
-    /// `wait_for_completion` is true, waits for the guest's completion signal and drains output
-    /// until the exit code arrives.
+    /// Sends `stdin` to command `id` and returns any output produced so far.
+    /// When `wait_for_completion` is true, waits for the guest's completion
+    /// signal and drains output until the exit code arrives.
     pub async fn io(
         &self,
         id: u64,
@@ -74,7 +75,8 @@ impl GuestTools {
         Ok(response)
     }
 
-    /// Runs `command` with `stdin` until it exits, returning its exit code and combined output.
+    /// Runs `command` with `stdin` until it exits, returning its exit code and
+    /// combined output.
     pub async fn run(&self, command: &[&str], stdin: &[u8]) -> Result<(i32, Vec<u8>), Refused> {
         let id = self.start(command).await?;
         let io = self.io(id, stdin, true).await?;
@@ -85,8 +87,8 @@ impl GuestTools {
         ))
     }
 
-    /// Registers an in-flight `io` request for command `id`, sends it to the guest, and waits for
-    /// the guest's `io` reply.
+    /// Registers an in-flight `io` request for command `id`, sends it to the
+    /// guest, and waits for the guest's `io` reply.
     async fn send_io(&self, id: u64, stdin: &[u8]) -> Result<Io, Refused> {
         let receiver = self.state.lock().unwrap().register_io(id);
         let request = messages::io_request(id, stdin);

@@ -24,8 +24,9 @@ use crate::database::leases::EndReason;
 use crate::database::{barriers, checkpoints, leases, reads, workers};
 use crate::instance_handle::{InstanceEvent, InstanceHandle};
 
-/// What a worker offers: the instances it runs at once, and how its tunnels to other workers
-/// listen and prove who they are. Its fields are also a worker's command-line options.
+/// What a worker offers: the instances it runs at once, and how its tunnels to
+/// other workers listen and prove who they are. Its fields are also a worker's
+/// command-line options.
 #[derive(Args)]
 pub struct WorkerConfig {
     /// How many Firecracker instances the worker runs at once.
@@ -39,8 +40,8 @@ pub struct WorkerConfig {
     pub qemu_cpus: usize,
 
     // Tunnel arguments
-    /// The address the worker's tunnels listen on. Without it, they listen on a free port of
-    /// 127.0.0.1.
+    /// The address the worker's tunnels listen on. Without it, they listen on a
+    /// free port of 127.0.0.1.
     #[arg(
         id = "tunnel_address",
         long = "tunnel-address",
@@ -48,7 +49,8 @@ pub struct WorkerConfig {
         value_name = "ADDRESS"
     )]
     pub address: Option<SocketAddr>,
-    /// The PEM file of the certificate every worker's tunnels present and trust.
+    /// The PEM file of the certificate every worker's tunnels present and
+    /// trust.
     #[arg(
         id = "tunnel_certificate",
         long = "tunnel-certificate",
@@ -259,9 +261,9 @@ async fn handle_checkpoint_event(
     true
 }
 
-/// Handles `event` from the instance of a lease the worker holds. An event of a lease it no longer
-/// holds, which an instance that is stopping can still send after the instance was leased again,
-/// is dropped.
+/// Handles `event` from the instance of a lease the worker holds. An event of a
+/// lease it no longer holds, which an instance that is stopping can still send
+/// after the instance was leased again, is dropped.
 async fn handle_instance_event(
     event: InstanceEvent,
     pool: &PgPool,
@@ -423,9 +425,9 @@ async fn receive(tunnel_cache: &mut HashMap<(usize, usize), Tunnel>) -> (usize, 
     pending().await
 }
 
-/// Takes every free lease for `worker` and starts its instance. Each instance's end of its tunnel
-/// to every other instance of its session is opened here, so an instance that never sends first
-/// still receives what the others send it.
+/// Takes every free lease for `worker` and starts its instance. Each instance's
+/// end of its tunnel to every other instance of its session is opened here, so
+/// an instance that never sends first still receives what the others send it.
 async fn take_free_leases(
     pool: &PgPool,
     worker: i64,
@@ -482,15 +484,16 @@ pub enum InstanceCommand {
         config: InstanceConfig,
         checkpoint_root: Option<String>,
         handle: InstanceHandle,
-        /// The barrier the instance reaches once it is created or restored, to pass to
-        /// [`InstanceHandle::barrier_reached`].
+        /// The barrier the instance reaches once it is created or restored, to
+        /// pass to [`InstanceHandle::barrier_reached`].
         barrier: i64,
     },
     Run {
         instance_id: usize,
         resume_at: SystemTime,
-        /// The session's latest committed checkpoint, which the instance runs on from: the one
-        /// it just saved into, or the one it was started from. `None` if the session has none.
+        /// The session's latest committed checkpoint, which the instance runs
+        /// on from: the one it just saved into, or the one it was
+        /// started from. `None` if the session has none.
         checkpoint: Option<i64>,
     },
     PauseAndSave {

@@ -42,7 +42,8 @@ impl State {
         .expect("A capability's save is msgpack")
     }
 
-    /// Allocates the next command ID and registers a waiter for its start reply.
+    /// Allocates the next command ID and registers a waiter for its start
+    /// reply.
     pub(crate) fn allocate_start(&mut self) -> (u64, oneshot::Receiver<Result<(), Refused>>) {
         let (sender, receiver) = oneshot::channel();
         let id = self.next_id;
@@ -53,7 +54,8 @@ impl State {
         (id, receiver)
     }
 
-    /// Registers an in-flight `io` waiter for `id`, panicking if one is already waiting.
+    /// Registers an in-flight `io` waiter for `id`, panicking if one is already
+    /// waiting.
     pub(crate) fn register_io(&mut self, id: u64) -> oneshot::Receiver<Result<Io, Refused>> {
         let (sender, receiver) = oneshot::channel();
         let previous = self.io_response.insert(id, sender);
@@ -65,7 +67,8 @@ impl State {
         receiver
     }
 
-    /// Registers a completion waiter for `id`, panicking if one is already waiting.
+    /// Registers a completion waiter for `id`, panicking if one is already
+    /// waiting.
     pub(crate) fn register_completion(&mut self, id: u64) -> oneshot::Receiver<()> {
         let (sender, receiver) = oneshot::channel();
         let previous = self.completion_notification.insert(id, sender);
@@ -82,12 +85,14 @@ impl State {
         self.completion_notification.remove(&id);
     }
 
-    /// Records `target` as the owning remote capability for forwarded command `id`.
+    /// Records `target` as the owning remote capability for forwarded command
+    /// `id`.
     pub(crate) fn track_forwarded(&mut self, id: u64, target: CapabilityAddress) {
         self.forwarded_commands.insert(id, target);
     }
 
-    /// Returns the remote capability owning `id`, removing the mapping when `remove` is true.
+    /// Returns the remote capability owning `id`, removing the mapping when
+    /// `remove` is true.
     pub(crate) fn forwarded_target(&mut self, id: u64, remove: bool) -> Option<CapabilityAddress> {
         if remove {
             self.forwarded_commands.remove(&id)

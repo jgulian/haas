@@ -1,7 +1,5 @@
-use std::{
-    ops::{Deref, DerefMut},
-    sync::{Arc, Mutex as StdMutex, Weak},
-};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use async_trait::async_trait;
 use rmpv::Value;
@@ -10,9 +8,11 @@ use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 
 use crate::machine::MachineState;
 use checkpoint_queue::CheckpointedSender;
-use domain::{Domain, DomainDrive, shell::GuestShell};
+use domain::shell::GuestShell;
+use domain::{Domain, DomainDrive};
 
-/// Locked access to a machine's offline [`DomainDrive`], releasing the lock when dropped.
+/// Locked access to a machine's offline [`DomainDrive`], releasing the lock
+/// when dropped.
 pub struct DriveGuard(Box<dyn DerefMut<Target = dyn DomainDrive>>);
 
 impl Deref for DriveGuard {
@@ -45,9 +45,10 @@ pub(crate) trait MachineControl: Send + Sync {
     fn drive(&self) -> Option<DriveGuard>;
 }
 
-/// Owns a [`MachineState`] mutex alongside the synchronous senders used by [`Control`] so
-/// [`Control`] can hold a [`Weak`] reference without mentioning `D`, creating a reference cycle,
-/// or contending with async VM calls on [`MachineState`].
+/// Owns a [`MachineState`] mutex alongside the synchronous senders used by
+/// [`Control`] so [`Control`] can hold a [`Weak`] reference without mentioning
+/// `D`, creating a reference cycle, or contending with async VM calls on
+/// [`MachineState`].
 pub(crate) struct MachineStateHandle<D: Domain> {
     pub(crate) id: usize,
     pub(crate) state: Arc<Mutex<MachineState<D>>>,
@@ -120,8 +121,8 @@ impl<D: Domain> MachineControl for MachineStateHandle<D> {
 
 /// Handle a [`crate::Capability`] uses to interact with its [`crate::Machine`].
 ///
-/// Holds a [`Weak`] reference to the machine's state so capabilities can store it without forming
-/// a reference cycle.
+/// Holds a [`Weak`] reference to the machine's state so capabilities can store
+/// it without forming a reference cycle.
 #[derive(Clone)]
 pub struct Control {
     state: Weak<dyn MachineControl>,

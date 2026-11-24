@@ -1,5 +1,6 @@
+use std::fs;
 use std::num::{NonZeroU16, NonZeroU32};
-use std::{fs, time::SystemTime};
+use std::time::SystemTime;
 
 use tempfile::TempDir;
 
@@ -40,8 +41,8 @@ fn qemu_specification() -> QemuSpecification {
     QemuSpecification::new(testing::alpine_qemu(), resources)
 }
 
-/// A scratch directory holding an empty VM directory, and a small specification of the reference
-/// Alpine image.
+/// A scratch directory holding an empty VM directory, and a small specification
+/// of the reference Alpine image.
 fn setup() -> (TempDir, QemuSpecification) {
     let scratch = testing::scratch();
     fs::create_dir(scratch.path().join("vm")).unwrap();

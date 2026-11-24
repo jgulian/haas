@@ -16,5 +16,6 @@ pub(crate) use history_entry::HistoryEntry;
 pub(crate) use send_message_listener::{SendMessageListener, SendMessageRequest};
 pub(crate) use session_history::session_history;
 
-/// The channel notified with a session's ID each time a request is added for its agent.
+/// The channel notified with a session's ID each time a request is added for
+/// its agent.
 const SEND_MESSAGE_REQUEST_CHANNEL: &str = "send_message_request";

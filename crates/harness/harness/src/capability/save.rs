@@ -14,8 +14,8 @@ pub(super) struct HarnessSave {
     pub(super) configuration: HarnessConfiguration,
     /// Where the agent's turns are.
     pub(super) turn: TurnState,
-    /// The guest's requests the guest hadn't been given an answer to, by the ID `harness.py`
-    /// waits for each under.
+    /// The guest's requests the guest hadn't been given an answer to, by the ID
+    /// `harness.py` waits for each under.
     pub(super) unanswered: BTreeMap<u64, GuestRequest>,
 }
 

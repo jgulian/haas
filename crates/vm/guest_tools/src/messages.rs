@@ -2,14 +2,16 @@ use rmpv::Value;
 
 use domain::Fault;
 
-/// Output collected from a guest command and its exit code once all output is drained.
+/// Output collected from a guest command and its exit code once all output is
+/// drained.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Io {
     pub output: Vec<u8>,
     pub exit: Option<i32>,
 }
 
-/// Why the guest program refused a request, such as a missing binary or unknown command ID.
+/// Why the guest program refused a request, such as a missing binary or unknown
+/// command ID.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Refused(pub String);
 
@@ -22,7 +24,8 @@ pub(crate) enum GuestMessage {
 }
 
 impl GuestMessage {
-    /// Parses a msgpack message sent by `guest_tools.py`, faulting on unexpected shapes.
+    /// Parses a msgpack message sent by `guest_tools.py`, faulting on
+    /// unexpected shapes.
     pub(crate) fn parse(message: &Value) -> Result<GuestMessage, Fault> {
         let kind = message["type"].as_str().ok_or_else(unexpected_message)?;
         let id = message["id"].as_u64().ok_or_else(unexpected_message)?;
@@ -85,7 +88,8 @@ pub(crate) fn io_request(id: u64, stdin: &[u8]) -> Value {
     ])
 }
 
-/// The fault of a guest whose program sent a message that isn't a valid guest tools reply.
+/// The fault of a guest whose program sent a message that isn't a valid guest
+/// tools reply.
 fn unexpected_message() -> Fault {
     Fault::Guest("guest_tools: A message that isn't the expected one")
 }

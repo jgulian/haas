@@ -1,16 +1,13 @@
-use std::{
-    any::type_name,
-    num::{NonZeroU16, NonZeroU32},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::any::type_name;
+use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
-use crate::{
-    GuestTools, GuestToolsConfig,
-    messages::{GuestMessage, io_request, shell_request},
-};
+use crate::messages::{GuestMessage, io_request, shell_request};
+use crate::{GuestTools, GuestToolsConfig};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::{Domain, Fault};
 use file_store::local::LocalFileStore;
@@ -177,9 +174,7 @@ impl GuestToolsClient {
     }
 }
 
-async fn guest_tools_run_a_command_and_give_its_output<D: Domain>(
-    specification: D::Specification,
-) {
+async fn guest_tools_run_a_command_and_give_its_output<D: Domain>(specification: D::Specification) {
     let scratch = testing::scratch();
     let machine = Arc::new(
         Machine::<D>::create(MACHINE_ID, specification, scratch.path())

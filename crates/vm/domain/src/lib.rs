@@ -1,20 +1,16 @@
-//! How a VM is run, checkpointed and restored: QEMU's for workspaces, and Firecracker's for
-//! harnesses.
+//! How a VM is run, checkpointed and restored: QEMU's for workspaces, and
+//! Firecracker's for harnesses.
 
 pub mod shell;
 
-use std::{
-    ffi::OsString,
-    os::fd::OwnedFd,
-    path::Path,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::ffi::OsString;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::{
-    net::UnixStream,
-    sync::{Mutex, mpsc},
-};
+use tokio::net::UnixStream;
+use tokio::sync::{Mutex, mpsc};
 
 use self::shell::{GuestCommand, GuestShell};
 use file_store::FileStore;
@@ -26,8 +22,8 @@ pub trait Domain: Sized + Send + Sync + 'static {
 
     async fn create(specification: Self::Specification, directory: &Path) -> Result<Self, Fault>;
 
-    /// Also returns each stream the guest connects on when restored into a running state, which it
-    /// does once it resumes.
+    /// Also returns each stream the guest connects on when restored into a
+    /// running state, which it does once it resumes.
     async fn restore(
         specification: Self::Specification,
         state: &Self::State,
@@ -36,8 +32,8 @@ pub trait Domain: Sized + Send + Sync + 'static {
         directory: &Path,
     ) -> Result<(Self, Option<mpsc::Receiver<Stream>>), Fault>;
 
-    /// Returns once the guest's shell answers, with its clock at `at`, with each stream the guest
-    /// connects on.
+    /// Returns once the guest's shell answers, with its clock at `at`, with
+    /// each stream the guest connects on.
     async fn boot(&self, at: SystemTime) -> Result<mpsc::Receiver<Stream>, Fault>;
 
     async fn shutdown(&self, forceful: bool) -> Result<(), Fault>;
@@ -56,7 +52,8 @@ pub trait Domain: Sized + Send + Sync + 'static {
     /// The guest's shell, while it runs.
     fn shell(&self) -> impl Future<Output = Arc<Mutex<dyn GuestShell>>> + Send;
 
-    /// `None` while the domain is online, and `Some` while it's created or shut down.
+    /// `None` while the domain is online, and `Some` while it's created or shut
+    /// down.
     fn drive(&mut self) -> Option<&mut (dyn DomainDrive + 'static)>;
 }
 

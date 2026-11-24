@@ -19,7 +19,8 @@ pub enum LifecycleState {
     Crashed,
 }
 
-/// Persistent state of an [`crate::Instance`]: its configuration and VM lifecycle state.
+/// Persistent state of an [`crate::Instance`]: its configuration and VM
+/// lifecycle state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstanceState {
     pub config: InstanceConfig,
@@ -38,7 +39,8 @@ impl InstanceState {
     }
 }
 
-/// Serialized machine save for whichever VM backend an [`crate::Instance`] runs.
+/// Serialized machine save for whichever VM backend an [`crate::Instance`]
+/// runs.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum MachineCheckpoint {
     Qemu(MachineSave<QemuCheckpointState>),
@@ -63,8 +65,8 @@ pub(crate) struct InstanceSave {
 }
 
 impl InstanceSave {
-    /// Serializes and stores this instance checkpoint under `remote_checkpoint_root` in
-    /// `file_store`.
+    /// Serializes and stores this instance checkpoint under
+    /// `remote_checkpoint_root` in `file_store`.
     pub(crate) async fn put(
         &self,
         remote_checkpoint_root: &str,
@@ -78,8 +80,8 @@ impl InstanceSave {
             .map_err(|_| Fault::Domain("File store: Putting an instance's checkpoint failed"))
     }
 
-    /// Fetches and deserializes an instance checkpoint from `remote_checkpoint_root` in
-    /// `file_store`.
+    /// Fetches and deserializes an instance checkpoint from
+    /// `remote_checkpoint_root` in `file_store`.
     pub(crate) async fn fetch(
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,

@@ -1,6 +1,7 @@
-//! How [`crate::CapabilitiesConfig::codex_exec_server`] is serialized: as whether the exec server
-//! is there. An [`ExecServerConfig`] has no fields, so serde writes it as nothing, the same as
-//! writing no exec server at all, and a stored exec server would read back as none.
+//! How [`crate::CapabilitiesConfig::codex_exec_server`] is serialized: as
+//! whether the exec server is there. An [`ExecServerConfig`] has no fields, so
+//! serde writes it as nothing, the same as writing no exec server at all, and a
+//! stored exec server would read back as none.
 
 use serde::{Deserialize, Deserializer, Serializer};
 

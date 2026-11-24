@@ -1,5 +1,5 @@
-//! Translates Codex's model calls, which use OpenAI's Responses API, to Open Responses, and the
-//! model's answers back.
+//! Translates Codex's model calls, which use OpenAI's Responses API, to Open
+//! Responses, and the model's answers back.
 
 use std::collections::HashMap;
 
@@ -25,7 +25,10 @@ impl ModelTranslator for CodexModelTranslator {
         tools: CodexTools,
         response: open_responses::Response,
     ) -> (&'static str, Vec<u8>) {
-        ("text/event-stream", model_answer(&tools, response).into_bytes())
+        (
+            "text/event-stream",
+            model_answer(&tools, response).into_bytes(),
+        )
     }
 }
 
@@ -45,7 +48,8 @@ struct CustomInput {
     input: String,
 }
 
-/// Codex's variant of Responses: OpenAI's Responses API, as far as Codex uses it.
+/// Codex's variant of Responses: OpenAI's Responses API, as far as Codex uses
+/// it.
 mod codex_responses {
     use serde::{Deserialize, Serialize};
     use serde_json::{Map, Value};
@@ -256,9 +260,10 @@ impl codex_responses::Item {
     }
 }
 
-/// Reads a model call Codex made. A namespaced tool is flattened to one function named
-/// `{namespace}__{name}`, and a custom tool becomes a function whose one argument, `input`, is the
-/// custom tool's text. The [`CodexTools`] give the model's answer back to Codex in [`model_answer`].
+/// Reads a model call Codex made. A namespaced tool is flattened to one
+/// function named `{namespace}__{name}`, and a custom tool becomes a function
+/// whose one argument, `input`, is the custom tool's text. The [`CodexTools`]
+/// give the model's answer back to Codex in [`model_answer`].
 pub(super) fn model_call(
     body: &[u8],
 ) -> Result<(open_responses::Request, CodexTools), serde_json::Error> {
@@ -284,8 +289,8 @@ pub(super) fn model_call(
     Ok((request, codex_tools))
 }
 
-/// The model's answer as the stream Codex reads, with its tool calls named and shaped as Codex
-/// gave them in the call's [`CodexTools`].
+/// The model's answer as the stream Codex reads, with its tool calls named and
+/// shaped as Codex gave them in the call's [`CodexTools`].
 pub(super) fn model_answer(tools: &CodexTools, response: open_responses::Response) -> String {
     let output: Vec<Value> = response
         .output

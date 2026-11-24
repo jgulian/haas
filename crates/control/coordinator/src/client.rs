@@ -12,8 +12,9 @@ pub struct CoordinatorClient {
 }
 
 impl CoordinatorClient {
-    /// A client for the coordinator whose state is in `pool`. The coordinator's tables are there
-    /// once this returns, which [`database::create_tables`] guarantees, so the client works before
+    /// A client for the coordinator whose state is in `pool`. The coordinator's
+    /// tables are there once this returns, which
+    /// [`database::create_tables`] guarantees, so the client works before
     /// any worker has registered.
     pub async fn new(pool: PgPool) -> CoordinatorClient {
         database::create_tables(&pool).await;
@@ -60,8 +61,9 @@ impl CoordinatorClient {
         .await
     }
 
-    /// Adds an instance running `vm` to `session`. It has no capabilities beyond the ones every
-    /// instance has; [`CoordinatorClient::reconfigure_instances`] gives it more.
+    /// Adds an instance running `vm` to `session`. It has no capabilities
+    /// beyond the ones every instance has;
+    /// [`CoordinatorClient::reconfigure_instances`] gives it more.
     pub async fn add_instance(&self, session: u64, vm: VmConfig) -> Result<u64, SessionError> {
         let config = InstanceConfig {
             vm,
@@ -73,8 +75,9 @@ impl CoordinatorClient {
             .map(|instance| instance as u64)
     }
 
-    /// Replaces the capabilities of `instances` with what `reconfigure` makes of their current
-    /// ones, under the guarantees of [`leases::reconfigure_instances`].
+    /// Replaces the capabilities of `instances` with what `reconfigure` makes
+    /// of their current ones, under the guarantees of
+    /// [`leases::reconfigure_instances`].
     pub async fn reconfigure_instances<const N: usize>(
         &self,
         instances: [u64; N],

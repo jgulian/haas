@@ -27,8 +27,7 @@ mod tests {
     use qemu::Resources;
     use sqlx::PgPool;
 
-    use crate::database::leases;
-    use crate::database::workers;
+    use crate::database::{leases, workers};
     use crate::lease::WorkerConfig;
     use testing::TestDatabase;
 

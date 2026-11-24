@@ -1,8 +1,6 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
@@ -11,8 +9,9 @@ use domain::{DomainDrive, DriveError};
 const RELEASE: &str = "rust-v0.166.0";
 const TARGET: &str = "x86_64-unknown-linux-musl";
 
-/// Downloads the pinned Codex `name` release binary (caching it under `target/tmp/codex`),
-/// verifies its `sha256`, and installs it at `/usr/local/bin/{name}` on `drive`.
+/// Downloads the pinned Codex `name` release binary (caching it under
+/// `target/tmp/codex`), verifies its `sha256`, and installs it at
+/// `/usr/local/bin/{name}` on `drive`.
 pub(crate) fn install(
     name: &str,
     sha256: &str,
@@ -38,8 +37,9 @@ fn cached_binary(name: &str, sha256: &str) -> Vec<u8> {
         return bytes;
     }
 
-    let archive =
-        format!("https://github.com/openai/codex/releases/download/{RELEASE}/{name}-{TARGET}.tar.gz");
+    let archive = format!(
+        "https://github.com/openai/codex/releases/download/{RELEASE}/{name}-{TARGET}.tar.gz"
+    );
     let download = Command::new("sh")
         .args([
             "-c",

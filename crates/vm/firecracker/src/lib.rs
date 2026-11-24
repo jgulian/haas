@@ -5,28 +5,22 @@ mod api;
 mod image;
 mod unix_socket;
 
-use std::{
-    fs::OpenOptions,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::Arc,
-    time::SystemTime,
-};
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::{
-    io::{self, Join},
-    net::unix::pipe::{self, Receiver, Sender},
-    process::{Child, Command},
-    sync::{Mutex, mpsc},
-};
+use tokio::io::{self, Join};
+use tokio::net::unix::pipe::{self, Receiver, Sender};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, mpsc};
 
-use self::{
-    api::{Api, VmState},
-    image::Image,
-    unix_socket::UnixSocketListener,
-};
+use self::api::{Api, VmState};
+use self::image::Image;
+use self::unix_socket::UnixSocketListener;
 use disk::Drive;
 use domain::shell::{ConsoleShell, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainSave, DomainState, Fault};
@@ -46,8 +40,8 @@ const VSOCK: &str = "vsock.socket";
 /// How many virtual CPUs every Firecracker VM has.
 const VCPUS: u8 = 1;
 
-/// How much memory every Firecracker VM has, in mebibytes. Firecracker's own default is too
-/// little for codex to run a turn.
+/// How much memory every Firecracker VM has, in mebibytes. Firecracker's own
+/// default is too little for codex to run a turn.
 const MEMORY_MIB: u32 = 1024;
 
 pub struct FirecrackerVm {
@@ -70,7 +64,8 @@ struct RunningFirecracker {
     guest_connections: UnixSocketListener,
 }
 
-/// Whether a [`FirecrackerCheckpointState`] captured a running VM or a shut-down disk.
+/// Whether a [`FirecrackerCheckpointState`] captured a running VM or a
+/// shut-down disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum SavedFirecrackerState {
     Running,
@@ -235,8 +230,9 @@ impl Domain for FirecrackerVm {
         Ok(streams)
     }
 
-    /// Stops Firecracker and leaves the disk to the drive. When `forceful` is false, reboots the
-    /// guest and waits for Firecracker to exit; when true, kills the Firecracker process directly.
+    /// Stops Firecracker and leaves the disk to the drive. When `forceful` is
+    /// false, reboots the guest and waits for Firecracker to exit; when
+    /// true, kills the Firecracker process directly.
     async fn shutdown(&self, forceful: bool) -> Result<(), Fault> {
         let mut state = self.state.lock().await;
         if forceful {
@@ -270,8 +266,8 @@ impl Domain for FirecrackerVm {
     }
 
     /// Pauses the VM if running, puts its save's files in `file_store` under
-    /// `remote_checkpoint_root`, and returns when it paused. A running VM stays paused until
-    /// `resume`.
+    /// `remote_checkpoint_root`, and returns when it paused. A running VM stays
+    /// paused until `resume`.
     async fn checkpoint_and_pause(
         &self,
         remote_checkpoint_root: &str,
@@ -365,7 +361,8 @@ impl Domain for FirecrackerVm {
     }
 }
 
-/// Removes stale Firecracker API and vsock socket files left in `directory` after shutdown.
+/// Removes stale Firecracker API and vsock socket files left in `directory`
+/// after shutdown.
 async fn remove_sockets(directory: &Path) -> Result<(), Fault> {
     let vsock_listener = format!("{VSOCK}_{GUEST_CID}");
     for name in [API_SOCKET, VSOCK, vsock_listener.as_str()] {

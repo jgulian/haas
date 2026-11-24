@@ -1,31 +1,22 @@
-use std::{
-    collections::HashMap,
-    future::pending,
-    io,
-    net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
-};
+use std::collections::HashMap;
+use std::future::pending;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
-use quinn::{
-    ClientConfig, Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig,
-    crypto::rustls::{QuicClientConfig, QuicServerConfig},
-    rustls::{
-        self, RootCertStore,
-        pki_types::{CertificateDer, PrivateKeyDer},
-        server::WebPkiClientVerifier,
-    },
-};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use quinn::rustls::server::WebPkiClientVerifier;
+use quinn::rustls::{self, RootCertStore};
+use quinn::{ClientConfig, Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tokio::{
-    io::Join,
-    sync::mpsc::{self, Sender},
-};
+use tokio::io::Join;
+use tokio::sync::mpsc::{self, Sender};
 
-use super::database;
 use super::database::{StreamFull, StreamSide};
-use super::{Tunnel, TunnelState};
+use super::{Tunnel, TunnelState, database};
 
 const SERVER_NAME: &str = "haas";
 
@@ -41,9 +32,9 @@ pub struct TunnelManager {
     tunnel_ends: TunnelEnds,
 }
 
-/// What the opening end starts each stream of a tunnel with, which names the tunnel for the
-/// listening end. It crosses as its length in four big-endian bytes, then that many bytes of
-/// msgpack.
+/// What the opening end starts each stream of a tunnel with, which names the
+/// tunnel for the listening end. It crosses as its length in four big-endian
+/// bytes, then that many bytes of msgpack.
 #[derive(Serialize, Deserialize)]
 struct Hello {
     stream: String,
@@ -59,7 +50,8 @@ impl Hello {
         Ok(())
     }
 
-    /// The hello at the start of `receive`, or nothing if the stream ended before all of it.
+    /// The hello at the start of `receive`, or nothing if the stream ended
+    /// before all of it.
     async fn read(receive: &mut RecvStream) -> Option<Hello> {
         let mut length = [0; 4];
         receive.read_exact(&mut length).await.ok()?;
@@ -76,8 +68,9 @@ impl Hello {
 /// One stream of a tunnel, after its hello.
 pub(super) struct TunnelStream {
     pub(super) bytes: TunnelBytes,
-    /// Done when the other end drops the stream while its connection is still open, which is how
-    /// it closes the tunnel. It's never done for a stream that ends any other way.
+    /// Done when the other end drops the stream while its connection is still
+    /// open, which is how it closes the tunnel. It's never done for a
+    /// stream that ends any other way.
     pub(super) dropped_by_other_end: BoxFuture<'static, ()>,
 }
 
@@ -127,8 +120,9 @@ impl TunnelManager {
             .expect("A bound endpoint has an address")
     }
 
-    /// One end of the tunnel `name`, for `owner`. Whichever owner opens it first listens for the
-    /// other, and the second dials the first's worker.
+    /// One end of the tunnel `name`, for `owner`. Whichever owner opens it
+    /// first listens for the other, and the second dials the first's
+    /// worker.
     pub async fn open_tunnel(
         &self,
         pool: &PgPool,
@@ -158,8 +152,9 @@ impl TunnelManager {
         })
     }
 
-    /// Whether an open end of `stream` listens on this manager. It's the first end, which the
-    /// second end dials, so the second end mustn't take its place when both are opened here.
+    /// Whether an open end of `stream` listens on this manager. It's the first
+    /// end, which the second end dials, so the second end mustn't take its
+    /// place when both are opened here.
     fn listens(&self, stream: &str) -> bool {
         self.tunnel_ends
             .lock()
@@ -188,7 +183,8 @@ impl TunnelManager {
         streams
     }
 
-    /// A new stream to `peer` that has started with `hello`, and the connection it's on.
+    /// A new stream to `peer` that has started with `hello`, and the connection
+    /// it's on.
     async fn open_stream(
         &self,
         peer: SocketAddr,

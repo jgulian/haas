@@ -1,5 +1,5 @@
-//! The guest's HTTP requests, which `harness.py` passes on over the `harness` channel, and the
-//! host's answers to them.
+//! The guest's HTTP requests, which `harness.py` passes on over the `harness`
+//! channel, and the host's answers to them.
 
 use std::future::Future;
 
@@ -13,8 +13,8 @@ use super::model::{self, MODEL_PATH};
 use crate::ModelTranslator;
 use domain::Fault;
 
-/// An HTTP request a program in the guest sent `harness.py`, without the ID `harness.py` waits
-/// for its answer under.
+/// An HTTP request a program in the guest sent `harness.py`, without the ID
+/// `harness.py` waits for its answer under.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct GuestRequest {
     method: String,
@@ -34,8 +34,8 @@ pub(super) struct GuestAnswer {
 }
 
 impl GuestRequest {
-    /// Reads `message` as `harness.py` sends it: the ID it waits for the answer under, and the
-    /// request.
+    /// Reads `message` as `harness.py` sends it: the ID it waits for the answer
+    /// under, and the request.
     pub(super) fn parse(message: &Value) -> Result<(u64, GuestRequest), Fault> {
         let invalid = || Fault::Guest("harness: A message that isn't an HTTP request");
         let id = message["id"].as_u64().ok_or_else(invalid)?;
@@ -68,10 +68,12 @@ impl GuestRequest {
         ))
     }
 
-    /// The future that answers this request with `client` as `config` says: a request under
-    /// [`MCP_PATH`] goes to its MCP server ([`mcp::handle_request`]), one under [`MODEL_PATH`] to
-    /// the model ([`model::handle_request`]), and any other is answered 404. Reading a model call
-    /// through `T` is the only part that can fail, and it fails here, before anything is sent.
+    /// The future that answers this request with `client` as `config` says: a
+    /// request under [`MCP_PATH`] goes to its MCP server
+    /// ([`mcp::handle_request`]), one under [`MODEL_PATH`] to
+    /// the model ([`model::handle_request`]), and any other is answered 404.
+    /// Reading a model call through `T` is the only part that can fail, and
+    /// it fails here, before anything is sent.
     pub(super) fn answer<T: ModelTranslator>(
         &self,
         client: &Client,

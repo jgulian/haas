@@ -5,14 +5,10 @@ use std::time::SystemTime;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
-use crate::{
-    InstanceState, LifecycleState,
-    state::{InstanceSave, MachineCheckpoint},
-};
-use codex::{
-    app_server::{AppServer, CodexModelTranslator},
-    exec_server::ExecServer,
-};
+use crate::state::{InstanceSave, MachineCheckpoint};
+use crate::{InstanceState, LifecycleState};
+use codex::app_server::{AppServer, CodexModelTranslator};
+use codex::exec_server::ExecServer;
 use coordinator::InstanceHandle;
 use domain::{Domain, Fault};
 use file_store::FileStore;
@@ -31,20 +27,20 @@ enum InstanceMachine {
     Firecracker(Machine<FirecrackerVm>),
 }
 
-/// A managed VM instance: its [`Machine`], coordinator [`InstanceHandle`], working directory, and
-/// [`InstanceState`].
+/// A managed VM instance: its [`Machine`], coordinator [`InstanceHandle`],
+/// working directory, and [`InstanceState`].
 pub struct Instance {
     machine: InstanceMachine,
-    /// The coordinator's end of this instance, which the instance's task in [`crate::manage`]
-    /// also answers the coordinator's commands through.
+    /// The coordinator's end of this instance, which the instance's task in
+    /// [`crate::manage`] also answers the coordinator's commands through.
     pub(crate) handle: InstanceHandle,
     _directory: TempDir,
     state: InstanceState,
 }
 
 impl Instance {
-    /// Creates an instance for `config` with all configured capabilities prepared, starting in
-    /// [`LifecycleState::Shutdown`].
+    /// Creates an instance for `config` with all configured capabilities
+    /// prepared, starting in [`LifecycleState::Shutdown`].
     pub async fn create(
         id: usize,
         config: InstanceConfig,
@@ -54,7 +50,8 @@ impl Instance {
         let machine = match &config.vm {
             VmConfig::Qemu { image, resources } => {
                 let specification = QemuSpecification::new(image.clone(), *resources);
-                let machine = Machine::<QemuVm>::create(id, specification, directory.path()).await?;
+                let machine =
+                    Machine::<QemuVm>::create(id, specification, directory.path()).await?;
                 add_capabilities(&machine, &config.capabilities).await?;
 
                 InstanceMachine::Qemu(machine)
@@ -77,8 +74,8 @@ impl Instance {
         })
     }
 
-    /// Restores an instance from `remote_checkpoint_root` in `file_store`, verifying that the
-    /// saved [`InstanceConfig`] matches `config`.
+    /// Restores an instance from `remote_checkpoint_root` in `file_store`,
+    /// verifying that the saved [`InstanceConfig`] matches `config`.
     pub async fn restore(
         id: usize,
         config: InstanceConfig,
@@ -134,9 +131,10 @@ impl Instance {
         })
     }
 
-    /// Resumes the machine and drives [`Machine::run`] alongside the coordinator
-    /// [`InstanceHandle`] until `stop` fires or a fault occurs. `checkpoint` is the committed
-    /// checkpoint the run follows, if there is one.
+    /// Resumes the machine and drives [`Machine::run`] alongside the
+    /// coordinator [`InstanceHandle`] until `stop` fires or a fault occurs.
+    /// `checkpoint` is the committed checkpoint the run follows, if there
+    /// is one.
     pub async fn run(
         &mut self,
         resume_at: SystemTime,
@@ -171,8 +169,9 @@ impl Instance {
         }
     }
 
-    /// Applies any pending [`InstanceState::requested_lifecycle`] transition, checkpoints and
-    /// pauses the machine, saves [`InstanceSave`] to `file_store`, and returns when it paused.
+    /// Applies any pending [`InstanceState::requested_lifecycle`] transition,
+    /// checkpoints and pauses the machine, saves [`InstanceSave`] to
+    /// `file_store`, and returns when it paused.
     pub async fn checkpoint_and_pause(
         &mut self,
         remote_checkpoint_root: &str,
@@ -207,7 +206,8 @@ impl Instance {
         Ok(paused_at)
     }
 
-    /// Returns the registered capability of type `C`, if present on this instance.
+    /// Returns the registered capability of type `C`, if present on this
+    /// instance.
     #[cfg(feature = "testing")]
     pub async fn get_capability<C: Capability>(&self) -> Option<Arc<C>> {
         match &self.machine {
@@ -252,9 +252,9 @@ async fn apply_state_change<D: Domain>(
 }
 
 /// Tells `machine`'s capabilities that `checkpoint` is complete, as
-/// [`Machine::checkpoint_complete`] does, when the run follows one. Then resumes `machine` when
-/// `lifecycle` is [`LifecycleState::Booted`] and bridges [`Machine::run`] with `handle` until
-/// `stop` fires.
+/// [`Machine::checkpoint_complete`] does, when the run follows one. Then
+/// resumes `machine` when `lifecycle` is [`LifecycleState::Booted`] and bridges
+/// [`Machine::run`] with `handle` until `stop` fires.
 async fn run_machine<D: Domain>(
     machine: &Machine<D>,
     handle: &InstanceHandle,
@@ -320,8 +320,8 @@ async fn run_machine<D: Domain>(
     }
 }
 
-/// Loads and registers guest tools, which every instance has, and every capability enabled in
-/// `capabilities` on `machine`.
+/// Loads and registers guest tools, which every instance has, and every
+/// capability enabled in `capabilities` on `machine`.
 async fn add_capabilities<D: Domain>(
     machine: &Machine<D>,
     capabilities: &CapabilitiesConfig,

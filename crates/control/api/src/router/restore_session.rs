@@ -17,12 +17,13 @@ pub(super) struct RestoreSessionRequest {
     from_session: Option<u64>,
 }
 
-/// Restores `session` to a checkpoint by [`CoordinatorClient::restore_session`], copying the
-/// checkpoint's files in `file_store`.
+/// Restores `session` to a checkpoint by
+/// [`CoordinatorClient::restore_session`], copying the checkpoint's files in
+/// `file_store`.
 ///
-/// It's a 202, since its instances may start after the call, a 404 when the session or the
-/// checkpoint isn't there, a 409 when the session isn't frozen, and a 500 when `file_store` can't
-/// copy the checkpoint's files.
+/// It's a 202, since its instances may start after the call, a 404 when the
+/// session or the checkpoint isn't there, a 409 when the session isn't frozen,
+/// and a 500 when `file_store` can't copy the checkpoint's files.
 pub(super) async fn restore_session<F: FileStore>(
     State(coordinator): State<CoordinatorClient>,
     State(file_store): State<Arc<F>>,

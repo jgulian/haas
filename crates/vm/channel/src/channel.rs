@@ -13,7 +13,8 @@ use stream::Stream;
 /// How many packets wait between the channel and its link, each way.
 const BETWEEN_LAYERS: usize = 8;
 
-/// What a guest that sends a message that isn't a `[channel_name, value]` envelope has done.
+/// What a guest that sends a message that isn't a `[channel_name, value]`
+/// envelope has done.
 const INVALID_ENVELOPE: ProtocolViolation =
     ProtocolViolation("channel: A message that isn't [channel, value]");
 
@@ -44,8 +45,8 @@ pub struct ChannelState {
 }
 
 impl Channel {
-    /// Creates the host side of the multiplexed link and returns `(channel, to_guest, from_guest)`
-    /// carrying `(channel_name, value)`.
+    /// Creates the host side of the multiplexed link and returns `(channel,
+    /// to_guest, from_guest)` carrying `(channel_name, value)`.
     pub fn new(
         state: Option<ChannelState>,
     ) -> (
@@ -86,8 +87,9 @@ impl Channel {
         (channel, to_guest, from_guest)
     }
 
-    /// Moves `(channel_name, value)` messages between the checkpointed queues and `streams` until
-    /// `stop` fires, `streams` ends, or the guest breaks the protocol.
+    /// Moves `(channel_name, value)` messages between the checkpointed queues
+    /// and `streams` until `stop` fires, `streams` ends, or the guest
+    /// breaks the protocol.
     pub async fn run(
         &mut self,
         streams: &mut mpsc::Receiver<Stream>,

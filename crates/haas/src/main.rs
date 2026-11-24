@@ -1,4 +1,5 @@
-//! Runs haas's services: the HTTP API, a worker that runs instances, or both in one process.
+//! Runs haas's services: the HTTP API, a worker that runs instances, or both in
+//! one process.
 
 #[cfg(test)]
 mod tests;
@@ -51,8 +52,8 @@ enum Services {
 }
 
 impl Services {
-    /// Runs these services on `pool`, keeping files in `file_store`. It never returns, since
-    /// neither [`ApiConfig::serve`] nor [`run_worker`] does.
+    /// Runs these services on `pool`, keeping files in `file_store`. It never
+    /// returns, since neither [`ApiConfig::serve`] nor [`run_worker`] does.
     async fn run(self, pool: &PgPool, file_store: Arc<LocalFileStore>) {
         match self {
             Services::Api(api) => api.serve(pool, file_store).await,
@@ -76,9 +77,10 @@ struct ApiConfig {
 }
 
 impl ApiConfig {
-    /// Serves [`api::router`] on [`ApiConfig::address`], with its state on `pool` and its files in
-    /// `file_store`. Once it's listening, it prints `API listening on <address>` on its own line
-    /// of stdout, with the address it's listening on. It never returns, which [`axum::serve`]
+    /// Serves [`api::router`] on [`ApiConfig::address`], with its state on
+    /// `pool` and its files in `file_store`. Once it's listening, it prints
+    /// `API listening on <address>` on its own line of stdout, with the
+    /// address it's listening on. It never returns, which [`axum::serve`]
     /// guarantees.
     async fn serve(&self, pool: &PgPool, file_store: Arc<LocalFileStore>) {
         let coordinator = CoordinatorClient::new(pool.clone()).await;
@@ -97,16 +99,17 @@ impl ApiConfig {
     }
 }
 
-/// Runs a worker with `config` by [`instance::manage`], on `pool` and with its instances' files
-/// in `file_store`. It never returns: a worker runs until the process ends, so its end is a
-/// panic.
+/// Runs a worker with `config` by [`instance::manage`], on `pool` and with its
+/// instances' files in `file_store`. It never returns: a worker runs until the
+/// process ends, so its end is a panic.
 async fn run_worker(config: WorkerConfig, pool: &PgPool, file_store: Arc<LocalFileStore>) {
     let ended = instance::manage(pool, file_store, config).await;
 
     panic!("A worker runs until the process ends, but it ended with {ended:?}");
 }
 
-/// Runs the services the command line names, on the Postgres server and file store it names.
+/// Runs the services the command line names, on the Postgres server and file
+/// store it names.
 #[tokio::main]
 async fn main() {
     let arguments = Arguments::parse();

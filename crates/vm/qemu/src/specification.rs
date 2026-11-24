@@ -1,9 +1,7 @@
 //! What a VM is given, as values saved with every save.
 
-use std::{
-    num::{NonZeroU16, NonZeroU32},
-    path::PathBuf,
-};
+use std::num::{NonZeroU16, NonZeroU32};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 

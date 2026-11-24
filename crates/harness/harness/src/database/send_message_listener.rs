@@ -38,10 +38,11 @@ impl SendMessageListener {
         SendMessageListener { listener, session }
     }
 
-    /// The first request after request `after`, which waits for the API to add one if there's
-    /// none yet. It misses none, since it listens before it reads and
-    /// [`add_send_message_request`](fn@super::add_send_message_request) commits a session's
-    /// requests in the order of their IDs.
+    /// The first request after request `after`, which waits for the API to add
+    /// one if there's none yet. It misses none, since it listens before it
+    /// reads and [`add_send_message_request`](fn@
+    /// super::add_send_message_request) commits a session's requests in the
+    /// order of their IDs.
     pub(crate) async fn next_after(&mut self, after: i64) -> SendMessageRequest {
         loop {
             let request =
@@ -74,8 +75,9 @@ async fn first_send_message_request_after(
     .expect("Postgres is reachable")
 }
 
-/// Waits until `listener` hears a notification for `session`, or loses its connection along with
-/// whatever was sent meanwhile. Either way, the caller reads again, which listens again first.
+/// Waits until `listener` hears a notification for `session`, or loses its
+/// connection along with whatever was sent meanwhile. Either way, the caller
+/// reads again, which listens again first.
 async fn wait_for_session_notification(listener: &mut PgListener, session: i64) {
     loop {
         let notification = listener.try_recv().await.expect("Postgres is reachable");
@@ -101,21 +103,21 @@ async fn wait_for_session_notification(listener: &mut PgListener, session: i64) 
 //     async fn a_listener_gives_each_request_after_its_own_in_order() {
 //         // Setup
 //         let test_database = TestDatabase::create().await;
-//         let pool = &PgPool::connect_with(test_database.connect_options.clone())
-//             .await
-//             .unwrap();
+//         let pool =
+// &PgPool::connect_with(test_database.connect_options.clone())             
+// .await             .unwrap();
 //         sessions::create_tables(pool).await;
 //         crate::database::create_tables(pool).await;
-//         let session: i64 = sqlx::query_scalar("INSERT INTO sessions DEFAULT VALUES RETURNING id")
-//             .fetch_one(pool)
+//         let session: i64 = sqlx::query_scalar("INSERT INTO sessions DEFAULT
+// VALUES RETURNING id")             .fetch_one(pool)
 //             .await
 //             .unwrap();
 //         let before =
-//             crate::database::add_send_message_request(pool, session, &UserMessage::Interrupt)
-//                 .await
+//             crate::database::add_send_message_request(pool, session,
+// &UserMessage::Interrupt)                 .await
 //                 .unwrap();
-//         let mut listener = SendMessageListener::new(pool, session, before).await;
-//         let steer = UserMessage::Steer {
+//         let mut listener = SendMessageListener::new(pool, session,
+// before).await;         let steer = UserMessage::Steer {
 //             text: "hello".into(),
 //         };
 //
@@ -123,11 +125,11 @@ async fn wait_for_session_notification(listener: &mut PgListener, session: i64) 
 //         let (heard, ()) = tokio::join!(
 //             async { (listener.next().await, listener.next().await) },
 //             async {
-//                 crate::database::add_send_message_request(pool, session, &steer)
-//                     .await
+//                 crate::database::add_send_message_request(pool, session,
+// &steer)                     .await
 //                     .unwrap();
-//                 crate::database::add_send_message_request(pool, session, &UserMessage::Interrupt)
-//                     .await
+//                 crate::database::add_send_message_request(pool, session,
+// &UserMessage::Interrupt)                     .await
 //                     .unwrap();
 //             },
 //         );

@@ -8,19 +8,22 @@ pub trait ModelTranslator: 'static {
     /// [`Self::translate_response`].
     type RequestState: Send;
 
-    /// Parses the guest's HTTP request body into an Open Responses request and per-request state.
+    /// Parses the guest's HTTP request body into an Open Responses request and
+    /// per-request state.
     fn translate_request(
         body: &[u8],
     ) -> Result<(open_responses::Request, Self::RequestState), Fault>;
 
-    /// Formats the model's Open Responses answer back into `(content_type, body)` for the guest.
+    /// Formats the model's Open Responses answer back into `(content_type,
+    /// body)` for the guest.
     fn translate_response(
         state: Self::RequestState,
         response: open_responses::Response,
     ) -> (&'static str, Vec<u8>);
 }
 
-/// Pass-through [`ModelTranslator`] for guests that speak Open Responses directly.
+/// Pass-through [`ModelTranslator`] for guests that speak Open Responses
+/// directly.
 pub struct OpenResponsesTranslator;
 
 impl ModelTranslator for OpenResponsesTranslator {

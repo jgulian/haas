@@ -1,8 +1,9 @@
 use sqlx::PgPool;
 
-/// Marks `agent`'s first `length` entries in `history_entries` that aren't committed yet as
-/// committed by `checkpoint`, and removes its entries after them, which no checkpoint that the
-/// agent runs on from holds. It notifies `agent_history_changed` with the agent's session.
+/// Marks `agent`'s first `length` entries in `history_entries` that aren't
+/// committed yet as committed by `checkpoint`, and removes its entries after
+/// them, which no checkpoint that the agent runs on from holds. It notifies
+/// `agent_history_changed` with the agent's session.
 pub(crate) async fn commit_history_entries(
     pool: &PgPool,
     agent: i64,

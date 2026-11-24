@@ -1,5 +1,5 @@
-//! The multiplexed transport between a machine's host and its guest, carrying `(channel, value)`
-//! messages over one link:
+//! The multiplexed transport between a machine's host and its guest, carrying
+//! `(channel, value)` messages over one link:
 //!
 //! ```text
 //! channel    one per machine      the queue pair of `(channel_name, Value)` messages
@@ -14,14 +14,13 @@ mod channel;
 
 use std::path::Path;
 
-use domain::{
-    DomainDrive, DriveError, Fault, PROGRAMS,
-    shell::{GuestCommand, GuestShell},
-};
+use domain::shell::{GuestCommand, GuestShell};
+use domain::{DomainDrive, DriveError, Fault, PROGRAMS};
 
 pub use self::channel::{Channel, ChannelState};
 
-/// The guest's side of the channel: `channel.py`, and what it imports from beside it.
+/// The guest's side of the channel: `channel.py`, and what it imports from
+/// beside it.
 const GUEST_SIDE: [(&str, &str); 3] = [
     ("channel.py", include_str!("channel.py")),
     (
@@ -53,8 +52,8 @@ pub fn on_prepare(drive: &mut dyn DomainDrive) -> Result<(), Fault> {
     Ok(())
 }
 
-/// Starts the guest's channel daemon, which [`on_prepare`] put on the drive, and returns once its
-/// local socket is listening.
+/// Starts the guest's channel daemon, which [`on_prepare`] put on the drive,
+/// and returns once its local socket is listening.
 pub async fn on_boot(shell: &mut dyn GuestShell) -> Result<(), Fault> {
     let start = GuestCommand::new(&[
         "sh",

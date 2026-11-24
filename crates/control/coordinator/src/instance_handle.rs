@@ -5,9 +5,10 @@ use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use machine::CapabilityMessage;
 use tokio::sync::{Mutex, oneshot};
 
-/// Event sent from an [`InstanceHandle`] to the coordinator worker. Each carries the `fence` of
-/// the lease its handle was made for, so the worker can tell an event of the lease it holds from
-/// one of an earlier lease on the same instance, which a stopping instance can still send.
+/// Event sent from an [`InstanceHandle`] to the coordinator worker. Each
+/// carries the `fence` of the lease its handle was made for, so the worker can
+/// tell an event of the lease it holds from one of an earlier lease on the same
+/// instance, which a stopping instance can still send.
 #[cfg_attr(not(feature = "testing"), allow(unreachable_pub))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum InstanceEvent {
@@ -32,7 +33,8 @@ pub enum InstanceEvent {
 
 pub struct InstanceHandle {
     instance_id: usize,
-    /// The fence of the lease this handle was made for, which every event it sends carries.
+    /// The fence of the lease this handle was made for, which every event it
+    /// sends carries.
     fence: i64,
     events: Arc<StdMutex<CheckpointedSender<InstanceEvent>>>,
     incoming: Mutex<CheckpointedReceiver<CapabilityMessage>>,
@@ -53,8 +55,9 @@ impl InstanceHandle {
         }
     }
 
-    /// Creates an in-memory [`InstanceHandle`], for a lease with fence 0, paired with its incoming
-    /// message sender and outgoing event receiver for tests.
+    /// Creates an in-memory [`InstanceHandle`], for a lease with fence 0,
+    /// paired with its incoming message sender and outgoing event receiver
+    /// for tests.
     #[cfg(feature = "testing")]
     pub fn testing(
         instance_id: usize,
@@ -95,8 +98,9 @@ impl InstanceHandle {
         });
     }
 
-    /// Tells the coordinator the instance reached `barrier`, the number its `Start` or
-    /// `PauseAndSave` command carried. `paused_at` is when it paused, for a `PauseAndSave`.
+    /// Tells the coordinator the instance reached `barrier`, the number its
+    /// `Start` or `PauseAndSave` command carried. `paused_at` is when it
+    /// paused, for a `PauseAndSave`.
     pub fn barrier_reached(&self, barrier: i64, paused_at: Option<SystemTime>) {
         self.events
             .lock()

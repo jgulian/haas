@@ -1,12 +1,13 @@
-//! Moving the VM's device state into and out of a file, by file: migration and its events.
+//! Moving the VM's device state into and out of a file, by file: migration and
+//! its events.
 
 use std::path::Path;
 
 use super::qmp::{Capability, Migrate, MigrateIncoming, MigrateSetCapabilities, Qmp, QmpEvents};
 use domain::Fault;
 
-/// Writes the stopped guest's device state to `path`. The guest's RAM is shared, so migration
-/// leaves it out, and a save keeps it itself.
+/// Writes the stopped guest's device state to `path`. The guest's RAM is
+/// shared, so migration leaves it out, and a save keeps it itself.
 pub(crate) async fn save_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
     let mut events = start(qmp).await?;
     qmp.execute(Migrate { uri: uri(path) }).await?;
@@ -14,7 +15,8 @@ pub(crate) async fn save_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
     finished(&mut events).await
 }
 
-/// Reads the device state at `path` into a QEMU started to wait for it, which stays paused.
+/// Reads the device state at `path` into a QEMU started to wait for it, which
+/// stays paused.
 pub(crate) async fn load_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
     let mut events = start(qmp).await?;
     qmp.execute(MigrateIncoming { uri: uri(path) }).await?;
@@ -22,7 +24,8 @@ pub(crate) async fn load_devices(qmp: &Qmp, path: &Path) -> Result<(), Fault> {
     finished(&mut events).await
 }
 
-/// Leaves the shared RAM out of migrations, and turns on their events, which it returns.
+/// Leaves the shared RAM out of migrations, and turns on their events, which it
+/// returns.
 async fn start(qmp: &Qmp) -> Result<QmpEvents, Fault> {
     let capabilities = MigrateSetCapabilities {
         capabilities: [

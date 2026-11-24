@@ -1,11 +1,9 @@
-//! The guest's RAM as a shared memfd, finding the pages that changed since the last save, and the
-//! image each save keeps of it.
+//! The guest's RAM as a shared memfd, finding the pages that changed since the
+//! last save, and the image each save keeps of it.
 
-use std::{
-    fs::File,
-    os::fd::{AsRawFd, OwnedFd},
-    path::PathBuf,
-};
+use std::fs::File;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::PathBuf;
 
 use rustix::fs::{MemfdFlags, memfd_create};
 

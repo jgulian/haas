@@ -1,25 +1,27 @@
-//! Messages of any size over a link, which carries only packets of at most `MAX_PACKET` bytes.
-//! `split` cuts each message into packets, and `join`, at the other end of the link, puts them
-//! back together.
+//! Messages of any size over a link, which carries only packets of at most
+//! `MAX_PACKET` bytes. `split` cuts each message into packets, and `join`, at
+//! the other end of the link, puts them back together.
 //!
-//! Note: A message crosses as its length in four big-endian bytes, then that many bytes of
-//! msgpack, cut into packets. A message's first packet starts with its length, and no packet
-//! has bytes of two messages. `splitter.py` is a guest's side.
+//! Note: A message crosses as its length in four big-endian bytes, then that
+//! many bytes of msgpack, cut into packets. A message's first packet starts
+//! with its length, and no packet has bytes of two messages. `splitter.py` is a
+//! guest's side.
 
 #[cfg(test)]
 mod tests;
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
 use super::link::{MAX_PACKET, ProtocolViolation};
 
-/// The most bytes of msgpack in one message, which is the most this end holds of a message the
-/// other end hasn't sent all of yet.
+/// The most bytes of msgpack in one message, which is the most this end holds
+/// of a message the other end hasn't sent all of yet.
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
-/// Puts each of `messages` on `packets`, a message's packets together and in order, until either
-/// is over.
+/// Puts each of `messages` on `packets`, a message's packets together and in
+/// order, until either is over.
 pub async fn split<M: Serialize>(mut messages: mpsc::Receiver<M>, packets: mpsc::Sender<Vec<u8>>) {
     loop {
         let message = tokio::select! {
@@ -51,8 +53,8 @@ pub fn cut<M: Serialize>(message: &M) -> Vec<Vec<u8>> {
     bytes.chunks(MAX_PACKET).map(<[u8]>::to_vec).collect()
 }
 
-/// Puts each message the other end's `packets` make on `messages`, until either is over or the
-/// other end sends what `split` wouldn't.
+/// Puts each message the other end's `packets` make on `messages`, until either
+/// is over or the other end sends what `split` wouldn't.
 pub async fn join<M: DeserializeOwned>(
     mut packets: mpsc::Receiver<Vec<u8>>,
     messages: mpsc::Sender<M>,

@@ -23,8 +23,8 @@ impl From<Value> for TestingCapabilityConfig {
     }
 }
 
-/// Action executed by [`TestingCapability`] when decoded from a guest channel or capability
-/// message.
+/// Action executed by [`TestingCapability`] when decoded from a guest channel
+/// or capability message.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TestingAction {
@@ -36,7 +36,8 @@ pub enum TestingAction {
         name: String,
         value: Value,
     },
-    /// Requests a checkpoint and state change via [`Control::request_checkpoint`].
+    /// Requests a checkpoint and state change via
+    /// [`Control::request_checkpoint`].
     RequestCheckpoint {
         frozen: bool,
         #[serde(with = "vm_state_change")]
@@ -75,8 +76,9 @@ impl From<TestingAction> for Value {
     }
 }
 
-/// Test-only [`Capability`] enabled by the `testing` feature that decodes [`TestingAction`]
-/// messages from its guest channel or incoming capability messages and runs them on [`Control`].
+/// Test-only [`Capability`] enabled by the `testing` feature that decodes
+/// [`TestingAction`] messages from its guest channel or incoming capability
+/// messages and runs them on [`Control`].
 pub struct TestingCapability {
     control: Control,
 }
@@ -146,7 +148,8 @@ impl Capability for TestingCapability {
     }
 }
 
-/// Encodes [`VmStateChange`] as a snake-case string so msgpack maps from Rust and the guest match.
+/// Encodes [`VmStateChange`] as a snake-case string so msgpack maps from Rust
+/// and the guest match.
 mod vm_state_change {
     use serde::{Deserialize, Deserializer, Serializer, de};
 

@@ -1,17 +1,13 @@
-use std::{
-    any::type_name,
-    num::{NonZeroU16, NonZeroU32},
-    path::Path,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::any::type_name;
+use std::num::{NonZeroU16, NonZeroU32};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use rmpv::Value;
-use tokio::{
-    sync::{Notify, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::{Capability, CapabilityAddress, CapabilityMessage, Control, Machine, MessageTarget};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
@@ -24,7 +20,8 @@ use qemu::{QemuSpecification, QemuVm, Resources};
 const MACHINE_ID: usize = 1;
 const TEST_MACHINE_ID: usize = 0;
 
-/// Guest echo daemon that connects to the `"echo"` channel and sends each host message back.
+/// Guest echo daemon that connects to the `"echo"` channel and sends each host
+/// message back.
 const ECHO: &str = r#"import os
 from channel import Channel
 
@@ -207,11 +204,8 @@ impl RunningMachine {
         let (stop, stop_rx) = oneshot::channel();
         let (checkpoint_tx, _checkpoint_rx) = oneshot::channel();
         let machine = machine.clone();
-        let task = tokio::spawn(async move {
-            machine
-                .run(stop_rx, checkpoint_tx, cap_out, cap_in)
-                .await
-        });
+        let task =
+            tokio::spawn(async move { machine.run(stop_rx, checkpoint_tx, cap_out, cap_in).await });
 
         RunningMachine { stop, task }
     }
@@ -273,7 +267,8 @@ async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
         .await
         .unwrap();
     vm.boot(SystemTime::now()).await.unwrap();
-    // A domain may build a save on the one before it, so the restore is from the second.
+    // A domain may build a save on the one before it, so the restore is from the
+    // second.
     vm.checkpoint_and_pause("first", &file_store).await.unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
     let write = "echo disk > /root/disk.txt && sync && echo memory > /root/memory.txt";
@@ -283,24 +278,21 @@ async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
     vm.shutdown(true).await.unwrap();
 
     let restored = testing::scratch();
-    let (vm, _streams) = D::restore(
-        specification,
-        &save,
-        "next",
-        &file_store,
-        restored.path(),
-    )
-    .await
-    .unwrap();
+    let (vm, _streams) = D::restore(specification, &save, "next", &file_store, restored.path())
+        .await
+        .unwrap();
     vm.resume(SystemTime::now()).await.unwrap();
-    // Dropping the clean pages reads disk.txt from the restored disk. memory.txt was never
-    // written out, so only the restored RAM has it.
+    // Dropping the clean pages reads disk.txt from the restored disk. memory.txt
+    // was never written out, so only the restored RAM has it.
     let dropped = run_shell(&vm, &["sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"]).await;
     assert_eq!(dropped.exit_code, 0);
     let read = run_shell(&vm, &["cat", "/root/disk.txt", "/root/memory.txt"]).await;
     vm.shutdown(true).await.unwrap();
 
-    assert_eq!((read.output.as_str(), read.exit_code), ("disk\nmemory\n", 0));
+    assert_eq!(
+        (read.output.as_str(), read.exit_code),
+        ("disk\nmemory\n", 0)
+    );
 }
 
 async fn a_file_put_on_the_drive_before_boot_is_in_the_guest<D: Domain>(
@@ -351,9 +343,7 @@ async fn reading_a_file_the_drive_doesnt_have_is_not_found<D: Domain>(
     assert!(matches!(read, Err(DriveError::NotFound)), "{read:?}");
 }
 
-async fn an_added_capability_s_program_echoes_the_host<D: Domain>(
-    specification: D::Specification,
-) {
+async fn an_added_capability_s_program_echoes_the_host<D: Domain>(specification: D::Specification) {
     let scratch = testing::scratch();
     let machine = Arc::new(
         Machine::<D>::create(MACHINE_ID, specification, scratch.path())
@@ -404,7 +394,8 @@ async fn a_message_sent_before_a_checkpoint_is_echoed_first_after_a_restore<D: D
     let (mut cap_in_tx, cap_in_rx) = checkpoint_queue::channel();
     let running = RunningMachine::start(&machine, cap_out_tx, cap_in_rx);
 
-    // Thing: the host sends a message, and its echo hasn't been taken when the machine is saved.
+    // Thing: the host sends a message, and its echo hasn't been taken when the
+    // machine is saved.
     cap_in_tx.send(CapabilityMessage {
         from: test_address(),
         to: echo_address(),

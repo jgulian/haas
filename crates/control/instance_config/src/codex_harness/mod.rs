@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::CapabilitiesConfig;
 
-/// A Codex harness for a session: an agent whose commands run in another instance, its
-/// workspace. It knows which capabilities that takes on each of the two instances, so nobody
-/// writes them by hand.
+/// A Codex harness for a session: an agent whose commands run in another
+/// instance, its workspace. It knows which capabilities that takes on each of
+/// the two instances, so nobody writes them by hand.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CodexHarness {
     /// The model the agent runs on.
@@ -31,11 +31,12 @@ pub struct CodexHarness {
 }
 
 impl CodexHarness {
-    /// `capabilities` with this harness's agent on them: the harness, which tells the exec server
-    /// in the instance `workspace` when the agent's turns start and end, the Codex app server,
-    /// and a relay route from [`exec_server::RELAY_PATH`] to that exec server. Other relay routes
-    /// are kept. It's idempotent: the capabilities it returns come back unchanged when given to
-    /// it again.
+    /// `capabilities` with this harness's agent on them: the harness, which
+    /// tells the exec server in the instance `workspace` when the agent's
+    /// turns start and end, the Codex app server, and a relay route from
+    /// [`exec_server::RELAY_PATH`] to that exec server. Other relay routes
+    /// are kept. It's idempotent: the capabilities it returns come back
+    /// unchanged when given to it again.
     pub fn agent_capabilities(
         &self,
         capabilities: CapabilitiesConfig,
@@ -73,10 +74,11 @@ impl CodexHarness {
         }
     }
 
-    /// `capabilities` with a Codex harness's workspace on them: the exec server the agent's
-    /// commands run through, and a relay for the agent to reach it by, keeping the relay's
-    /// routes if there is one already. It's idempotent: the capabilities it returns come back
-    /// unchanged when given to it again.
+    /// `capabilities` with a Codex harness's workspace on them: the exec server
+    /// the agent's commands run through, and a relay for the agent to reach
+    /// it by, keeping the relay's routes if there is one already. It's
+    /// idempotent: the capabilities it returns come back unchanged when
+    /// given to it again.
     pub fn workspace_capabilities(capabilities: CapabilitiesConfig) -> CapabilitiesConfig {
         CapabilitiesConfig {
             network_relay: Some(capabilities.network_relay.unwrap_or_default()),

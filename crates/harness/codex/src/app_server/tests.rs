@@ -1,17 +1,18 @@
-use std::{collections::HashMap, future::pending, sync::Arc, time::SystemTime};
+use std::collections::HashMap;
+use std::future::pending;
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use axum::{
-    Json, Router,
-    http::{HeaderMap, header::AUTHORIZATION},
-    routing::post,
-};
+use axum::http::HeaderMap;
+use axum::http::header::AUTHORIZATION;
+use axum::routing::post;
+use axum::{Json, Router};
 use serde_json::json;
-use tokio::{
-    net::TcpListener,
-    sync::{mpsc, oneshot},
-};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
 
-use super::{AppServer, AppServerConfig, CodexModelTranslator, messages::ThreadReadResponse};
+use super::messages::ThreadReadResponse;
+use super::{AppServer, AppServerConfig, CodexModelTranslator};
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use harness::{HarnessCapability, HarnessConfiguration, ModelRequestHandler, UserMessage};
 use machine::{Capability, CapabilityAddress, CapabilityMessage, Machine};
@@ -25,8 +26,8 @@ const MACHINE_ID: usize = 1;
 )]
 async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
     let (model_call_tx, mut model_call_rx) = mpsc::unbounded_channel();
-    // The model never answers, so the turn doesn't end: an ended turn's history goes to the
-    // harness's database.
+    // The model never answers, so the turn doesn't end: an ended turn's history
+    // goes to the harness's database.
     let app = Router::new().route(
         "/v1/responses",
         post(
@@ -109,8 +110,8 @@ async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
         ran = &mut run_task => panic!("The machine stopped before the model was called: {ran:?}"),
     };
 
-    // Aborted, not stopped: the machine takes a stop only between hooks, and the harness's hook
-    // is waiting for the model's answer.
+    // Aborted, not stopped: the machine takes a stop only between hooks, and the
+    // harness's hook is waiting for the model's answer.
     run_task.abort();
     model_server.abort();
     machine.shutdown(true).await.unwrap();

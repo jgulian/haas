@@ -1,7 +1,8 @@
 use rmpv::Value;
 use serde::Deserialize;
 
-/// Packet forwarded between `relay.py` and peer [`crate::NetworkRelay`] capabilities.
+/// Packet forwarded between `relay.py` and peer [`crate::NetworkRelay`]
+/// capabilities.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Packet {

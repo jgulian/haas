@@ -1,4 +1,5 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use coordinator::{InstanceCommand, WorkerConfig, register_worker};
 use domain::Fault;
@@ -7,7 +8,8 @@ use sqlx::PgPool;
 
 use crate::running_instance::RunningInstance;
 
-/// Registers this worker with the coordinator and spawns one task per assigned instance.
+/// Registers this worker with the coordinator and spawns one task per assigned
+/// instance.
 pub async fn manage<F: FileStore + 'static>(
     pool: &PgPool,
     file_store: Arc<F>,

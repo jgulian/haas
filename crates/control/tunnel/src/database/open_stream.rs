@@ -10,9 +10,9 @@ pub(crate) enum StreamSide {
     Second,
 }
 
-/// Takes a side of the stream `name` for `owner`, whose end is at `address`: the side `owner`
-/// already has, now at `address`, or else the first free one. Owners opening the same stream take
-/// turns, so no two take one side.
+/// Takes a side of the stream `name` for `owner`, whose end is at `address`:
+/// the side `owner` already has, now at `address`, or else the first free one.
+/// Owners opening the same stream take turns, so no two take one side.
 pub(crate) async fn open_stream(
     pool: &PgPool,
     name: &str,

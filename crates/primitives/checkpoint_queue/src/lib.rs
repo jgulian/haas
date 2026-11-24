@@ -1,7 +1,8 @@
-//! A channel from one sender to one receiver that saves with a checkpoint on each end. The
-//! sender's checkpoint marks where it stood among its messages, and the receiver's checkpoint
-//! saves every message before that mark it hasn't received, so a channel opened from the two gives
-//! those first. The receiver checkpoints either before `receive` reaches the mark, or right after
+//! A channel from one sender to one receiver that saves with a checkpoint on
+//! each end. The sender's checkpoint marks where it stood among its messages,
+//! and the receiver's checkpoint saves every message before that mark it hasn't
+//! received, so a channel opened from the two gives those first. The receiver
+//! checkpoints either before `receive` reaches the mark, or right after
 //! `receive` gives it as `Sent::Checkpoint`.
 
 #[cfg(test)]
@@ -15,10 +16,10 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 
+pub use self::receiver::CheckpointedReceiver;
+pub use self::sender::CheckpointedSender;
+pub use self::state::CheckpointState;
 use self::state::State;
-pub use self::{
-    receiver::CheckpointedReceiver, sender::CheckpointedSender, state::CheckpointState,
-};
 
 pub fn channel<T>() -> (CheckpointedSender<T>, CheckpointedReceiver<T>) {
     ends(State::default())

@@ -1,27 +1,17 @@
-//! QEMU's control protocol: the handshake, typed commands, matching replies, and the events
-//! between them.
+//! QEMU's control protocol: the handshake, typed commands, matching replies,
+//! and the events between them.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{
-    Deserialize, Serialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    net::{
-        UnixStream,
-        unix::{OwnedReadHalf, OwnedWriteHalf},
-    },
-    sync::{Mutex, broadcast, oneshot},
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{Mutex, broadcast, oneshot};
 
 use domain::Fault;
 
@@ -31,8 +21,8 @@ pub(super) struct Qmp {
     writer: Mutex<OwnedWriteHalf>,
     /// Replies by request ID.
     pending: Arc<Mutex<Pending>>,
-    /// Each subscribe starts from this one. Only the reader sends, so it closes when QEMU
-    /// closes the socket.
+    /// Each subscribe starts from this one. Only the reader sends, so it closes
+    /// when QEMU closes the socket.
     events: broadcast::Receiver<QmpEvent>,
     next_id: AtomicU64,
 }
@@ -87,7 +77,8 @@ impl Qmp {
             .expect("QEMU's reply is what the command returns"))
     }
 
-    /// The events from now on. Subscribe before the command whose event is awaited.
+    /// The events from now on. Subscribe before the command whose event is
+    /// awaited.
     pub(super) fn subscribe(&self) -> QmpEvents {
         QmpEvents {
             events: self.events.resubscribe(),
@@ -98,8 +89,8 @@ impl Qmp {
 /// How many events a slow subscriber can fall behind by.
 const EVENTS: usize = 64;
 
-/// Hands each reply to its command and each event to the subscribers, until QEMU closes the
-/// socket. Then every command still waiting fails.
+/// Hands each reply to its command and each event to the subscribers, until
+/// QEMU closes the socket. Then every command still waiting fails.
 async fn read(
     mut lines: Lines<BufReader<OwnedReadHalf>>,
     pending: Arc<Mutex<Pending>>,
@@ -163,7 +154,8 @@ impl QmpCommand for QueryStatus {
 /// The VM's run state.
 #[derive(Deserialize)]
 pub(super) struct Status {
-    /// Whether the guest's CPUs run, which they don't from a `Stop` until a `Cont`.
+    /// Whether the guest's CPUs run, which they don't from a `Stop` until a
+    /// `Cont`.
     pub(super) running: bool,
 }
 

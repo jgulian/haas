@@ -20,7 +20,13 @@ publish = false
 
 [workspace.lints.rust]
 unreachable_pub = "deny"
+unused_qualifications = "deny"
 async_fn_in_trait = "allow"
+
+[workspace.lints.clippy]
+enum_glob_use = "deny"
+unnecessary_unwrap = "deny"
+wildcard_imports = "deny"
 
 [workspace.dependencies]
 api = { path = "crates/control/api" }

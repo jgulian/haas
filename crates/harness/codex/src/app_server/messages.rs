@@ -79,8 +79,8 @@ struct ThreadTurn {
 }
 
 impl ThreadReadResponse {
-    /// The thread's items as Open Responses items, oldest first, each translated by
-    /// [`ThreadItem::into_open_responses`].
+    /// The thread's items as Open Responses items, oldest first, each
+    /// translated by [`ThreadItem::into_open_responses`].
     pub(super) fn into_history(self) -> Vec<open_responses::Item> {
         self.thread
             .turns
@@ -112,8 +112,8 @@ pub(super) enum UserInput<'a> {
     Text { text: &'a str },
 }
 
-/// `turn/steer`'s params: `input` joins turn `expected_turn_id`, which has to be the thread's
-/// running turn.
+/// `turn/steer`'s params: `input` joins turn `expected_turn_id`, which has to
+/// be the thread's running turn.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TurnSteer<'a> {

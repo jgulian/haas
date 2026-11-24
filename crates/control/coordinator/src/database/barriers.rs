@@ -2,8 +2,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
-/// Raises a new barrier on `session` and returns its number, which is one more than the
-/// session's last barrier.
+/// Raises a new barrier on `session` and returns its number, which is one more
+/// than the session's last barrier.
 pub(crate) async fn raise_barrier(connection: &mut PgConnection, session: i64) -> i64 {
     query_scalar(
         "UPDATE sessions
@@ -228,8 +228,9 @@ pub(crate) async fn reach_barrier(
     true
 }
 
-/// Releases `session`'s instances to run on from `checkpoint`, its latest committed checkpoint,
-/// at `resume_at_micros`, with a [`super::checkpoints::CheckpointEvent::BarrierRelease`].
+/// Releases `session`'s instances to run on from `checkpoint`, its latest
+/// committed checkpoint, at `resume_at_micros`, with a
+/// [`super::checkpoints::CheckpointEvent::BarrierRelease`].
 async fn notify_barrier_run(
     connection: &mut PgConnection,
     session: i64,

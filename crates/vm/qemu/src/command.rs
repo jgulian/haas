@@ -1,17 +1,16 @@
-//! The qemu-system-x86_64 command line, escaping its options, and the file descriptors the child
-//! inherits.
+//! The qemu-system-x86_64 command line, escaping its options, and the file
+//! descriptors the child inherits.
 
-use std::{
-    fs::File,
-    os::fd::{AsRawFd, OwnedFd, RawFd},
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::fs::File;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use rustix::io::{FdFlags, fcntl_setfd};
 use tokio::process::{Child, Command};
 
-use super::{ram::GuestRam, specification::QemuSpecification};
+use super::ram::GuestRam;
+use super::specification::QemuSpecification;
 use domain::Fault;
 
 const NODE: &str = "disk";
@@ -21,8 +20,8 @@ const FORMAT: &str = "raw";
 /// The file in the VM's directory QEMU's stderr goes to.
 pub(super) const QEMU_LOG: &str = "qemu.log";
 
-/// The file in the VM's directory the guest's serial port goes to, where its kernel and init
-/// write.
+/// The file in the VM's directory the guest's serial port goes to, where its
+/// kernel and init write.
 pub(super) const CONSOLE_LOG: &str = "console.log";
 
 /// The QEMU command line, and the fds the child inherits.
@@ -91,8 +90,8 @@ impl QemuCommand {
                 "none",
                 "-monitor",
                 "none",
-                // Otherwise QEMU adds a NIC on its user-mode network, which reaches the internet and
-                // the host's loopback.
+                // Otherwise QEMU adds a NIC on its user-mode network, which reaches the internet
+                // and the host's loopback.
                 "-nic",
                 "none",
                 "-no-shutdown",
@@ -137,7 +136,8 @@ impl QemuCommand {
             .kill_on_drop(true);
 
         let fds = self.fds;
-        // SAFETY: between fork and exec the child only calls fcntl, which is async-signal-safe.
+        // SAFETY: between fork and exec the child only calls fcntl, which is
+        // async-signal-safe.
         unsafe {
             command.pre_exec(move || fds.inherit());
         }
@@ -148,7 +148,8 @@ impl QemuCommand {
     }
 }
 
-/// `path` as a QEMU option value. QEMU splits options on `,`, so a literal one is doubled.
+/// `path` as a QEMU option value. QEMU splits options on `,`, so a literal one
+/// is doubled.
 fn option_path(path: &Path) -> String {
     path.to_str()
         .expect("VM and image paths are UTF-8")
@@ -161,7 +162,8 @@ pub(super) struct FdTable {
 }
 
 impl FdTable {
-    /// Keeps `fd` until the spawn, and returns the number the child gets it under.
+    /// Keeps `fd` until the spawn, and returns the number the child gets it
+    /// under.
     pub(super) fn add(&mut self, fd: OwnedFd) -> RawFd {
         let number = fd.as_raw_fd();
         self.fds.push(fd);

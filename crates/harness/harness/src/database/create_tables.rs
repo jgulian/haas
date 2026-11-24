@@ -1,7 +1,8 @@
 use sqlx::PgPool;
 
-/// Makes the tables `harness_schema.sql` describes, unless they're already there. Callers in other
-/// processes take turns under one advisory lock, so none makes a table another is making.
+/// Makes the tables `harness_schema.sql` describes, unless they're already
+/// there. Callers in other processes take turns under one advisory lock, so
+/// none makes a table another is making.
 pub(crate) async fn create_tables(pool: &PgPool) {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 

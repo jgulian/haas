@@ -1,11 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{
-    items::Item,
-    requests::{FunctionTool, ReasoningConfig, TextConfig, ToolChoice, Truncation},
-    streams::StreamEvent,
-};
+use super::items::Item;
+use super::requests::{FunctionTool, ReasoningConfig, TextConfig, ToolChoice, Truncation};
+use super::streams::StreamEvent;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "object", rename = "response")]

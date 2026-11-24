@@ -4,8 +4,8 @@ use axum::http::StatusCode;
 use super::session_error_status;
 use coordinator::CoordinatorClient;
 
-/// Deletes `instance` by [`CoordinatorClient::delete_instance`]. It's a 204, or the status
-/// [`session_error_status`] gives.
+/// Deletes `instance` by [`CoordinatorClient::delete_instance`]. It's a 204, or
+/// the status [`session_error_status`] gives.
 pub(super) async fn delete_instance(
     State(coordinator): State<CoordinatorClient>,
     Path(instance): Path<u64>,

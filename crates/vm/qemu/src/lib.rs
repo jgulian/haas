@@ -1,5 +1,5 @@
-//! A QEMU machine you boot, run commands in, checkpoint and restore. It and its save are the
-//! only types outside this module anyone uses.
+//! A QEMU machine you boot, run commands in, checkpoint and restore. It and its
+//! save are the only types outside this module anyone uses.
 
 #[cfg(test)]
 mod tests;
@@ -11,27 +11,21 @@ mod ram;
 mod specification;
 mod vsock;
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use tokio::{
-    fs,
-    net::UnixStream,
-    process::Child,
-    sync::{Mutex, mpsc},
-};
+use tokio::fs;
+use tokio::net::UnixStream;
+use tokio::process::Child;
+use tokio::sync::{Mutex, mpsc};
 
+use self::command::{CONSOLE_LOG, QEMU_LOG, QemuCommand};
+use self::qmp::{Cont, Qmp, QueryStatus, Quit, Stop};
+use self::ram::GuestRam;
 pub use self::specification::{QemuSpecification, Resources};
-use self::{
-    command::{CONSOLE_LOG, QEMU_LOG, QemuCommand},
-    qmp::{Cont, Qmp, QueryStatus, Quit, Stop},
-    ram::GuestRam,
-    vsock::VsockListener,
-};
+use self::vsock::VsockListener;
 use ::disk::Drive;
 use domain::shell::{ConsoleShell, GuestCommand, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainSave, DomainState, Fault};
@@ -56,7 +50,8 @@ pub struct QemuVm {
 enum QemuState {
     /// QEMU runs the guest, or holds it paused.
     Running(Box<RunningQemu>),
-    /// No QEMU runs: the VM was just created, restored from a shut-down save, or shut down.
+    /// No QEMU runs: the VM was just created, restored from a shut-down save,
+    /// or shut down.
     ShutDown,
 }
 
@@ -103,7 +98,8 @@ impl Domain for QemuVm {
     type Specification = QemuSpecification;
     type State = QemuCheckpointState;
 
-    /// A copy of the image's disk, grown by the specification's disk size, not yet booted.
+    /// A copy of the image's disk, grown by the specification's disk size, not
+    /// yet booted.
     async fn create(specification: QemuSpecification, directory: &Path) -> Result<QemuVm, Fault> {
         let disk = directory.join(DISK);
         let drive = Drive::new(disk.clone());
@@ -238,8 +234,9 @@ impl Domain for QemuVm {
         Ok(streams)
     }
 
-    /// Stops QEMU and leaves the disk to the drive. When `forceful` is false, powers the guest off
-    /// and waits for QEMU to exit; when true, kills the QEMU process directly.
+    /// Stops QEMU and leaves the disk to the drive. When `forceful` is false,
+    /// powers the guest off and waits for QEMU to exit; when true, kills
+    /// the QEMU process directly.
     async fn shutdown(&self, forceful: bool) -> Result<(), Fault> {
         let mut state = self.state.lock().await;
         if forceful {
@@ -277,8 +274,8 @@ impl Domain for QemuVm {
     }
 
     /// Pauses the VM if running, puts its save's files in `file_store` under
-    /// `remote_checkpoint_root`, and returns when it paused. A running VM stays paused until
-    /// `resume`.
+    /// `remote_checkpoint_root`, and returns when it paused. A running VM stays
+    /// paused until `resume`.
     async fn checkpoint_and_pause(
         &self,
         remote_checkpoint_root: &str,

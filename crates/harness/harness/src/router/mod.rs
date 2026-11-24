@@ -1,8 +1,7 @@
 mod read_history;
 mod send_message;
 
-use axum::Router;
-use axum::routing;
+use axum::{Router, routing};
 use sqlx::PgPool;
 
 use crate::database;

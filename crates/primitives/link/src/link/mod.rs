@@ -1,27 +1,30 @@
-//! A link between the two ends of a transport. It carries packets, which it never looks inside,
-//! across whatever stream joins the ends now, and gives the other end each one whole, once and in
-//! order, even when a new stream takes the last one's place.
+//! A link between the two ends of a transport. It carries packets, which it
+//! never looks inside, across whatever stream joins the ends now, and gives the
+//! other end each one whole, once and in order, even when a new stream takes
+//! the last one's place.
 //!
-//! Note: On a stream each end sends frames: a length in four big-endian bytes, then that many
-//! bytes of msgpack, `{"seq": n, "ack": n, "packet": <bytes>}`. `seq` numbers an end's packets
-//! from 1, `ack` is the highest `seq` the sender has taken from the other end, and an ack-only
-//! frame has no `packet`. Each end starts a stream with an ack-only frame, which this end sends
-//! without waiting for the other's, then sends again every packet after the other's ack.
-//! `link.py` is a guest's end.
+//! Note: On a stream each end sends frames: a length in four big-endian bytes,
+//! then that many bytes of msgpack, `{"seq": n, "ack": n, "packet": <bytes>}`.
+//! `seq` numbers an end's packets from 1, `ack` is the highest `seq` the sender
+//! has taken from the other end, and an ack-only frame has no `packet`. Each
+//! end starts a stream with an ack-only frame, which this end sends
+//! without waiting for the other's, then sends again every packet after the
+//! other's ack. `link.py` is a guest's end.
 
-use std::{collections::VecDeque, future::pending, io};
+use std::collections::VecDeque;
+use std::future::pending;
+use std::io;
 
 use bytes::BytesMut;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf},
-    sync::mpsc,
-};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::sync::mpsc;
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec, LengthDelimitedCodecError};
 
-/// What the other end of a transport did that the transport's protocol doesn't allow. Whoever
-/// runs the transport knows who its other end is, and so whether this is a fault or a bug.
+/// What the other end of a transport did that the transport's protocol doesn't
+/// allow. Whoever runs the transport knows who its other end is, and so whether
+/// this is a fault or a bug.
 #[derive(Debug)]
 pub struct ProtocolViolation(pub &'static str);
 
@@ -34,7 +37,8 @@ const MAX_FRAME: usize = MAX_PACKET + 64;
 /// The most packets either end may have sent that the other hasn't acked.
 const WINDOW: usize = 64;
 
-/// The half of a stream that the other end's frames come out of, each without its length.
+/// The half of a stream that the other end's frames come out of, each without
+/// its length.
 type FrameReader<S> = FramedRead<ReadHalf<S>, LengthDelimitedCodec>;
 
 /// A frame as the other end sends it. `packet` is absent on an ack-only frame.
@@ -56,8 +60,8 @@ struct Outgoing<'a> {
     packet: Option<&'a [u8]>,
 }
 
-/// One end of the link: what it keeps across streams, and what only the current stream needs.
-/// `S` is anything bytes can be read from and written to.
+/// One end of the link: what it keeps across streams, and what only the current
+/// stream needs. `S` is anything bytes can be read from and written to.
 pub struct Link<S> {
     reader: Option<FrameReader<S>>,
     writer: Option<WriteHalf<S>>,
@@ -70,15 +74,17 @@ pub struct Link<S> {
     unacked: VecDeque<Vec<u8>>,
     /// The highest `seq` taken from the other end, which is what this end acks.
     received: u64,
-    /// The other end's last `seq` read on this stream, starting from this end's ack when the
-    /// stream came, since the other end sends again from there.
+    /// The other end's last `seq` read on this stream, starting from this end's
+    /// ack when the stream came, since the other end sends again from
+    /// there.
     read: u64,
     /// The `ack` the other end last heard.
     advertised: u64,
     /// The other end's packets that `incoming` hasn't had room for yet.
     ///
-    /// Gap: it has no bound, since this end acks a packet when it takes it, so the other end can
-    /// send packets faster than `incoming` takes them and fill this end's memory.
+    /// Gap: it has no bound, since this end acks a packet when it takes it, so
+    /// the other end can send packets faster than `incoming` takes them and
+    /// fill this end's memory.
     undelivered: VecDeque<Vec<u8>>,
     outgoing: mpsc::Receiver<Vec<u8>>,
     incoming: mpsc::Sender<Vec<u8>>,
@@ -93,8 +99,9 @@ pub struct LinkState {
 }
 
 impl<S: AsyncRead + AsyncWrite> Link<S> {
-    /// A link before its first stream. It sends the other end the packets from `outgoing`, each
-    /// at most `MAX_PACKET` bytes, and puts the other end's on `incoming`.
+    /// A link before its first stream. It sends the other end the packets from
+    /// `outgoing`, each at most `MAX_PACKET` bytes, and puts the other
+    /// end's on `incoming`.
     pub fn new(
         state: Option<LinkState>,
         outgoing: mpsc::Receiver<Vec<u8>>,
@@ -131,9 +138,10 @@ impl<S: AsyncRead + AsyncWrite> Link<S> {
         }
     }
 
-    /// Moves packets over the newest of `streams`, until the other end breaks the protocol or
-    /// nothing takes from `incoming` anymore. It's also over once its stream ended and `streams`
-    /// has no more, and by then `incoming` has every packet it took from the other end.
+    /// Moves packets over the newest of `streams`, until the other end breaks
+    /// the protocol or nothing takes from `incoming` anymore. It's also
+    /// over once its stream ended and `streams` has no more, and by then
+    /// `incoming` has every packet it took from the other end.
     pub async fn run(&mut self, streams: &mut mpsc::Receiver<S>) -> Result<(), ProtocolViolation> {
         let mut more_streams = true;
 
@@ -173,8 +181,8 @@ impl<S: AsyncRead + AsyncWrite> Link<S> {
         self.acked + self.unacked.len() as u64
     }
 
-    /// Takes the next stream, in place of the current one if that hasn't ended, and queues this
-    /// end's ack-only first frame on it.
+    /// Takes the next stream, in place of the current one if that hasn't ended,
+    /// and queues this end's ack-only first frame on it.
     fn connect(&mut self, stream: S) {
         self.disconnect();
         let (reader, writer) = tokio::io::split(stream);
@@ -187,7 +195,8 @@ impl<S: AsyncRead + AsyncWrite> Link<S> {
         self.read = self.received;
     }
 
-    /// Drops the current stream, and whatever part of a frame either end had of it.
+    /// Drops the current stream, and whatever part of a frame either end had of
+    /// it.
     fn disconnect(&mut self) {
         self.reader = None;
         self.writer = None;
@@ -206,9 +215,9 @@ impl<S: AsyncRead + AsyncWrite> Link<S> {
         }
     }
 
-    /// Takes one whole frame from the other end: its ack, and its packet if it carries one. The
-    /// first frame on a stream is the other end's ack, after which every unacked packet is sent
-    /// again.
+    /// Takes one whole frame from the other end: its ack, and its packet if it
+    /// carries one. The first frame on a stream is the other end's ack,
+    /// after which every unacked packet is sent again.
     fn take(&mut self, frame: &BytesMut) -> Result<(), ProtocolViolation> {
         let incoming: Incoming = rmp_serde::from_slice(frame)
             .map_err(|_| ProtocolViolation("link: Bytes that aren't a frame"))?;
@@ -258,7 +267,8 @@ impl<S: AsyncRead + AsyncWrite> Link<S> {
         Ok(())
     }
 
-    /// Numbers `packet` as the next one, and sends it if the other end is connected.
+    /// Numbers `packet` as the next one, and sends it if the other end is
+    /// connected.
     fn number(&mut self, packet: Vec<u8>) {
         assert!(packet.len() <= MAX_PACKET, "A packet is cut to fit");
         self.unacked.push_back(packet);
@@ -274,12 +284,14 @@ impl<S: AsyncRead + AsyncWrite> Link<S> {
         }
     }
 
-    /// Queues an ack-only frame with the current ack, if the other end is connected.
+    /// Queues an ack-only frame with the current ack, if the other end is
+    /// connected.
     fn queue_ack(&mut self) {
         self.queue(self.sent(), false);
     }
 
-    /// Queues the unacked packet `seq` with the current ack, if the other end is connected.
+    /// Queues the unacked packet `seq` with the current ack, if the other end
+    /// is connected.
     fn queue_packet(&mut self, seq: u64) {
         self.queue(seq, true);
     }
@@ -315,8 +327,8 @@ enum StreamRead {
     Oversize,
 }
 
-/// Reads the next frame, or waits forever without a stream. Cancelling it loses nothing, since
-/// what it read of a frame stays in the reader.
+/// Reads the next frame, or waits forever without a stream. Cancelling it loses
+/// nothing, since what it read of a frame stays in the reader.
 async fn read_some<S: AsyncRead>(reader: Option<&mut FrameReader<S>>) -> StreamRead {
     let Some(reader) = reader else {
         return pending().await;

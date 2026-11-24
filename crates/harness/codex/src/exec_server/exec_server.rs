@@ -5,24 +5,27 @@ use rmpv::Value;
 
 use super::config::ExecServerConfig;
 use crate::binary;
-use domain::{DriveError, Fault, PROGRAMS, shell::GuestCommand};
+use domain::shell::GuestCommand;
+use domain::{DriveError, Fault, PROGRAMS};
 use harness::{TurnEvent, WORKSPACE};
 use machine::{Capability, CapabilityAddress, Control, VmStateChange};
 
 /// Loopback TCP port `codex-exec-server` listens on inside the guest.
 pub const PORT: u16 = 4501;
 
-/// The path on an agent's network relay that the app server reaches the exec server by, which
-/// the agent's relay has to route to [`PORT`] in the exec server's machine. It's the root because
-/// the relay forwards a request's path unchanged and `codex-exec-server` only answers on the
-/// root, so for now this route takes every path on the agent's relay.
+/// The path on an agent's network relay that the app server reaches the exec
+/// server by, which the agent's relay has to route to [`PORT`] in the exec
+/// server's machine. It's the root because the relay forwards a request's path
+/// unchanged and `codex-exec-server` only answers on the root, so for now this
+/// route takes every path on the agent's relay.
 pub const RELAY_PATH: &str = "/";
 
 const EXEC_SERVER_BINARY_NAME: &str = "codex-exec-server";
 const EXEC_SERVER_BINARY_SHA256: &str =
     "79e4b41b564bc3190146389ecc95d6c05ba2a20d6503e025e5fcafb47db05849";
 
-/// Guest setup capability that installs and starts `codex-exec-server` over WebSocket.
+/// Guest setup capability that installs and starts `codex-exec-server` over
+/// WebSocket.
 pub struct ExecServer {
     control: Control,
 }
@@ -63,8 +66,8 @@ impl Capability for ExecServer {
         })
     }
 
-    /// Makes [`WORKSPACE`], the directory the agent's commands run in, if it isn't there yet,
-    /// and starts `codex-exec-server`.
+    /// Makes [`WORKSPACE`], the directory the agent's commands run in, if it
+    /// isn't there yet, and starts `codex-exec-server`.
     async fn on_boot(&self) -> Result<(), Fault> {
         let mut shell = self
             .control
@@ -91,9 +94,9 @@ impl Capability for ExecServer {
         panic!("ExecServer doesn't open guest channels");
     }
 
-    /// Takes a [`TurnEvent`] from the agent's harness and keeps the VM on only during the agent's
-    /// turn: it requests a checkpoint that boots the VM when the turn starts, and one that shuts
-    /// it down when the turn ends.
+    /// Takes a [`TurnEvent`] from the agent's harness and keeps the VM on only
+    /// during the agent's turn: it requests a checkpoint that boots the VM
+    /// when the turn starts, and one that shuts it down when the turn ends.
     async fn on_capability_message(
         &self,
         _machine: CapabilityAddress,

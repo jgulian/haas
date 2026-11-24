@@ -60,11 +60,12 @@ pub(crate) async fn take_lease(pool: &PgPool, worker: i64) -> Option<TakenLease>
         .await
         .expect("Postgres is reachable");
 
-    let (instance, session, kind, barrier): (i64, i64, InstanceKind, i64) = query_as(TAKEABLE_INSTANCE)
-        .bind(worker)
-        .fetch_optional(&mut *transaction)
-        .await
-        .expect("Postgres is reachable")?;
+    let (instance, session, kind, barrier): (i64, i64, InstanceKind, i64) =
+        query_as(TAKEABLE_INSTANCE)
+            .bind(worker)
+            .fetch_optional(&mut *transaction)
+            .await
+            .expect("Postgres is reachable")?;
 
     let fence = query_scalar(
         "UPDATE instances

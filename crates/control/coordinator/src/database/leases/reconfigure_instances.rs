@@ -13,23 +13,25 @@ pub enum ReconfigureError {
     InstanceRepeated,
     /// The instances aren't all in one session.
     DifferentSessions,
-    /// The instances' session was Unfrozen, so its VMs may be on, either when the capabilities
-    /// were read or when the new ones were to be stored.
+    /// The instances' session was Unfrozen, so its VMs may be on, either when
+    /// the capabilities were read or when the new ones were to be stored.
     SessionUnfrozen,
-    /// An instance's configuration changed between the time it was read and the time the new
-    /// capabilities were to be stored.
+    /// An instance's configuration changed between the time it was read and the
+    /// time the new capabilities were to be stored.
     ConfigurationChanged,
 }
 
-/// Replaces the capabilities of `instances`, which are in one session, with what `reconfigure`
-/// makes of their current ones, both in the order of `instances`. The new capabilities are
-/// stored together or not at all, and only if the session is Frozen both before and after
-/// `reconfigure` runs and the configurations `reconfigure` was given are still the stored ones,
-/// so a reconfigure never overwrites another's change. No transaction is open while
-/// `reconfigure` runs.
+/// Replaces the capabilities of `instances`, which are in one session, with
+/// what `reconfigure` makes of their current ones, both in the order of
+/// `instances`. The new capabilities are stored together or not at all, and
+/// only if the session is Frozen both before and after `reconfigure` runs and
+/// the configurations `reconfigure` was given are still the stored ones,
+/// so a reconfigure never overwrites another's change. No transaction is open
+/// while `reconfigure` runs.
 ///
-/// `reconfigure` must be idempotent: given capabilities it returned, it returns them unchanged,
-/// so a request that is sent again leaves the configurations as they are.
+/// `reconfigure` must be idempotent: given capabilities it returned, it returns
+/// them unchanged, so a request that is sent again leaves the configurations as
+/// they are.
 pub(crate) async fn reconfigure_instances<const N: usize>(
     pool: &PgPool,
     instances: [i64; N],
@@ -64,9 +66,10 @@ pub(crate) async fn reconfigure_instances<const N: usize>(
     Ok(())
 }
 
-/// The stored configurations of `instances`, in their order, which are distinct instances of one
-/// Frozen session. The session and the instances stay locked until `executor`'s transaction
-/// ends, so inside one the session stays Frozen and the configurations stay the stored ones.
+/// The stored configurations of `instances`, in their order, which are distinct
+/// instances of one Frozen session. The session and the instances stay locked
+/// until `executor`'s transaction ends, so inside one the session stays Frozen
+/// and the configurations stay the stored ones.
 async fn frozen_instance_configs<const N: usize>(
     executor: impl PgExecutor<'_>,
     instances: [i64; N],

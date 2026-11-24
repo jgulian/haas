@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::messages::{
@@ -15,10 +16,11 @@ pub(super) const CHANNEL_NAME: &str = "codex_app_server";
 
 const EXEC_SERVER_ENVIRONMENT: &str = "remote";
 
-/// JSON-RPC client for `codex-app-server` over the `codex_app_server` guest channel. It sends a
-/// request without waiting for its answer and remembers the request until
-/// [`Client::on_message`] reads the answer. It's plain data, saved with its capability, so an
-/// answer that crosses a checkpoint still finds its request.
+/// JSON-RPC client for `codex-app-server` over the `codex_app_server` guest
+/// channel. It sends a request without waiting for its answer and remembers the
+/// request until [`Client::on_message`] reads the answer. It's plain data,
+/// saved with its capability, so an answer that crosses a checkpoint still
+/// finds its request.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Client {
     /// The ID of the next request.
@@ -27,7 +29,8 @@ pub(super) struct Client {
     unanswered: BTreeMap<u64, Request>,
 }
 
-/// A request to the app server, as the [`Client`] remembers it until it's answered.
+/// A request to the app server, as the [`Client`] remembers it until it's
+/// answered.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Request {
     /// `initialize`.
@@ -38,7 +41,8 @@ pub(super) enum Request {
     ResumeThread,
     /// `turn/start`.
     StartTurn,
-    /// `turn/steer` with `text`, which is kept so a steer the turn refuses isn't lost.
+    /// `turn/steer` with `text`, which is kept so a steer the turn refuses
+    /// isn't lost.
     SteerTurn { text: String },
     /// `turn/interrupt`.
     InterruptTurn,
@@ -90,7 +94,8 @@ impl Client {
         self.request(control, Request::ResumeThread, "thread/resume", resume);
     }
 
-    /// Starts a turn on `thread` with `text`, running its commands in the exec server.
+    /// Starts a turn on `thread` with `text`, running its commands in the exec
+    /// server.
     pub(super) fn start_turn(&mut self, control: &Control, thread: &str, text: &str) {
         let turn = TurnStart {
             thread_id: thread,
@@ -141,9 +146,10 @@ impl Client {
             .any(|request| matches!(request, Request::SteerTurn { .. }))
     }
 
-    /// Reads one JSON-RPC message received from `app_server.py`. An answer has to be to an
-    /// unanswered request, and the answer to `initialize` is followed by the `initialized`
-    /// notification, which finishes Codex's handshake.
+    /// Reads one JSON-RPC message received from `app_server.py`. An answer has
+    /// to be to an unanswered request, and the answer to `initialize` is
+    /// followed by the `initialized` notification, which finishes Codex's
+    /// handshake.
     pub(super) fn on_message(
         &mut self,
         control: &Control,
@@ -171,7 +177,8 @@ impl Client {
         Ok(Incoming::Answer { request, result })
     }
 
-    /// Sends `method` with `params`, remembering it as `request` until it's answered.
+    /// Sends `method` with `params`, remembering it as `request` until it's
+    /// answered.
     fn request(
         &mut self,
         control: &Control,

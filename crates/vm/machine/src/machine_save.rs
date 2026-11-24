@@ -1,4 +1,5 @@
-use std::{collections::BTreeMap, time::SystemTime};
+use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
@@ -9,8 +10,8 @@ use domain::DomainSave;
 
 use crate::CapabilityMessage;
 
-/// A machine's save: its VM's, its capabilities', its channel's, and its outgoing capability
-/// messages'.
+/// A machine's save: its VM's, its capabilities', its channel's, and its
+/// outgoing capability messages'.
 #[derive(Serialize, Deserialize)]
 pub struct MachineSave<S> {
     pub(crate) domain: S,

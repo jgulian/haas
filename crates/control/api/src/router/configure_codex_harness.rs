@@ -15,9 +15,10 @@ pub(super) struct ConfigureCodexHarnessRequest {
     harness: CodexHarness,
 }
 
-/// Makes `agent` the agent of the body's harness and the body's `workspace` its workspace, both
-/// in one [`CoordinatorClient::reconfigure_instances`] with the capabilities [`CodexHarness`]
-/// gives. It's a 204, or the status [`reconfigure_error_status`] gives.
+/// Makes `agent` the agent of the body's harness and the body's `workspace` its
+/// workspace, both in one [`CoordinatorClient::reconfigure_instances`] with the
+/// capabilities [`CodexHarness`] gives. It's a 204, or the status
+/// [`reconfigure_error_status`] gives.
 pub(super) async fn configure_codex_harness(
     State(coordinator): State<CoordinatorClient>,
     Path(agent): Path<u64>,
@@ -42,9 +43,10 @@ pub(super) async fn configure_codex_harness(
     }
 }
 
-/// The status a reconfigure failing with `error` answers with: a 404 when an instance isn't
-/// there, a 400 when the instances are one instance or in different sessions, and a 409 when
-/// their session is Unfrozen or a configuration changed underneath it.
+/// The status a reconfigure failing with `error` answers with: a 404 when an
+/// instance isn't there, a 400 when the instances are one instance or in
+/// different sessions, and a 409 when their session is Unfrozen or a
+/// configuration changed underneath it.
 fn reconfigure_error_status(error: ReconfigureError) -> StatusCode {
     match error {
         ReconfigureError::InstanceNotFound => StatusCode::NOT_FOUND,

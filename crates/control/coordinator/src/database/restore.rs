@@ -17,9 +17,10 @@ pub enum RestoreError {
     FileStore,
 }
 
-/// Restores a frozen `session` to `checkpoint`, overriding its instances and metadata with the
-/// checkpoint's configuration. If `from_session` is set and unfrozen, `session` is also unfrozen
-/// and starts from the restored checkpoint.
+/// Restores a frozen `session` to `checkpoint`, overriding its instances and
+/// metadata with the checkpoint's configuration. If `from_session` is set and
+/// unfrozen, `session` is also unfrozen and starts from the restored
+/// checkpoint.
 pub(crate) async fn restore(
     pool: &PgPool,
     file_store: &impl FileStore,

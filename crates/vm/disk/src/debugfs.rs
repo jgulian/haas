@@ -1,9 +1,7 @@
-use std::{
-    io::Write,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use domain::DriveError;
 
@@ -149,8 +147,9 @@ impl InodeField {
     }
 }
 
-/// `path` as one debugfs argument. debugfs splits requests on whitespace and lines, and inside
-/// quotes `""` is a literal quote, so a name with a newline can't be addressed.
+/// `path` as one debugfs argument. debugfs splits requests on whitespace and
+/// lines, and inside quotes `""` is a literal quote, so a name with a newline
+/// can't be addressed.
 fn quote(path: &Path) -> Vec<u8> {
     let mut quoted = vec![b'"'];
     for &byte in path.as_os_str().as_bytes() {

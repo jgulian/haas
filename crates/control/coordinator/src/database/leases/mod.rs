@@ -70,6 +70,7 @@ pub(crate) struct TakenLease {
     pub(crate) session: i64,
     pub(crate) kind: InstanceKind,
     pub(crate) fence: i64,
-    /// The session's barrier when the lease was taken, which the instance reaches by starting.
+    /// The session's barrier when the lease was taken, which the instance
+    /// reaches by starting.
     pub(crate) barrier: i64,
 }

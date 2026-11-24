@@ -20,8 +20,10 @@ pub(super) struct CheckpointSessionResponse {
     checkpoint: u64,
 }
 
-/// Asks `session` for a checkpoint by [`CoordinatorClient::checkpoint_session`]. It's a 202 with
-/// the checkpoint, since it commits after the call, or the status [`session_error_status`] gives.
+/// Asks `session` for a checkpoint by
+/// [`CoordinatorClient::checkpoint_session`]. It's a 202 with the checkpoint,
+/// since it commits after the call, or the status [`session_error_status`]
+/// gives.
 pub(super) async fn checkpoint_session(
     State(coordinator): State<CoordinatorClient>,
     Path(session): Path<u64>,

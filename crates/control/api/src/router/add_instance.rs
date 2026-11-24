@@ -15,8 +15,8 @@ pub(super) struct AddInstanceResponse {
 }
 
 /// Adds an instance running the body's VM to `session` by
-/// [`CoordinatorClient::add_instance`]. It's a 201 with the instance, or the status
-/// [`session_error_status`] gives.
+/// [`CoordinatorClient::add_instance`]. It's a 201 with the instance, or the
+/// status [`session_error_status`] gives.
 pub(super) async fn add_instance(
     State(coordinator): State<CoordinatorClient>,
     Path(session): Path<u64>,

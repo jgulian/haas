@@ -3,27 +3,26 @@
 #[cfg(test)]
 mod tests;
 
-use std::{
-    env,
-    fs::{self, File},
-    io::{self, Cursor, ErrorKind, Read},
-    panic,
-    path::{Component, Path, PathBuf},
-};
+use std::fs::{self, File};
+use std::io::{self, Cursor, ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
+use std::{env, panic};
 
 use clap::Args;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
 use tokio::task::spawn_blocking;
 
 use super::{FileStore, StoreFault};
 
-/// A file store on a directory: `files/` holds each file at its key's path, and `incoming/`
-/// holds a put's copy until it's whole, so `files/` only ever has whole files. Its field is also
-/// a command-line option.
+/// A file store on a directory: `files/` holds each file at its key's path, and
+/// `incoming/` holds a put's copy until it's whole, so `files/` only ever has
+/// whole files. Its field is also a command-line option.
 #[derive(Args)]
 pub struct LocalFileStore {
-    /// The directory the file store keeps its files in, which its first put makes.
+    /// The directory the file store keeps its files in, which its first put
+    /// makes.
     #[arg(
         id = "file_store",
         long = "file-store",
@@ -70,8 +69,9 @@ impl LocalFileStore {
         .await
     }
 
-    /// Puts a file under `key` with `make`, which makes the whole file at the path it's given, or
-    /// nothing. The file's name survives a crash once this returns.
+    /// Puts a file under `key` with `make`, which makes the whole file at the
+    /// path it's given, or nothing. The file's name survives a crash once
+    /// this returns.
     async fn place(
         &self,
         key: &str,
@@ -83,8 +83,8 @@ impl LocalFileStore {
             fs::create_dir_all(to.parent().expect("A key's file is in a directory"))?;
             make(&to)?;
 
-            // Syncing each directory up to the root keeps the new name, and any new directory on
-            // its way, through a crash.
+            // Syncing each directory up to the root keeps the new name, and any new
+            // directory on its way, through a crash.
             let directories = to.ancestors().skip(1);
             for directory in directories.take_while(|directory| directory.starts_with(&root)) {
                 File::open(directory)?.sync_all()?;
@@ -113,8 +113,8 @@ impl FileStore for LocalFileStore {
         .await
     }
 
-    /// Links the file under `from` to `to`, since a stored file never changes, so the copy takes
-    /// no time or space.
+    /// Links the file under `from` to `to`, since a stored file never changes,
+    /// so the copy takes no time or space.
     async fn copy(&self, from: &str, to: &str) -> Result<(), StoreFault> {
         let from = self.path(from);
 
@@ -188,9 +188,9 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
-/// Copies `from` to `to`, where no file is yet, through a temporary file in `through`, which is
-/// on `to`'s file system. The copy is synced before it's named `to`, so `to` is the whole file or
-/// nothing, even after a crash.
+/// Copies `from` to `to`, where no file is yet, through a temporary file in
+/// `through`, which is on `to`'s file system. The copy is synced before it's
+/// named `to`, so `to` is the whole file or nothing, even after a crash.
 fn copy_whole(mut from: impl Read, to: &Path, through: &Path) -> io::Result<()> {
     let mut copy = NamedTempFile::new_in(through)?;
     io::copy(&mut from, copy.as_file_mut())?;
@@ -205,8 +205,8 @@ fn copy_whole(mut from: impl Read, to: &Path, through: &Path) -> io::Result<()> 
     }
 }
 
-/// Adds the key of every file under `directory` to `keys`, where `files` holds the store's
-/// files.
+/// Adds the key of every file under `directory` to `keys`, where `files` holds
+/// the store's files.
 fn keys_under(files: &Path, directory: &Path, keys: &mut Vec<String>) -> io::Result<()> {
     let entries = match fs::read_dir(directory) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),

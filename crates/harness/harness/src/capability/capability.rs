@@ -1,17 +1,17 @@
-use std::{
-    any::type_name, collections::BTreeMap, env, marker::PhantomData, mem, path::Path,
-    sync::Mutex as StdMutex,
-};
+use std::any::type_name;
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::path::Path;
+use std::sync::Mutex as StdMutex;
+use std::{env, mem};
 
 use async_trait::async_trait;
 use reqwest::Client;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tokio::{
-    sync::{Mutex, watch},
-    task::JoinHandle,
-};
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
 
 use super::config::HarnessConfiguration;
 use super::guest_request::{GuestAnswer, GuestRequest};
@@ -20,49 +20,55 @@ use super::turn_event::TurnEvent;
 use super::turn_state::{HarnessEffect, HarnessEvent, TurnState};
 use crate::ModelTranslator;
 use crate::database::{self, HistoryEntry, SendMessageListener, SendMessageRequest};
-use domain::{DriveError, Fault, PROGRAMS, shell::GuestCommand};
+use domain::shell::GuestCommand;
+use domain::{DriveError, Fault, PROGRAMS};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
 
-/// Loopback TCP port `harness.py` listens on inside the guest for `/mcp/` and `/v1/` requests.
+/// Loopback TCP port `harness.py` listens on inside the guest for `/mcp/` and
+/// `/v1/` requests.
 pub const PORT: u16 = 8081;
 
 const CHANNEL_NAME: &str = "harness";
 
-/// Shared harness capability serving the host-side model (`/v1/`) and MCP (`/mcp/`) proxies over
-/// the `harness` guest channel. Each of the guest's requests is answered in a task of its own
-/// ([`Self::start_answering`]), so the machine runs and saves while one waits for its answer.
+/// Shared harness capability serving the host-side model (`/v1/`) and MCP
+/// (`/mcp/`) proxies over the `harness` guest channel. Each of the guest's
+/// requests is answered in a task of its own ([`Self::start_answering`]), so
+/// the machine runs and saves while one waits for its answer.
 ///
-/// It also runs the session's turns, as the state machine [`TurnState`]: it boots the VM for a
-/// user message and hands it to the agent, and when the agent's turn ends it records the agent's
-/// history and shuts the VM down.
+/// It also runs the session's turns, as the state machine [`TurnState`]: it
+/// boots the VM for a user message and hands it to the agent, and when the
+/// agent's turn ends it records the agent's history and shuts the VM down.
 pub struct HarnessCapability<T: ModelTranslator> {
     config: HarnessConfiguration,
     client: Client,
     control: Control,
     translator: PhantomData<fn() -> T>,
-    /// Where the agent's turns are. Each event holds it from its state change through its last
-    /// effect ([`HarnessCapability::handle`]), so events take turns.
+    /// Where the agent's turns are. Each event holds it from its state change
+    /// through its last effect ([`HarnessCapability::handle`]), so events
+    /// take turns.
     turn: Mutex<TurnState>,
-    /// [`TurnState::reading_after`] of `turn` after the last event, which the request reader
-    /// waits on.
+    /// [`TurnState::reading_after`] of `turn` after the last event, which the
+    /// request reader waits on.
     reading_after: watch::Sender<Option<i64>>,
-    /// The task reading the session's requests ([`read_requests`]), which is stopped when the
-    /// capability is dropped.
+    /// The task reading the session's requests ([`read_requests`]), which is
+    /// stopped when the capability is dropped.
     reader: JoinHandle<()>,
-    /// The guest's requests the guest hasn't been given an answer to, by the ID `harness.py` waits
-    /// for each under.
+    /// The guest's requests the guest hasn't been given an answer to, by the ID
+    /// `harness.py` waits for each under.
     unanswered: StdMutex<BTreeMap<u64, Answering>>,
 }
 
 /// A request of the guest's being answered, and the task answering it
-/// ([`HarnessCapability::start_answering`]), which is stopped when this is dropped.
+/// ([`HarnessCapability::start_answering`]), which is stopped when this is
+/// dropped.
 struct Answering {
     request: GuestRequest,
     task: JoinHandle<()>,
 }
 
-/// What a harness sends itself, so it takes it in a hook, which a save never sees halfway
-/// through. [`read_requests`] says why a task can't take it itself.
+/// What a harness sends itself, so it takes it in a hook, which a save never
+/// sees halfway through. [`read_requests`] says why a task can't take it
+/// itself.
 #[derive(Serialize, Deserialize)]
 enum OwnMessage {
     /// The request reader read this request.
@@ -92,8 +98,9 @@ impl<T: ModelTranslator> HarnessCapability<T> {
         }
     }
 
-    /// Takes `event` as [`TurnState::on_event`] does and makes its effects in order, holding the
-    /// turn state throughout, then tells the request reader what it reads after.
+    /// Takes `event` as [`TurnState::on_event`] does and makes its effects in
+    /// order, holding the turn state throughout, then tells the request
+    /// reader what it reads after.
     async fn handle(&self, event: HarnessEvent) {
         let mut turn = self.turn.lock().await;
         for effect in turn.on_event(event) {
@@ -104,7 +111,8 @@ impl<T: ModelTranslator> HarnessCapability<T> {
             .send_if_modified(|now| mem::replace(now, reading_after) != reading_after);
     }
 
-    /// Makes `effect`. The history it changes is that of the agent on this capability's machine.
+    /// Makes `effect`. The history it changes is that of the agent on this
+    /// capability's machine.
     async fn make(&self, effect: HarnessEffect) {
         let agent_instance = self.control.machine() as i64;
         match effect {
@@ -138,8 +146,9 @@ impl<T: ModelTranslator> HarnessCapability<T> {
         }
     }
 
-    /// Starts answering the guest's request `id`, as [`GuestRequest::answer`] does, in a task
-    /// that passes the answer on to this harness as [`OwnMessage::Answer`].
+    /// Starts answering the guest's request `id`, as [`GuestRequest::answer`]
+    /// does, in a task that passes the answer on to this harness as
+    /// [`OwnMessage::Answer`].
     fn start_answering(&self, id: u64, request: GuestRequest) -> Result<Answering, Fault> {
         let answer = request.answer::<T>(&self.client, &self.config)?;
         let control = self.control.clone();
@@ -154,11 +163,12 @@ impl<T: ModelTranslator> HarnessCapability<T> {
         Ok(Answering { request, task })
     }
 
-    /// Gives the guest `answer` to its request `id` if the guest still waits for it: the request
-    /// is unanswered, and the VM is on, so it's still on the boot that made the request, whose
-    /// requests [`Capability::on_boot`] forgets. A restored harness can be passed two answers to
-    /// one request, the one its save's messages held and the one it made again, and gives the
-    /// first.
+    /// Gives the guest `answer` to its request `id` if the guest still waits
+    /// for it: the request is unanswered, and the VM is on, so it's still
+    /// on the boot that made the request, whose
+    /// requests [`Capability::on_boot`] forgets. A restored harness can be
+    /// passed two answers to one request, the one its save's messages held
+    /// and the one it made again, and gives the first.
     fn give_answer(&self, id: u64, answer: GuestAnswer) {
         let answered = self.unanswered.lock().unwrap().remove(&id);
         let vm_on = self.control.drive().is_none();
@@ -177,9 +187,10 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         type_name::<HarnessCapability<T>>()
     }
 
-    /// Loads the harness, which starts answering again each request its save holds unanswered:
-    /// the guest restored with the save still waits for them, and the answers made before the
-    /// save left with the machine that made them, unless its saved messages hold one
+    /// Loads the harness, which starts answering again each request its save
+    /// holds unanswered: the guest restored with the save still waits for
+    /// them, and the answers made before the save left with the machine
+    /// that made them, unless its saved messages hold one
     /// ([`Self::give_answer`]).
     fn load(state: Value, control: Control) -> Self {
         let save = HarnessSave::from(state);
@@ -215,8 +226,9 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         harness
     }
 
-    /// Saves the configuration, the turn state, which no event holds, since the machine saves its
-    /// capabilities only between hooks, and the requests the guest waits for answers to.
+    /// Saves the configuration, the turn state, which no event holds, since the
+    /// machine saves its capabilities only between hooks, and the requests
+    /// the guest waits for answers to.
     fn save(&self) -> Value {
         let turn = self
             .turn
@@ -259,8 +271,8 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         Ok(())
     }
 
-    /// Starts `harness.py`, after forgetting the requests of the guest's last boot, which no one
-    /// waits for an answer to any more.
+    /// Starts `harness.py`, after forgetting the requests of the guest's last
+    /// boot, which no one waits for an answer to any more.
     async fn on_boot(&self) -> Result<(), Fault> {
         self.unanswered.lock().unwrap().clear();
         let mut shell = self
@@ -279,8 +291,8 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         Ok(())
     }
 
-    /// Starts answering the guest's request ([`Self::start_answering`]), which waits for its
-    /// answer until it's given.
+    /// Starts answering the guest's request ([`Self::start_answering`]), which
+    /// waits for its answer until it's given.
     async fn on_channel_message(&self, channel: &str, message: Value) -> Result<(), Fault> {
         assert_eq!(
             channel, CHANNEL_NAME,
@@ -299,9 +311,10 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         Ok(())
     }
 
-    /// Takes an [`OwnMessage`]: a request its reader passed on, as an event ([`Self::handle`]),
-    /// or an answer, which it gives the guest ([`Self::give_answer`]). Or takes a
-    /// [`super::AgentEvent`] from the agent's capability on this machine, as an event.
+    /// Takes an [`OwnMessage`]: a request its reader passed on, as an event
+    /// ([`Self::handle`]), or an answer, which it gives the guest
+    /// ([`Self::give_answer`]). Or takes a [`super::AgentEvent`] from the
+    /// agent's capability on this machine, as an event.
     async fn on_capability_message(
         &self,
         sender: CapabilityAddress,
@@ -325,10 +338,10 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         Ok(())
     }
 
-    /// Takes `checkpoint` as an event ([`Self::handle`]), with whether it holds the VM shut down.
-    /// It's called before the machine runs on from `checkpoint`, so the VM is as `checkpoint`
-    /// holds it, and its drive is offline exactly while it's shut down
-    /// ([`domain::Domain::drive`]).
+    /// Takes `checkpoint` as an event ([`Self::handle`]), with whether it holds
+    /// the VM shut down. It's called before the machine runs on from
+    /// `checkpoint`, so the VM is as `checkpoint` holds it, and its drive
+    /// is offline exactly while it's shut down ([`domain::Domain::drive`]).
     async fn checkpoint_complete(&self, checkpoint: i64) {
         let vm_shut_down = self.control.drive().is_some();
         self.handle(HarnessEvent::CheckpointComplete {
@@ -339,14 +352,16 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
     }
 }
 
-/// Passes the requests of the session `control`'s machine is an instance of to the harness at
-/// `harness` on that machine, as capability messages, so the harness reads each in a hook, as an
-/// event like any other. Read in this task, a request could be saved halfway through: a moved
-/// cursor without the message it gave the agent, since [`machine::Machine::checkpoint_and_pause`]
-/// saves the machine's messages before its capabilities. It passes on one at a time: the first
-/// after the request `reading_after` gives, once it gives one. Then it waits for `reading_after`
-/// to change, which it does once the harness reads the request or stops reading, and a request the
-/// harness didn't read is passed on again.
+/// Passes the requests of the session `control`'s machine is an instance of to
+/// the harness at `harness` on that machine, as capability messages, so the
+/// harness reads each in a hook, as an event like any other. Read in this task,
+/// a request could be saved halfway through: a moved cursor without the message
+/// it gave the agent, since [`machine::Machine::checkpoint_and_pause`]
+/// saves the machine's messages before its capabilities. It passes on one at a
+/// time: the first after the request `reading_after` gives, once it gives one.
+/// Then it waits for `reading_after` to change, which it does once the harness
+/// reads the request or stops reading, and a request the harness didn't read is
+/// passed on again.
 async fn read_requests(
     control: Control,
     harness: CapabilityAddress,
@@ -382,20 +397,21 @@ fn tell_turn_listeners(control: &Control, turn_listeners: &[CapabilityAddress], 
     }
 }
 
-/// The environment variable that names the Postgres server, which the haas binary also reads
-/// its `--postgres-url` from.
+/// The environment variable that names the Postgres server, which the haas
+/// binary also reads its `--postgres-url` from.
 const POSTGRES_URL_VARIABLE: &str = "HAAS_POSTGRES_URL";
 
-/// The database the harness reads its session's requests from and writes its agent's history
-/// to, connected to on first use. Each call makes its own pool: the request reader keeps one, and
-/// each change to the history uses one.
+/// The database the harness reads its session's requests from and writes its
+/// agent's history to, connected to on first use. Each call makes its own pool:
+/// the request reader keeps one, and each change to the history uses one.
 ///
-/// It's taken from the environment, which is bad: a harness on a worker started with
-/// `--postgres-url` and no variable can't find its database, and nothing in the capability's
-/// signature says it uses one. A capability is only given its state and its [`Control`], so
-/// there's no better place to get it today.
+/// It's taken from the environment, which is bad: a harness on a worker started
+/// with `--postgres-url` and no variable can't find its database, and nothing
+/// in the capability's signature says it uses one. A capability is only given
+/// its state and its [`Control`], so there's no better place to get it today.
 ///
-/// TODO: refactor so capabilities are passed the configuration and services they need.
+/// TODO: refactor so capabilities are passed the configuration and services
+/// they need.
 fn database() -> PgPool {
     let url = env::var(POSTGRES_URL_VARIABLE)
         .expect("HAAS_POSTGRES_URL names the Postgres server for a harness");

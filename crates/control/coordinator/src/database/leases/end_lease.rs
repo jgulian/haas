@@ -2,8 +2,9 @@ use sqlx::{PgPool, query, query_scalar};
 
 use super::{EndReason, NOTIFY_FREE_LEASE};
 
-/// Ends `instance`'s lease if `fence` is still its fence. An instance that ends with an error
-/// also abandons its session's taking checkpoint, since its part of it will never come.
+/// Ends `instance`'s lease if `fence` is still its fence. An instance that ends
+/// with an error also abandons its session's taking checkpoint, since its part
+/// of it will never come.
 pub(crate) async fn end_lease(pool: &PgPool, instance: i64, fence: i64, reason: &EndReason) {
     let ended_reason = match reason {
         EndReason::CouldNotStart(error) | EndReason::Faulted(error) => Some(error.as_str()),

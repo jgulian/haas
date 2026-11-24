@@ -3,14 +3,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::route::Route;
 
-/// Configuration for [`crate::NetworkRelay`]: the routes installed on the guest proxy.
+/// Configuration for [`crate::NetworkRelay`]: the routes installed on the guest
+/// proxy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkRelayConfig {
     pub routes: Vec<Route>,
 }
 
 impl NetworkRelayConfig {
-    /// Returns whether a configured route allows opening a stream to `(machine, port)`.
+    /// Returns whether a configured route allows opening a stream to `(machine,
+    /// port)`.
     pub(crate) fn allows(&self, machine: usize, port: u16) -> bool {
         self.routes
             .iter()

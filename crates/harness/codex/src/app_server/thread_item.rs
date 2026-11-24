@@ -1,16 +1,18 @@
-//! The items of Codex's turns, as `thread/read` gives them, and the Open Responses items they
-//! become.
+//! The items of Codex's turns, as `thread/read` gives them, and the Open
+//! Responses items they become.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::translation::open_responses_name;
 
-/// The tool a [`ThreadItem::CommandExecution`] becomes a call to: the one Codex runs commands
-/// with under the `unified_exec` shell type `model_defaults.json` sets.
+/// The tool a [`ThreadItem::CommandExecution`] becomes a call to: the one Codex
+/// runs commands with under the `unified_exec` shell type `model_defaults.json`
+/// sets.
 const COMMAND_TOOL: &str = "exec_command";
 
-/// What Codex puts before an MCP server's name to make the namespace of the server's tools.
+/// What Codex puts before an MCP server's name to make the namespace of the
+/// server's tools.
 const MCP_NAMESPACE_PREFIX: &str = "mcp__";
 
 /// One item of a Codex turn. Items of the types haas doesn't translate are
@@ -33,7 +35,8 @@ pub(super) enum ThreadItem {
         text: String,
         phase: Option<open_responses::Phase>,
     },
-    /// The model's reasoning: its summary and, when the model gives it, its text.
+    /// The model's reasoning: its summary and, when the model gives it, its
+    /// text.
     Reasoning {
         id: String,
         summary: Vec<String>,
@@ -45,8 +48,8 @@ pub(super) enum ThreadItem {
         command: String,
         aggregated_output: Option<String>,
     },
-    /// A call to MCP server `server`'s `tool`, with its `result` or its `error`. `id` is the
-    /// call's ID.
+    /// A call to MCP server `server`'s `tool`, with its `result` or its
+    /// `error`. `id` is the call's ID.
     McpToolCall {
         id: String,
         server: String,
@@ -55,7 +58,8 @@ pub(super) enum ThreadItem {
         result: Option<McpToolResult>,
         error: Option<Value>,
     },
-    /// An item haas doesn't translate, like a context compaction or a web search.
+    /// An item haas doesn't translate, like a context compaction or a web
+    /// search.
     #[serde(other)]
     Untranslated,
 }
@@ -90,15 +94,18 @@ enum McpContent {
 }
 
 impl ThreadItem {
-    /// The Open Responses items this item becomes, which are the same each time, so a history of
-    /// them only grows by appending. A message or reasoning becomes one of its own. A command or
-    /// an MCP tool call becomes a function call and its output, with the tool named as
-    /// [`super::translation`] names it for the model. An untranslated item becomes none.
+    /// The Open Responses items this item becomes, which are the same each
+    /// time, so a history of them only grows by appending. A message or
+    /// reasoning becomes one of its own. A command or an MCP tool call
+    /// becomes a function call and its output, with the tool named as
+    /// [`super::translation`] names it for the model. An untranslated item
+    /// becomes none.
     ///
-    /// It loses what Codex's thread doesn't keep: reasoning's encrypted content, and the
-    /// arguments the model ran a command with, so the call gets the command Codex ran as `cmd`.
-    /// It also drops a command's exit code and the parts of a user message or MCP tool result
-    /// that aren't text.
+    /// It loses what Codex's thread doesn't keep: reasoning's encrypted
+    /// content, and the arguments the model ran a command with, so the call
+    /// gets the command Codex ran as `cmd`. It also drops a command's exit
+    /// code and the parts of a user message or MCP tool result that aren't
+    /// text.
     pub(super) fn into_open_responses(self) -> Vec<open_responses::Item> {
         match self {
             ThreadItem::UserMessage { id, content } => {
@@ -211,7 +218,8 @@ impl McpToolResult {
     }
 }
 
-/// A call to tool `name` with `arguments`, and its `output`, both under `call_id`.
+/// A call to tool `name` with `arguments`, and its `output`, both under
+/// `call_id`.
 fn function_call_and_output(
     call_id: String,
     name: String,

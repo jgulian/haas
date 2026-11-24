@@ -1,4 +1,5 @@
-use std::{path::Path, sync::Mutex};
+use std::path::Path;
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -9,7 +10,8 @@ use super::save::AppServerSave;
 use super::session::Session;
 use crate::binary;
 use crate::exec_server::RELAY_PATH;
-use domain::{DriveError, Fault, shell::GuestCommand};
+use domain::shell::GuestCommand;
+use domain::{DriveError, Fault};
 use harness::{MCP_PATH, PORT as HARNESS_PORT, UserMessage};
 use machine::{Capability, CapabilityAddress, Control};
 
@@ -19,17 +21,20 @@ const APP_SERVER_BINARY_NAME: &str = "codex-app-server";
 const APP_SERVER_BINARY_SHA256: &str =
     "5730d9931eb51d49576f4ce26062cb8f7ebd0bc18ab8d80b4e7f45529f06c08d";
 
-/// Guest setup and host capability for `codex-app-server`, which runs the agent's turns in its
-/// [`Session`].
+/// Guest setup and host capability for `codex-app-server`, which runs the
+/// agent's turns in its [`Session`].
 pub struct AppServer {
-    /// What the app server was configured with, which is saved with its session.
+    /// What the app server was configured with, which is saved with its
+    /// session.
     config: AppServerConfig,
     model_catalog: Value,
-    /// A `-c` override that gives Codex each MCP server at its address on the relay.
+    /// A `-c` override that gives Codex each MCP server at its address on the
+    /// relay.
     mcp_servers: String,
     control: Control,
-    /// The agent's session, which each hook hands its event to in one go, so a save, which comes
-    /// between hooks, sees all of the event's changes or none.
+    /// The agent's session, which each hook hands its event to in one go, so a
+    /// save, which comes between hooks, sees all of the event's changes or
+    /// none.
     session: Mutex<Session>,
 }
 
@@ -87,13 +92,17 @@ impl Capability for AppServer {
                 &Path::new(HOME).join("model_catalog.json"),
                 self.model_catalog.to_string().as_bytes(),
             )?;
-            binary::install(APP_SERVER_BINARY_NAME, APP_SERVER_BINARY_SHA256, &mut *drive)
+            binary::install(
+                APP_SERVER_BINARY_NAME,
+                APP_SERVER_BINARY_SHA256,
+                &mut *drive,
+            )
         };
         write().map_err(|error| match error {
             DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for codex app server"),
-            error => panic!(
-                "Putting codex app server on the drive only fails on a full disk: {error:?}"
-            ),
+            error => {
+                panic!("Putting codex app server on the drive only fails on a full disk: {error:?}")
+            }
         })?;
         drop(drive);
         self.control.open_channel(CHANNEL_NAME);

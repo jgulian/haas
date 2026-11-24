@@ -12,7 +12,8 @@ pub(super) struct CreateSessionResponse {
     session: u64,
 }
 
-/// Creates a session by [`CoordinatorClient::create_session`]. It's a 201 with the session.
+/// Creates a session by [`CoordinatorClient::create_session`]. It's a 201 with
+/// the session.
 pub(super) async fn create_session(
     State(coordinator): State<CoordinatorClient>,
 ) -> (StatusCode, Json<CreateSessionResponse>) {

@@ -1,10 +1,9 @@
-use std::{
-    num::{NonZeroU16, NonZeroU32},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use tokio::{sync::oneshot, task::JoinHandle};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use crate::{Match, NetworkRelay, NetworkRelayConfig, Route};
 use domain::{Domain, Fault};
@@ -112,10 +111,7 @@ macro_rules! define_vm_tests {
     };
 }
 
-define_vm_tests!(
-    a_guest_talks_to_a_server_on_another_machine,
-    checkpointed,
-);
+define_vm_tests!(a_guest_talks_to_a_server_on_another_machine, checkpointed,);
 
 fn qemu_specification() -> QemuSpecification {
     let resources = Resources {
@@ -179,9 +175,8 @@ async fn run_in_guest<D: Domain>(machine: &Arc<Machine<D>>, argv: &[&str]) -> (i
     tools.run(argv, b"").await.unwrap()
 }
 
-async fn a_guest_talks_to_a_server_on_another_machine<D: Domain>(
-    specification: D::Specification,
-) where
+async fn a_guest_talks_to_a_server_on_another_machine<D: Domain>(specification: D::Specification)
+where
     D::Specification: Clone,
 {
     let client_scratch = testing::scratch();
@@ -219,9 +214,7 @@ async fn a_guest_talks_to_a_server_on_another_machine<D: Domain>(
         .await
         .unwrap();
     server
-        .add_capability::<NetworkRelay>(
-            NetworkRelayConfig::default().into(),
-        )
+        .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
         .await
         .unwrap();
 
@@ -318,9 +311,7 @@ where
         .await
         .unwrap();
     server
-        .add_capability::<NetworkRelay>(
-            NetworkRelayConfig::default().into(),
-        )
+        .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
         .await
         .unwrap();
 
@@ -330,8 +321,8 @@ where
 
     let (stop_client, stop_server, client_task, server_task) = start_pair(&client, &server);
 
-    // Start the streaming HTTP server and open a request that stays open after receiving the
-    // first chunk ("started\n").
+    // Start the streaming HTTP server and open a request that stays open after
+    // receiving the first chunk ("started\n").
     assert_eq!(
         run_in_guest(
             &server,
@@ -373,8 +364,8 @@ where
         .await
         .unwrap();
 
-    // Resume the original pair, tell the server to finish and close the HTTP response, and verify
-    // the client receives the full body and clean close.
+    // Resume the original pair, tell the server to finish and close the HTTP
+    // response, and verify the client receives the full body and clean close.
     let now = SystemTime::now();
     client.resume(now).await.unwrap();
     server.resume(now).await.unwrap();
@@ -393,8 +384,8 @@ where
     client.shutdown(true).await.unwrap();
     server.shutdown(true).await.unwrap();
 
-    // Restore both machines from the same checkpoint and verify the still-open HTTP response
-    // closes cleanly on the restored pair too.
+    // Restore both machines from the same checkpoint and verify the still-open HTTP
+    // response closes cleanly on the restored pair too.
     let restored_client_scratch = testing::scratch();
     let restored_server_scratch = testing::scratch();
     let restored_client = Arc::new(
@@ -426,9 +417,7 @@ where
         .await
         .unwrap();
     restored_client
-        .add_capability::<NetworkRelay>(
-            NetworkRelayConfig::default().into(),
-        )
+        .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
         .await
         .unwrap();
     restored_server
@@ -436,9 +425,7 @@ where
         .await
         .unwrap();
     restored_server
-        .add_capability::<NetworkRelay>(
-            NetworkRelayConfig::default().into(),
-        )
+        .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
         .await
         .unwrap();
 
@@ -451,7 +438,11 @@ where
     assert_eq!(
         run_in_guest(
             &restored_server,
-            &["sh", "-c", "printf 'finished after restore\\n' > /tmp/finish"],
+            &[
+                "sh",
+                "-c",
+                "printf 'finished after restore\\n' > /tmp/finish"
+            ],
         )
         .await,
         (0, Vec::new())

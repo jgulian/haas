@@ -3,7 +3,8 @@ use sqlx::PgPool;
 
 use checkpoint_queue::CheckpointedReceiver;
 
-/// Tracks shared harness runtime state: agent metadata, user messages, and turn history.
+/// Tracks shared harness runtime state: agent metadata, user messages, and turn
+/// history.
 pub struct HarnessState;
 
 /// Checkpoint state of a [`HarnessState`].
@@ -11,8 +12,8 @@ pub struct HarnessState;
 pub struct HarnessStateSave;
 
 impl HarnessState {
-    /// Creates fresh harness state for `agent` in `session` and returns the queue of incoming
-    /// [`UserMessage`]s for the harness to read.
+    /// Creates fresh harness state for `agent` in `session` and returns the
+    /// queue of incoming [`UserMessage`]s for the harness to read.
     pub async fn create(
         _pool: &PgPool,
         _session: i64,
@@ -21,8 +22,8 @@ impl HarnessState {
         unimplemented!()
     }
 
-    /// Restores harness state from `save` and returns the queue of incoming [`UserMessage`]s
-    /// resuming from the checkpoint.
+    /// Restores harness state from `save` and returns the queue of incoming
+    /// [`UserMessage`]s resuming from the checkpoint.
     pub async fn restore(
         _pool: &PgPool,
         _session: i64,
@@ -32,17 +33,20 @@ impl HarnessState {
         unimplemented!()
     }
 
-    /// Saves the harness state and user-message queue position for a checkpoint.
+    /// Saves the harness state and user-message queue position for a
+    /// checkpoint.
     pub async fn checkpoint(&self) -> HarnessStateSave {
         unimplemented!()
     }
 
-    /// Appends an Open Responses [`open_responses::Item`] to `thread`'s recorded history.
+    /// Appends an Open Responses [`open_responses::Item`] to `thread`'s
+    /// recorded history.
     pub async fn append_item(&self, _thread: u64, _item: open_responses::Item) {
         unimplemented!()
     }
 
-    /// Records an agent lifecycle update such as a new thread, completed turn, or title change.
+    /// Records an agent lifecycle update such as a new thread, completed turn,
+    /// or title change.
     pub async fn report_metadata(&self, _update: MetadataUpdate) {
         unimplemented!()
     }

@@ -3,8 +3,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use sqlx::PgPool;
 
-use crate::database;
-use crate::UserMessage;
+use crate::{UserMessage, database};
 
 /// Records a message for `session`'s agent, which reads it from the database.
 pub(super) async fn send_message(

@@ -24,15 +24,16 @@ pub use database::{StreamFull, create_tables};
 #[derive(Debug, PartialEq, Eq)]
 pub struct TunnelClosed;
 
-/// One end of a tunnel to another worker, which carries msgpack values each way. The other end
-/// receives each message this end sends once and in order, even when the workers connect again,
-/// which rests on `Link` doing that for packets.
+/// One end of a tunnel to another worker, which carries msgpack values each
+/// way. The other end receives each message this end sends once and in order,
+/// even when the workers connect again, which rests on `Link` doing that for
+/// packets.
 ///
-/// Dropping `to_other_end` closes the tunnel. Once the other end has closed it, `from_other_end`
-/// is over after the messages that had already come.
+/// Dropping `to_other_end` closes the tunnel. Once the other end has closed it,
+/// `from_other_end` is over after the messages that had already come.
 ///
-/// Note: its layers are `split` and `join` over a `Link`, whose streams are the QUIC streams the
-/// `TunnelManager` has for the tunnel.
+/// Note: its layers are `split` and `join` over a `Link`, whose streams are the
+/// QUIC streams the `TunnelManager` has for the tunnel.
 pub struct Tunnel {
     pub to_other_end: CheckpointedSender<Value>,
     pub from_other_end: CheckpointedReceiver<Value>,
@@ -133,9 +134,10 @@ fn spawn_layers(
     (to_other_end, from_other_end)
 }
 
-/// Gives a tunnel's link each stream the manager has for the tunnel, until the other end closes
-/// the tunnel, the manager has no more or the link is over. After that the link has no stream to
-/// come, which ends it once its last stream does.
+/// Gives a tunnel's link each stream the manager has for the tunnel, until the
+/// other end closes the tunnel, the manager has no more or the link is over.
+/// After that the link has no stream to come, which ends it once its last
+/// stream does.
 async fn give_streams(
     mut from_manager: mpsc::Receiver<TunnelStream>,
     to_link: mpsc::Sender<TunnelBytes>,

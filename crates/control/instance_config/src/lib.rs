@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use codex::{app_server::AppServerConfig, exec_server::ExecServerConfig};
+use codex::app_server::AppServerConfig;
+use codex::exec_server::ExecServerConfig;
 use harness::HarnessConfiguration;
 #[cfg(feature = "testing")]
 use machine::TestingCapabilityConfig;
@@ -21,7 +22,8 @@ pub struct InstanceConfig {
     pub capabilities: CapabilitiesConfig,
 }
 
-/// Which VM backend an instance runs and the arguments needed to construct its specification.
+/// Which VM backend an instance runs and the arguments needed to construct its
+/// specification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VmConfig {
     Qemu {
@@ -33,8 +35,8 @@ pub enum VmConfig {
     },
 }
 
-/// Optional configuration for each capability that may be installed on an instance. Guest tools
-/// aren't here because every instance has them.
+/// Optional configuration for each capability that may be installed on an
+/// instance. Guest tools aren't here because every instance has them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CapabilitiesConfig {
     pub network_relay: Option<NetworkRelayConfig>,
