@@ -7,26 +7,25 @@ use domain::DriveError;
 
 const MAX_LINE: usize = 8190;
 
-#[derive(Clone)]
 pub(super) struct Debugfs {
     pub(super) disk_file: PathBuf,
 }
 
-pub(super) enum Request {
-    List(PathBuf),
-    Mkdir(PathBuf),
-    Rmdir(PathBuf),
-    Remove(PathBuf),
+pub(super) enum Request<'a> {
+    List(&'a Path),
+    Mkdir(&'a Path),
+    Rmdir(&'a Path),
+    Remove(&'a Path),
     Write {
-        source: PathBuf,
-        destination: PathBuf,
+        source: &'a Path,
+        destination: &'a Path,
     },
     Dump {
-        source: PathBuf,
-        destination: PathBuf,
+        source: &'a Path,
+        destination: &'a Path,
     },
     SetInodeField {
-        path: PathBuf,
+        path: &'a Path,
         field: InodeField,
         value: u32,
     },
@@ -45,7 +44,7 @@ impl Debugfs {
             .expect("A disk is in its VM's directory")
     }
 
-    pub(super) fn run(&self, requests: &[Request]) -> Result<Vec<u8>, DriveError> {
+    pub(super) fn run(&self, requests: &[Request<'_>]) -> Result<Vec<u8>, DriveError> {
         let mut script = Vec::new();
         for request in requests {
             let line = request.line();
@@ -100,7 +99,7 @@ impl Debugfs {
     }
 }
 
-impl Request {
+impl Request<'_> {
     fn line(&self) -> Vec<u8> {
         match self {
             Request::List(path) => [b"ls -p ".as_slice(), &quote(path)].concat(),

@@ -104,7 +104,7 @@ async fn wait_for_session_notification(listener: &mut PgListener, session: i64) 
 //         // Setup
 //         let test_database = TestDatabase::create().await;
 //         let pool =
-// &PgPool::connect_with(test_database.connect_options.clone())             
+// &PgPool::connect_with(test_database.connect_options.clone())
 // .await             .unwrap();
 //         sessions::create_tables(pool).await;
 //         crate::database::create_tables(pool).await;

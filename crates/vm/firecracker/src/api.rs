@@ -75,7 +75,7 @@ impl Api {
     async fn send(&self, method: Method, path: &str, body: Option<Value>) -> Result<Bytes, Fault> {
         let mut request = self
             .client
-            .request(method.clone(), format!("http://localhost{path}"));
+            .request(method, format!("http://localhost{path}"));
         if let Some(body) = body {
             request = request.json(&body);
         }

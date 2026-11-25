@@ -25,6 +25,8 @@ async_fn_in_trait = "allow"
 
 [workspace.lints.clippy]
 enum_glob_use = "deny"
+fn_params_excessive_bools = "deny"
+struct_excessive_bools = "deny"
 unnecessary_unwrap = "deny"
 wildcard_imports = "deny"
 

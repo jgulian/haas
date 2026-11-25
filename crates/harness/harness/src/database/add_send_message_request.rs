@@ -58,7 +58,7 @@ pub(crate) async fn add_send_message_request(
 //         // Setup
 //         let test_database = TestDatabase::create().await;
 //         let pool =
-// PgPool::connect_with(test_database.connect_options.clone())             
+// PgPool::connect_with(test_database.connect_options.clone())
 // .await             .unwrap();
 //         sessions::create_tables(&pool).await;
 //         crate::database::create_tables(&pool).await;

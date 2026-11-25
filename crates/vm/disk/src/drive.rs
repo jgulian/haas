@@ -1,9 +1,9 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::{fs, str};
 
 use super::debugfs::{Debugfs, InodeField, Request};
@@ -13,10 +13,9 @@ const FILE_TYPE: u32 = 0o170000;
 
 const PERMISSIONS: u32 = 0o7777;
 
-#[derive(Clone)]
 pub struct Drive {
     debugfs: Debugfs,
-    online: Arc<Mutex<bool>>,
+    online: Mutex<bool>,
 }
 
 struct Listed {
@@ -31,7 +30,7 @@ impl Drive {
     pub fn new(disk_file: PathBuf) -> Drive {
         Drive {
             debugfs: Debugfs { disk_file },
-            online: Arc::new(Mutex::new(false)),
+            online: Mutex::new(false),
         }
     }
 
@@ -60,7 +59,7 @@ impl Drive {
         Ok(())
     }
 
-    fn run(&self, requests: &[Request]) -> Result<Vec<u8>, DriveError> {
+    fn run(&self, requests: &[Request<'_>]) -> Result<Vec<u8>, DriveError> {
         let online = self.online.lock().unwrap();
         assert!(!*online, "Nothing edits a VM's disk while it runs");
 
@@ -68,7 +67,7 @@ impl Drive {
     }
 
     fn list(&self, directory: &Path) -> Result<Vec<Listed>, DriveError> {
-        let output = self.run(&[Request::List(directory.into())])?;
+        let output = self.run(&[Request::List(directory)])?;
         let echoed = output
             .iter()
             .position(|&byte| byte == b'\n')
@@ -92,8 +91,8 @@ impl Drive {
 
     fn listed(&self, path: &Path) -> Result<Listed, DriveError> {
         let (directory, name) = match (path.parent(), path.file_name()) {
-            (Some(directory), Some(name)) => (directory, name.to_owned()),
-            _ => (path, OsString::from(".")),
+            (Some(directory), Some(name)) => (directory, name),
+            _ => (path, OsStr::new(".")),
         };
 
         self.list(directory)?
@@ -135,8 +134,8 @@ impl DomainDrive for Drive {
         let copy = tempfile::NamedTempFile::new_in(self.debugfs.directory())
             .expect("A copy can be made in the VM's directory");
         self.run(&[Request::Dump {
-            source: path.into(),
-            destination: copy.path().into(),
+            source: path,
+            destination: copy.path(),
         }])?;
 
         Ok(fs::read(copy.path()).expect("A copy in the VM's directory can be read"))
@@ -159,26 +158,26 @@ impl DomainDrive for Drive {
 
         let mut requests = Vec::new();
         if earlier.is_some() {
-            requests.push(Request::Remove(path.into()));
+            requests.push(Request::Remove(path));
         }
         requests.push(Request::Write {
-            source: source.path().into(),
-            destination: path.into(),
+            source: source.path(),
+            destination: path,
         });
         if let Some(earlier) = earlier {
             requests.extend([
                 Request::SetInodeField {
-                    path: path.into(),
+                    path,
                     field: InodeField::Uid,
                     value: earlier.uid,
                 },
                 Request::SetInodeField {
-                    path: path.into(),
+                    path,
                     field: InodeField::Gid,
                     value: earlier.gid,
                 },
                 Request::SetInodeField {
-                    path: path.into(),
+                    path,
                     field: InodeField::Mode,
                     value: 0o100000 | (earlier.mode & PERMISSIONS),
                 },
@@ -189,15 +188,15 @@ impl DomainDrive for Drive {
     }
 
     fn create_directory(&mut self, path: &Path) -> Result<(), DriveError> {
-        self.run(&[Request::Mkdir(path.into())]).map(drop)
+        self.run(&[Request::Mkdir(path)]).map(drop)
     }
 
     fn remove_directory(&mut self, path: &Path) -> Result<(), DriveError> {
-        self.run(&[Request::Rmdir(path.into())]).map(drop)
+        self.run(&[Request::Rmdir(path)]).map(drop)
     }
 
     fn remove_file(&mut self, path: &Path) -> Result<(), DriveError> {
-        self.run(&[Request::Remove(path.into())]).map(drop)
+        self.run(&[Request::Remove(path)]).map(drop)
     }
 
     fn metadata(&self, path: &Path) -> Result<DriveMetadata, DriveError> {
@@ -227,12 +226,12 @@ impl DomainDrive for Drive {
     fn set_owner(&mut self, path: &Path, uid: u32, gid: u32) -> Result<(), DriveError> {
         self.run(&[
             Request::SetInodeField {
-                path: path.into(),
+                path,
                 field: InodeField::Uid,
                 value: uid,
             },
             Request::SetInodeField {
-                path: path.into(),
+                path,
                 field: InodeField::Gid,
                 value: gid,
             },
@@ -244,7 +243,7 @@ impl DomainDrive for Drive {
         let listed = self.listed(path)?;
 
         self.run(&[Request::SetInodeField {
-            path: path.into(),
+            path,
             field: InodeField::Mode,
             value: (listed.mode & FILE_TYPE) | (mode & PERMISSIONS),
         }])

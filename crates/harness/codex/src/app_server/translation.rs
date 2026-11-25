@@ -119,15 +119,13 @@ impl codex_responses::ToolSpec {
     fn flatten(self, namespace: Option<&str>) -> Vec<(open_responses::FunctionTool, CodexTool)> {
         match self {
             codex_responses::ToolSpec::Function(tool) => {
+                let name = open_responses_name(namespace, &tool.name);
                 let codex_tool = CodexTool {
                     namespace: namespace.map(str::to_owned),
-                    name: tool.name.clone(),
+                    name: tool.name,
                     custom: false,
                 };
-                let tool = open_responses::FunctionTool {
-                    name: open_responses_name(namespace, &tool.name),
-                    ..tool
-                };
+                let tool = open_responses::FunctionTool { name, ..tool };
 
                 vec![(tool, codex_tool)]
             }

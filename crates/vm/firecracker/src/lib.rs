@@ -294,15 +294,16 @@ impl Domain for FirecrackerVm {
         let memory = self.directory.join("memory");
         running.api.create_snapshot(&snapshot, &memory).await?;
 
-        let saved = [
-            ("snapshot", snapshot.clone()),
-            ("memory", memory.clone()),
-            (FIRECRACKER_LOG, self.directory.join(FIRECRACKER_LOG)),
+        let log = self.directory.join(FIRECRACKER_LOG);
+        let saved: [(&str, &Path); 3] = [
+            ("snapshot", &snapshot),
+            ("memory", &memory),
+            (FIRECRACKER_LOG, &log),
         ];
         for (name, path) in saved {
             let key = format!("{remote_checkpoint_root}/{name}");
             file_store
-                .put(&key, &path)
+                .put(&key, path)
                 .await
                 .map_err(|_| Fault::Domain("File store: Putting a save's file failed"))?;
         }

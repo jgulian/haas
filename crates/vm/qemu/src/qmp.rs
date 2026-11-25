@@ -66,14 +66,14 @@ impl Qmp {
             .map_err(|_| Fault::Guest("Exited: its QMP socket closed"))?;
         drop(writer);
 
-        let reply = reply
+        let mut reply = reply
             .await
             .map_err(|_| Fault::Guest("Exited: its QMP socket closed"))?;
         if reply.get("error").is_some() {
             return Err(Fault::Domain("QMP: A command failed"));
         }
 
-        Ok(serde_json::from_value(reply["return"].clone())
+        Ok(serde_json::from_value(reply["return"].take())
             .expect("QEMU's reply is what the command returns"))
     }
 

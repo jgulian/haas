@@ -84,17 +84,16 @@ impl<Console: AsyncRead + AsyncWrite + Send + Unpin> GuestShell for ConsoleShell
 
         let start = format!("haas-{id}-start\n");
         let end = format!("\nhaas-{id}-end ");
-        let (output, status) = self
+        let (output, exit_code) = self
             .read_until(|seen| {
                 let (_, after) = seen.split_once(&start)?;
                 let (output, rest) = after.split_once(&end)?;
                 let (status, _) = rest.split_once('\n')?;
-                Some((output.to_owned(), status.to_owned()))
+                Some((output.to_owned(), status.parse()))
             })
             .await?;
-        let exit_code = status
-            .parse()
-            .map_err(|_| Fault::Guest("console: An exit status that isn't a number"))?;
+        let exit_code =
+            exit_code.map_err(|_| Fault::Guest("console: An exit status that isn't a number"))?;
 
         Ok(CommandOutput { output, exit_code })
     }

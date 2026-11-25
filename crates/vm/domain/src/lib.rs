@@ -143,7 +143,7 @@ pub enum Fault {
 
 pub const PROGRAMS: &str = "/opt/haas";
 
-pub async fn set_clock(shell: &mut dyn GuestShell, at: SystemTime) -> Result<(), Fault> {
+pub async fn set_clock(shell: &mut impl GuestShell, at: SystemTime) -> Result<(), Fault> {
     let seconds = at
         .duration_since(UNIX_EPOCH)
         .expect("The session clock is after 1970")

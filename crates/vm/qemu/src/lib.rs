@@ -103,12 +103,13 @@ impl Domain for QemuVm {
     async fn create(specification: QemuSpecification, directory: &Path) -> Result<QemuVm, Fault> {
         let disk = directory.join(DISK);
         let drive = Drive::new(disk.clone());
-        let filling = drive.clone();
         let (source, target) = (specification.image.join(IMAGE_DISK), disk);
         let extra_bytes = specification.disk_bytes();
-        tokio::task::spawn_blocking(move || {
+        let drive = tokio::task::spawn_blocking(move || {
             ::disk::copy_file(&source, &target)?;
-            filling.grow(extra_bytes)
+            drive.grow(extra_bytes)?;
+
+            Ok::<Drive, Fault>(drive)
         })
         .await
         .expect("Filling a disk doesn't panic")?;
@@ -301,16 +302,19 @@ impl Domain for QemuVm {
         let devices = self.directory.join("devices");
         migration::save_devices(&running.qmp, &devices).await?;
 
-        let saved = [
-            ("ram", running.ram.path()),
-            ("devices", devices.clone()),
-            (QEMU_LOG, self.directory.join(QEMU_LOG)),
-            (CONSOLE_LOG, self.directory.join(CONSOLE_LOG)),
+        let ram = running.ram.path();
+        let qemu_log = self.directory.join(QEMU_LOG);
+        let console_log = self.directory.join(CONSOLE_LOG);
+        let saved: [(&str, &Path); 4] = [
+            ("ram", &ram),
+            ("devices", &devices),
+            (QEMU_LOG, &qemu_log),
+            (CONSOLE_LOG, &console_log),
         ];
         for (name, path) in saved {
             let key = format!("{remote_checkpoint_root}/{name}");
             file_store
-                .put(&key, &path)
+                .put(&key, path)
                 .await
                 .map_err(|_| Fault::Domain("File store: Putting a save's file failed"))?;
         }
