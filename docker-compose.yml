@@ -9,27 +9,12 @@ services:
       test: ["CMD", "pg_isready", "--host", "127.0.0.1", "--username", "postgres"]
       interval: 1s
 
-  tunnel-certificate:
-    image: haas
-    build: .
-    entrypoint: ["sh", "-c"]
-    command:
-      - >
-        test -e /var/lib/haas/tunnel/key.pem
-        || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc
-        -subj /CN=haas -addext subjectAltName=DNS:haas -addext basicConstraints=critical,CA:FALSE
-        -keyout /var/lib/haas/tunnel/key.pem -out /var/lib/haas/tunnel/certificate.pem
-    volumes:
-      - tunnel:/var/lib/haas/tunnel
-
   haas:
     image: haas
     build: .
     depends_on:
       postgres:
         condition: service_healthy
-      tunnel-certificate:
-        condition: service_completed_successfully
     command:
       - --api
       - --api-address=0.0.0.0:8080
