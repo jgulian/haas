@@ -12,21 +12,18 @@ workspace = true
 firecracker = []
 
 [dependencies]
-channel.workspace = true
-checkpoint_queue.workspace = true
 disk.workspace = true
 domain.workspace = true
 file_store.workspace = true
+stream.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 inotify.workspace = true
 reqwest.workspace = true
-rmpv.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-domain_tests.workspace = true
 testing.workspace = true

@@ -12,6 +12,6 @@ checkpoint_queue.workspace = true
 domain.workspace = true
 link.workspace = true
 rmpv.workspace = true
+stream.workspace = true
 serde.workspace = true
-socket2.workspace = true
 tokio.workspace = true

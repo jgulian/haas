@@ -1,0 +1,24 @@
+[package]
+name = "instance_config"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Enables [`TestingCapabilityConfig`] on [`CapabilitiesConfig`].
+testing = ["machine/testing"]
+
+[dependencies]
+codex.workspace = true
+guest_tools.workspace = true
+harness.workspace = true
+machine.workspace = true
+network_relay.workspace = true
+qemu.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+instance_config = { workspace = true, features = ["testing"] }

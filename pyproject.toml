@@ -8,7 +8,7 @@ dependencies = []
 package = false
 
 [tool.uv.workspace]
-members = ["sdk/python", "audit/redteam"]
+members = ["sdk/python", "audit/redteam", "audit/benchmark"]
 
 [dependency-groups]
 dev = [

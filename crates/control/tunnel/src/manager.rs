@@ -25,7 +25,7 @@ use tokio::{
 
 use super::database;
 use super::database::{StreamFull, StreamSide};
-use super::{Tunnel, TunnelMessage, TunnelState};
+use super::{Tunnel, TunnelState};
 
 const SERVER_NAME: &str = "haas";
 
@@ -129,13 +129,13 @@ impl TunnelManager {
 
     /// One end of the tunnel `name`, for `owner`. Whichever owner opens it first listens for the
     /// other, and the second dials the first's worker.
-    pub async fn open_tunnel<M: TunnelMessage>(
+    pub async fn open_tunnel(
         &self,
         pool: &PgPool,
         owner: i64,
         name: &str,
-        state: Option<TunnelState<M>>,
-    ) -> Result<Tunnel<M>, StreamFull> {
+        state: Option<TunnelState>,
+    ) -> Result<Tunnel, StreamFull> {
         let listened = self.listen(name);
         let address = self.address().to_string();
         let streams = match database::open_stream(pool, name, owner, &address).await? {

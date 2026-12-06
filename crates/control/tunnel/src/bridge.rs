@@ -65,7 +65,10 @@ impl<T: Clone> Bridge<T> {
                 tokio::select! {
                     () = self.run() => return,
                     Some(saved) = requested.recv() => {
-                        let _ = saved.send(self.checkpoint().await);
+                        let Some(state) = self.checkpoint().await else {
+                            return;
+                        };
+                        let _ = saved.send(state);
                     }
                 }
             }
@@ -102,19 +105,21 @@ impl<T: Clone> Bridge<T> {
     /// What this end saves at a checkpoint, called when the sender of `outgoing` checkpoints. A
     /// channel whose two ends carry on from the states of one checkpoint has each message once
     /// and in order, wherever the message was when each end checkpointed. It may wait for the
-    /// other end to checkpoint.
+    /// other end to checkpoint, and gives `None` if the transport ends before the other end does.
     ///
     /// Note: This end's mark goes into the transport after every message it took from
     /// `outgoing`, and the other end's messages are taken up to its mark. So each message sent
     /// before a checkpoint is either across, or still in the `outgoing` this end saves.
-    async fn checkpoint(&mut self) -> BridgeState<T> {
+    async fn checkpoint(&mut self) -> Option<BridgeState<T>> {
         let outgoing = self.outgoing.checkpoint();
 
         let mut marked = false;
         while !marked || !self.other_end_marked {
             tokio::select! {
                 room = self.to_transport.clone().reserve_owned(), if !marked => {
-                    let room = room.expect("The transport stays up through a checkpoint");
+                    let Ok(room) = room else {
+                        return None;
+                    };
                     let next = match self.waiting.take() {
                         Some(message) => Frame::Message(message),
                         None => {
@@ -125,16 +130,19 @@ impl<T: Clone> Bridge<T> {
                     room.send(next);
                 }
                 frame = self.from_transport.recv(), if !self.other_end_marked => {
-                    self.take(frame.expect("The other end checkpoints before it's over"));
+                    let Some(frame) = frame else {
+                        return None;
+                    };
+                    self.take(frame);
                 }
             }
         }
         self.other_end_marked = false;
 
-        BridgeState {
+        Some(BridgeState {
             outgoing,
             incoming: self.incoming.checkpoint(),
-        }
+        })
     }
 
     /// Takes one frame from the other end: its message onto `incoming`, or its mark.
@@ -190,7 +198,7 @@ mod tests {
         far_sender.checkpoint();
         let (near_state, _far_state) = tokio::join!(near.checkpoint(), far.checkpoint());
         let (_sender, mut kept) =
-            checkpoint_queue::open(near_sender_checkpoint, near_state.outgoing);
+            checkpoint_queue::open(near_sender_checkpoint, near_state.unwrap().outgoing);
 
         assert_eq!(crossed, Some(1));
         assert_eq!(kept.receive().await, Some(2));
@@ -221,6 +229,7 @@ mod tests {
         let near_sender_state = near_sender.checkpoint();
         let far_sender_state = far_sender.checkpoint();
         let (near_state, far_state) = tokio::join!(near.checkpoint(), far.checkpoint());
+        let (near_state, far_state) = (near_state.unwrap(), far_state.unwrap());
         let near_receiver_state = near_receiver.checkpoint();
         let far_receiver_state = far_receiver.checkpoint();
 
@@ -304,6 +313,7 @@ mod tests {
         };
         let (near_state, far_state, ()) =
             tokio::join!(near.checkpoint(), far.checkpoint(), forward);
+        let (near_state, far_state) = (near_state.unwrap(), far_state.unwrap());
         let near_receiver_state = near_receiver.checkpoint();
         let far_receiver_state = far_receiver.checkpoint();
 

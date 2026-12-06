@@ -38,7 +38,7 @@ pub async fn serve_api(address: SocketAddr, pool: PgPool) {
 pub async fn serve_harness(slots: u64, image: PathBuf, pool: PgPool) {
     service_standard::serve(
         WorkerKind::Harness { slots },
-        HarnessManager::new(image, pool.clone()),
+        HarnessManager::new(image, pool.clone()).await,
         pool,
     )
     .await;

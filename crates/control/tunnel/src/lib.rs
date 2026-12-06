@@ -8,7 +8,7 @@ pub mod manager;
 use std::future::pending;
 
 use futures_util::future::BoxFuture;
-use serde::de::DeserializeOwned;
+use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -20,28 +20,27 @@ use manager::{TunnelBytes, TunnelStream};
 
 pub use database::{StreamFull, create_tables};
 
-/// What a tunnel can carry: anything both ends can write as msgpack and read back.
-pub trait TunnelMessage: Serialize + DeserializeOwned + Clone + Send + 'static {}
+/// The tunnel closed before a checkpoint could finish.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TunnelClosed;
 
-impl<M: Serialize + DeserializeOwned + Clone + Send + 'static> TunnelMessage for M {}
-
-/// One end of a tunnel to another worker, which carries `M`s each way. The other end receives
-/// each message this end sends once and in order, even when the workers connect again, which
-/// rests on `Link` doing that for packets.
+/// One end of a tunnel to another worker, which carries msgpack values each way. The other end
+/// receives each message this end sends once and in order, even when the workers connect again,
+/// which rests on `Link` doing that for packets.
 ///
 /// Dropping `to_other_end` closes the tunnel. Once the other end has closed it, `from_other_end`
 /// is over after the messages that had already come.
 ///
 /// Note: its layers are `split` and `join` over a `Link`, whose streams are the QUIC streams the
 /// `TunnelManager` has for the tunnel.
-pub struct Tunnel<M> {
-    pub to_other_end: CheckpointedSender<M>,
-    pub from_other_end: CheckpointedReceiver<M>,
-    checkpoint_requests: mpsc::Sender<oneshot::Sender<BridgeState<M>>>,
+pub struct Tunnel {
+    pub to_other_end: CheckpointedSender<Value>,
+    pub from_other_end: CheckpointedReceiver<Value>,
+    checkpoint_requests: mpsc::Sender<oneshot::Sender<BridgeState<Value>>>,
 }
 
-impl<M: TunnelMessage> Tunnel<M> {
-    fn new(streams: mpsc::Receiver<TunnelStream>) -> Tunnel<M> {
+impl Tunnel {
+    fn new(streams: mpsc::Receiver<TunnelStream>) -> Tunnel {
         let (to_other_end, outgoing) = checkpoint_queue::channel();
         let (incoming, from_other_end) = checkpoint_queue::channel();
         let (to_layers, from_layers) = spawn_layers(streams);
@@ -54,7 +53,7 @@ impl<M: TunnelMessage> Tunnel<M> {
         }
     }
 
-    fn restore(state: TunnelState<M>, streams: mpsc::Receiver<TunnelStream>) -> Tunnel<M> {
+    fn restore(state: TunnelState, streams: mpsc::Receiver<TunnelStream>) -> Tunnel {
         let (to_layers, from_layers) = spawn_layers(streams);
         let (to_other_end, from_other_end, bridge) = Bridge::open(
             state.bridge,
@@ -71,48 +70,48 @@ impl<M: TunnelMessage> Tunnel<M> {
         }
     }
 
-    pub async fn checkpoint(&mut self) -> TunnelState<M> {
+    pub async fn checkpoint(&mut self) -> Result<TunnelState, TunnelClosed> {
         let to_other_end = self.to_other_end.checkpoint();
         let (saved, bridge) = oneshot::channel();
-        let requested = self.checkpoint_requests.send(saved).await;
-        requested.expect("A tunnel is open through a checkpoint");
-        let bridge = bridge.await.expect("A tunnel is open through a checkpoint");
+        self.checkpoint_requests
+            .send(saved)
+            .await
+            .map_err(|_| TunnelClosed)?;
+        let bridge = bridge.await.map_err(|_| TunnelClosed)?;
         let from_other_end = self.from_other_end.checkpoint();
 
-        TunnelState {
+        Ok(TunnelState {
             to_other_end,
             bridge,
             from_other_end,
-        }
+        })
     }
-
-    // we will also have a ... some sort of channel -> tunnel forwarding and vice versa
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct TunnelState<M> {
-    to_other_end: CheckpointState<M>,
-    bridge: BridgeState<M>,
-    from_other_end: CheckpointState<M>,
+pub struct TunnelState {
+    to_other_end: CheckpointState<Value>,
+    bridge: BridgeState<Value>,
+    from_other_end: CheckpointState<Value>,
 }
 
-fn spawn_layers<M: TunnelMessage>(
+fn spawn_layers(
     streams: mpsc::Receiver<TunnelStream>,
-) -> (mpsc::Sender<Frame<M>>, mpsc::Receiver<Frame<M>>) {
+) -> (mpsc::Sender<Frame<Value>>, mpsc::Receiver<Frame<Value>>) {
     let (to_other_end, from_sender) = mpsc::channel(1);
     let (to_link, from_splitter) = mpsc::channel(1);
     let (to_joiner, from_link) = mpsc::channel(1);
     let (to_receiver, from_other_end) = mpsc::channel(1);
     let (given, mut link_streams) = mpsc::channel(1);
-    let mut link = Link::new(None, from_splitter, to_joiner);
     let receiver = to_receiver.clone();
 
     tokio::spawn(async move {
-        let joined = async {
+        let joined = async move {
             let joined = splitter::join(from_link, to_receiver).await;
             joined.expect("A tunnel's other end is a worker, which splits its messages");
         };
-        let linked = async {
+        let linked = async move {
+            let mut link = Link::new(None, from_splitter, to_joiner);
             let linked = link.run(&mut link_streams).await;
             linked.expect("A tunnel's other end is a worker, which keeps the link's protocol");
         };

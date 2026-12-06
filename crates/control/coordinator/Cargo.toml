@@ -7,13 +7,23 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Exposes [`InstanceHandle::testing`] and [`InstanceEvent`] for tests.
+testing = []
+
 [dependencies]
-sessions.workspace = true
-tunnel.workspace = true
+checkpoint_queue.workspace = true
+file_store.workspace = true
 futures-util.workspace = true
+instance_config.workspace = true
+machine.workspace = true
 quinn.workspace = true
+rmpv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
+tunnel.workspace = true
 
 [dev-dependencies]
-testing.workspace = true
+coordinator = { workspace = true, features = ["testing"] }

@@ -1,48 +1,46 @@
 //! How a VM is run, checkpointed and restored: QEMU's for workspaces, and Firecracker's for
 //! harnesses.
 
-pub mod capabilities;
 pub mod shell;
 
 use std::{
     ffi::OsString,
     os::fd::OwnedFd,
     path::Path,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use rmpv::Value;
-use tokio::net::UnixStream;
+use tokio::{
+    net::UnixStream,
+    sync::{Mutex, mpsc},
+};
 
-use self::capabilities::Capability;
-use self::capabilities::list::Capabilities;
 use self::shell::{GuestCommand, GuestShell};
-use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use file_store::FileStore;
+use stream::Stream;
 
-pub trait Domain: Sized {
-    type Specification: DomainSpecification;
-    type Control: DomainControl;
+pub trait Domain: Sized + Send + Sync + 'static {
+    type Specification;
     type State: DomainSave;
 
-    async fn create(
-        specification: Self::Specification,
-        capabilities: Capabilities,
-        directory: &Path,
-    ) -> Result<Self, Fault>;
+    async fn create(specification: Self::Specification, directory: &Path) -> Result<Self, Fault>;
 
+    /// Also returns each stream the guest connects on when restored into a running state, which it
+    /// does once it resumes.
     async fn restore(
         specification: Self::Specification,
-        capabilities: Capabilities,
         state: &Self::State,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
         directory: &Path,
-    ) -> Result<Self, Fault>;
+    ) -> Result<(Self, Option<mpsc::Receiver<Stream>>), Fault>;
 
-    async fn boot(&self, at: SystemTime) -> Result<(), Fault>;
+    /// Returns once the guest's shell answers, with its clock at `at`, with each stream the guest
+    /// connects on.
+    async fn boot(&self, at: SystemTime) -> Result<mpsc::Receiver<Stream>, Fault>;
 
-    async fn shutdown(&self) -> Result<(), Fault>;
+    async fn shutdown(&self, forceful: bool) -> Result<(), Fault>;
 
     async fn checkpoint_and_pause(
         &self,
@@ -55,11 +53,11 @@ pub trait Domain: Sized {
     /// What the domain is doing, as its hypervisor reports it while it runs.
     async fn metadata(&self) -> Result<DomainMetadata, Fault>;
 
-    fn control(&mut self) -> &mut Self::Control;
+    /// The guest's shell, while it runs.
+    fn shell(&self) -> impl Future<Output = Arc<Mutex<dyn GuestShell>>> + Send;
 
-    fn get_capability<C: Capability>(&self) -> Option<&C>;
-
-    async fn kill(self);
+    /// `None` while the domain is online, and `Some` while it's created or shut down.
+    fn drive(&mut self) -> Option<&mut (dyn DomainDrive + 'static)>;
 }
 
 /// What a domain reports about itself.
@@ -72,17 +70,6 @@ pub struct DomainMetadata {
 #[derive(Debug, PartialEq)]
 pub struct DomainState {
     pub paused: bool,
-}
-
-pub trait DomainControl: Send + Sync {
-    fn connect_channel(
-        &self,
-        name: &str,
-    ) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>);
-
-    // None if domain is online
-    // Some if domain is shutdown or hibernated
-    fn drive(&mut self) -> Option<&mut dyn DomainDrive>;
 }
 
 pub trait DomainDrive {
@@ -140,10 +127,6 @@ pub enum DriveError {
     Corrupted,
 }
 
-pub trait DomainSpecification {
-    fn add_channel(&mut self, name: &str);
-}
-
 pub trait DomainSave {
     /// The host's time when the domain paused for this save.
     fn system_time(&self) -> SystemTime;
@@ -158,6 +141,7 @@ pub enum Fault {
     Domain(&'static str),
     /// A failure of a tunnel to another worker, like its other end closing it.
     Tunnel(&'static str),
+    Unsupported(&'static str),
 }
 
 pub const PROGRAMS: &str = "/opt/haas";

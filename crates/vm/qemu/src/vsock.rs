@@ -9,8 +9,8 @@ use tokio::{
     sync::mpsc,
 };
 
-use channel::Stream;
 use domain::Fault;
+use stream::Stream;
 
 /// The vsock address that listens on every CID of the host.
 const ANY_CID: u32 = u32::MAX;

@@ -12,8 +12,8 @@ use std::{
 use socket2::Socket;
 use tokio::{net::UnixListener, sync::mpsc};
 
-use channel::Stream;
 use domain::Fault;
+use stream::Stream;
 
 /// A listener for the guest's connections, which can end the ones that are open.
 pub(super) struct UnixSocketListener {

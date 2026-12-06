@@ -7,8 +7,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use domain::DomainSpecification;
-
 /// What a VM is given. It's saved with every save.
 ///
 /// Note: The base devices aren't in it, since every VM has them.
@@ -19,7 +17,6 @@ pub struct QemuSpecification {
     pub(super) accelerator: String,
     pub(super) machine: String,
     pub(super) cpu: String,
-    pub(super) channels: Vec<String>,
 }
 
 impl QemuSpecification {
@@ -31,7 +28,6 @@ impl QemuSpecification {
             accelerator: "kvm".into(),
             machine: "q35".into(),
             cpu: "host".into(),
-            channels: Vec::new(),
         }
     }
 
@@ -44,18 +40,8 @@ impl QemuSpecification {
     }
 }
 
-impl DomainSpecification for QemuSpecification {
-    fn add_channel(&mut self, name: &str) {
-        assert!(
-            !self.channels.iter().any(|channel| channel == name),
-            "A channel is recorded once"
-        );
-        self.channels.push(name.to_owned());
-    }
-}
-
 /// How large a VM is.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resources {
     pub cpus: NonZeroU16,
     pub memory_mib: NonZeroU32,

@@ -1,12 +1,19 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/haas",
+    # "crates/haas",
     "crates/testing",
-    "crates/control/*",
+    "crates/control/api",
+    "crates/control/coordinator",
+    "crates/control/instance",
+    "crates/control/instance_config",
+    "crates/control/tunnel",
+    # "crates/control/coordinator_old",
+    # "crates/control/harness_control",
+    # "crates/control/service_standard",
+    # "crates/control/workspace_control",
     "crates/harness/*",
     "crates/vm/*",
-    "crates/vm/domain/domain_tests",
     "crates/primitives/*",
 ]
 
@@ -20,24 +27,27 @@ unreachable_pub = "deny"
 async_fn_in_trait = "allow"
 
 [workspace.dependencies]
+api = { path = "crates/control/api" }
 channel = { path = "crates/vm/channel" }
 checkpoint_queue = { path = "crates/primitives/checkpoint_queue" }
 codex = { path = "crates/harness/codex" }
 coordinator = { path = "crates/control/coordinator" }
 disk = { path = "crates/vm/disk" }
 domain = { path = "crates/vm/domain" }
-domain_tests = { path = "crates/vm/domain/domain_tests" }
 file_store = { path = "crates/primitives/file_store" }
 firecracker = { path = "crates/vm/firecracker" }
 guest_tools = { path = "crates/vm/guest_tools" }
+harness = { path = "crates/harness/harness" }
 harness_control = { path = "crates/control/harness_control" }
-harness_standard = { path = "crates/harness/harness_standard" }
+instance = { path = "crates/control/instance" }
+instance_config = { path = "crates/control/instance_config" }
 link = { path = "crates/primitives/link" }
+machine = { path = "crates/vm/machine" }
 network_relay = { path = "crates/vm/network_relay" }
 open_responses = { path = "crates/harness/open_responses" }
 qemu = { path = "crates/vm/qemu" }
 service_standard = { path = "crates/control/service_standard" }
-sessions = { path = "crates/control/sessions" }
+stream = { path = "crates/primitives/stream" }
 testing = { path = "crates/testing" }
 tunnel = { path = "crates/control/tunnel" }
 workspace_control = { path = "crates/control/workspace_control" }

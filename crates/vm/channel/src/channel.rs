@@ -4,45 +4,54 @@ use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use super::stream::Stream;
 use checkpoint_queue::{CheckpointState, CheckpointedReceiver, CheckpointedSender};
+use domain::Fault;
 use link::link::{Link, LinkState, ProtocolViolation};
 use link::splitter;
+use stream::Stream;
 
-/// How many packets wait between a channel and its link, each way.
+/// How many packets wait between the channel and its link, each way.
 const BETWEEN_LAYERS: usize = 8;
 
-pub(super) struct Channel {
-    outgoing: CheckpointedReceiver<Value>,
+/// What a guest that sends a message that isn't a `[channel_name, value]` envelope has done.
+const INVALID_ENVELOPE: ProtocolViolation =
+    ProtocolViolation("channel: A message that isn't [channel, value]");
+
+/// The host side of the single multiplexed link to one guest.
+pub struct Channel {
+    outgoing: CheckpointedReceiver<(String, Value)>,
     unsent: VecDeque<Vec<u8>>,
     to_link: mpsc::Sender<Vec<u8>>,
     link: Link<Stream>,
     from_link: mpsc::Receiver<Vec<u8>>,
     unjoined: Vec<u8>,
-    incoming: CheckpointedSender<Value>,
+    incoming: CheckpointedSender<(String, Value)>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct ChannelState {
-    to_guest: (CheckpointState<Value>, CheckpointState<Value>),
+pub struct ChannelState {
+    to_guest: (
+        CheckpointState<(String, Value)>,
+        CheckpointState<(String, Value)>,
+    ),
     unsent: VecDeque<Vec<u8>>,
     link: LinkState,
     unjoined: Vec<u8>,
-    from_guest: (CheckpointState<Value>, CheckpointState<Value>),
-}
-
-pub(super) struct ChannelCheckpoint {
-    pub(super) saved: oneshot::Sender<ChannelState>,
-    pub(super) resumed: oneshot::Receiver<()>,
+    from_guest: (
+        CheckpointState<(String, Value)>,
+        CheckpointState<(String, Value)>,
+    ),
 }
 
 impl Channel {
-    pub(super) fn open(
+    /// Creates the host side of the multiplexed link and returns `(channel, to_guest, from_guest)`
+    /// carrying `(channel_name, value)`.
+    pub fn new(
         state: Option<ChannelState>,
     ) -> (
-        CheckpointedSender<Value>,
-        CheckpointedReceiver<Value>,
         Channel,
+        CheckpointedSender<(String, Value)>,
+        CheckpointedReceiver<(String, Value)>,
     ) {
         let (to_link, from_channel) = mpsc::channel(BETWEEN_LAYERS);
         let (to_channel, from_link) = mpsc::channel(BETWEEN_LAYERS);
@@ -74,30 +83,34 @@ impl Channel {
             incoming,
         };
 
-        (to_guest, from_guest, channel)
+        (channel, to_guest, from_guest)
     }
 
-    pub(super) async fn run(
-        mut self,
-        mut streams: mpsc::Receiver<Stream>,
-        mut checkpoints: mpsc::Receiver<ChannelCheckpoint>,
-    ) -> Result<(), ProtocolViolation> {
+    /// Moves `(channel_name, value)` messages between the checkpointed queues and `streams` until
+    /// `stop` fires, `streams` ends, or the guest breaks the protocol.
+    pub async fn run(
+        &mut self,
+        streams: &mut mpsc::Receiver<Stream>,
+        mut stop: oneshot::Receiver<()>,
+    ) -> Result<(), Fault> {
         loop {
             tokio::select! {
-                linked = self.link.run(&mut streams) => return linked,
-                Some(message) = self.outgoing.receive(), if self.unsent.is_empty() => {
-                    self.unsent.extend(splitter::cut(&message));
+                _ = &mut stop => return Ok(()),
+                linked = self.link.run(streams) => {
+                    return linked.map_err(|ProtocolViolation(broken)| Fault::Guest(broken));
+                }
+                Some((channel, message)) = self.outgoing.receive(), if self.unsent.is_empty() => {
+                    let envelope = Value::Array(vec![Value::from(channel), message]);
+                    self.unsent.extend(splitter::cut(&envelope));
                 }
                 room = self.to_link.clone().reserve_owned(), if !self.unsent.is_empty() => {
                     let room = room.expect("A channel has its link");
                     let packet = self.unsent.pop_front().expect("A packet is unsent");
                     room.send(packet);
                 }
-                Some(packet) = self.from_link.recv() => self.join(&packet)?,
-                Some(checkpoint) = checkpoints.recv() => {
-                    let state = self.checkpoint()?;
-                    let _ = checkpoint.saved.send(state);
-                    let _ = checkpoint.resumed.await;
+                Some(packet) = self.from_link.recv() => {
+                    self.join(&packet)
+                        .map_err(|ProtocolViolation(broken)| Fault::Guest(broken))?;
                 }
             }
         }
@@ -105,18 +118,20 @@ impl Channel {
 
     fn join(&mut self, packet: &[u8]) -> Result<(), ProtocolViolation> {
         self.unjoined.extend_from_slice(packet);
-        if let Some(message) = splitter::take_message(&mut self.unjoined)? {
-            self.incoming.send(message);
+        if let Some(envelope) = splitter::take_message(&mut self.unjoined)? {
+            let (channel, message) = decode_envelope(envelope)?;
+            self.incoming.send((channel, message));
         }
 
         Ok(())
     }
 
-    fn checkpoint(&mut self) -> Result<ChannelState, ProtocolViolation> {
+    pub fn checkpoint(&mut self) -> Result<ChannelState, Fault> {
         let to_guest = (self.outgoing.checkpoint(), self.outgoing.checkpoint());
         let link = self.link.checkpoint();
         while let Ok(packet) = self.from_link.try_recv() {
-            self.join(&packet)?;
+            self.join(&packet)
+                .map_err(|ProtocolViolation(broken)| Fault::Guest(broken))?;
         }
         let from_guest = (self.incoming.checkpoint(), self.incoming.checkpoint());
 
@@ -128,4 +143,23 @@ impl Channel {
             from_guest,
         })
     }
+}
+
+/// Unpacks a `[channel_name, value]` array sent by `channel.py`.
+fn decode_envelope(envelope: Value) -> Result<(String, Value), ProtocolViolation> {
+    let Value::Array(items) = envelope else {
+        return Err(INVALID_ENVELOPE);
+    };
+    let mut items = items.into_iter();
+    let (Some(name), Some(message), None) = (items.next(), items.next(), items.next()) else {
+        return Err(INVALID_ENVELOPE);
+    };
+    let Value::String(name) = name else {
+        return Err(INVALID_ENVELOPE);
+    };
+    let Some(name) = name.into_str() else {
+        return Err(INVALID_ENVELOPE);
+    };
+
+    Ok((name, message))
 }

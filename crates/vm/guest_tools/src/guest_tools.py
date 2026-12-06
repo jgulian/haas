@@ -1,23 +1,36 @@
 """Guest tools: runs the host's commands, on the `guest_tools` channel, as root.
 
-`crates/vm/guest_tools/src/lib.rs` is the reference for the messages, and `channel.py` runs
-it after each boot. It answers one request at a time, each at once, while the commands run beside
-it.
+`crates/vm/guest_tools/src/lib.rs` is the reference for the messages. Started after boot as a
+standalone script, importing `Channel` from `channel.py` beside it. It answers one request at a
+time, each at once, while the commands run beside it.
 
-Standard library only, Python 3.9 or newer.
+Standard library + `channel.py`, Python 3.9 or newer.
 """
 
 import os
 import subprocess
 import threading
 
+from channel import Channel # type: ignore
+
 # The most bytes of output one answer carries, and the most a command's kept output holds before
 # its reader waits.
 OUTPUT_PIECE = 512 * 1024
 
 
-def run(channel):
-    commands = Commands()
+def main():
+    loaded, loading = os.pipe()
+    if os.fork():
+        os.close(loading)
+        os._exit(0 if os.read(loaded, 1) else 1)
+    os.close(loaded)
+    os.setsid()
+
+    channel = Channel("guest_tools")
+    os.write(loading, b"\n")
+    os.close(loading)
+
+    commands = Commands(lambda number: channel.send({"type": "completed", "id": number}))
     while True:
         request = channel.receive()
         if request["type"] == "shell":
@@ -30,8 +43,9 @@ def run(channel):
 class Commands:
     """The commands the host started, by the ID it gave each, until it takes their exit."""
 
-    def __init__(self):
+    def __init__(self, on_complete):
         self._running = {}
+        self._on_complete = on_complete
 
     def shell(self, number, argv):
         """Starts `argv` as command `number`, in a session of its own, without waiting on it."""
@@ -44,29 +58,30 @@ class Commands:
                 start_new_session=True,
             )
         except OSError as error:
-            return {"type": "refused", "why": error.strerror or str(error)}
-        self._running[number] = Command(process)
-        return {"type": "started"}
+            return {"type": "refused", "id": number, "why": error.strerror or str(error)}
+        self._running[number] = Command(process, lambda: self._on_complete(number))
+        return {"type": "started", "id": number}
 
     def io(self, number, data):
         """Gives command `number` `data` as input, and answers with what it printed since the
         last io, and its exit once all of that is handed over. Then it forgets the command."""
         command = self._running.get(number)
         if command is None:
-            return {"type": "refused", "why": f"No command {number}"}
+            return {"type": "refused", "id": number, "why": f"No command {number}"}
         command.write(data)
         output, code = command.take()
         if code is not None:
             del self._running[number]
-        return {"type": "io", "output": output, "exit": code}
+        return {"type": "io", "id": number, "output": output, "exit": code}
 
 
 class Command:
     """A running command: what it printed that the host hasn't taken, kept by a thread of its
     own, and the input it hasn't taken yet."""
 
-    def __init__(self, process):
+    def __init__(self, process, on_complete):
         self._process = process
+        self._on_complete = on_complete
         os.set_blocking(process.stdin.fileno(), False)
         self._input = b""
         self._kept = threading.Condition()
@@ -111,3 +126,8 @@ class Command:
         code = self._process.wait()
         with self._kept:
             self._exit = code if code >= 0 else 128 - code
+        self._on_complete()
+
+
+if __name__ == "__main__":
+    main()

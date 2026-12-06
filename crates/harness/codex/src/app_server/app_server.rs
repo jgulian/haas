@@ -1,0 +1,158 @@
+use std::path::Path;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+use super::client::{CHANNEL_NAME, Client};
+use super::config::AppServerConfig;
+use crate::binary;
+use domain::{DriveError, Fault, shell::GuestCommand};
+use harness::{MCP_PATH, PORT as HARNESS_PORT};
+use machine::{Capability, CapabilityAddress, Control};
+
+const HOME: &str = "/opt/haas/codex";
+
+const APP_SERVER_BINARY_NAME: &str = "codex-app-server";
+const APP_SERVER_BINARY_SHA256: &str =
+    "5730d9931eb51d49576f4ce26062cb8f7ebd0bc18ab8d80b4e7f45529f06c08d";
+
+/// Guest setup and host capability for `codex-app-server`.
+pub struct AppServer {
+    model_catalog: Value,
+    /// A `-c` override that gives Codex each MCP server at its address on the relay.
+    mcp_servers: String,
+    control: Control,
+    client: Client,
+}
+
+impl AppServer {
+    pub(super) fn client(&self) -> &Client {
+        &self.client
+    }
+}
+
+#[async_trait]
+impl Capability for AppServer {
+    fn load(state: rmpv::Value, control: Control) -> Self {
+        let config = AppServerConfig::from(state);
+        let mut model: Value = serde_json::from_str(include_str!("model_defaults.json"))
+            .expect("The model defaults are JSON");
+        model["slug"] = json!(config.model);
+        model["display_name"] = json!(config.model);
+        model["default_reasoning_level"] = json!(config.reasoning_effort);
+        model["context_window"] = json!(config.context_window);
+        model["max_context_window"] = json!(config.context_window);
+        model["model_messages"] = json!({"instructions_template": include_str!("instructions.md")});
+
+        // Names and URLs as JSON strings are TOML strings too.
+        let mcp_servers: Vec<String> = config
+            .mcp_servers
+            .iter()
+            .map(|name| {
+                let url = format!("http://127.0.0.1:{HARNESS_PORT}{MCP_PATH}{name}");
+                format!(r#"{} = {{ url = {} }}"#, json!(name), json!(url))
+            })
+            .collect();
+
+        let client = Client::new(control.clone());
+
+        AppServer {
+            model_catalog: json!({"models": [model]}),
+            mcp_servers: format!("mcp_servers={{ {} }}", mcp_servers.join(", ")),
+            control,
+            client,
+        }
+    }
+
+    fn save(&self) -> rmpv::Value {
+        unimplemented!()
+    }
+
+    fn on_prepare(&mut self) -> Result<(), Fault> {
+        let mut drive = self
+            .control
+            .drive()
+            .expect("A machine's drive is offline during prepare");
+        let mut write = || -> Result<(), DriveError> {
+            drive.create_directory(Path::new(HOME))?;
+            drive.write(
+                &Path::new(HOME).join("app_server.py"),
+                include_bytes!("app_server.py"),
+            )?;
+            drive.write(
+                &Path::new(HOME).join("model_catalog.json"),
+                self.model_catalog.to_string().as_bytes(),
+            )?;
+            binary::install(APP_SERVER_BINARY_NAME, APP_SERVER_BINARY_SHA256, &mut *drive)
+        };
+        write().map_err(|error| match error {
+            DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for codex app server"),
+            error => panic!(
+                "Putting codex app server on the drive only fails on a full disk: {error:?}"
+            ),
+        })?;
+        drop(drive);
+        self.control.open_channel(CHANNEL_NAME);
+
+        Ok(())
+    }
+
+    async fn on_boot(&self) -> Result<(), Fault> {
+        let mut shell = self
+            .control
+            .shell()
+            .await
+            .expect("A machine's shell is available on boot");
+        let launch = GuestCommand::new(&[
+            "sh",
+            "-c",
+            r#"python3 -B "$0/app_server.py" "$@" </dev/null >/dev/null 2>&1"#,
+            HOME,
+            "env",
+            &format!("CODEX_HOME={HOME}"),
+            "CODEX_EXEC_SERVER_URL=ws://127.0.0.1:8080/exec",
+            "/usr/local/bin/codex-app-server",
+            "--listen",
+            "stdio://",
+            "-c",
+            r#"web_search="disabled""#,
+            "-c",
+            "tools.experimental_request_user_input.enabled=false",
+            "-c",
+            &format!(r#"model_catalog_json="{HOME}/model_catalog.json""#),
+            "-c",
+            &self.mcp_servers,
+            "-c",
+            r#"model_provider="haas""#,
+            "-c",
+            &format!(
+                r#"model_providers.haas={{ name = "haas", base_url = "http://127.0.0.1:{HARNESS_PORT}/v1", wire_api = "responses" }}"#
+            ),
+        ]);
+        shell.run(&launch).await?.succeeded()?;
+
+        Ok(())
+    }
+
+    async fn on_channel_message(&self, channel: &str, message: rmpv::Value) -> Result<(), Fault> {
+        assert_eq!(
+            channel, CHANNEL_NAME,
+            "AppServer only receives messages from its own channel"
+        );
+        let json = message
+            .as_str()
+            .ok_or(Fault::Guest("codex app server: A message that isn't text"))?;
+        let value: Value = serde_json::from_str(json)
+            .map_err(|_| Fault::Guest("codex app server: A message that isn't JSON"))?;
+
+        self.client.on_message(value)
+    }
+
+    async fn on_capability_message(
+        &self,
+        _machine: CapabilityAddress,
+        _message: rmpv::Value,
+    ) -> Result<(), Fault> {
+        unimplemented!()
+    }
+}

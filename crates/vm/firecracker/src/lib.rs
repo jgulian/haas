@@ -13,14 +13,13 @@ use std::{
     time::SystemTime,
 };
 
-use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
     io::{self, Join},
     net::unix::pipe::{self, Receiver, Sender},
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Mutex, mpsc},
 };
 
 use self::{
@@ -28,21 +27,13 @@ use self::{
     image::Image,
     unix_socket::UnixSocketListener,
 };
-use channel::{Channels, ChannelsState};
-use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use disk::Drive;
-use domain::capabilities::list::{Capabilities, CapabilitiesSave};
-use domain::capabilities::{Capability, SetupKind};
-use domain::shell::ConsoleShell;
-use domain::{
-    Domain, DomainControl, DomainDrive, DomainMetadata, DomainSave, DomainSpecification,
-    DomainState, Fault,
-};
+use domain::shell::{ConsoleShell, GuestShell};
+use domain::{Domain, DomainDrive, DomainMetadata, DomainSave, DomainState, Fault};
 use file_store::FileStore;
+use stream::Stream;
 
 const GUEST_CID: u32 = 3;
-
-const GUEST_LOG: &str = "/dev/null";
 
 const FIRECRACKER_LOG: &str = "firecracker.log";
 
@@ -53,8 +44,7 @@ const DISK: &str = "rootfs.ext4";
 const VSOCK: &str = "vsock.socket";
 
 pub struct FirecrackerVm {
-    control: FirecrackerControl,
-    capabilities: Capabilities,
+    drive: Drive,
     image: PathBuf,
     disk: PathBuf,
     directory: PathBuf,
@@ -62,7 +52,6 @@ pub struct FirecrackerVm {
 }
 
 enum FirecrackerState {
-    Created,
     Running(RunningFirecracker),
     ShutDown,
 }
@@ -74,35 +63,27 @@ struct RunningFirecracker {
     guest_connections: UnixSocketListener,
 }
 
+/// Whether a [`FirecrackerCheckpointState`] captured a running VM or a shut-down disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum SavedFirecrackerState {
+    Running,
+    ShutDown,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct FirecrackerCheckpointState {
     paused_at: SystemTime,
-    capabilities: CapabilitiesSave,
-    channels: ChannelsState,
+    state: SavedFirecrackerState,
 }
 
 #[derive(Clone)]
 pub struct FirecrackerSpecification {
     image: PathBuf,
-    channels: Vec<String>,
 }
 
 impl FirecrackerSpecification {
     pub fn new(image: PathBuf) -> FirecrackerSpecification {
-        FirecrackerSpecification {
-            image,
-            channels: Vec::new(),
-        }
-    }
-}
-
-impl DomainSpecification for FirecrackerSpecification {
-    fn add_channel(&mut self, name: &str) {
-        assert!(
-            !self.channels.iter().any(|channel| channel == name),
-            "A channel is recorded once"
-        );
-        self.channels.push(name.to_owned());
+        FirecrackerSpecification { image }
     }
 }
 
@@ -122,81 +103,61 @@ impl DomainSave for FirecrackerCheckpointState {
     }
 }
 
-#[derive(Clone)]
-pub struct FirecrackerControl {
-    channels: Arc<Channels>,
-    drive: Drive,
-}
-
-impl DomainControl for FirecrackerControl {
-    fn connect_channel(
-        &self,
-        name: &str,
-    ) -> (CheckpointedSender<Value>, CheckpointedReceiver<Value>) {
-        self.channels.open(name)
-    }
-
-    fn drive(&mut self) -> Option<&mut dyn DomainDrive> {
-        if self.drive.is_online() {
-            return None;
-        }
-
-        Some(&mut self.drive)
-    }
-}
-
 impl Domain for FirecrackerVm {
     type Specification = FirecrackerSpecification;
-    type Control = FirecrackerControl;
     type State = FirecrackerCheckpointState;
 
     /// A copy of the image's disk, not yet booted.
     async fn create(
-        mut specification: FirecrackerSpecification,
-        mut capabilities: Capabilities,
+        specification: FirecrackerSpecification,
         directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {
         let disk = directory.join(DISK);
-        let mut drive = Drive::new(disk.clone());
+        let drive = Drive::new(disk.clone());
         let (source, target) = (Image::open(&specification.image).rootfs, disk.clone());
         tokio::task::spawn_blocking(move || disk::copy_file(&source, &target))
             .await
             .expect("Filling a disk doesn't panic")?;
 
-        capabilities.setup(SetupKind::Startup(&mut drive), &mut specification)?;
-        Channels::setup(&mut drive)?;
-        let control = FirecrackerControl {
-            channels: Arc::new(Channels::new(specification.channels, None)),
-            drive,
-        };
-        capabilities.attach(None, &control);
-
         Ok(FirecrackerVm {
-            control,
-            capabilities,
+            drive,
             image: specification.image,
             disk,
             directory: directory.to_path_buf(),
-            state: Mutex::new(FirecrackerState::Created),
+            state: Mutex::new(FirecrackerState::ShutDown),
         })
     }
 
     async fn restore(
-        mut specification: FirecrackerSpecification,
-        mut capabilities: Capabilities,
+        specification: FirecrackerSpecification,
         state: &FirecrackerCheckpointState,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
         directory: &Path,
-    ) -> Result<FirecrackerVm, Fault> {
+    ) -> Result<(FirecrackerVm, Option<mpsc::Receiver<Stream>>), Fault> {
         let disk = directory.join(DISK);
+        let disk_key = format!("{remote_checkpoint_root}/disk");
+        file_store
+            .fetch(&disk_key, &disk)
+            .await
+            .map_err(|_| Fault::Domain("File store: Fetching a save's file failed"))?;
+        let drive = Drive::new(disk.clone());
+
+        if state.state == SavedFirecrackerState::ShutDown {
+            let vm = FirecrackerVm {
+                drive,
+                image: specification.image,
+                disk,
+                directory: directory.to_path_buf(),
+                state: Mutex::new(FirecrackerState::ShutDown),
+            };
+
+            return Ok((vm, None));
+        }
+
         let snapshot = directory.join("snapshot");
         let memory = directory.join("memory");
-        for (name, path) in [
-            ("disk", &disk),
-            ("snapshot", &snapshot),
-            ("memory", &memory),
-        ] {
+        for (name, path) in [("snapshot", &snapshot), ("memory", &memory)] {
             let key = format!("{remote_checkpoint_root}/{name}");
             file_store
                 .fetch(&key, path)
@@ -204,20 +165,10 @@ impl Domain for FirecrackerVm {
                 .map_err(|_| Fault::Domain("File store: Fetching a save's file failed"))?;
         }
 
-        capabilities.setup(SetupKind::Recover(&state.capabilities), &mut specification)?;
-        let control = FirecrackerControl {
-            channels: Arc::new(Channels::new(
-                specification.channels,
-                Some(state.channels.clone()),
-            )),
-            drive: Drive::new(disk.clone()),
-        };
-        capabilities.attach(Some(&state.capabilities), &control);
-        control.drive.set_online(true);
+        drive.set_online(true);
 
         let (guest_connections, streams) =
             UnixSocketListener::listen(&directory.join(format!("{VSOCK}_{GUEST_CID}")))?;
-        control.channels.connect(streams);
         let (child, console) = start_firecracker(directory, None)?;
         api::wait_until_started(&directory.join(FIRECRACKER_LOG)).await;
         let api = Api::new(&directory.join(API_SOCKET));
@@ -228,9 +179,8 @@ impl Domain for FirecrackerVm {
                 .map_err(|_| Fault::Domain("firecracker: Removing a snapshot file failed"))?;
         }
 
-        Ok(FirecrackerVm {
-            control,
-            capabilities,
+        let vm = FirecrackerVm {
+            drive,
             image: specification.image,
             disk,
             directory: directory.to_path_buf(),
@@ -240,25 +190,23 @@ impl Domain for FirecrackerVm {
                 shell: Arc::new(Mutex::new(ConsoleShell::attach(console))),
                 guest_connections,
             })),
-        })
+        };
+
+        Ok((vm, Some(streams)))
     }
 
-    async fn boot(&self, at: SystemTime) -> Result<(), Fault> {
+    async fn boot(&self, at: SystemTime) -> Result<mpsc::Receiver<Stream>, Fault> {
         let mut state = self.state.lock().await;
         match *state {
-            FirecrackerState::Created => {}
+            FirecrackerState::ShutDown => {}
             FirecrackerState::Running(_) => panic!("A running Firecracker VM isn't booted"),
-            FirecrackerState::ShutDown => {
-                unimplemented!("Booting a Firecracker VM again after a shutdown")
-            }
         }
-        self.control.drive.set_online(true);
+        self.drive.set_online(true);
         let image = Image::open(&self.image);
         let directory = &self.directory;
         let config = directory.join("firecracker.json");
         let (guest_connections, streams) =
             UnixSocketListener::listen(&directory.join(format!("{VSOCK}_{GUEST_CID}")))?;
-        self.control.channels.connect(streams);
         let mut json = image.config(Path::new(DISK));
         json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": VSOCK });
         let json = serde_json::to_vec(&json).expect("A config is JSON");
@@ -268,8 +216,6 @@ impl Domain for FirecrackerVm {
         let (child, console) = start_firecracker(directory, Some(&config))?;
         let mut shell = ConsoleShell::start(console).await?;
         domain::set_clock(&mut shell, at).await?;
-        self.control.channels.start(&mut shell, GUEST_LOG).await?;
-        self.capabilities.start(&mut shell, GUEST_LOG).await?;
 
         *state = FirecrackerState::Running(RunningFirecracker {
             child,
@@ -278,12 +224,28 @@ impl Domain for FirecrackerVm {
             guest_connections,
         });
 
-        Ok(())
+        Ok(streams)
     }
 
-    /// Reboots the guest, which ends Firecracker, and waits for it to exit.
-    async fn shutdown(&self) -> Result<(), Fault> {
+    /// Stops Firecracker and leaves the disk to the drive. When `forceful` is false, reboots the
+    /// guest and waits for Firecracker to exit; when true, kills the Firecracker process directly.
+    async fn shutdown(&self, forceful: bool) -> Result<(), Fault> {
         let mut state = self.state.lock().await;
+        if forceful {
+            if let FirecrackerState::Running(running) = &mut *state {
+                running
+                    .child
+                    .kill()
+                    .await
+                    .expect("Firecracker can be killed");
+                *state = FirecrackerState::ShutDown;
+                self.drive.set_online(false);
+                remove_sockets(&self.directory).await?;
+            }
+
+            return Ok(());
+        }
+
         let running = state.running();
         running.api.send_ctrl_alt_del().await?;
         running
@@ -293,30 +255,42 @@ impl Domain for FirecrackerVm {
             .map_err(|_| Fault::Domain("firecracker: Waiting failed"))?;
 
         *state = FirecrackerState::ShutDown;
-        self.control.drive.set_online(false);
+        self.drive.set_online(false);
+        remove_sockets(&self.directory).await?;
 
         Ok(())
     }
 
-    /// Pauses the VM, puts its save's files in `file_store` under `remote_checkpoint_root`, and
-    /// returns when it paused. The VM stays paused until `resume`.
+    /// Pauses the VM if running, puts its save's files in `file_store` under
+    /// `remote_checkpoint_root`, and returns when it paused. A running VM stays paused until
+    /// `resume`.
     async fn checkpoint_and_pause(
         &self,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
     ) -> Result<FirecrackerCheckpointState, Fault> {
         let mut state = self.state.lock().await;
-        let running = state.running();
-
-        let channels = self.control.channels.checkpoint_and_pause().await?;
-        running.api.set_state(VmState::Paused).await?;
+        if let FirecrackerState::Running(running) = &mut *state {
+            running.api.set_state(VmState::Paused).await?;
+        }
         let paused_at = SystemTime::now();
+        let disk_key = format!("{remote_checkpoint_root}/disk");
+        file_store
+            .put(&disk_key, &self.disk)
+            .await
+            .map_err(|_| Fault::Domain("File store: Putting a save's file failed"))?;
+        let FirecrackerState::Running(running) = &mut *state else {
+            return Ok(FirecrackerCheckpointState {
+                paused_at,
+                state: SavedFirecrackerState::ShutDown,
+            });
+        };
+
         let snapshot = self.directory.join("snapshot");
         let memory = self.directory.join("memory");
         running.api.create_snapshot(&snapshot, &memory).await?;
 
         let saved = [
-            ("disk", self.disk.clone()),
             ("snapshot", snapshot.clone()),
             ("memory", memory.clone()),
             (FIRECRACKER_LOG, self.directory.join(FIRECRACKER_LOG)),
@@ -336,8 +310,7 @@ impl Domain for FirecrackerVm {
 
         Ok(FirecrackerCheckpointState {
             paused_at,
-            capabilities: self.capabilities.save(),
-            channels,
+            state: SavedFirecrackerState::Running,
         })
     }
 
@@ -347,7 +320,6 @@ impl Domain for FirecrackerVm {
         let running = state.running();
         running.guest_connections.end_connections();
         running.api.set_state(VmState::Resumed).await?;
-        self.control.channels.resume();
 
         let mut shell = running.shell.lock().await;
 
@@ -370,23 +342,37 @@ impl Domain for FirecrackerVm {
         })
     }
 
-    fn control(&mut self) -> &mut FirecrackerControl {
-        &mut self.control
+    async fn shell(&self) -> Arc<Mutex<dyn GuestShell>> {
+        let mut state = self.state.lock().await;
+
+        state.running().shell.clone()
     }
 
-    fn get_capability<C: Capability>(&self) -> Option<&C> {
-        self.capabilities.get()
-    }
+    fn drive(&mut self) -> Option<&mut (dyn DomainDrive + 'static)> {
+        if self.drive.is_online() {
+            return None;
+        }
 
-    async fn kill(self) {
-        if let FirecrackerState::Running(mut running) = self.state.into_inner() {
-            running
-                .child
-                .kill()
-                .await
-                .expect("Firecracker can be killed");
+        Some(&mut self.drive)
+    }
+}
+
+/// Removes stale Firecracker API and vsock socket files left in `directory` after shutdown.
+async fn remove_sockets(directory: &Path) -> Result<(), Fault> {
+    let vsock_listener = format!("{VSOCK}_{GUEST_CID}");
+    for name in [API_SOCKET, VSOCK, vsock_listener.as_str()] {
+        match tokio::fs::remove_file(directory.join(name)).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(Fault::Domain(
+                    "firecracker: Removing a stale socket file failed",
+                ));
+            }
         }
     }
+
+    Ok(())
 }
 
 fn start_firecracker(

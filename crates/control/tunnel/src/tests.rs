@@ -1,5 +1,10 @@
-use super::Tunnel;
+use std::time::Duration;
+
+use rmpv::Value;
+use tokio::time::timeout;
+
 use super::manager::TunnelManager;
+use super::{Tunnel, TunnelClosed};
 
 #[tokio::test]
 async fn a_message_reaches_the_other_end() {
@@ -11,11 +16,11 @@ async fn a_message_reaches_the_other_end() {
     let mut opened = Tunnel::new(opening.open(listening.address(), "tools"));
 
     // Execution
-    opened.to_other_end.send("hello".to_string());
-    let heard: String = listened.from_other_end.receive().await.unwrap();
+    opened.to_other_end.send(Value::from("hello"));
+    let heard = listened.from_other_end.receive().await.unwrap();
 
     // Checks
-    assert_eq!(heard, "hello");
+    assert_eq!(heard, Value::from("hello"));
 }
 
 #[tokio::test]
@@ -28,14 +33,14 @@ async fn messages_go_both_ways() {
     let mut opened = Tunnel::new(opening.open(listening.address(), "tools"));
 
     // Execution
-    opened.to_other_end.send("to the listener".to_string());
-    listened.to_other_end.send("to the opener".to_string());
-    let heard_by_listener: String = listened.from_other_end.receive().await.unwrap();
-    let heard_by_opener: String = opened.from_other_end.receive().await.unwrap();
+    opened.to_other_end.send(Value::from("to the listener"));
+    listened.to_other_end.send(Value::from("to the opener"));
+    let heard_by_listener = listened.from_other_end.receive().await.unwrap();
+    let heard_by_opener = opened.from_other_end.receive().await.unwrap();
 
     // Checks
-    assert_eq!(heard_by_listener, "to the listener");
-    assert_eq!(heard_by_opener, "to the opener");
+    assert_eq!(heard_by_listener, Value::from("to the listener"));
+    assert_eq!(heard_by_opener, Value::from("to the opener"));
 }
 
 #[tokio::test]
@@ -46,22 +51,51 @@ async fn messages_arrive_once_and_in_order_across_a_reconnect() {
     let opening = TunnelManager::bind(None, &certificate, &key);
     let mut listened = Tunnel::new(listening.listen("tools"));
     let mut opened = Tunnel::new(opening.open(listening.address(), "tools"));
-    opened.to_other_end.send(1u64);
-    let first: u64 = listened.from_other_end.receive().await.unwrap();
+    opened.to_other_end.send(Value::from(1u64));
+    let first = listened.from_other_end.receive().await.unwrap();
 
     // Execution
-    opened.to_other_end.send(2u64);
+    opened.to_other_end.send(Value::from(2u64));
     let closed = opening.connections.lock().unwrap()[&listening.address()].clone();
     closed.close(0u32.into(), b"test");
-    opened.to_other_end.send(3u64);
-    listened.to_other_end.send(4u64);
+    opened.to_other_end.send(Value::from(3u64));
+    listened.to_other_end.send(Value::from(4u64));
 
-    let second: u64 = listened.from_other_end.receive().await.unwrap();
-    let third: u64 = listened.from_other_end.receive().await.unwrap();
-    let fourth: u64 = opened.from_other_end.receive().await.unwrap();
+    let second = listened.from_other_end.receive().await.unwrap();
+    let third = listened.from_other_end.receive().await.unwrap();
+    let fourth = opened.from_other_end.receive().await.unwrap();
     let reconnected = opening.connections.lock().unwrap()[&listening.address()].clone();
 
     // Checks
-    assert_eq!((first, second, third, fourth), (1, 2, 3, 4));
+    assert_eq!(
+        (first, second, third, fourth),
+        (
+            Value::from(1u64),
+            Value::from(2u64),
+            Value::from(3u64),
+            Value::from(4u64),
+        )
+    );
     assert_ne!(reconnected.stable_id(), closed.stable_id());
+}
+
+#[tokio::test]
+async fn checkpointing_stops_when_the_other_end_closes() {
+    // Setup
+    let (certificate, key) = testing::tunnel_certificate();
+    let listening = TunnelManager::bind(None, &certificate, &key);
+    let opening = TunnelManager::bind(None, &certificate, &key);
+    let mut listened = Tunnel::new(listening.listen("tools"));
+    let mut opened = Tunnel::new(opening.open(listening.address(), "tools"));
+    opened.to_other_end.send(Value::from("hello"));
+    let _ = listened.from_other_end.receive().await.unwrap();
+
+    // Execution
+    drop(opened);
+    let saved = timeout(Duration::from_secs(5), listened.checkpoint())
+        .await
+        .expect("checkpoint finishes once the other end closes");
+
+    // Checks
+    assert_eq!(saved.err(), Some(TunnelClosed));
 }

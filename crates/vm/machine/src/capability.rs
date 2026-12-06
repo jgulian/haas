@@ -1,0 +1,44 @@
+//! What a guest offers the host. Guest tools is in every VM, and it's the one capability that uses
+//! the guest's shell.
+
+use std::any::{Any, type_name};
+
+use async_trait::async_trait;
+use rmpv::Value;
+
+use crate::{CapabilityAddress, Control};
+use domain::Fault;
+
+#[async_trait]
+pub trait Capability: Any + Send + Sync {
+    /// Identifies this capability in saves and enforces that each capability is added once.
+    fn name() -> &'static str
+    where
+        Self: Sized,
+    {
+        type_name::<Self>()
+    }
+
+    /// Loads the capability from its config or a value previously returned by [`Capability::save`],
+    /// bound to `control`.
+    fn load(state: Value, control: Control) -> Self
+    where
+        Self: Sized;
+
+    /// Serializes the capability's state with serde into a msgpack value for checkpointing.
+    fn save(&self) -> Value;
+
+    /// Connects the capability to its machine and drive before the VM boots.
+    fn on_prepare(&mut self) -> Result<(), Fault>;
+
+    /// Starts the guest side of the capability after the VM boots.
+    async fn on_boot(&self) -> Result<(), Fault>;
+
+    async fn on_channel_message(&self, channel: &str, _message: Value) -> Result<(), Fault>;
+
+    async fn on_capability_message(
+        &self,
+        machine: CapabilityAddress,
+        _message: Value,
+    ) -> Result<(), Fault>;
+}

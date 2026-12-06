@@ -1,0 +1,198 @@
+use std::{
+    ops::{Deref, DerefMut},
+    sync::{Arc, Mutex as StdMutex, Weak},
+};
+
+use async_trait::async_trait;
+use rmpv::Value;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
+
+use crate::machine::MachineState;
+use checkpoint_queue::CheckpointedSender;
+use domain::{Domain, DomainDrive, shell::GuestShell};
+
+/// Locked access to a machine's offline [`DomainDrive`], releasing the lock when dropped.
+pub struct DriveGuard(Box<dyn DerefMut<Target = dyn DomainDrive>>);
+
+impl Deref for DriveGuard {
+    type Target = dyn DomainDrive;
+
+    fn deref(&self) -> &Self::Target {
+        &**self.0
+    }
+}
+
+impl DerefMut for DriveGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut **self.0
+    }
+}
+
+#[async_trait]
+pub(crate) trait MachineControl: Send + Sync {
+    fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange);
+
+    fn send_message(&self, capability: &'static str, target: MessageTarget, value: Value);
+
+    fn open_channel(&self, capability: &'static str, name: &str);
+
+    async fn shell(&self) -> Option<OwnedMutexGuard<dyn GuestShell>>;
+
+    fn drive(&self) -> Option<DriveGuard>;
+}
+
+/// Owns a [`MachineState`] mutex alongside the synchronous senders used by [`Control`] so
+/// [`Control`] can hold a [`Weak`] reference without mentioning `D`, creating a reference cycle,
+/// or contending with async VM calls on [`MachineState`].
+pub(crate) struct MachineStateHandle<D: Domain> {
+    pub(crate) id: usize,
+    pub(crate) state: Arc<Mutex<MachineState<D>>>,
+    pub(crate) checkpoint_requests_sender: mpsc::UnboundedSender<CheckpointRequest>,
+    pub(crate) to_guest: StdMutex<CheckpointedSender<(String, Value)>>,
+    pub(crate) outgoing_capability_messages_sender:
+        StdMutex<CheckpointedSender<CapabilityMessage>>,
+}
+
+#[async_trait]
+impl<D: Domain> MachineControl for MachineStateHandle<D> {
+    fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange) {
+        let _ = self.checkpoint_requests_sender.send(CheckpointRequest {
+            frozen,
+            state_change,
+        });
+    }
+
+    fn send_message(&self, capability: &'static str, target: MessageTarget, value: Value) {
+        match target {
+            MessageTarget::Channel(name) => {
+                self.to_guest.lock().unwrap().send((name, value));
+            }
+            MessageTarget::Capability(to) => {
+                let from = CapabilityAddress {
+                    machine: self.id,
+                    name: capability.to_owned(),
+                };
+                self.outgoing_capability_messages_sender
+                    .lock()
+                    .unwrap()
+                    .send(CapabilityMessage { from, to, value });
+            }
+        }
+    }
+
+    fn open_channel(&self, capability: &'static str, name: &str) {
+        let mut state = self
+            .state
+            .try_lock()
+            .expect("MachineState is unlocked when opening a channel");
+        let previous = state
+            .channel_owners
+            .insert(name.to_owned(), capability.to_owned());
+        assert!(
+            previous.is_none(),
+            "Channel {name:?} is opened by one capability"
+        );
+    }
+
+    async fn shell(&self) -> Option<OwnedMutexGuard<dyn GuestShell>> {
+        let shell = self.state.lock().await.vm.shell().await;
+
+        Some(shell.lock_owned().await)
+    }
+
+    fn drive(&self) -> Option<DriveGuard> {
+        let guard = Arc::clone(&self.state)
+            .try_lock_owned()
+            .expect("MachineState is unlocked when taking the drive");
+
+        OwnedMutexGuard::try_map(guard, |state| state.vm.drive())
+            .ok()
+            .map(|guard| DriveGuard(Box::new(guard)))
+    }
+}
+
+/// Handle a [`crate::Capability`] uses to interact with its [`crate::Machine`].
+///
+/// Holds a [`Weak`] reference to the machine's state so capabilities can store it without forming
+/// a reference cycle.
+#[derive(Clone)]
+pub struct Control {
+    state: Weak<dyn MachineControl>,
+    capability: &'static str,
+}
+
+impl Control {
+    pub(crate) fn new<D: Domain>(
+        state: &Arc<MachineStateHandle<D>>,
+        capability: &'static str,
+    ) -> Control {
+        let state: Arc<dyn MachineControl> = Arc::clone(state) as Arc<dyn MachineControl>;
+
+        Control {
+            state: Arc::downgrade(&state),
+            capability,
+        }
+    }
+
+    fn state(&self) -> Arc<dyn MachineControl> {
+        self.state
+            .upgrade()
+            .expect("Machine is alive when using Control")
+    }
+
+    pub fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange) {
+        self.state().request_checkpoint(frozen, state_change);
+    }
+
+    pub fn send_message(&self, target: MessageTarget, value: Value) {
+        self.state().send_message(self.capability, target, value);
+    }
+
+    /// Registers this capability to receive guest messages arriving on `name`.
+    pub fn open_channel(&self, name: &str) {
+        self.state().open_channel(self.capability, name);
+    }
+
+    /// Gives a locked handle to the guest's shell when the machine is on.
+    pub async fn shell(&self) -> Option<OwnedMutexGuard<dyn GuestShell>> {
+        self.state().shell().await
+    }
+
+    /// Gives a locked handle to the VM's offline drive when the machine is off.
+    pub fn drive(&self) -> Option<DriveGuard> {
+        self.state().drive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VmStateChange {
+    None,
+    Boot,
+    Shutdown,
+    ForceShutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointRequest {
+    pub frozen: bool,
+    pub state_change: VmStateChange,
+}
+
+pub enum MessageTarget {
+    Channel(String),
+    Capability(CapabilityAddress),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityAddress {
+    pub machine: usize, // Instance Id
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CapabilityMessage {
+    pub from: CapabilityAddress,
+    pub to: CapabilityAddress,
+    pub value: Value,
+}

@@ -3,6 +3,7 @@ use std::{path::PathBuf, time::SystemTime};
 use sqlx::PgPool;
 
 use super::database;
+use super::database::SendMessageNotifications;
 use super::harness::Harness;
 use coordinator::leasing::Lease;
 use domain::Fault;
@@ -15,11 +16,18 @@ use sessions::leases::LeaseTarget;
 pub struct HarnessManager {
     image: PathBuf,
     pool: PgPool,
+    send_message_notifications: SendMessageNotifications,
 }
 
 impl HarnessManager {
-    pub fn new(image: PathBuf, pool: PgPool) -> HarnessManager {
-        HarnessManager { image, pool }
+    pub async fn new(image: PathBuf, pool: PgPool) -> HarnessManager {
+        let send_message_notifications = SendMessageNotifications::listen(&pool).await;
+
+        HarnessManager {
+            image,
+            pool,
+            send_message_notifications,
+        }
     }
 }
 
@@ -45,6 +53,7 @@ impl Manager for HarnessManager {
             agent,
             lease.session(),
             self.pool.clone(),
+            self.send_message_notifications.clone(),
             self.image.clone(),
             configuration,
             config.model_request_handler,

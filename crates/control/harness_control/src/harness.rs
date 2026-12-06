@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod tests;
+
 use std::{path::PathBuf, time::SystemTime};
 
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
@@ -9,7 +12,7 @@ use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
 
 use super::database;
-use super::database::SendMessageListener;
+use super::database::{SendMessageListener, SendMessageNotifications};
 use super::manager::HarnessManager;
 use codex::{Codex, CodexSave, EXEC_SERVER};
 use domain::capabilities::list::Capabilities;
@@ -25,11 +28,17 @@ use sessions::config::ModelRequestHandler;
 use sessions::leases::AgentId;
 use tunnel::{Tunnel, TunnelState};
 
+/// The header each model call names its session in. A session restored from another's checkpoint
+/// calls the model at that session's URL with its credentials, so the header is what tells them
+/// apart.
+const SESSION_HEADER: &str = "haas-session";
+
 /// An agent's VM and the harness running in it.
 pub struct Harness {
     agent: AgentId,
     session: i64,
     pool: PgPool,
+    send_message_notifications: SendMessageNotifications,
     image: PathBuf,
     configuration: HarnessConfiguration,
     model_request_handler: ModelRequestHandler,
@@ -57,6 +66,7 @@ impl Harness {
         agent: AgentId,
         session: i64,
         pool: PgPool,
+        send_message_notifications: SendMessageNotifications,
         image: PathBuf,
         configuration: HarnessConfiguration,
         model_request_handler: ModelRequestHandler,
@@ -68,6 +78,7 @@ impl Harness {
             agent,
             session,
             pool,
+            send_message_notifications,
             image,
             configuration,
             model_request_handler,
@@ -138,8 +149,11 @@ impl Harness {
             .tunnel(EXEC_SERVER, workspace_tunnel)
             .await;
         self.workspace_tunnel = Some(workspace_tunnel);
-        let send_message_requests =
-            SendMessageListener::new(&self.pool, self.session, send_message_requests_given).await;
+        let send_message_requests = SendMessageListener::new(
+            &self.send_message_notifications,
+            self.session,
+            send_message_requests_given,
+        );
         self.send_message_requests = Some(send_message_requests);
     }
 }
@@ -202,7 +216,7 @@ impl Participant for Harness {
                         .send(ToHarness::ModelAnswer { call, response })
                         .expect("Codex's inbox stays open while it runs");
                 }
-                message = send_message_requests.next() => {
+                message = send_message_requests.next(&self.pool) => {
                     self.to_codex
                         .send(ToHarness::UserMessage(message))
                         .expect("Codex's inbox stays open while it runs");
@@ -231,6 +245,7 @@ impl Participant for Harness {
                             self.model_calls.push(call_model(
                                 &self.model_request_handler,
                                 &client,
+                                self.session,
                                 call,
                                 request,
                             ));
@@ -288,6 +303,7 @@ impl Participant for Harness {
 fn call_model(
     model_request_handler: &ModelRequestHandler,
     client: &Client,
+    session: i64,
     call: u64,
     request: open_responses::Request,
 ) -> BoxFuture<'static, (u64, open_responses::Response)> {
@@ -296,16 +312,19 @@ fn call_model(
             client.clone(),
             url.clone(),
             credentials.clone(),
+            session,
             call,
             request,
         )),
     }
 }
 
+/// Asks the model at `url` for `session`, naming the session in [`SESSION_HEADER`].
 async fn call_remote_model(
     client: Client,
     url: String,
     credentials: String,
+    session: i64,
     call: u64,
     mut request: open_responses::Request,
 ) -> (u64, open_responses::Response) {
@@ -313,6 +332,7 @@ async fn call_remote_model(
     let answered = client
         .post(url)
         .bearer_auth(credentials)
+        .header(SESSION_HEADER, session)
         .json(&request)
         .send()
         .await

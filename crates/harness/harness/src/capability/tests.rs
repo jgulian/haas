@@ -1,0 +1,212 @@
+use std::{collections::HashMap, sync::Arc, time::SystemTime};
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    routing::post,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
+
+use super::{HarnessCapability, PORT};
+use crate::{HarnessConfiguration, McpServer, ModelRequestHandler, OpenResponsesTranslator};
+use domain::Fault;
+use firecracker::{FirecrackerSpecification, FirecrackerVm};
+use guest_tools::{GuestTools, GuestToolsConfig};
+use machine::Machine;
+
+const MACHINE_ID: usize = 1;
+
+/// Runs a Firecracker [`Machine`] with `GuestTools` and `HarnessCapability`.
+struct HarnessTestMachine {
+    machine: Arc<Machine<FirecrackerVm>>,
+    stop: oneshot::Sender<()>,
+    run_task: JoinHandle<Result<(), Fault>>,
+    _scratch: tempfile::TempDir,
+}
+
+impl HarnessTestMachine {
+    async fn start(config: HarnessConfiguration) -> HarnessTestMachine {
+        let scratch = testing::scratch();
+        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+        let machine = Arc::new(
+            Machine::<FirecrackerVm>::create(MACHINE_ID, specification, scratch.path())
+                .await
+                .unwrap(),
+        );
+        machine
+            .add_capability::<GuestTools>(GuestToolsConfig.into())
+            .await
+            .unwrap();
+        machine
+            .add_capability::<HarnessCapability<OpenResponsesTranslator>>(config.into())
+            .await
+            .unwrap();
+        machine.boot(SystemTime::now()).await.unwrap();
+
+        let (cap_out_tx, _cap_out_rx) = checkpoint_queue::channel();
+        let (_cap_in_tx, cap_in_rx) = checkpoint_queue::channel();
+        let (stop, stop_rx) = oneshot::channel();
+        let (checkpoint_tx, _checkpoint_rx) = oneshot::channel();
+        let running = machine.clone();
+        let run_task = tokio::spawn(async move {
+            running
+                .run(stop_rx, checkpoint_tx, cap_out_tx, cap_in_rx)
+                .await
+        });
+
+        HarnessTestMachine {
+            machine,
+            stop,
+            run_task,
+            _scratch: scratch,
+        }
+    }
+
+    async fn run_in_guest(&self, argv: &[&str]) -> (i32, Vec<u8>) {
+        let guest_tools = self.machine.get_capability::<GuestTools>().await.unwrap();
+
+        guest_tools.run(argv, b"").await.unwrap()
+    }
+
+    async fn shutdown(self) {
+        let _ = self.stop.send(());
+        self.run_task.await.unwrap().unwrap();
+        self.machine.shutdown(true).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
+async fn a_guest_s_mcp_request_is_forwarded_to_the_configured_server() {
+    let (received_tx, mut received_rx) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let received_tx = received_tx.clone();
+            async move {
+                let auth = headers
+                    .get(AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let _ = received_tx.send((auth, body.to_vec()));
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"{"ok":true}"#,
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let config = HarnessConfiguration {
+        mcp_servers: HashMap::from([(
+            "demo".into(),
+            McpServer {
+                url: format!("http://{address}/mcp"),
+                credentials: Some("mcp-secret".into()),
+            },
+        )]),
+        model_request_handler: ModelRequestHandler::Remote {
+            url: "http://127.0.0.1:1/unused".into(),
+            credentials: String::new(),
+        },
+    };
+
+    let vm = HarnessTestMachine::start(config).await;
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let response = vm
+        .run_in_guest(&[
+            "wget",
+            "-qO-",
+            "--header=Content-Type: application/json",
+            &format!("--post-data={body}"),
+            &format!("http://127.0.0.1:{PORT}/mcp/demo"),
+        ])
+        .await;
+    let received = received_rx.recv().await.unwrap();
+    vm.shutdown().await;
+    server.abort();
+
+    assert_eq!(response, (0, br#"{"ok":true}"#.to_vec()));
+    assert_eq!(
+        received,
+        (Some("Bearer mcp-secret".into()), body.as_bytes().to_vec())
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
+async fn a_guest_s_model_request_is_forwarded_to_the_model_handler() {
+    let (received_tx, mut received_rx) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1/responses",
+        post(
+            move |headers: HeaderMap, Json(request): Json<open_responses::Request>| {
+                let received_tx = received_tx.clone();
+                async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    let _ = received_tx.send((auth, request));
+                    Json(open_responses::Response {
+                        id: "resp_1".into(),
+                        status: "completed".into(),
+                        model: "test-model".into(),
+                        ..Default::default()
+                    })
+                }
+            },
+        ),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let config = HarnessConfiguration {
+        mcp_servers: HashMap::new(),
+        model_request_handler: ModelRequestHandler::Remote {
+            url: format!("http://{address}/v1/responses"),
+            credentials: "model-secret".into(),
+        },
+    };
+
+    let vm = HarnessTestMachine::start(config).await;
+    let body = r#"{"model":"test-model","input":"hello"}"#;
+    let (exit, stdout) = vm
+        .run_in_guest(&[
+            "wget",
+            "-qO-",
+            "--header=Content-Type: application/json",
+            &format!("--post-data={body}"),
+            &format!("http://127.0.0.1:{PORT}/v1/responses"),
+        ])
+        .await;
+    let (auth, request) = received_rx.recv().await.unwrap();
+    vm.shutdown().await;
+    server.abort();
+
+    assert_eq!(exit, 0);
+    let answer: open_responses::Response = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(answer.id, "resp_1");
+    assert_eq!(auth, Some("Bearer model-secret".into()));
+    assert_eq!(request.model.as_deref(), Some("test-model"));
+    assert_eq!(
+        request.input,
+        Some(open_responses::Input::Text("hello".into()))
+    );
+}

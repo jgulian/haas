@@ -7,10 +7,23 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Runs the tests that boot a QEMU VM, which are ignored otherwise.
+qemu = []
+# Runs the tests that boot a Firecracker VM, which are ignored otherwise.
+firecracker = []
+
 [dependencies]
 checkpoint_queue.workspace = true
 domain.workspace = true
+machine.workspace = true
 async-trait.workspace = true
 rmpv.workspace = true
 serde.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+file_store.workspace = true
+firecracker.workspace = true
+qemu.workspace = true
+testing.workspace = true

@@ -1,0 +1,33 @@
+[package]
+name = "machine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Runs the tests that boot a QEMU VM, which are ignored otherwise.
+qemu = []
+# Runs the tests that boot a Firecracker VM, which are ignored otherwise.
+firecracker = []
+# Exposes [`TestingCapability`] for driving machine actions in tests.
+testing = []
+
+[dependencies]
+channel.workspace = true
+checkpoint_queue.workspace = true
+domain.workspace = true
+file_store.workspace = true
+stream.workspace = true
+async-trait.workspace = true
+rmpv.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+firecracker.workspace = true
+machine = { workspace = true, features = ["testing"] }
+qemu.workspace = true
+testing.workspace = true

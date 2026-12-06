@@ -13,6 +13,7 @@ link.workspace = true
 futures-util.workspace = true
 quinn.workspace = true
 rmp-serde.workspace = true
+rmpv.workspace = true
 serde.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
