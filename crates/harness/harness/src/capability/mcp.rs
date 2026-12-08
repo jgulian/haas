@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use reqwest::{Client, Method};
 
+use super::guest_request::GuestAnswer;
 use crate::McpServer;
 
 pub const MCP_PATH: &str = "/mcp/";
@@ -18,7 +19,7 @@ const HEADERS: [&str; 5] = [
     "mcp-session-id",
 ];
 
-/// Forwards one HTTP request for an MCP server and returns `(status, headers, body)`.
+/// Forwards one HTTP request for an MCP server and answers it with the server's answer.
 ///
 /// Answers `GET` with 405 because the server's answer is buffered whole before sending it back.
 pub(crate) async fn handle_request(
@@ -28,8 +29,12 @@ pub(crate) async fn handle_request(
     path: &str,
     headers: &[(String, String)],
     body: Vec<u8>,
-) -> (u16, Vec<(String, String)>, Vec<u8>) {
-    let refused = |status| (status, Vec::new(), Vec::new());
+) -> GuestAnswer {
+    let refused = |status| GuestAnswer {
+        status,
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
     let Some(server) = path.strip_prefix(MCP_PATH).and_then(|name| servers.get(name)) else {
         return refused(404);
     };
@@ -54,16 +59,20 @@ pub(crate) async fn handle_request(
         return refused(502);
     };
     let status = response.status().as_u16();
-    let response_headers = HEADERS
+    let headers = HEADERS
         .into_iter()
         .filter_map(|name| {
             let value = response.headers().get(name)?.to_str().ok()?;
             Some((name.to_owned(), value.to_owned()))
         })
         .collect();
-    let Ok(response_body) = response.bytes().await else {
+    let Ok(body) = response.bytes().await else {
         return refused(502);
     };
 
-    (status, response_headers, response_body.into())
+    GuestAnswer {
+        status,
+        headers,
+        body: body.into(),
+    }
 }

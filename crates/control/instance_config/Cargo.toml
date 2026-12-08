@@ -13,12 +13,13 @@ testing = ["machine/testing"]
 
 [dependencies]
 codex.workspace = true
-guest_tools.workspace = true
 harness.workspace = true
 machine.workspace = true
 network_relay.workspace = true
+open_responses.workspace = true
 qemu.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
 instance_config = { workspace = true, features = ["testing"] }
+serde_json.workspace = true

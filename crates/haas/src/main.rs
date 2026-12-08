@@ -1,98 +1,121 @@
-use std::{net::SocketAddr, panic, path::PathBuf};
+//! Runs haas's services: the HTTP API, a worker that runs instances, or both in one process.
 
-use clap::{ArgGroup, Parser};
+#[cfg(test)]
+mod tests;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use clap::{Args, Parser, Subcommand};
+use coordinator::{CoordinatorClient, WorkerConfig};
+use file_store::local::LocalFileStore;
 use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
-use tokio::task::JoinSet;
+use tokio::net::TcpListener;
 
-/// Runs any of haas's services in this process: the API, the harness worker that serves agent
-/// leases, and the workspace worker that serves workspace leases.
+/// Runs haas's services on one Postgres database and one file store.
 #[derive(Parser)]
-#[command(group(
-    ArgGroup::new("services")
-        .args(["api", "harness", "workspaces"])
-        .required(true)
-        .multiple(true)
-))] // TODO: honestly, maybe we should put configuration options in structs in control planes and just forward them.
 struct Arguments {
     /// The Postgres server that holds every service's tables.
-    #[arg(long, env = "HAAS_POSTGRES_URL")]
+    #[arg(
+        long,
+        env = "HAAS_POSTGRES_URL",
+        value_name = "URL",
+        hide_env_values = true
+    )]
     postgres_url: PgConnectOptions,
-    /// Hosts the API.
-    #[arg(long, requires = "api_address")]
-    api: bool,
-    /// The address the API listens on.
-    #[arg(long, requires = "api")]
-    api_address: Option<SocketAddr>,
-    /// Serves agent leases.
-    #[arg(long, requires_all = ["harness_slots", "harness_image"])]
-    harness: bool,
-    /// How many agents the harness worker runs at once.
-    #[arg(long, requires = "harness")]
-    harness_slots: Option<u64>,
-    /// The directory of the image the harness worker boots agents from.
-    #[arg(long, env = "HAAS_HARNESS_IMAGE")]
-    harness_image: Option<PathBuf>,
-    /// Serves workspace leases.
-    #[arg(long, requires_all = ["workspace_memory_gbs", "workspace_cpus", "workspace_image"])]
-    workspaces: bool,
-    /// The memory, in GB, the workspace worker has for its workspaces.
-    #[arg(long, requires = "workspaces")]
-    workspace_memory_gbs: Option<u64>,
-    /// The CPUs the workspace worker has for its workspaces.
-    #[arg(long, requires = "workspaces")]
-    workspace_cpus: Option<u64>,
-    /// The directory of the image the workspace worker boots workspaces from.
-    #[arg(long, env = "HAAS_WORKSPACE_IMAGE")]
-    workspace_image: Option<PathBuf>,
+    /// Where the services keep the files of checkpoints.
+    #[command(flatten)]
+    file_store: LocalFileStore,
+    /// The services this process runs.
+    #[command(subcommand)]
+    services: Services,
 }
 
+/// Which of haas's services this process runs.
+#[derive(Subcommand)]
+enum Services {
+    /// Serves the HTTP API.
+    Api(ApiConfig),
+    /// Runs a worker, which takes leases on instances and runs them.
+    Worker(WorkerConfig),
+    /// Serves the HTTP API and runs a worker, both in this process.
+    ApiAndWorker {
+        /// How the API is served.
+        #[command(flatten)]
+        api: ApiConfig,
+        /// What the worker offers.
+        #[command(flatten)]
+        worker: WorkerConfig,
+    },
+}
+
+impl Services {
+    /// Runs these services on `pool`, keeping files in `file_store`. It never returns, since
+    /// neither [`ApiConfig::serve`] nor [`run_worker`] does.
+    async fn run(self, pool: &PgPool, file_store: Arc<LocalFileStore>) {
+        match self {
+            Services::Api(api) => api.serve(pool, file_store).await,
+            Services::Worker(worker) => run_worker(worker, pool, file_store).await,
+            Services::ApiAndWorker { api, worker } => {
+                tokio::join!(
+                    api.serve(pool, Arc::clone(&file_store)),
+                    run_worker(worker, pool, file_store),
+                );
+            }
+        }
+    }
+}
+
+/// How the HTTP API is served.
+#[derive(Args)]
+struct ApiConfig {
+    /// The address the API listens on. With port 0, it listens on a free port.
+    #[arg(id = "api_address", long = "api-address", value_name = "ADDRESS")]
+    address: SocketAddr,
+}
+
+impl ApiConfig {
+    /// Serves [`api::router`] on [`ApiConfig::address`], with its state on `pool` and its files in
+    /// `file_store`. Once it's listening, it prints `API listening on <address>` on its own line
+    /// of stdout, with the address it's listening on. It never returns, which [`axum::serve`]
+    /// guarantees.
+    async fn serve(&self, pool: &PgPool, file_store: Arc<LocalFileStore>) {
+        let coordinator = CoordinatorClient::new(pool.clone()).await;
+        let router = api::router(coordinator, file_store, pool.clone()).await;
+        let listener = TcpListener::bind(self.address)
+            .await
+            .expect("The API's address is free");
+        let address = listener
+            .local_addr()
+            .expect("A bound listener has an address");
+        println!("API listening on {address}");
+
+        axum::serve(listener, router)
+            .await
+            .expect("axum::serve never ends");
+    }
+}
+
+/// Runs a worker with `config` by [`instance::manage`], on `pool` and with its instances' files
+/// in `file_store`. It never returns: a worker runs until the process ends, so its end is a
+/// panic.
+async fn run_worker(config: WorkerConfig, pool: &PgPool, file_store: Arc<LocalFileStore>) {
+    let ended = instance::manage(pool, file_store, config).await;
+
+    panic!("A worker runs until the process ends, but it ended with {ended:?}");
+}
+
+/// Runs the services the command line names, on the Postgres server and file store it names.
 #[tokio::main]
 async fn main() {
     let arguments = Arguments::parse();
     let pool = PgPool::connect_with(arguments.postgres_url)
         .await
         .expect("Postgres is reachable");
-    let mut services = JoinSet::new();
-    if arguments.api {
-        let address = arguments
-            .api_address
-            .expect("clap requires --api-address with --api");
-        services.spawn(haas::serve_api(address, pool.clone()));
-    }
-    if arguments.harness {
-        let slots = arguments
-            .harness_slots
-            .expect("clap requires --harness-slots with --harness");
-        let image = arguments
-            .harness_image
-            .expect("clap requires --harness-image with --harness");
-        services.spawn(haas::serve_harness(slots, image, pool.clone()));
-    }
-    if arguments.workspaces {
-        let memory_gbs = arguments
-            .workspace_memory_gbs
-            .expect("clap requires --workspace-memory-gbs with --workspaces");
-        let cpus = arguments
-            .workspace_cpus
-            .expect("clap requires --workspace-cpus with --workspaces");
-        let image = arguments
-            .workspace_image
-            .expect("clap requires --workspace-image with --workspaces");
-        services.spawn(haas::serve_workspaces(
-            memory_gbs,
-            cpus,
-            image,
-            pool.clone(),
-        ));
-    }
 
-    let ended = services
-        .join_next()
-        .await
-        .expect("clap requires at least one service");
-    match ended {
-        Ok(()) => unreachable!("A service runs until the process ends"),
-        Err(error) => panic::resume_unwind(error.into_panic()),
-    }
+    arguments
+        .services
+        .run(&pool, Arc::new(arguments.file_store))
+        .await;
 }

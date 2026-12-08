@@ -6,10 +6,17 @@ use rmpv::Value;
 use super::config::ExecServerConfig;
 use crate::binary;
 use domain::{DriveError, Fault, PROGRAMS, shell::GuestCommand};
-use machine::{Capability, CapabilityAddress, Control};
+use harness::{TurnEvent, WORKSPACE};
+use machine::{Capability, CapabilityAddress, Control, VmStateChange};
 
 /// Loopback TCP port `codex-exec-server` listens on inside the guest.
 pub const PORT: u16 = 4501;
+
+/// The path on an agent's network relay that the app server reaches the exec server by, which
+/// the agent's relay has to route to [`PORT`] in the exec server's machine. It's the root because
+/// the relay forwards a request's path unchanged and `codex-exec-server` only answers on the
+/// root, so for now this route takes every path on the agent's relay.
+pub const RELAY_PATH: &str = "/";
 
 const EXEC_SERVER_BINARY_NAME: &str = "codex-exec-server";
 const EXEC_SERVER_BINARY_SHA256: &str =
@@ -56,12 +63,16 @@ impl Capability for ExecServer {
         })
     }
 
+    /// Makes [`WORKSPACE`], the directory the agent's commands run in, if it isn't there yet,
+    /// and starts `codex-exec-server`.
     async fn on_boot(&self) -> Result<(), Fault> {
         let mut shell = self
             .control
             .shell()
             .await
             .expect("A machine's shell is available on boot");
+        let make_workspace = GuestCommand::new(&["mkdir", "-p", WORKSPACE]);
+        shell.run(&make_workspace).await?.succeeded()?;
         let launch = GuestCommand::new(&[
             "sh",
             "-c",
@@ -80,11 +91,22 @@ impl Capability for ExecServer {
         panic!("ExecServer doesn't open guest channels");
     }
 
+    /// Takes a [`TurnEvent`] from the agent's harness and keeps the VM on only during the agent's
+    /// turn: it requests a checkpoint that boots the VM when the turn starts, and one that shuts
+    /// it down when the turn ends.
     async fn on_capability_message(
         &self,
         _machine: CapabilityAddress,
-        _message: Value,
+        message: Value,
     ) -> Result<(), Fault> {
-        panic!("ExecServer doesn't receive capability messages");
+        let event: TurnEvent =
+            rmpv::ext::from_value(message).expect("A harness sends the exec server turn events");
+        let state_change = match event {
+            TurnEvent::Started => VmStateChange::Boot,
+            TurnEvent::Ended => VmStateChange::Shutdown,
+        };
+        self.control.request_checkpoint(false, state_change);
+
+        Ok(())
     }
 }

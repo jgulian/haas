@@ -1,6 +1,9 @@
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
+use super::save::AppServerSave;
+use super::session::Session;
+
 /// Configuration for [`super::AppServer`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppServerConfig {
@@ -10,14 +13,12 @@ pub struct AppServerConfig {
     pub mcp_servers: Vec<String>,
 }
 
+/// The state of an app server that hasn't booted yet, so it has no thread.
 impl From<AppServerConfig> for Value {
     fn from(config: AppServerConfig) -> Value {
-        rmpv::ext::to_value(config).expect("An AppServerConfig serializes to msgpack")
-    }
-}
-
-impl From<Value> for AppServerConfig {
-    fn from(value: Value) -> AppServerConfig {
-        rmpv::ext::from_value(value).expect("A capability's state is an AppServerConfig")
+        Value::from(AppServerSave {
+            config,
+            session: Session::default(),
+        })
     }
 }

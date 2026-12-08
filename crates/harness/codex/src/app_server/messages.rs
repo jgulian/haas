@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+
+use super::thread_item::ThreadItem;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,14 +60,35 @@ pub(super) struct ThreadRead<'a> {
     pub(super) include_turns: bool,
 }
 
+/// `thread/read`'s answer.
 #[derive(Deserialize)]
 pub(super) struct ThreadReadResponse {
-    pub(super) thread: ThreadTurns,
+    thread: ThreadTurns,
 }
 
+/// The thread `thread/read` read, with its turns, oldest first.
 #[derive(Deserialize)]
-pub(super) struct ThreadTurns {
-    pub(super) turns: Vec<Value>,
+struct ThreadTurns {
+    turns: Vec<ThreadTurn>,
+}
+
+/// One turn of a thread, as `thread/read` gives it.
+#[derive(Deserialize)]
+struct ThreadTurn {
+    items: Vec<ThreadItem>,
+}
+
+impl ThreadReadResponse {
+    /// The thread's items as Open Responses items, oldest first, each translated by
+    /// [`ThreadItem::into_open_responses`].
+    pub(super) fn into_history(self) -> Vec<open_responses::Item> {
+        self.thread
+            .turns
+            .into_iter()
+            .flat_map(|turn| turn.items)
+            .flat_map(ThreadItem::into_open_responses)
+            .collect()
+    }
 }
 
 #[derive(Serialize)]
@@ -88,6 +110,16 @@ pub(super) struct TurnEnvironment<'a> {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(super) enum UserInput<'a> {
     Text { text: &'a str },
+}
+
+/// `turn/steer`'s params: `input` joins turn `expected_turn_id`, which has to be the thread's
+/// running turn.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct TurnSteer<'a> {
+    pub(super) thread_id: &'a str,
+    pub(super) input: Vec<UserInput<'a>>,
+    pub(super) expected_turn_id: &'a str,
 }
 
 #[derive(Deserialize)]

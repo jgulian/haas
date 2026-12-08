@@ -13,6 +13,7 @@ testing = []
 
 [dependencies]
 checkpoint_queue.workspace = true
+clap.workspace = true
 file_store.workspace = true
 futures-util.workspace = true
 instance_config.workspace = true
@@ -27,3 +28,6 @@ tunnel.workspace = true
 
 [dev-dependencies]
 coordinator = { workspace = true, features = ["testing"] }
+network_relay.workspace = true
+qemu.workspace = true
+testing.workspace = true

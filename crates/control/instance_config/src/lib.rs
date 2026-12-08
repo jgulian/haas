@@ -1,14 +1,18 @@
+mod codex_harness;
+mod exec_server_enabled;
+
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use codex::{app_server::AppServerConfig, exec_server::ExecServerConfig};
-use guest_tools::GuestToolsConfig;
 use harness::HarnessConfiguration;
 #[cfg(feature = "testing")]
 use machine::TestingCapabilityConfig;
 use network_relay::NetworkRelayConfig;
 use qemu::Resources;
+
+pub use codex_harness::CodexHarness;
 
 /// Full configuration for an instance: its VM backend and enabled capabilities.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -29,13 +33,14 @@ pub enum VmConfig {
     },
 }
 
-/// Optional configuration for each capability that may be installed on an instance.
+/// Optional configuration for each capability that may be installed on an instance. Guest tools
+/// aren't here because every instance has them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CapabilitiesConfig {
-    pub guest_tools: Option<GuestToolsConfig>,
     pub network_relay: Option<NetworkRelayConfig>,
     pub harness: Option<HarnessConfiguration>,
     pub codex_app_server: Option<AppServerConfig>,
+    #[serde(with = "exec_server_enabled", default)]
     pub codex_exec_server: Option<ExecServerConfig>,
     #[cfg(feature = "testing")]
     pub testing: Option<TestingCapabilityConfig>,

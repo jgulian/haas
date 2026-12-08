@@ -1,11 +1,27 @@
 use instance_config::InstanceConfig;
 use sqlx::types::Json;
-use sqlx::{PgPool, query, query_scalar};
+use sqlx::{PgPool, query_scalar};
 
-use super::{InstanceKind, NOTIFY_FREE_LEASE};
+use super::{InstanceKind, SessionError};
 
-pub(crate) async fn add_instance(pool: &PgPool, session: i64, config: &InstanceConfig) -> i64 {
+pub(crate) async fn add_instance(
+    pool: &PgPool,
+    session: i64,
+    config: &InstanceConfig,
+) -> Result<i64, SessionError> {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
+
+    let frozen: Option<bool> = query_scalar("SELECT frozen FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(session)
+        .fetch_optional(&mut *transaction)
+        .await
+        .expect("Postgres is reachable");
+
+    match frozen {
+        None => return Err(SessionError::NotFound),
+        Some(false) => return Err(SessionError::NotFrozen),
+        Some(true) => {}
+    }
 
     let instance = query_scalar(
         "INSERT INTO instances (session, kind, config)
@@ -19,14 +35,9 @@ pub(crate) async fn add_instance(pool: &PgPool, session: i64, config: &InstanceC
     .await
     .expect("Postgres is reachable");
 
-    query(NOTIFY_FREE_LEASE)
-        .execute(&mut *transaction)
-        .await
-        .expect("Postgres is reachable");
-
     transaction.commit().await.expect("Postgres is reachable");
 
-    instance
+    Ok(instance)
 }
 
 #[cfg(test)]
@@ -50,7 +61,7 @@ mod tests {
             .await
             .unwrap();
         crate::database::create_tables(&pool).await;
-        let session = leases::add_session(&pool, false).await;
+        let session = leases::add_session(&pool).await;
         let config = InstanceConfig {
             vm: VmConfig::Qemu {
                 image: PathBuf::from("/images/alpine-qemu"),
@@ -64,7 +75,7 @@ mod tests {
         };
 
         // Execution
-        let instance = super::add_instance(&pool, session, &config).await;
+        let instance = super::add_instance(&pool, session, &config).await.unwrap();
 
         // Checks
         let (stored_session, kind, Json(stored_config)): (i64, InstanceKind, Json<InstanceConfig>) =

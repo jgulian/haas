@@ -1,52 +1,50 @@
 import psycopg
+from support.history import history_items, wait_for_committed_history
+from support.session import start_session
 
 
 def test_a_command_the_model_runs_writes_and_reads_a_file(haas, model, postgres):
-    session = haas.create_session(
-        model="open-test-model",
-        model_url=model.url,
-        model_credentials="test",
-        context_window=272_000,
-        memory_gbs=1,
-        cpus=1,
-        disk_gbs=1,
-    )
+    session = start_session(haas, model)
 
     with psycopg.connect(postgres, autocommit=True) as connection:
         connection.execute("LISTEN agent_history_changed")
 
         haas.send_message(session, "Write hello to a file, then read it back")
 
-        for notification in connection.notifies(timeout=60):
-            if notification.payload == str(session):
-                break
+        history = wait_for_committed_history(haas, connection, session)
 
-    history = haas.history(session)
-
-    assert [turn["status"] for turn in history] == ["completed"]
-    assert [
+    assert history_items(history) == [
         {
-            key: item[key]
-            for key in ("type", "content", "command", "exitCode", "aggregatedOutput", "text")
-            if key in item
-        }
-        for item in history[0]["items"]
-    ] == [
-        {
-            "type": "userMessage",
+            "type": "message",
+            "role": "user",
             "content": [
                 {
-                    "type": "text",
+                    "type": "input_text",
                     "text": "Write hello to a file, then read it back",
-                    "text_elements": [],
                 }
             ],
         },
         {
-            "type": "commandExecution",
-            "command": "/bin/sh -lc 'echo hello > /tmp/note.txt && cat /tmp/note.txt'",
-            "exitCode": 0,
-            "aggregatedOutput": "hello\n",
+            "type": "function_call",
+            "call_id": "call_write_and_read",
+            "name": "exec_command",
+            "arguments": """{"cmd":"/bin/sh -lc 'echo hello > /tmp/note.txt && cat /tmp/note.txt'"}""",
         },
-        {"type": "agentMessage", "text": "The file says hello."},
+        {
+            "type": "function_call_output",
+            "call_id": "call_write_and_read",
+            "output": "hello\n",
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": "The file says hello.",
+                    "annotations": [],
+                }
+            ],
+            "status": "completed",
+        },
     ]

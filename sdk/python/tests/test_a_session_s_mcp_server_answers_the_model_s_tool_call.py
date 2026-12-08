@@ -6,6 +6,8 @@ import uvicorn
 from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
+from support.history import history_items, wait_for_committed_history
+from support.session import start_session
 
 
 class _Credentials:
@@ -38,14 +40,9 @@ def test_a_session_s_mcp_server_answers_the_model_s_tool_call(haas, model, postg
     serving = threading.Thread(target=http.run, kwargs={"sockets": [listener]})
     serving.start()
     try:
-        session = haas.create_session(
-            model="open-test-model",
-            model_url=model.url,
-            model_credentials="test",
-            context_window=272_000,
-            memory_gbs=1,
-            cpus=1,
-            disk_gbs=1,
+        session = start_session(
+            haas,
+            model,
             mcp_servers={
                 "calculator": {
                     "url": f"http://127.0.0.1:{listener.getsockname()[1]}/mcp",
@@ -59,29 +56,34 @@ def test_a_session_s_mcp_server_answers_the_model_s_tool_call(haas, model, postg
 
             haas.send_message(session, "What's 2 + 3?")
 
-            for notification in connection.notifies(timeout=60):
-                if notification.payload == str(session):
-                    break
+            history = wait_for_committed_history(haas, connection, session)
     finally:
         http.should_exit = True
         serving.join()
 
-    history = haas.history(session)
-
-    assert [turn["status"] for turn in history] == ["completed"]
-    assert [
+    assert history_items(history) == [
         {
-            key: item[key]
-            for key in (
-                "type",
-                "content",
-                "server",
-                "tool",
-                "arguments",
-                "result",
-                "text",
-            )
-            if key in item
-        }
-        for item in history[0]["items"]
-    ] == []
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "What's 2 + 3?"}],
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_add",
+            "name": "mcp__calculator__add",
+            "arguments": '{"a":2,"b":3}',
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_add",
+            "output": [{"type": "input_text", "text": "5"}],
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "output_text", "text": "2 + 3 is 5.", "annotations": []}
+            ],
+            "status": "completed",
+        },
+    ]

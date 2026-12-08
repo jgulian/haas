@@ -2,6 +2,8 @@ import json
 import threading
 
 import psycopg
+from support.history import history_items, wait_for_committed_history
+from support.session import start_session
 
 
 def test_a_session_restored_from_another_session_s_checkpoint_finishes_its_turn(
@@ -15,16 +17,7 @@ def test_a_session_restored_from_another_session_s_checkpoint_finishes_its_turn(
         model_may_answer.wait()
 
     model.before_answering = hold_the_answer
-    config = {
-        "model": "open-test-model",
-        "model_url": model.url,
-        "model_credentials": "test",
-        "context_window": 272_000,
-        "memory_gbs": 1,
-        "cpus": 1,
-        "disk_gbs": 1,
-    }
-    session = haas.create_session(**config)
+    session = start_session(haas, model)
 
     with (
         psycopg.connect(postgres, autocommit=True) as history_changes,
@@ -50,26 +43,23 @@ def test_a_session_restored_from_another_session_s_checkpoint_finishes_its_turn(
             model_may_answer.set()
 
         # Restore the checkpoint into another session
-        other_session = haas.create_session(**config, frozen=True)
+        other_session = haas.create_session()
         haas.restore(other_session, checkpoint, from_session=session)
+        haas.unfreeze(other_session)
 
         # Finish the thing in the other session
-        next(
-            change
-            for change in history_changes.notifies(timeout=60)
-            if change.payload == str(other_session)
-        )
+        history = wait_for_committed_history(haas, history_changes, other_session)
 
-    history = haas.history(other_session)
-
-    assert [turn["status"] for turn in history] == ["completed"]
-    assert [
-        {key: item[key] for key in ("type", "content", "text") if key in item}
-        for item in history[0]["items"]
-    ] == [
+    assert history_items(history) == [
         {
-            "type": "userMessage",
-            "content": [{"type": "text", "text": "Say hello", "text_elements": []}],
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Say hello"}],
         },
-        {"type": "agentMessage", "text": "Hello!"},
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Hello!", "annotations": []}],
+            "status": "completed",
+        },
     ]

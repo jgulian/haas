@@ -1,7 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
+
+use super::save::HarnessSave;
+use super::turn_state::TurnState;
+use machine::CapabilityAddress;
 
 pub const ROOT_AGENT_THREAD: u64 = 0;
 
@@ -13,6 +17,8 @@ pub const WORKSPACE: &str = "/workspace";
 pub struct HarnessConfiguration {
     pub mcp_servers: HashMap<String, McpServer>,
     pub model_request_handler: ModelRequestHandler,
+    /// The capabilities, on any instance of the session, that are told each [`super::TurnEvent`].
+    pub turn_listeners: Vec<CapabilityAddress>,
 }
 
 /// Where the agent's model calls go, and the credentials they're sent with.
@@ -29,14 +35,14 @@ pub struct McpServer {
     pub credentials: Option<String>,
 }
 
+/// The state of a harness capability that hasn't run yet: its VM is shut down, and it has read
+/// none of the session's requests.
 impl From<HarnessConfiguration> for Value {
-    fn from(config: HarnessConfiguration) -> Value {
-        rmpv::ext::to_value(config).expect("A HarnessConfiguration serializes to msgpack")
-    }
-}
-
-impl From<Value> for HarnessConfiguration {
-    fn from(value: Value) -> HarnessConfiguration {
-        rmpv::ext::from_value(value).expect("A capability's state is a HarnessConfiguration")
+    fn from(configuration: HarnessConfiguration) -> Value {
+        Value::from(HarnessSave {
+            configuration,
+            turn: TurnState::default(),
+            unanswered: BTreeMap::new(),
+        })
     }
 }

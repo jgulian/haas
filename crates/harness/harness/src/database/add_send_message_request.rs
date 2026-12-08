@@ -67,7 +67,6 @@ pub(crate) async fn add_send_message_request(
 //             .unwrap();
 //         let steer = UserMessage::Steer {
 //             text: "hello".into(),
-//             interrupt: false,
 //         };
 //
 //         // Execution

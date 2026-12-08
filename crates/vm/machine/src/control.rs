@@ -31,6 +31,9 @@ impl DerefMut for DriveGuard {
 
 #[async_trait]
 pub(crate) trait MachineControl: Send + Sync {
+    /// The machine's ID, which is its instance's.
+    fn id(&self) -> usize;
+
     fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange);
 
     fn send_message(&self, capability: &'static str, target: MessageTarget, value: Value);
@@ -50,12 +53,15 @@ pub(crate) struct MachineStateHandle<D: Domain> {
     pub(crate) state: Arc<Mutex<MachineState<D>>>,
     pub(crate) checkpoint_requests_sender: mpsc::UnboundedSender<CheckpointRequest>,
     pub(crate) to_guest: StdMutex<CheckpointedSender<(String, Value)>>,
-    pub(crate) outgoing_capability_messages_sender:
-        StdMutex<CheckpointedSender<CapabilityMessage>>,
+    pub(crate) outgoing_capability_messages_sender: StdMutex<CheckpointedSender<CapabilityMessage>>,
 }
 
 #[async_trait]
 impl<D: Domain> MachineControl for MachineStateHandle<D> {
+    fn id(&self) -> usize {
+        self.id
+    }
+
     fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange) {
         let _ = self.checkpoint_requests_sender.send(CheckpointRequest {
             frozen,
@@ -139,6 +145,11 @@ impl Control {
         self.state
             .upgrade()
             .expect("Machine is alive when using Control")
+    }
+
+    /// The ID of the capability's machine, which is its instance's.
+    pub fn machine(&self) -> usize {
+        self.state().id()
     }
 
     pub fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange) {

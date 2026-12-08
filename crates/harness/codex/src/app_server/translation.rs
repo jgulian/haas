@@ -315,7 +315,8 @@ pub(super) fn model_answer(tools: &CodexTools, response: open_responses::Respons
         .collect()
 }
 
-fn open_responses_name(namespace: Option<&str>, name: &str) -> String {
+/// The Open Responses name of Codex's tool `name` in `namespace`.
+pub(super) fn open_responses_name(namespace: Option<&str>, name: &str) -> String {
     match namespace {
         Some(namespace) => format!("{namespace}{NAMESPACE_SEPARATOR}{name}"),
         None => name.to_owned(),

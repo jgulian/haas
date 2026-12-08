@@ -41,4 +41,10 @@ pub trait Capability: Any + Send + Sync {
         machine: CapabilityAddress,
         _message: Value,
     ) -> Result<(), Fault>;
+
+    /// Learns the ID of a committed checkpoint that holds the capability's save: every instance of
+    /// its session saved into it, so it can't be abandoned any more. It's called before the
+    /// machine runs on from that checkpoint, both on the capability that saved and on one restored
+    /// from the save, so the same checkpoint can be told more than once. Does nothing by default.
+    async fn checkpoint_complete(&self, _checkpoint: i64) {}
 }

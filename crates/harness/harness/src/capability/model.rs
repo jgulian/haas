@@ -1,40 +1,50 @@
 //! Handles Open Responses model requests arriving at [`MODEL_PATH`] using the configured
 //! [`ModelRequestHandler`].
 
+use std::future::Future;
+
 use reqwest::Client;
 
+use super::guest_request::GuestAnswer;
 use crate::{ModelRequestHandler, ModelTranslator};
 use domain::Fault;
 
 pub const MODEL_PATH: &str = "/v1/";
 
-/// Parses a model request from `body` via `T`, executes it via `handler`, and returns
-/// `(status, headers, body)`.
-pub(crate) async fn handle_request<T: ModelTranslator>(
-    client: &Client,
-    handler: &ModelRequestHandler,
+/// Parses a model request from `body` via `T`, and gives the future that executes it via
+/// `handler` and answers it.
+pub(crate) fn handle_request<T: ModelTranslator>(
+    client: Client,
+    handler: ModelRequestHandler,
     method: &str,
     body: &[u8],
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), Fault> {
-    if method != "POST" {
-        return Ok((405, Vec::new(), Vec::new()));
-    }
-
-    let (mut request, request_state) = T::translate_request(body)?;
-    request.stream = Some(false);
-
-    let response = match call_model(client, handler, &request).await {
-        Some(response) => response,
-        None => return Ok((502, Vec::new(), Vec::new())),
+) -> Result<impl Future<Output = GuestAnswer> + Send + 'static, Fault> {
+    let translated = (method == "POST")
+        .then(|| T::translate_request(body))
+        .transpose()?;
+    let refused = |status| GuestAnswer {
+        status,
+        headers: Vec::new(),
+        body: Vec::new(),
     };
 
-    let (content_type, response_body) = T::translate_response(request_state, response);
+    Ok(async move {
+        let Some((mut request, request_state)) = translated else {
+            return refused(405);
+        };
+        request.stream = Some(false);
 
-    Ok((
-        200,
-        vec![("content-type".to_owned(), content_type.to_owned())],
-        response_body,
-    ))
+        let Some(response) = call_model(&client, &handler, &request).await else {
+            return refused(502);
+        };
+        let (content_type, body) = T::translate_response(request_state, response);
+
+        GuestAnswer {
+            status: 200,
+            headers: vec![("content-type".to_owned(), content_type.to_owned())],
+            body,
+        }
+    })
 }
 
 async fn call_model(

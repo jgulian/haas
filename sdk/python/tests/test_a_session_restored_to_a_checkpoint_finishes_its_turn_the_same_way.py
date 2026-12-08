@@ -2,6 +2,8 @@ import json
 import threading
 
 import psycopg
+from support.history import history_items, wait_for_committed_history
+from support.session import start_session
 
 
 def test_a_session_restored_to_a_checkpoint_finishes_its_turn_the_same_way(
@@ -15,15 +17,7 @@ def test_a_session_restored_to_a_checkpoint_finishes_its_turn_the_same_way(
         model_may_answer.wait()
 
     model.before_answering = hold_the_answer
-    session = haas.create_session(
-        model="open-test-model",
-        model_url=model.url,
-        model_credentials="test",
-        context_window=272_000,
-        memory_gbs=1,
-        cpus=1,
-        disk_gbs=1,
-    )
+    session = start_session(haas, model)
 
     with (
         psycopg.connect(postgres, autocommit=True) as history_changes,
@@ -49,30 +43,31 @@ def test_a_session_restored_to_a_checkpoint_finishes_its_turn_the_same_way(
             model_may_answer.set()
 
         # Finish the thing
-        next(
-            change
-            for change in history_changes.notifies(timeout=60)
-            if change.payload == str(session)
+        history_before_restore = wait_for_committed_history(
+            haas, history_changes, session
         )
-        history_before_restore = haas.history(session)
 
         # Restore
+        haas.freeze(session)
         haas.restore(session, checkpoint)
+        haas.unfreeze(session)
 
         # Finish the thing again
-        next(
-            change
-            for change in history_changes.notifies(timeout=60)
-            if change.payload == str(session)
+        history_after_restore = wait_for_committed_history(
+            haas, history_changes, session
         )
-        history_after_restore = haas.history(session)
 
-    # How long the turn took and when the model's answer came are measured, so they differ
-    for history in (history_before_restore, history_after_restore):
-        for turn in history:
-            del turn["durationMs"]
-            del turn["items"][-1]["startedAtMs"]
-            del turn["items"][-1]["completedAtMs"]
-
-    assert [turn["status"] for turn in history_before_restore] == ["completed"]
-    assert history_after_restore == history_before_restore
+    assert history_items(history_before_restore) == [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Say hello"}],
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Hello!", "annotations": []}],
+            "status": "completed",
+        },
+    ]
+    assert history_items(history_after_restore) == history_items(history_before_restore)

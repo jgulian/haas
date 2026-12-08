@@ -1,13 +1,16 @@
-use std::path::Path;
+use std::{path::Path, sync::Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use super::client::{CHANNEL_NAME, Client};
+use super::client::CHANNEL_NAME;
 use super::config::AppServerConfig;
+use super::save::AppServerSave;
+use super::session::Session;
 use crate::binary;
+use crate::exec_server::RELAY_PATH;
 use domain::{DriveError, Fault, shell::GuestCommand};
-use harness::{MCP_PATH, PORT as HARNESS_PORT};
+use harness::{MCP_PATH, PORT as HARNESS_PORT, UserMessage};
 use machine::{Capability, CapabilityAddress, Control};
 
 const HOME: &str = "/opt/haas/codex";
@@ -16,25 +19,24 @@ const APP_SERVER_BINARY_NAME: &str = "codex-app-server";
 const APP_SERVER_BINARY_SHA256: &str =
     "5730d9931eb51d49576f4ce26062cb8f7ebd0bc18ab8d80b4e7f45529f06c08d";
 
-/// Guest setup and host capability for `codex-app-server`.
+/// Guest setup and host capability for `codex-app-server`, which runs the agent's turns in its
+/// [`Session`].
 pub struct AppServer {
+    /// What the app server was configured with, which is saved with its session.
+    config: AppServerConfig,
     model_catalog: Value,
     /// A `-c` override that gives Codex each MCP server at its address on the relay.
     mcp_servers: String,
     control: Control,
-    client: Client,
-}
-
-impl AppServer {
-    pub(super) fn client(&self) -> &Client {
-        &self.client
-    }
+    /// The agent's session, which each hook hands its event to in one go, so a save, which comes
+    /// between hooks, sees all of the event's changes or none.
+    session: Mutex<Session>,
 }
 
 #[async_trait]
 impl Capability for AppServer {
     fn load(state: rmpv::Value, control: Control) -> Self {
-        let config = AppServerConfig::from(state);
+        let AppServerSave { config, session } = AppServerSave::from(state);
         let mut model: Value = serde_json::from_str(include_str!("model_defaults.json"))
             .expect("The model defaults are JSON");
         model["slug"] = json!(config.model);
@@ -54,18 +56,20 @@ impl Capability for AppServer {
             })
             .collect();
 
-        let client = Client::new(control.clone());
-
         AppServer {
+            config,
             model_catalog: json!({"models": [model]}),
             mcp_servers: format!("mcp_servers={{ {} }}", mcp_servers.join(", ")),
             control,
-            client,
+            session: Mutex::new(session),
         }
     }
 
     fn save(&self) -> rmpv::Value {
-        unimplemented!()
+        rmpv::Value::from(AppServerSave {
+            config: self.config.clone(),
+            session: self.session.lock().unwrap().clone(),
+        })
     }
 
     fn on_prepare(&mut self) -> Result<(), Fault> {
@@ -110,7 +114,7 @@ impl Capability for AppServer {
             HOME,
             "env",
             &format!("CODEX_HOME={HOME}"),
-            "CODEX_EXEC_SERVER_URL=ws://127.0.0.1:8080/exec",
+            &format!("CODEX_EXEC_SERVER_URL=ws://127.0.0.1:8080{RELAY_PATH}"),
             "/usr/local/bin/codex-app-server",
             "--listen",
             "stdio://",
@@ -130,6 +134,7 @@ impl Capability for AppServer {
             ),
         ]);
         shell.run(&launch).await?.succeeded()?;
+        self.session.lock().unwrap().on_boot(&self.control);
 
         Ok(())
     }
@@ -145,14 +150,25 @@ impl Capability for AppServer {
         let value: Value = serde_json::from_str(json)
             .map_err(|_| Fault::Guest("codex app server: A message that isn't JSON"))?;
 
-        self.client.on_message(value)
+        self.session
+            .lock()
+            .unwrap()
+            .on_app_server_message(&self.control, &self.config.model, value)
     }
 
+    /// Takes a [`UserMessage`] from the harness on this machine.
     async fn on_capability_message(
         &self,
-        _machine: CapabilityAddress,
-        _message: rmpv::Value,
+        _sender: CapabilityAddress,
+        message: rmpv::Value,
     ) -> Result<(), Fault> {
-        unimplemented!()
+        let message: UserMessage =
+            rmpv::ext::from_value(message).expect("The harness sends the agent user messages");
+        self.session
+            .lock()
+            .unwrap()
+            .on_user_message(&self.control, message);
+
+        Ok(())
     }
 }

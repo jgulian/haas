@@ -8,11 +8,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+api.workspace = true
+coordinator.workspace = true
 file_store.workspace = true
-harness_control.workspace = true
-service_standard.workspace = true
-sessions.workspace = true
-workspace_control.workspace = true
+instance.workspace = true
 axum.workspace = true
 clap.workspace = true
 sqlx.workspace = true

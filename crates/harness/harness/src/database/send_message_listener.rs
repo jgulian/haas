@@ -1,32 +1,32 @@
-use std::collections::VecDeque;
-
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgListener;
 use sqlx::{FromRow, PgPool};
 
 use super::SEND_MESSAGE_REQUEST_CHANNEL;
 use crate::UserMessage;
 
-/// A message the API recorded for a session's agent.
-#[derive(FromRow)]
-struct SendMessageRequest {
-    id: i64,
+/// A message the API recorded for a session's agent, with its request's ID.
+#[derive(FromRow, Serialize, Deserialize)]
+pub(crate) struct SendMessageRequest {
+    pub(crate) id: i64,
     #[sqlx(rename = "request_data", json)]
-    message: UserMessage,
+    pub(crate) message: UserMessage,
 }
 
-/// A session's requests after some request, every one once and in order, as the API adds them.
+/// A session's requests, as the API adds them.
 pub(crate) struct SendMessageListener {
     listener: PgListener,
     session: i64,
-    /// The last request given out.
-    after: i64,
-    /// Requests read from the database and not given out yet.
-    read: VecDeque<SendMessageRequest>,
 }
 
 impl SendMessageListener {
-    /// A listener on `session`'s requests after request `after`.
-    pub(crate) async fn new(pool: &PgPool, session: i64, after: i64) -> SendMessageListener {
+    /// A listener on the requests of the session `agent` is an instance of.
+    pub(crate) async fn new(pool: &PgPool, agent: i64) -> SendMessageListener {
+        let session = sqlx::query_scalar("SELECT session FROM instances WHERE id = $1")
+            .bind(agent)
+            .fetch_one(pool)
+            .await
+            .expect("Postgres is reachable and a running agent is an instance");
         let mut listener = PgListener::connect_with(pool)
             .await
             .expect("Postgres is reachable");
@@ -35,55 +35,41 @@ impl SendMessageListener {
             .await
             .expect("Postgres is reachable");
 
-        SendMessageListener {
-            listener,
-            session,
-            after,
-            read: VecDeque::new(),
-        }
+        SendMessageListener { listener, session }
     }
 
-    /// The next request's message, which waits for the API to add one if there's none yet. It
-    /// misses none, since it listens before it reads and
+    /// The first request after request `after`, which waits for the API to add one if there's
+    /// none yet. It misses none, since it listens before it reads and
     /// [`add_send_message_request`](fn@super::add_send_message_request) commits a session's
     /// requests in the order of their IDs.
-    pub(crate) async fn next(&mut self) -> UserMessage {
-        while self.read.is_empty() {
-            let read =
-                send_message_requests_after(&mut self.listener, self.session, self.after).await;
-
-            if read.is_empty() {
-                wait_for_session_notification(&mut self.listener, self.session).await;
+    pub(crate) async fn next_after(&mut self, after: i64) -> SendMessageRequest {
+        loop {
+            let request =
+                first_send_message_request_after(&mut self.listener, self.session, after).await;
+            if let Some(request) = request {
+                return request;
             }
-            self.read.extend(read);
+            wait_for_session_notification(&mut self.listener, self.session).await;
         }
-
-        let request = self.read.pop_front().expect("A request was read");
-        self.after = request.id;
-
-        request.message
-    }
-
-    pub(crate) fn last_given(&self) -> i64 {
-        self.after
     }
 }
 
-/// `session`'s requests after request `after`, oldest first.
-async fn send_message_requests_after(
+/// `session`'s first request after request `after`, if there's one.
+async fn first_send_message_request_after(
     listener: &mut PgListener,
     session: i64,
     after: i64,
-) -> Vec<SendMessageRequest> {
+) -> Option<SendMessageRequest> {
     sqlx::query_as(
         "SELECT id, request_data
          FROM send_message_requests
          WHERE session = $1 AND id > $2
-         ORDER BY id",
+         ORDER BY id
+         LIMIT 1",
     )
     .bind(session)
     .bind(after)
-    .fetch_all(listener)
+    .fetch_optional(listener)
     .await
     .expect("Postgres is reachable")
 }
@@ -131,7 +117,6 @@ async fn wait_for_session_notification(listener: &mut PgListener, session: i64) 
 //         let mut listener = SendMessageListener::new(pool, session, before).await;
 //         let steer = UserMessage::Steer {
 //             text: "hello".into(),
-//             interrupt: true,
 //         };
 //
 //         // Execution

@@ -1,19 +1,20 @@
-use std::{collections::HashMap, sync::Arc, time::SystemTime};
+use std::{collections::HashMap, future::pending, sync::Arc, time::SystemTime};
 
 use axum::{
     Json, Router,
     http::{HeaderMap, header::AUTHORIZATION},
     routing::post,
 };
+use serde_json::json;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
 };
 
-use super::{AppServer, AppServerConfig, CodexModelTranslator, messages::ServerMessage};
+use super::{AppServer, AppServerConfig, CodexModelTranslator, messages::ThreadReadResponse};
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use harness::{HarnessCapability, HarnessConfiguration, ModelRequestHandler};
-use machine::Machine;
+use harness::{HarnessCapability, HarnessConfiguration, ModelRequestHandler, UserMessage};
+use machine::{Capability, CapabilityAddress, CapabilityMessage, Machine};
 
 const MACHINE_ID: usize = 1;
 
@@ -22,8 +23,10 @@ const MACHINE_ID: usize = 1;
     not(feature = "firecracker"),
     ignore = "needs Firecracker, run with --features firecracker"
 )]
-async fn a_codex_app_server_model_call_is_translated_and_answered() {
+async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
     let (model_call_tx, mut model_call_rx) = mpsc::unbounded_channel();
+    // The model never answers, so the turn doesn't end: an ended turn's history goes to the
+    // harness's database.
     let app = Router::new().route(
         "/v1/responses",
         post(
@@ -35,25 +38,7 @@ async fn a_codex_app_server_model_call_is_translated_and_answered() {
                         .and_then(|value| value.to_str().ok())
                         .map(str::to_owned);
                     let _ = model_call_tx.send((auth, request));
-                    Json(open_responses::Response {
-                        id: "resp_1".into(),
-                        status: "completed".into(),
-                        model: "test-model".into(),
-                        output: vec![open_responses::Item::Message(open_responses::Message {
-                            id: Some("msg_1".into()),
-                            role: open_responses::Role::Assistant,
-                            content: open_responses::Content::Parts(vec![
-                                open_responses::ContentPart::OutputText {
-                                    text: "hello from spoofed model".into(),
-                                    annotations: Vec::new(),
-                                    logprobs: None,
-                                },
-                            ]),
-                            status: Some(open_responses::Status::Completed),
-                            phase: Some(open_responses::Phase::FinalAnswer),
-                        })],
-                        ..Default::default()
-                    })
+                    pending::<Json<open_responses::Response>>().await
                 }
             },
         ),
@@ -68,6 +53,7 @@ async fn a_codex_app_server_model_call_is_translated_and_answered() {
             url: format!("http://{address}/v1/responses"),
             credentials: "model-secret".into(),
         },
+        turn_listeners: Vec::new(),
     };
     let app_server_config = AppServerConfig {
         model: "test-model".into(),
@@ -94,42 +80,147 @@ async fn a_codex_app_server_model_call_is_translated_and_answered() {
     machine.boot(SystemTime::now()).await.unwrap();
 
     let (cap_out_tx, _cap_out_rx) = checkpoint_queue::channel();
-    let (_cap_in_tx, cap_in_rx) = checkpoint_queue::channel();
-    let (stop_tx, stop_rx) = oneshot::channel();
+    let (mut cap_in_tx, cap_in_rx) = checkpoint_queue::channel();
+    let (_stop_tx, stop_rx) = oneshot::channel();
     let (checkpoint_tx, _checkpoint_rx) = oneshot::channel();
     let running = machine.clone();
-    let run_task = tokio::spawn(async move {
+    let mut run_task = tokio::spawn(async move {
         running
             .run(stop_rx, checkpoint_tx, cap_out_tx, cap_in_rx)
             .await
     });
 
-    let app_server = machine.get_capability::<AppServer>().await.unwrap();
-    let client = app_server.client();
+    let steer = UserMessage::Steer {
+        text: "Say hi".into(),
+    };
+    cap_in_tx.send(CapabilityMessage {
+        from: CapabilityAddress {
+            machine: MACHINE_ID,
+            name: HarnessCapability::<CodexModelTranslator>::name().to_owned(),
+        },
+        to: CapabilityAddress {
+            machine: MACHINE_ID,
+            name: AppServer::name().to_owned(),
+        },
+        value: rmpv::ext::to_value(steer).unwrap(),
+    });
+    let (auth, model_request) = tokio::select! {
+        model_call = model_call_rx.recv() => model_call.unwrap(),
+        ran = &mut run_task => panic!("The machine stopped before the model was called: {ran:?}"),
+    };
 
-    client.initialize().await.unwrap();
-    let thread_id = client.start_thread("test-model").await.unwrap();
-    client.start_turn(&thread_id, "Say hi");
-    loop {
-        if matches!(client.next_message().await.unwrap(), ServerMessage::TurnCompleted) {
-            break;
-        }
-    }
-    let turns = client.read_turns(&thread_id).await.unwrap();
-
-    let (auth, model_request) = model_call_rx.recv().await.unwrap();
-
-    let _ = stop_tx.send(());
-    run_task.await.unwrap().unwrap();
+    // Aborted, not stopped: the machine takes a stop only between hooks, and the harness's hook
+    // is waiting for the model's answer.
+    run_task.abort();
     model_server.abort();
     machine.shutdown(true).await.unwrap();
 
     assert_eq!(auth, Some("Bearer model-secret".into()));
     assert_eq!(model_request.model.as_deref(), Some("test-model"));
-    assert!(
-        serde_json::to_string(&turns)
-            .unwrap()
-            .contains("hello from spoofed model"),
-        "expected spoofed assistant reply in turns: {turns:?}"
+    let Some(open_responses::Input::Items(input)) = model_request.input else {
+        panic!("Codex calls the model with items");
+    };
+    let Some(open_responses::Item::Message(steered)) = input.last() else {
+        panic!("Codex's last input item is the steer's message: {input:?}");
+    };
+    assert_eq!(steered.role, open_responses::Role::User);
+    assert_eq!(
+        steered.content,
+        open_responses::Content::Parts(vec![open_responses::ContentPart::InputText {
+            text: "Say hi".into()
+        }])
+    );
+}
+
+#[test]
+fn a_thread_s_turns_become_its_history_in_order() {
+    let answer = json!({"thread": {"id": "thread_1", "turns": [
+        {"id": "turn_1", "status": "completed", "items": [
+            {"type": "userMessage", "id": "user_1", "content": [
+                {"type": "text", "text": "run echo", "text_elements": []},
+                {"type": "image", "url": "https://example.com/cat.png"},
+            ]},
+            {"type": "reasoning", "id": "rs_1", "summary": ["About echo"], "content": []},
+            {"type": "commandExecution", "id": "call_1", "command": "/bin/bash -lc 'echo hi'",
+                "status": "completed", "aggregatedOutput": "hi\n", "exitCode": 0},
+            {"type": "contextCompaction", "id": "compaction_1"},
+        ]},
+        {"id": "turn_2", "status": "interrupted", "items": []},
+        {"id": "turn_3", "status": "completed", "items": [
+            {"type": "mcpToolCall", "id": "call_2", "server": "demo", "tool": "echo",
+                "status": "completed", "arguments": {"text": "hi"},
+                "result": {"content": [{"type": "text", "text": "echoed hi"}]}, "error": null},
+            {"type": "agentMessage", "id": "msg_1", "text": "Done", "phase": "final_answer"},
+        ]},
+    ]}});
+
+    let response: ThreadReadResponse = serde_json::from_value(answer).unwrap();
+
+    assert_eq!(
+        response.into_history(),
+        vec![
+            open_responses::Item::Message(open_responses::Message {
+                id: Some("user_1".into()),
+                role: open_responses::Role::User,
+                content: open_responses::Content::Parts(vec![
+                    open_responses::ContentPart::InputText {
+                        text: "run echo".into()
+                    }
+                ]),
+                status: None,
+                phase: None,
+            }),
+            open_responses::Item::Reasoning(open_responses::Reasoning {
+                id: Some("rs_1".into()),
+                summary: vec![open_responses::ContentPart::SummaryText {
+                    text: "About echo".into()
+                }],
+                content: None,
+                encrypted_content: None,
+            }),
+            open_responses::Item::FunctionCall(open_responses::FunctionCall {
+                id: None,
+                call_id: "call_1".into(),
+                name: "exec_command".into(),
+                arguments: r#"{"cmd":"/bin/bash -lc 'echo hi'"}"#.into(),
+                status: None,
+            }),
+            open_responses::Item::FunctionCallOutput(open_responses::FunctionCallOutput {
+                id: None,
+                call_id: "call_1".into(),
+                output: open_responses::Content::Text("hi\n".into()),
+                status: None,
+            }),
+            open_responses::Item::FunctionCall(open_responses::FunctionCall {
+                id: None,
+                call_id: "call_2".into(),
+                name: "mcp__demo__echo".into(),
+                arguments: r#"{"text":"hi"}"#.into(),
+                status: None,
+            }),
+            open_responses::Item::FunctionCallOutput(open_responses::FunctionCallOutput {
+                id: None,
+                call_id: "call_2".into(),
+                output: open_responses::Content::Parts(vec![
+                    open_responses::ContentPart::InputText {
+                        text: "echoed hi".into()
+                    }
+                ]),
+                status: None,
+            }),
+            open_responses::Item::Message(open_responses::Message {
+                id: Some("msg_1".into()),
+                role: open_responses::Role::Assistant,
+                content: open_responses::Content::Parts(vec![
+                    open_responses::ContentPart::OutputText {
+                        text: "Done".into(),
+                        annotations: Vec::new(),
+                        logprobs: None,
+                    }
+                ]),
+                status: Some(open_responses::Status::Completed),
+                phase: Some(open_responses::Phase::FinalAnswer),
+            }),
+        ]
     );
 }

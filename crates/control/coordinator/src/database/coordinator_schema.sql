@@ -1,14 +1,16 @@
 CREATE TABLE IF NOT EXISTS sessions (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    frozen BOOLEAN NOT NULL DEFAULT FALSE,
-    barrier BIGINT NOT NULL DEFAULT 0
+    frozen BOOLEAN NOT NULL DEFAULT TRUE,
+    fault TEXT,
+    barrier BIGINT NOT NULL DEFAULT 0,
+    barrier_active BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 -- Postgres has no CREATE TYPE IF NOT EXISTS, so each type is made in a block that ignores one
 -- that's already there.
 CREATE TABLE IF NOT EXISTS workers (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    address TEXT NOT NULL,
+    address TEXT NOT NULL UNIQUE,
     firecracker_instances BIGINT NOT NULL,
     qemu_memory_gb BIGINT NOT NULL,
     qemu_cpus BIGINT NOT NULL
@@ -25,6 +27,8 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     file_store_base_location TEXT NOT NULL
         GENERATED ALWAYS AS (session::TEXT || '/checkpoint/' || id::TEXT) STORED,
     status checkpoint_status NOT NULL DEFAULT 'taking',
+    frozen BOOLEAN NOT NULL DEFAULT FALSE,
+    fault TEXT,
     resume_at TIMESTAMPTZ
 );
 

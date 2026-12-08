@@ -14,7 +14,7 @@ pub(crate) async fn register_worker(pool: &PgPool, config: &WorkerConfig, addres
     .bind(config.qemu_cpus as i64)
     .fetch_one(pool)
     .await
-    .expect("Postgres is reachable")
+    .expect("Worker address is unused and Postgres is reachable")
 }
 
 #[cfg(test)]
@@ -43,7 +43,7 @@ mod tests {
                 qemu_cpus: 4,
                 address: None,
                 certificate,
-                key,
+                key: key.into(),
             },
             "worker:1",
         )

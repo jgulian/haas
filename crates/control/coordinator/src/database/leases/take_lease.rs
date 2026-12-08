@@ -6,7 +6,8 @@ const TAKEABLE_INSTANCE: &str = "
     SELECT
         instance.id,
         instance.session,
-        instance.kind
+        instance.kind,
+        session.barrier
     FROM instances AS instance
     JOIN sessions AS session ON session.id = instance.session
     JOIN workers AS worker ON worker.id = $1
@@ -59,7 +60,7 @@ pub(crate) async fn take_lease(pool: &PgPool, worker: i64) -> Option<TakenLease>
         .await
         .expect("Postgres is reachable");
 
-    let (instance, session, kind): (i64, i64, InstanceKind) = query_as(TAKEABLE_INSTANCE)
+    let (instance, session, kind, barrier): (i64, i64, InstanceKind, i64) = query_as(TAKEABLE_INSTANCE)
         .bind(worker)
         .fetch_optional(&mut *transaction)
         .await
@@ -85,6 +86,7 @@ pub(crate) async fn take_lease(pool: &PgPool, worker: i64) -> Option<TakenLease>
         session,
         kind,
         fence,
+        barrier,
     })
 }
 
@@ -119,12 +121,12 @@ mod tests {
                 qemu_cpus: 4,
                 address: None,
                 certificate,
-                key,
+                key: key.into(),
             },
             "worker:1",
         )
         .await;
-        let session = leases::add_session(&pool, false).await;
+        let session = leases::add_session(&pool).await;
         let instance = leases::add_instance(
             &pool,
             session,
@@ -140,7 +142,9 @@ mod tests {
                 capabilities: CapabilitiesConfig::default(),
             },
         )
-        .await;
+        .await
+        .unwrap();
+        leases::unfreeze_session(&pool, session).await.unwrap();
 
         // Execution
         let taken = super::take_lease(&pool, worker).await.unwrap();

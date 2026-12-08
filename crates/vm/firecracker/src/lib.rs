@@ -43,6 +43,13 @@ const DISK: &str = "rootfs.ext4";
 
 const VSOCK: &str = "vsock.socket";
 
+/// How many virtual CPUs every Firecracker VM has.
+const VCPUS: u8 = 1;
+
+/// How much memory every Firecracker VM has, in mebibytes. Firecracker's own default is too
+/// little for codex to run a turn.
+const MEMORY_MIB: u32 = 1024;
+
 pub struct FirecrackerVm {
     drive: Drive,
     image: PathBuf,
@@ -209,6 +216,7 @@ impl Domain for FirecrackerVm {
             UnixSocketListener::listen(&directory.join(format!("{VSOCK}_{GUEST_CID}")))?;
         let mut json = image.config(Path::new(DISK));
         json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": VSOCK });
+        json["machine-config"] = json!({ "vcpu_count": VCPUS, "mem_size_mib": MEMORY_MIB });
         let json = serde_json::to_vec(&json).expect("A config is JSON");
         tokio::fs::write(&config, json)
             .await

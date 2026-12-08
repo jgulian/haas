@@ -8,7 +8,7 @@ use axum::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
 };
 
@@ -121,6 +121,7 @@ async fn a_guest_s_mcp_request_is_forwarded_to_the_configured_server() {
             url: "http://127.0.0.1:1/unused".into(),
             credentials: String::new(),
         },
+        turn_listeners: Vec::new(),
     };
 
     let vm = HarnessTestMachine::start(config).await;
@@ -183,6 +184,7 @@ async fn a_guest_s_model_request_is_forwarded_to_the_model_handler() {
             url: format!("http://{address}/v1/responses"),
             credentials: "model-secret".into(),
         },
+        turn_listeners: Vec::new(),
     };
 
     let vm = HarnessTestMachine::start(config).await;
@@ -209,4 +211,91 @@ async fn a_guest_s_model_request_is_forwarded_to_the_model_handler() {
         request.input,
         Some(open_responses::Input::Text("hello".into()))
     );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
+async fn a_machine_stops_and_runs_again_while_its_guest_s_model_call_waits_for_the_model() {
+    let (asked_tx, mut asked_rx) = mpsc::unbounded_channel();
+    let may_answer = Arc::new(Notify::new());
+    let answering = may_answer.clone();
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let asked_tx = asked_tx.clone();
+            let answering = answering.clone();
+            async move {
+                let _ = asked_tx.send(());
+                answering.notified().await;
+                Json(open_responses::Response {
+                    id: "resp_1".into(),
+                    status: "completed".into(),
+                    model: "test-model".into(),
+                    ..Default::default()
+                })
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = HarnessConfiguration {
+        mcp_servers: HashMap::new(),
+        model_request_handler: ModelRequestHandler::Remote {
+            url: format!("http://{address}/v1/responses"),
+            credentials: String::new(),
+        },
+        turn_listeners: Vec::new(),
+    };
+    let vm = HarnessTestMachine::start(config).await;
+    let guest_tools = vm.machine.get_capability::<GuestTools>().await.unwrap();
+
+    // Thing: the guest calls the model, which holds its answer.
+    let body = r#"{"model":"test-model","input":"hello"}"#;
+    let calling = tokio::spawn(async move {
+        guest_tools
+            .run(
+                &[
+                    "wget",
+                    "-qO-",
+                    "--header=Content-Type: application/json",
+                    &format!("--post-data={body}"),
+                    &format!("http://127.0.0.1:{PORT}/v1/responses"),
+                ],
+                b"",
+            )
+            .await
+            .unwrap()
+    });
+    asked_rx.recv().await.unwrap();
+
+    // Stop the machine while the call waits, and run it again
+    let _ = vm.stop.send(());
+    vm.run_task.await.unwrap().unwrap();
+    let (cap_out_tx, _cap_out_rx) = checkpoint_queue::channel();
+    let (_cap_in_tx, cap_in_rx) = checkpoint_queue::channel();
+    let (stop, stop_rx) = oneshot::channel();
+    let (checkpoint_tx, _checkpoint_rx) = oneshot::channel();
+    let running = vm.machine.clone();
+    let run_task = tokio::spawn(async move {
+        running
+            .run(stop_rx, checkpoint_tx, cap_out_tx, cap_in_rx)
+            .await
+    });
+
+    // The model answers the call
+    may_answer.notify_one();
+    let (exit, stdout) = calling.await.unwrap();
+    let _ = stop.send(());
+    run_task.await.unwrap().unwrap();
+    vm.machine.shutdown(true).await.unwrap();
+    server.abort();
+
+    assert_eq!(exit, 0);
+    let answer: open_responses::Response = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(answer.id, "resp_1");
+    assert!(asked_rx.try_recv().is_err(), "The model is asked once");
 }

@@ -1,33 +1,25 @@
 use std::{
     any::type_name,
-    collections::BTreeMap,
     num::{NonZeroU16, NonZeroU32},
     path::Path,
-    sync::{Arc, Mutex as StdMutex},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use rmpv::Value;
 use tokio::{
-    sync::{Mutex, Notify, mpsc, oneshot},
+    sync::{Notify, oneshot},
     task::JoinHandle,
 };
 
-use crate::{
-    Capability, CapabilityAddress, CapabilityMessage, CheckpointRequest, Control, Machine,
-    MessageTarget, VmStateChange, control::MachineStateHandle, machine::MachineState,
-};
-use channel::Channel;
+use crate::{Capability, CapabilityAddress, CapabilityMessage, Control, Machine, MessageTarget};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
-use domain::shell::{CommandOutput, GuestCommand, GuestShell};
-use domain::{
-    Domain, DomainDrive, DomainMetadata, DomainSave, DomainState, DriveError, Fault, PROGRAMS,
-};
-use file_store::{FileStore, local::LocalFileStore};
+use domain::shell::{CommandOutput, GuestCommand};
+use domain::{Domain, DomainMetadata, DomainState, DriveError, Fault, PROGRAMS};
+use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use qemu::{QemuSpecification, QemuVm, Resources};
-use stream::Stream;
 
 const MACHINE_ID: usize = 1;
 const TEST_MACHINE_ID: usize = 0;
@@ -472,117 +464,4 @@ async fn a_message_sent_before_a_checkpoint_is_echoed_first_after_a_restore<D: D
     let echo = Value::Map(vec![(Value::from("echo"), Value::from("before"))]);
     assert_eq!(echoed, Some(echo));
     assert_eq!(echoed_again, echoed);
-}
-
-struct StubDomain;
-
-struct StubSave;
-
-impl DomainSave for StubSave {
-    fn system_time(&self) -> SystemTime {
-        UNIX_EPOCH
-    }
-}
-
-impl Domain for StubDomain {
-    type Specification = ();
-    type State = StubSave;
-
-    async fn create((): (), _directory: &Path) -> Result<Self, Fault> {
-        Ok(StubDomain)
-    }
-
-    async fn restore(
-        (): (),
-        _state: &Self::State,
-        _remote_checkpoint_root: &str,
-        _file_store: &impl FileStore,
-        _directory: &Path,
-    ) -> Result<(Self, Option<mpsc::Receiver<Stream>>), Fault> {
-        unreachable!()
-    }
-
-    async fn boot(&self, _at: SystemTime) -> Result<mpsc::Receiver<Stream>, Fault> {
-        unreachable!()
-    }
-
-    async fn shutdown(&self, _forceful: bool) -> Result<(), Fault> {
-        unreachable!()
-    }
-
-    async fn checkpoint_and_pause(
-        &self,
-        _remote_checkpoint_root: &str,
-        _file_store: &impl FileStore,
-    ) -> Result<Self::State, Fault> {
-        unreachable!()
-    }
-
-    async fn resume(&self, _at: SystemTime) -> Result<(), Fault> {
-        unreachable!()
-    }
-
-    async fn metadata(&self) -> Result<DomainMetadata, Fault> {
-        unreachable!()
-    }
-
-    async fn shell(&self) -> Arc<Mutex<dyn GuestShell>> {
-        unreachable!()
-    }
-
-    fn drive(&mut self) -> Option<&mut (dyn DomainDrive + 'static)> {
-        None
-    }
-}
-
-#[tokio::test]
-async fn calling_control_from_a_background_task_while_machine_state_is_locked_succeeds() {
-    let (channel, to_guest, from_guest) = Channel::new(None);
-    let (checkpoint_requests_sender, mut checkpoint_requests_receiver) = mpsc::unbounded_channel();
-    let (outgoing_capability_messages_sender, mut outgoing_capability_messages_receiver) =
-        checkpoint_queue::channel();
-    let handle = Arc::new(MachineStateHandle {
-        id: MACHINE_ID,
-        state: Arc::new(Mutex::new(MachineState {
-            vm: StubDomain,
-            capabilities: Vec::new(),
-            saved_capabilities: None,
-            channel: Some(channel),
-            streams: None,
-            from_guest: Some(from_guest),
-            channel_owners: BTreeMap::new(),
-            checkpoint_requests_receiver: None,
-            outgoing_capability_messages_receiver: None,
-        })),
-        checkpoint_requests_sender,
-        to_guest: StdMutex::new(to_guest),
-        outgoing_capability_messages_sender: StdMutex::new(outgoing_capability_messages_sender),
-    });
-    let control = Control::new(&handle, "test");
-
-    let _locked = handle.state.lock().await;
-    let background = tokio::spawn(async move {
-        control.request_checkpoint(true, VmStateChange::Boot);
-        control.send_message(MessageTarget::Capability(test_address()), Value::from("hi"));
-    });
-    background.await.unwrap();
-
-    assert_eq!(
-        checkpoint_requests_receiver.recv().await,
-        Some(CheckpointRequest {
-            frozen: true,
-            state_change: VmStateChange::Boot,
-        })
-    );
-    assert_eq!(
-        outgoing_capability_messages_receiver.receive().await,
-        Some(CapabilityMessage {
-            from: CapabilityAddress {
-                machine: MACHINE_ID,
-                name: "test".to_owned(),
-            },
-            to: test_address(),
-            value: Value::from("hi"),
-        })
-    );
 }

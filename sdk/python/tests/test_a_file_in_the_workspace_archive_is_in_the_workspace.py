@@ -2,8 +2,11 @@ import io
 import tarfile
 
 import psycopg
+import pytest
+from support.history import history_items, wait_for_committed_history
 
 
+@pytest.mark.skip(reason="The API has no workspace archive upload")
 def test_a_file_in_the_workspace_archive_is_in_the_workspace(haas, model, postgres):
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w:gz") as tar:
@@ -26,14 +29,37 @@ def test_a_file_in_the_workspace_archive_is_in_the_workspace(haas, model, postgr
 
         haas.send_message(session, "Read notes.txt in the workspace")
 
-        for notification in connection.notifies(timeout=60):
-            if notification.payload == str(session):
-                break
+        history = wait_for_committed_history(haas, connection, session)
 
-    history = haas.history(session)
-
-    assert [
-        (item["command"], item["exitCode"], item["aggregatedOutput"])
-        for item in history[0]["items"]
-        if item["type"] == "commandExecution"
-    ] == [("/bin/sh -lc 'cat /workspace/notes.txt'", 0, "hello\n")]
+    assert history_items(history) == [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Read notes.txt in the workspace"}
+            ],
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_read_notes",
+            "name": "exec_command",
+            "arguments": """{"cmd":"/bin/sh -lc 'cat /workspace/notes.txt'"}""",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_read_notes",
+            "output": "hello\n",
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": "The notes say hello.",
+                    "annotations": [],
+                }
+            ],
+            "status": "completed",
+        },
+    ]

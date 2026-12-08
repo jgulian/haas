@@ -11,6 +11,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use clap::Args;
 use serde::{Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use tokio::task::spawn_blocking;
@@ -18,8 +19,17 @@ use tokio::task::spawn_blocking;
 use super::{FileStore, StoreFault};
 
 /// A file store on a directory: `files/` holds each file at its key's path, and `incoming/`
-/// holds a put's copy until it's whole, so `files/` only ever has whole files.
+/// holds a put's copy until it's whole, so `files/` only ever has whole files. Its field is also
+/// a command-line option.
+#[derive(Args)]
 pub struct LocalFileStore {
+    /// The directory the file store keeps its files in, which its first put makes.
+    #[arg(
+        id = "file_store",
+        long = "file-store",
+        env = "HAAS_FILE_STORE",
+        value_name = "DIRECTORY"
+    )]
     root: PathBuf,
 }
 

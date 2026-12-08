@@ -251,6 +251,16 @@ impl<D: Domain> Machine<D> {
         Ok(())
     }
 
+    /// Tells each registered capability that `checkpoint` is complete, through
+    /// [`Capability::checkpoint_complete`].
+    pub async fn checkpoint_complete(&self, checkpoint: i64) {
+        let capabilities = self.state().lock().await.capabilities.clone();
+
+        for (_, capability) in capabilities {
+            capability.checkpoint_complete(checkpoint).await;
+        }
+    }
+
     pub async fn get_capability<C: Capability>(&self) -> Option<Arc<C>> {
         let state = self.state().lock().await;
 

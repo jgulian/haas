@@ -6,3 +6,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+coordinator.workspace = true
+file_store.workspace = true
+harness.workspace = true
+instance_config.workspace = true
+axum.workspace = true
+serde.workspace = true
+sqlx.workspace = true

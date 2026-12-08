@@ -7,7 +7,7 @@ use coordinator::{
     register_worker,
 };
 use file_store::local::LocalFileStore;
-use guest_tools::{GuestTools, GuestToolsConfig};
+use guest_tools::GuestTools;
 use machine::{
     CapabilityAddress, CapabilityMessage, TestingAction, TestingCapability,
     TestingCapabilityConfig, VmStateChange,
@@ -90,24 +90,22 @@ async fn an_instance_can_be_created(vm: VmConfig) {
             qemu_cpus: 1,
             address: None,
             certificate,
-            key,
+            key: key.into(),
         },
     )
     .await;
 
-    let client = CoordinatorClient::new(pool);
-    let session = client.create_session(false).await;
-    let config = InstanceConfig {
-        vm,
-        capabilities: CapabilitiesConfig::default(),
-    };
-    let id = client.add_instance(session, config).await;
+    let client = CoordinatorClient::new(pool).await;
+    let session = client.create_session().await;
+    let id = client.add_instance(session, vm).await.unwrap();
+    client.unfreeze_session(session).await.unwrap();
 
     let InstanceCommand::Start {
         instance_id,
         config,
         checkpoint_root,
         handle,
+        ..
     } = commands.recv().await.unwrap()
     else {
         panic!("Expected Start command for newly added instance");
@@ -133,7 +131,6 @@ fn testing_instance_config(vm: VmConfig) -> InstanceConfig {
     InstanceConfig {
         vm,
         capabilities: CapabilitiesConfig {
-            guest_tools: Some(GuestToolsConfig),
             testing: Some(TestingCapabilityConfig),
             ..CapabilitiesConfig::default()
         },
@@ -160,7 +157,7 @@ async fn request_checkpoint(
     });
 
     let (stop_tx, stop_rx) = oneshot::channel();
-    let (run_result, event) = tokio::join!(instance.run(SystemTime::now(), stop_rx), async {
+    let (run_result, event) = tokio::join!(instance.run(SystemTime::now(), None, stop_rx), async {
         let event = events.receive().await;
         let _ = stop_tx.send(());
 
@@ -172,7 +169,9 @@ async fn request_checkpoint(
         event,
         Some(InstanceEvent::RequestCheckpoint {
             instance_id,
+            fence: 0,
             frozen: false,
+            fault: None,
         })
     );
 
@@ -195,7 +194,7 @@ async fn run_command(instance: &mut Instance, command: &[&str]) -> (i32, Vec<u8>
 
             result
         },
-        instance.run(SystemTime::now(), stop_rx),
+        instance.run(SystemTime::now(), None, stop_rx),
     );
     run_result.unwrap();
 

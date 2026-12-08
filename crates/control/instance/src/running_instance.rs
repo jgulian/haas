@@ -20,12 +20,14 @@ pub(crate) struct RunningInstance {
 }
 
 impl RunningInstance {
-    /// Spawns a task that creates or restores `instance_id` and processes commands forwarded to it.
+    /// Spawns a task that creates or restores `instance_id`, reaches `barrier` once that is done,
+    /// and processes commands forwarded to it.
     pub(crate) fn spawn<F: FileStore + 'static>(
         instance_id: usize,
         config: InstanceConfig,
         checkpoint_root: Option<String>,
         handle: InstanceHandle,
+        barrier: i64,
         file_store: Arc<F>,
     ) -> RunningInstance {
         let (commands, receiver) = mpsc::unbounded_channel();
@@ -34,6 +36,7 @@ impl RunningInstance {
             config,
             checkpoint_root,
             handle,
+            barrier,
             file_store,
             receiver,
         ));
@@ -83,6 +86,7 @@ async fn run_instance<F: FileStore>(
     config: InstanceConfig,
     checkpoint_root: Option<String>,
     handle: InstanceHandle,
+    barrier: i64,
     file_store: Arc<F>,
     mut commands: mpsc::UnboundedReceiver<InstanceMessage>,
 ) {
@@ -100,27 +104,30 @@ async fn run_instance<F: FileStore>(
             Err(_fault) => unimplemented!("reporting create fault"),
         },
     };
+    instance.handle.barrier_reached(barrier, None);
 
     while let Some((command, stop)) = commands.recv().await {
         match command {
-            InstanceCommand::Run { resume_at, .. } => {
+            InstanceCommand::Run {
+                resume_at,
+                checkpoint,
+                ..
+            } => {
                 let stop = stop.expect("Run command carries a stop receiver");
-                if let Err(_fault) = instance.run(resume_at, stop).await {
+                if let Err(_fault) = instance.run(resume_at, checkpoint, stop).await {
                     unimplemented!("reporting run fault");
                 }
             }
             InstanceCommand::PauseAndSave {
                 checkpoint_root,
-                paused_at,
+                barrier,
                 ..
             } => {
                 match instance
                     .checkpoint_and_pause(&checkpoint_root, &*file_store)
                     .await
                 {
-                    Ok(time) => {
-                        let _ = paused_at.send(time);
-                    }
+                    Ok(time) => instance.handle.barrier_reached(barrier, Some(time)),
                     Err(_fault) => unimplemented!("reporting checkpoint fault"),
                 }
             }

@@ -15,12 +15,9 @@ ROOT = Path(__file__).parents[4]
 
 @contextmanager
 def run_haas(postgres: str) -> Iterator[Client]:
-    """Runs haas's API, a harness worker and a workspace worker in one process on the database at
-    `postgres`, with the reference images, and gives a client for its API. On exit, it kills the
-    process and the VMs it started."""
+    """Runs haas's API and a worker in one process on the database at `postgres`, and gives a
+    client for its API. On exit, it kills the process and the VMs it started."""
     subprocess.run(["cargo", "build"], cwd=ROOT, check=True)
-    harness_image = _image("alpine-firecracker")
-    workspace_image = _image("alpine-qemu")
     scratch_root = ROOT / "target/tmp"
     scratch_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch_root) as scratch:
@@ -28,16 +25,14 @@ def run_haas(postgres: str) -> Iterator[Client]:
         process = subprocess.Popen(
             [
                 ROOT / "target/debug/haas",
-                "--api",
+                "api-and-worker",
                 "--api-address",
                 "127.0.0.1:0",
-                "--harness",
-                "--harness-slots",
+                "--firecracker-instances",
                 "1",
-                "--workspaces",
-                "--workspace-memory-gbs",
+                "--qemu-memory-gb",
                 "1",
-                "--workspace-cpus",
+                "--qemu-cpus",
                 "1",
             ],
             env={
@@ -45,8 +40,6 @@ def run_haas(postgres: str) -> Iterator[Client]:
                 "HAAS_POSTGRES_URL": postgres,
                 "HAAS_TUNNEL_CERTIFICATE": str(certificate),
                 "HAAS_TUNNEL_KEY": str(key),
-                "HAAS_HARNESS_IMAGE": str(harness_image),
-                "HAAS_WORKSPACE_IMAGE": str(workspace_image),
                 "HAAS_FILE_STORE": str(Path(scratch) / "file-store"),
                 "TMPDIR": scratch,
             },
@@ -67,7 +60,7 @@ def run_haas(postgres: str) -> Iterator[Client]:
             process.wait()
 
 
-def _image(name: str) -> Path:
+def image(name: str) -> Path:
     """The reference image `images/<name>/build.sh` builds in `target/images/<name>`, built when
     it's out of date."""
     path = ROOT / "target/images" / name

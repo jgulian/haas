@@ -136,10 +136,12 @@ impl TunnelManager {
         name: &str,
         state: Option<TunnelState>,
     ) -> Result<Tunnel, StreamFull> {
-        let listened = self.listen(name);
+        let listened = (!self.listens(name)).then(|| self.listen(name));
         let address = self.address().to_string();
         let streams = match database::open_stream(pool, name, owner, &address).await? {
-            StreamSide::First => listened,
+            StreamSide::First => {
+                listened.expect("A tunnel's first end is opened once while it's open")
+            }
             StreamSide::Second => {
                 let first_end = database::first_end_address(pool, name).await;
                 let first_end = first_end
@@ -154,6 +156,16 @@ impl TunnelManager {
             Some(state) => Tunnel::restore(state, streams),
             None => Tunnel::new(streams),
         })
+    }
+
+    /// Whether an open end of `stream` listens on this manager. It's the first end, which the
+    /// second end dials, so the second end mustn't take its place when both are opened here.
+    fn listens(&self, stream: &str) -> bool {
+        self.tunnel_ends
+            .lock()
+            .unwrap()
+            .get(stream)
+            .is_some_and(|tunnel_end| !tunnel_end.is_closed())
     }
 
     pub(super) fn listen(&self, stream: &str) -> mpsc::Receiver<TunnelStream> {

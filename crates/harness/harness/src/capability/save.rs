@@ -1,0 +1,32 @@
+use std::collections::BTreeMap;
+
+use rmpv::Value;
+use serde::{Deserialize, Serialize};
+
+use super::config::HarnessConfiguration;
+use super::guest_request::GuestRequest;
+use super::turn_state::TurnState;
+
+/// What a [`super::HarnessCapability`] keeps across a checkpoint.
+#[derive(Serialize, Deserialize)]
+pub(super) struct HarnessSave {
+    /// What the capability was configured with.
+    pub(super) configuration: HarnessConfiguration,
+    /// Where the agent's turns are.
+    pub(super) turn: TurnState,
+    /// The guest's requests the guest hadn't been given an answer to, by the ID `harness.py`
+    /// waits for each under.
+    pub(super) unanswered: BTreeMap<u64, GuestRequest>,
+}
+
+impl From<HarnessSave> for Value {
+    fn from(save: HarnessSave) -> Value {
+        rmpv::ext::to_value(save).expect("A HarnessSave serializes to msgpack")
+    }
+}
+
+impl From<Value> for HarnessSave {
+    fn from(value: Value) -> HarnessSave {
+        rmpv::ext::from_value(value).expect("A harness capability's state is a HarnessSave")
+    }
+}

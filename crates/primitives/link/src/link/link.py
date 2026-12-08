@@ -179,9 +179,9 @@ class Link:
             self._take(frame)
 
     def _start_over(self):
-        """Forgets every position: the host has no record of this link, as after a restore by a
-        new service or lease.
-        Nothing in flight is needed then, since no request is outstanding across a save."""
+        """Forgets every position: the host has no record of this link.
+        Nothing in flight is needed then: the host saves its record with the guest's, along with
+        the requests of the guest's it still answers, so a host without one has none of those."""
         self._acked = self._taken = self._received = self._advertised = 0
         self._unacked.clear()
         self._inbox.clear()

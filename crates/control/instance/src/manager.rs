@@ -23,12 +23,14 @@ pub async fn manage<F: FileStore + 'static>(
                 config,
                 checkpoint_root,
                 handle,
+                barrier,
             } => {
                 let running = RunningInstance::spawn(
                     instance_id,
                     config,
                     checkpoint_root,
                     handle,
+                    barrier,
                     Arc::clone(&file_store),
                 );
                 let previous = instances.insert(instance_id, running);

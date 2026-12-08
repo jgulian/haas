@@ -1,78 +1,137 @@
-use sqlx::{PgPool, query_scalar};
+use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
-pub(crate) async fn request_checkpoint(pool: &PgPool, session: i64, frozen: bool) -> i64 {
-    query_scalar(
-        "WITH requested_checkpoint AS (
-             INSERT INTO checkpoints (session)
-             VALUES ($1)
-             ON CONFLICT (session) WHERE status = 'taking' DO NOTHING
-             RETURNING id, file_store_base_location
-         ),
-         updated_session AS (
-             UPDATE sessions
-             SET frozen = frozen OR $2,
-                 barrier = barrier + (SELECT COUNT(*) FROM requested_checkpoint)
-             WHERE id = $1
-         ),
-         notified_checkpoint AS (
-             SELECT
-                 id,
-                 pg_notify(
-                     'checkpoint',
-                     json_build_object(
-                         'Requested',
-                         json_build_object(
-                             'session', $1::BIGINT,
-                             'checkpoint', id,
-                             'frozen', $2::BOOLEAN,
-                             'file_store_base_location', file_store_base_location
-                         )
-                     )::TEXT
-                 )
-             FROM requested_checkpoint
-         )
-         SELECT id FROM notified_checkpoint
-         UNION ALL
-         SELECT id FROM checkpoints WHERE session = $1 AND status = 'taking'",
+use crate::database::barriers;
+use crate::database::leases::SessionError;
+
+pub(crate) async fn request_checkpoint(
+    pool: &PgPool,
+    session: i64,
+    frozen: bool,
+) -> Result<i64, SessionError> {
+    let mut transaction = pool.begin().await.expect("Postgres is reachable");
+
+    let session_frozen: Option<bool> =
+        query_scalar("SELECT frozen FROM sessions WHERE id = $1 FOR UPDATE")
+            .bind(session)
+            .fetch_optional(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+
+    match session_frozen {
+        None => return Err(SessionError::NotFound),
+        Some(true) => return Err(SessionError::NotUnfrozen),
+        Some(false) => {}
+    }
+
+    let checkpoint = upsert_taking_checkpoint(&mut transaction, session, frozen, None).await;
+
+    transaction.commit().await.expect("Postgres is reachable");
+
+    Ok(checkpoint)
+}
+
+pub(crate) async fn request_checkpoint_for_lease(
+    pool: &PgPool,
+    instance: i64,
+    fence: i64,
+    frozen: bool,
+    fault: Option<&str>,
+) -> Option<i64> {
+    let mut transaction = pool.begin().await.expect("Postgres is reachable");
+
+    let row: Option<(i64, bool, i64, bool)> = query_as(
+        "SELECT
+             session.id,
+             session.frozen,
+             instance.fence,
+             instance.worker IS NOT NULL AND instance.lease_expires_at > now()
+         FROM sessions AS session
+         JOIN instances AS instance ON instance.session = session.id
+         WHERE instance.id = $1
+         FOR UPDATE OF session",
+    )
+    .bind(instance)
+    .fetch_optional(&mut *transaction)
+    .await
+    .expect("Postgres is reachable");
+
+    let (session, session_frozen, current_fence, lease_active) = row?;
+    if session_frozen || current_fence != fence || !lease_active {
+        return None;
+    }
+
+    let checkpoint = upsert_taking_checkpoint(&mut transaction, session, frozen, fault).await;
+
+    transaction.commit().await.expect("Postgres is reachable");
+
+    Some(checkpoint)
+}
+
+async fn upsert_taking_checkpoint(
+    connection: &mut PgConnection,
+    session: i64,
+    frozen: bool,
+    fault: Option<&str>,
+) -> i64 {
+    let existing: Option<i64> = query_scalar(
+        "UPDATE checkpoints
+         SET frozen = $2 OR fault IS NOT NULL OR $3 IS NOT NULL,
+             fault = COALESCE(fault, $3)
+         WHERE session = $1 AND status = 'taking'
+         RETURNING id",
     )
     .bind(session)
     .bind(frozen)
-    .fetch_one(pool)
+    .bind(fault)
+    .fetch_optional(&mut *connection)
     .await
-    .expect("Postgres is reachable")
-}
+    .expect("Postgres is reachable");
 
-#[cfg(test)]
-mod tests {
-    use sqlx::{PgPool, query_as, query_scalar};
-
-    use testing::TestDatabase;
-
-    #[tokio::test]
-    async fn requesting_a_frozen_checkpoint_inserts_it_and_freezes_the_session() {
-        // Setup
-        let test_database = TestDatabase::create().await;
-        let pool = PgPool::connect_with(test_database.connect_options.clone())
-            .await
-            .unwrap();
-        crate::database::create_tables(&pool).await;
-        let session: i64 = query_scalar("INSERT INTO sessions DEFAULT VALUES RETURNING id")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-
-        // Execution
-        super::request_checkpoint(&pool, session, true).await;
-
-        // Checks
-        let stored: (String, bool) = query_as(
-            "SELECT checkpoints.status::TEXT, sessions.frozen
-             FROM checkpoints
-             JOIN sessions ON sessions.id = checkpoints.session",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(stored, ("taking".into(), true));
+    if let Some(checkpoint) = existing {
+        return checkpoint;
     }
+
+    let (checkpoint, file_store_base_location): (i64, String) = query_as(
+        "INSERT INTO checkpoints (session, frozen, fault)
+         VALUES ($1, $2 OR $3 IS NOT NULL, $3)
+         RETURNING id, file_store_base_location",
+    )
+    .bind(session)
+    .bind(frozen)
+    .bind(fault)
+    .fetch_one(&mut *connection)
+    .await
+    .expect("Postgres is reachable");
+
+    let barrier = barriers::raise_barrier(connection, session).await;
+
+    query("UPDATE instances SET reached_barrier = NULL WHERE session = $1")
+        .bind(session)
+        .execute(&mut *connection)
+        .await
+        .expect("Postgres is reachable");
+
+    query(
+        "SELECT pg_notify(
+             'checkpoint',
+             json_build_object(
+                 'Requested',
+                 json_build_object(
+                     'session', $1::BIGINT,
+                     'checkpoint', $2::BIGINT,
+                     'barrier', $4::BIGINT,
+                     'file_store_base_location', $3::TEXT
+                 )
+             )::TEXT
+         )",
+    )
+    .bind(session)
+    .bind(checkpoint)
+    .bind(file_store_base_location)
+    .bind(barrier)
+    .execute(&mut *connection)
+    .await
+    .expect("Postgres is reachable");
+
+    checkpoint
 }

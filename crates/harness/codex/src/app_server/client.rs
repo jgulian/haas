@@ -1,16 +1,11 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::collections::BTreeMap;
 
-use serde::{
-    Serialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use super::messages::{
     ApprovalPolicy, Capabilities, ClientInfo, Initialize, SandboxMode, ServerMessage, ThreadRead,
-    ThreadReadResponse, ThreadResume, ThreadStart, ThreadStarted, TurnEnvironment, TurnInterrupt,
-    TurnStart, UserInput,
+    ThreadResume, ThreadStart, TurnEnvironment, TurnInterrupt, TurnStart, TurnSteer, UserInput,
 };
 use domain::Fault;
 use harness::WORKSPACE;
@@ -20,36 +15,52 @@ pub(super) const CHANNEL_NAME: &str = "codex_app_server";
 
 const EXEC_SERVER_ENVIRONMENT: &str = "remote";
 
-struct ClientState {
+/// JSON-RPC client for `codex-app-server` over the `codex_app_server` guest channel. It sends a
+/// request without waiting for its answer and remembers the request until
+/// [`Client::on_message`] reads the answer. It's plain data, saved with its capability, so an
+/// answer that crosses a checkpoint still finds its request.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Client {
+    /// The ID of the next request.
     next_request: u64,
-    pending_requests: HashMap<u64, oneshot::Sender<Result<Value, Fault>>>,
+    /// The requests that haven't been answered, by ID.
+    unanswered: BTreeMap<u64, Request>,
 }
 
-/// JSON-RPC client for `codex-app-server` over the `codex_app_server` guest channel.
-pub(super) struct Client {
-    control: Control,
-    state: Mutex<ClientState>,
-    notifications_tx: mpsc::UnboundedSender<ServerMessage>,
-    notifications_rx: AsyncMutex<mpsc::UnboundedReceiver<ServerMessage>>,
+/// A request to the app server, as the [`Client`] remembers it until it's answered.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum Request {
+    /// `initialize`.
+    Initialize,
+    /// `thread/start`, answered with a [`super::messages::ThreadStarted`].
+    StartThread,
+    /// `thread/resume`.
+    ResumeThread,
+    /// `turn/start`.
+    StartTurn,
+    /// `turn/steer` with `text`, which is kept so a steer the turn refuses isn't lost.
+    SteerTurn { text: String },
+    /// `turn/interrupt`.
+    InterruptTurn,
+    /// `thread/read`, answered with a [`super::messages::ThreadReadResponse`].
+    ReadTurns,
+}
+
+/// A message from the app server, as [`Client::on_message`] reads it.
+pub(super) enum Incoming {
+    /// The answer to `request`: what it returned, or a fault when it failed.
+    Answer {
+        request: Request,
+        result: Result<Value, Fault>,
+    },
+    /// A notification, like `turn/started`.
+    Notification(ServerMessage),
 }
 
 impl Client {
-    pub(super) fn new(control: Control) -> Client {
-        let (notifications_tx, notifications_rx) = mpsc::unbounded_channel();
-
-        Client {
-            control,
-            state: Mutex::new(ClientState {
-                next_request: 0,
-                pending_requests: HashMap::new(),
-            }),
-            notifications_tx,
-            notifications_rx: AsyncMutex::new(notifications_rx),
-        }
-    }
-
-    /// Completes Codex's `initialize` / `initialized` JSON-RPC handshake.
-    pub(super) async fn initialize(&self) -> Result<(), Fault> {
+    /// Starts Codex's `initialize` / `initialized` JSON-RPC handshake, which
+    /// [`Client::on_message`] finishes when it reads the answer.
+    pub(super) fn initialize(&mut self, control: &Control) {
         let initialize = Initialize {
             client_info: ClientInfo {
                 name: "haas",
@@ -59,151 +70,136 @@ impl Client {
                 experimental_api: true,
             },
         };
-        self.request::<_, IgnoredAny>("initialize", initialize)
-            .await?;
-        self.send(json!({"method": "initialized"}));
-
-        Ok(())
+        self.request(control, Request::Initialize, "initialize", initialize);
     }
 
-    /// Starts a new Codex thread for `model` and returns its thread ID.
-    pub(super) async fn start_thread(&self, model: &str) -> Result<String, Fault> {
+    /// Starts a new Codex thread for `model`.
+    pub(super) fn start_thread(&mut self, control: &Control, model: &str) {
         let thread = ThreadStart {
             model,
             approval_policy: ApprovalPolicy::Never,
             sandbox: SandboxMode::DangerFullAccess,
             environments: Vec::new(),
         };
-        let started: ThreadStarted = self.request("thread/start", thread).await?;
-
-        Ok(started.thread.id)
+        self.request(control, Request::StartThread, "thread/start", thread);
     }
 
     /// Resumes an existing Codex `thread`.
-    pub(super) async fn resume_thread(&self, thread: &str) -> Result<(), Fault> {
+    pub(super) fn resume_thread(&mut self, control: &Control, thread: &str) {
         let resume = ThreadResume { thread_id: thread };
-        self.request::<_, IgnoredAny>("thread/resume", resume)
-            .await?;
-
-        Ok(())
+        self.request(control, Request::ResumeThread, "thread/resume", resume);
     }
 
-    /// Starts a turn on `thread` with `message`.
-    pub(super) fn start_turn(&self, thread: &str, message: &str) {
+    /// Starts a turn on `thread` with `text`, running its commands in the exec server.
+    pub(super) fn start_turn(&mut self, control: &Control, thread: &str, text: &str) {
         let turn = TurnStart {
             thread_id: thread,
-            input: vec![UserInput::Text { text: message }],
+            input: vec![UserInput::Text { text }],
             environments: vec![TurnEnvironment {
                 environment_id: EXEC_SERVER_ENVIRONMENT,
                 cwd: WORKSPACE,
             }],
         };
-        self.send_request("turn/start", turn);
+        self.request(control, Request::StartTurn, "turn/start", turn);
     }
 
-    /// Reads `thread`'s turns so far, oldest first.
-    pub(super) async fn read_turns(&self, thread: &str) -> Result<Vec<Value>, Fault> {
-        let read = ThreadRead {
+    /// Adds `text` to `turn`, the running turn on `thread`.
+    pub(super) fn steer_turn(&mut self, control: &Control, thread: &str, turn: &str, text: &str) {
+        let steer = TurnSteer {
             thread_id: thread,
-            include_turns: true,
+            input: vec![UserInput::Text { text }],
+            expected_turn_id: turn,
         };
-        let response: ThreadReadResponse = self.request("thread/read", read).await?;
-
-        Ok(response.thread.turns)
+        let request = Request::SteerTurn {
+            text: text.to_owned(),
+        };
+        self.request(control, request, "turn/steer", steer);
     }
 
     /// Interrupts `turn` on `thread`.
-    pub(super) fn interrupt_turn(&self, thread: &str, turn: &str) {
+    pub(super) fn interrupt_turn(&mut self, control: &Control, thread: &str, turn: &str) {
         let interrupt = TurnInterrupt {
             thread_id: thread,
             turn_id: turn,
         };
-        self.send_request("turn/interrupt", interrupt);
+        self.request(control, Request::InterruptTurn, "turn/interrupt", interrupt);
     }
 
-    /// Returns the next server notification (`turn/started`, `turn/completed`, etc.).
-    pub(super) async fn next_message(&self) -> Result<ServerMessage, Fault> {
-        self.notifications_rx
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(Fault::Guest("codex app server: The channel ended"))
+    /// Reads `thread`'s turns so far, oldest first.
+    pub(super) fn read_turns(&mut self, control: &Control, thread: &str) {
+        let read = ThreadRead {
+            thread_id: thread,
+            include_turns: true,
+        };
+        self.request(control, Request::ReadTurns, "thread/read", read);
     }
 
-    /// Routes one JSON-RPC message received from `app_server.py`.
-    pub(super) fn on_message(&self, message: Value) -> Result<(), Fault> {
-        if message.get("method").is_none() {
-            let reply_id = message["id"].as_u64();
-            let failed = message.get("error").is_some();
-            let waiter = reply_id.and_then(|id| {
-                self.state
-                    .lock()
-                    .unwrap()
-                    .pending_requests
-                    .remove(&id)
-            });
-            if let Some(waiter) = waiter {
-                let answer = if failed {
-                    Err(Fault::Guest("codex app server: A request failed"))
-                } else {
-                    Ok(message["result"].clone())
-                };
-                let _ = waiter.send(answer);
-            } else if failed {
-                return Err(Fault::Guest("codex app server: A request failed"));
-            }
+    /// Whether a `turn/steer` is unanswered.
+    pub(super) fn steering(&self) -> bool {
+        self.unanswered
+            .values()
+            .any(|request| matches!(request, Request::SteerTurn { .. }))
+    }
 
-            return Ok(());
+    /// Reads one JSON-RPC message received from `app_server.py`. An answer has to be to an
+    /// unanswered request, and the answer to `initialize` is followed by the `initialized`
+    /// notification, which finishes Codex's handshake.
+    pub(super) fn on_message(
+        &mut self,
+        control: &Control,
+        mut message: Value,
+    ) -> Result<Incoming, Fault> {
+        if message.get("method").is_some() {
+            let notification = serde_json::from_value(message)
+                .map_err(|_| Fault::Guest("codex app server: A message we can't read"))?;
+
+            return Ok(Incoming::Notification(notification));
         }
 
-        let notification: ServerMessage = serde_json::from_value(message)
-            .map_err(|_| Fault::Guest("codex app server: A message we can't read"))?;
-        let _ = self.notifications_tx.send(notification);
-
-        Ok(())
-    }
-
-    async fn request<P: Serialize, R: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: P,
-    ) -> Result<R, Fault> {
-        let (id, reply) = {
-            let mut state = self.state.lock().unwrap();
-            let id = state.next_id();
-            let (tx, rx) = oneshot::channel();
-            state.pending_requests.insert(id, tx);
-            (id, rx)
+        let request = message["id"]
+            .as_u64()
+            .and_then(|id| self.unanswered.remove(&id))
+            .ok_or(Fault::Guest("codex app server: An answer to no request"))?;
+        let result = match message.get("error") {
+            Some(_) => Err(Fault::Guest("codex app server: A request failed")),
+            None => Ok(message["result"].take()),
         };
-        self.send(json!({"id": id, "method": method, "params": params}));
+        if matches!((&request, &result), (Request::Initialize, Ok(_))) {
+            send(control, json!({"method": "initialized"}));
+        }
 
-        let result = reply
-            .await
-            .map_err(|_| Fault::Guest("codex app server: The channel ended"))??;
-
-        serde_json::from_value(result)
-            .map_err(|_| Fault::Guest("codex app server: An answer we can't read"))
+        Ok(Incoming::Answer { request, result })
     }
 
-    fn send_request<P: Serialize>(&self, method: &str, params: P) {
-        let id = self.state.lock().unwrap().next_id();
-        self.send(json!({"id": id, "method": method, "params": params}));
-    }
+    /// Sends `method` with `params`, remembering it as `request` until it's answered.
+    fn request(
+        &mut self,
+        control: &Control,
+        request: Request,
+        method: &str,
+        params: impl Serialize,
+    ) {
+        let id = self.next_request;
+        self.next_request += 1;
+        self.unanswered.insert(id, request);
 
-    fn send(&self, message: Value) {
-        self.control.send_message(
-            MessageTarget::Channel(CHANNEL_NAME.to_owned()),
-            rmpv::Value::from(message.to_string()),
+        send(
+            control,
+            json!({"id": id, "method": method, "params": params}),
         );
     }
 }
 
-impl ClientState {
-    fn next_id(&mut self) -> u64 {
-        let id = self.next_request;
-        self.next_request += 1;
+/// Reads an answer's `result` as a `T`.
+pub(super) fn read_result<T: DeserializeOwned>(result: Value) -> Result<T, Fault> {
+    serde_json::from_value(result)
+        .map_err(|_| Fault::Guest("codex app server: An answer we can't read"))
+}
 
-        id
-    }
+/// Sends `message` to `app_server.py`.
+fn send(control: &Control, message: Value) {
+    control.send_message(
+        MessageTarget::Channel(CHANNEL_NAME.to_owned()),
+        rmpv::Value::from(message.to_string()),
+    );
 }

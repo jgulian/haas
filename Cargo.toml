@@ -1,17 +1,13 @@
 [workspace]
 resolver = "3"
 members = [
-    # "crates/haas",
+    "crates/haas",
     "crates/testing",
     "crates/control/api",
     "crates/control/coordinator",
     "crates/control/instance",
     "crates/control/instance_config",
     "crates/control/tunnel",
-    # "crates/control/coordinator_old",
-    # "crates/control/harness_control",
-    # "crates/control/service_standard",
-    # "crates/control/workspace_control",
     "crates/harness/*",
     "crates/vm/*",
     "crates/primitives/*",
@@ -38,7 +34,6 @@ file_store = { path = "crates/primitives/file_store" }
 firecracker = { path = "crates/vm/firecracker" }
 guest_tools = { path = "crates/vm/guest_tools" }
 harness = { path = "crates/harness/harness" }
-harness_control = { path = "crates/control/harness_control" }
 instance = { path = "crates/control/instance" }
 instance_config = { path = "crates/control/instance_config" }
 link = { path = "crates/primitives/link" }
@@ -46,11 +41,9 @@ machine = { path = "crates/vm/machine" }
 network_relay = { path = "crates/vm/network_relay" }
 open_responses = { path = "crates/harness/open_responses" }
 qemu = { path = "crates/vm/qemu" }
-service_standard = { path = "crates/control/service_standard" }
 stream = { path = "crates/primitives/stream" }
 testing = { path = "crates/testing" }
 tunnel = { path = "crates/control/tunnel" }
-workspace_control = { path = "crates/control/workspace_control" }
 
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
 base64 = "0.22"

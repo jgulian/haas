@@ -51,14 +51,15 @@ pub(crate) async fn end_lease(pool: &PgPool, instance: i64, fence: i64, reason: 
 #[cfg(test)]
 mod tests {
     use std::num::{NonZeroU16, NonZeroU32};
+    use std::path::PathBuf;
 
+    use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
+    use qemu::Resources;
     use sqlx::{PgPool, query_scalar};
 
-    use crate::config::{InstanceConfig, WorkspaceConfig};
-    use crate::leases;
-    use crate::leases::EndReason;
-    use crate::workers;
-    use crate::workers::WorkerKind;
+    use crate::database::leases::{self, EndReason};
+    use crate::database::workers;
+    use crate::lease::WorkerConfig;
     use testing::TestDatabase;
 
     #[tokio::test]
@@ -69,28 +70,39 @@ mod tests {
             .await
             .unwrap();
         crate::database::create_tables(&pool).await;
+        let (certificate, key) = testing::tunnel_certificate();
         let worker = workers::register_worker(
             &pool,
-            WorkerKind::Workspace {
-                memory_gbs: 4,
-                cpus: 4,
+            &WorkerConfig {
+                firecracker_instances: 0,
+                qemu_memory_gb: 4,
+                qemu_cpus: 4,
+                address: None,
+                certificate,
+                key: key.into(),
             },
-            "workspace:1",
+            "worker:1",
         )
         .await;
-        let session = leases::add_session(&pool, false).await;
+        let session = leases::add_session(&pool).await;
         let instance = leases::add_instance(
             &pool,
             session,
-            &InstanceConfig::Workspace(WorkspaceConfig {
-                memory_gbs: NonZeroU16::new(4).unwrap(),
-                cpus: NonZeroU16::new(4).unwrap(),
-                disk_gbs: NonZeroU32::MIN,
-                workspace_path: None,
-            }),
+            &InstanceConfig {
+                vm: VmConfig::Qemu {
+                    image: PathBuf::from("/images/alpine-qemu"),
+                    resources: Resources {
+                        cpus: NonZeroU16::new(4).unwrap(),
+                        memory_mib: NonZeroU32::new(4096).unwrap(),
+                        disk_gib: NonZeroU32::MIN,
+                    },
+                },
+                capabilities: CapabilitiesConfig::default(),
+            },
         )
         .await
         .unwrap();
+        leases::unfreeze_session(&pool, session).await.unwrap();
         let taken = leases::take_lease(&pool, worker).await.unwrap();
 
         // Execution

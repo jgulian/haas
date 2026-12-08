@@ -17,7 +17,7 @@ use coordinator::InstanceHandle;
 use domain::{Domain, Fault};
 use file_store::FileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use guest_tools::GuestTools;
+use guest_tools::{GuestTools, GuestToolsConfig};
 use harness::{HarnessCapability, OpenResponsesTranslator};
 use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
 #[cfg(feature = "testing")]
@@ -35,7 +35,9 @@ enum InstanceMachine {
 /// [`InstanceState`].
 pub struct Instance {
     machine: InstanceMachine,
-    handle: InstanceHandle,
+    /// The coordinator's end of this instance, which the instance's task in [`crate::manage`]
+    /// also answers the coordinator's commands through.
+    pub(crate) handle: InstanceHandle,
     _directory: TempDir,
     state: InstanceState,
 }
@@ -133,10 +135,12 @@ impl Instance {
     }
 
     /// Resumes the machine and drives [`Machine::run`] alongside the coordinator
-    /// [`InstanceHandle`] until `stop` fires or a fault occurs.
+    /// [`InstanceHandle`] until `stop` fires or a fault occurs. `checkpoint` is the committed
+    /// checkpoint the run follows, if there is one.
     pub async fn run(
         &mut self,
         resume_at: SystemTime,
+        checkpoint: Option<i64>,
         stop: oneshot::Receiver<()>,
     ) -> Result<(), Fault> {
         match &self.machine {
@@ -147,6 +151,7 @@ impl Instance {
                     self.state.lifecycle,
                     &mut self.state.requested_lifecycle,
                     resume_at,
+                    checkpoint,
                     stop,
                 )
                 .await
@@ -158,6 +163,7 @@ impl Instance {
                     self.state.lifecycle,
                     &mut self.state.requested_lifecycle,
                     resume_at,
+                    checkpoint,
                     stop,
                 )
                 .await
@@ -245,16 +251,23 @@ async fn apply_state_change<D: Domain>(
     Ok(())
 }
 
-/// Resumes `machine` when `lifecycle` is [`LifecycleState::Booted`] and bridges [`Machine::run`]
-/// with `handle` until `stop` fires.
+/// Tells `machine`'s capabilities that `checkpoint` is complete, as
+/// [`Machine::checkpoint_complete`] does, when the run follows one. Then resumes `machine` when
+/// `lifecycle` is [`LifecycleState::Booted`] and bridges [`Machine::run`] with `handle` until
+/// `stop` fires.
 async fn run_machine<D: Domain>(
     machine: &Machine<D>,
     handle: &InstanceHandle,
     lifecycle: LifecycleState,
     requested_lifecycle: &mut VmStateChange,
     resume_at: SystemTime,
+    checkpoint: Option<i64>,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), Fault> {
+    if let Some(checkpoint) = checkpoint {
+        machine.checkpoint_complete(checkpoint).await;
+    }
+
     if lifecycle == LifecycleState::Booted {
         machine.resume(resume_at).await?;
     }
@@ -290,7 +303,7 @@ async fn run_machine<D: Domain>(
             request = &mut machine_checkpoint_requests_receiver, if listening_for_checkpoint => {
                 if let Ok(request) = request {
                     *requested_lifecycle = request.state_change;
-                    handle.request_checkpoint(request.frozen);
+                    handle.request_checkpoint(request.frozen, None);
                 }
                 listening_for_checkpoint = false;
             }
@@ -307,16 +320,15 @@ async fn run_machine<D: Domain>(
     }
 }
 
-/// Loads and registers every capability enabled in `capabilities` on `machine`.
+/// Loads and registers guest tools, which every instance has, and every capability enabled in
+/// `capabilities` on `machine`.
 async fn add_capabilities<D: Domain>(
     machine: &Machine<D>,
     capabilities: &CapabilitiesConfig,
 ) -> Result<(), Fault> {
-    if let Some(config) = &capabilities.guest_tools {
-        machine
-            .add_capability::<GuestTools>(config.clone().into())
-            .await?;
-    }
+    machine
+        .add_capability::<GuestTools>(GuestToolsConfig.into())
+        .await?;
     if let Some(config) = &capabilities.network_relay {
         machine
             .add_capability::<NetworkRelay>(config.clone().into())

@@ -2,6 +2,8 @@ import json
 import threading
 
 import psycopg
+from support.history import history_items, wait_for_committed_history
+from support.session import start_session
 
 
 def test_a_command_running_at_a_checkpoint_finishes_the_same_way_after_a_restore(
@@ -16,15 +18,7 @@ def test_a_command_running_at_a_checkpoint_finishes_the_same_way_after_a_restore
             model_may_answer.wait()
 
     model.before_answering = hold_the_answer_to_a_command_output
-    session = haas.create_session(
-        model="open-test-model",
-        model_url=model.url,
-        model_credentials="test",
-        context_window=272_000,
-        memory_gbs=1,
-        cpus=1,
-        disk_gbs=1,
-    )
+    session = start_session(haas, model)
 
     with (
         psycopg.connect(postgres, autocommit=True) as history_changes,
@@ -51,45 +45,50 @@ def test_a_command_running_at_a_checkpoint_finishes_the_same_way_after_a_restore
             model_may_answer.set()
 
         # Finish the thing: the model writes the line, and the command finishes
-        next(
-            change
-            for change in history_changes.notifies(timeout=60)
-            if change.payload == str(session)
+        history_before_restore = wait_for_committed_history(
+            haas, history_changes, session
         )
-        history_before_restore = haas.history(session)
 
         # Restore
+        haas.freeze(session)
         haas.restore(session, checkpoint)
+        haas.unfreeze(session)
 
         # Finish the thing again
-        next(
-            change
-            for change in history_changes.notifies(timeout=60)
-            if change.payload == str(session)
+        history_after_restore = wait_for_committed_history(
+            haas, history_changes, session
         )
-        history_after_restore = haas.history(session)
 
-    items_before_restore, items_after_restore = (
-        [
-            {
-                key: item[key]
-                for key in ("type", "command", "exitCode", "aggregatedOutput", "text")
-                if key in item
-            }
-            for turn in history
-            for item in turn["items"]
-        ]
-        for history in (history_before_restore, history_after_restore)
-    )
-
-    assert items_before_restore == [
-        {"type": "userMessage"},
+    assert history_items(history_before_restore) == [
         {
-            "type": "commandExecution",
-            "command": "/bin/sh -lc 'read line; echo \"got $line\"'",
-            "exitCode": 0,
-            "aggregatedOutput": "hello\r\ngot hello\r\n",
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Read a line, then say what it was"}
+            ],
         },
-        {"type": "agentMessage", "text": "The line was hello."},
+        {
+            "type": "function_call",
+            "call_id": "call_read_a_line",
+            "name": "exec_command",
+            "arguments": r"""{"cmd":"/bin/sh -lc 'read line; echo \"got $line\"'"}""",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "call_read_a_line",
+            "output": "hello\r\ngot hello\r\n",
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": "The line was hello.",
+                    "annotations": [],
+                }
+            ],
+            "status": "completed",
+        },
     ]
-    assert items_after_restore == items_before_restore
+    assert history_items(history_after_restore) == history_items(history_before_restore)

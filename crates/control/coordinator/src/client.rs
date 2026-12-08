@@ -1,9 +1,10 @@
 use file_store::FileStore;
-use instance_config::InstanceConfig;
+use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
 use sqlx::PgPool;
 
-use crate::database::{checkpoints, leases, restore};
+pub use crate::database::leases::{ReconfigureError, SessionError};
 pub use crate::database::restore::RestoreError;
+use crate::database::{self, checkpoints, leases, restore};
 
 #[derive(Clone)]
 pub struct CoordinatorClient {
@@ -11,20 +12,35 @@ pub struct CoordinatorClient {
 }
 
 impl CoordinatorClient {
-    pub fn new(pool: PgPool) -> CoordinatorClient {
+    /// A client for the coordinator whose state is in `pool`. The coordinator's tables are there
+    /// once this returns, which [`database::create_tables`] guarantees, so the client works before
+    /// any worker has registered.
+    pub async fn new(pool: PgPool) -> CoordinatorClient {
+        database::create_tables(&pool).await;
+
         CoordinatorClient { pool }
     }
 
-    pub async fn create_session(&self, frozen: bool) -> u64 {
-        leases::add_session(&self.pool, frozen).await as u64
+    pub async fn create_session(&self) -> u64 {
+        leases::add_session(&self.pool).await as u64
     }
 
-    pub async fn checkpoint_session(&self, session: u64, frozen: bool) -> u64 {
-        checkpoints::request_checkpoint(&self.pool, session as i64, frozen).await as u64
+    pub async fn freeze_session(&self, session: u64) -> Result<(), SessionError> {
+        leases::freeze_session(&self.pool, session as i64).await
     }
 
-    pub async fn unfreeze_session(&self, session: u64) {
-        leases::unfreeze_session(&self.pool, session as i64).await;
+    pub async fn checkpoint_session(
+        &self,
+        session: u64,
+        frozen: bool,
+    ) -> Result<u64, SessionError> {
+        checkpoints::request_checkpoint(&self.pool, session as i64, frozen)
+            .await
+            .map(|checkpoint| checkpoint as u64)
+    }
+
+    pub async fn unfreeze_session(&self, session: u64) -> Result<(), SessionError> {
+        leases::unfreeze_session(&self.pool, session as i64).await
     }
 
     pub async fn restore_session(
@@ -44,15 +60,32 @@ impl CoordinatorClient {
         .await
     }
 
-    pub async fn add_instance(&self, session: u64, config: InstanceConfig) -> u64 {
-        leases::add_instance(&self.pool, session as i64, &config).await as u64
+    /// Adds an instance running `vm` to `session`. It has no capabilities beyond the ones every
+    /// instance has; [`CoordinatorClient::reconfigure_instances`] gives it more.
+    pub async fn add_instance(&self, session: u64, vm: VmConfig) -> Result<u64, SessionError> {
+        let config = InstanceConfig {
+            vm,
+            capabilities: CapabilitiesConfig::default(),
+        };
+
+        leases::add_instance(&self.pool, session as i64, &config)
+            .await
+            .map(|instance| instance as u64)
     }
 
-    pub async fn reconfigure_instance(&self, _instance: u64, _config: InstanceConfig) {
-        unimplemented!()
+    /// Replaces the capabilities of `instances` with what `reconfigure` makes of their current
+    /// ones, under the guarantees of [`leases::reconfigure_instances`].
+    pub async fn reconfigure_instances<const N: usize>(
+        &self,
+        instances: [u64; N],
+        reconfigure: impl FnOnce([CapabilitiesConfig; N]) -> [CapabilitiesConfig; N],
+    ) -> Result<(), ReconfigureError> {
+        let instances = instances.map(|instance| instance as i64);
+
+        leases::reconfigure_instances(&self.pool, instances, reconfigure).await
     }
 
-    pub async fn delete_instance(&self, instance: u64) {
-        leases::delete_instance(&self.pool, instance as i64).await;
+    pub async fn delete_instance(&self, instance: u64) -> Result<(), SessionError> {
+        leases::delete_instance(&self.pool, instance as i64).await
     }
 }

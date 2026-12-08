@@ -6,8 +6,8 @@ mod translation;
 
 pub use self::{
     capability::{
-        HarnessCapability, HarnessConfiguration, MCP_PATH, MODEL_PATH, McpServer,
-        ModelRequestHandler, PORT, ROOT_AGENT_THREAD, WORKSPACE,
+        AgentEvent, HarnessCapability, HarnessConfiguration, MCP_PATH, MODEL_PATH, McpServer,
+        ModelRequestHandler, PORT, ROOT_AGENT_THREAD, TurnEvent, WORKSPACE,
     },
     router::router,
     state::{HarnessState, HarnessStateSave, MetadataUpdate, UserMessage},

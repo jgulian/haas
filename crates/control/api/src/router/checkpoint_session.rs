@@ -2,31 +2,38 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 
-use crate::checkpoints;
+use super::session_error_status;
+use coordinator::CoordinatorClient;
 
+/// The body of a checkpoint request.
 #[derive(Deserialize)]
 pub(super) struct CheckpointSessionRequest {
+    /// Whether the session is frozen once the checkpoint commits.
     frozen: bool,
 }
 
+/// The answer to a checkpoint request.
 #[derive(Serialize)]
 pub(super) struct CheckpointSessionResponse {
+    /// The checkpoint the session is taking.
     checkpoint: u64,
 }
 
+/// Asks `session` for a checkpoint by [`CoordinatorClient::checkpoint_session`]. It's a 202 with
+/// the checkpoint, since it commits after the call, or the status [`session_error_status`] gives.
 pub(super) async fn checkpoint_session(
-    State(pool): State<PgPool>,
+    State(coordinator): State<CoordinatorClient>,
     Path(session): Path<u64>,
     Json(request): Json<CheckpointSessionRequest>,
-) -> (StatusCode, Json<CheckpointSessionResponse>) {
-    let checkpoint = checkpoints::request_checkpoint(&pool, session as i64, request.frozen).await;
+) -> Result<(StatusCode, Json<CheckpointSessionResponse>), StatusCode> {
+    let checkpoint = coordinator
+        .checkpoint_session(session, request.frozen)
+        .await
+        .map_err(session_error_status)?;
 
-    (
+    Ok((
         StatusCode::ACCEPTED,
-        Json(CheckpointSessionResponse {
-            checkpoint: checkpoint as u64,
-        }),
-    )
+        Json(CheckpointSessionResponse { checkpoint }),
+    ))
 }
