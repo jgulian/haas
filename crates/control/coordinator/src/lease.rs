@@ -16,6 +16,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time;
 use tunnel::Tunnel;
 use tunnel::manager::TunnelManager;
 
@@ -105,6 +106,14 @@ pub async fn register_worker(
     (commands, task)
 }
 
+/// How often a worker renews every lease it holds, well within
+/// `LEASE_DURATION`, so an instance that runs longer than one lease keeps it.
+///
+/// DECISION (red-team run): the most straightforward version of the draft
+/// renewal in `SPEC.md`'s `renew_lease`. It's a timer, which has to be
+/// cleared before it stays.
+const LEASE_RENEWAL_PERIOD: Duration = Duration::from_secs(60);
+
 struct LeasedInstance {
     session: i64,
     fence: i64,
@@ -123,6 +132,7 @@ async fn run_worker(
     let events_sender = Arc::new(StdMutex::new(events_sender));
     let mut instances = HashMap::new();
     let mut tunnel_cache = HashMap::new();
+    let mut lease_renewals = time::interval(LEASE_RENEWAL_PERIOD);
 
     if !take_free_leases(
         &pool,
@@ -180,6 +190,11 @@ async fn run_worker(
                 (instance_id, message) = receive(&mut tunnel_cache) => {
                     if let Some(instance) = instances.get_mut(&instance_id) {
                         instance.to_instance.send(message);
+                    }
+                }
+                _ = lease_renewals.tick() => {
+                    if !renew_leases(&pool, &mut instances, &mut tunnel_cache, &commands).await {
+                        return;
                     }
                 }
                 () = commands.closed() => return,
@@ -321,6 +336,30 @@ async fn handle_instance_event(
                 leases::end_lease(pool, instance_id as i64, fence, &EndReason::Lost).await;
                 return relinquish_instance(instance_id, instances, tunnel_cache, commands).await;
             }
+        }
+    }
+
+    true
+}
+
+/// Renews the lease on each of `instances`, as [`leases::renew_lease`] does,
+/// and relinquishes each instance whose lease is no longer active. Returns
+/// false once the instances' commands can't be sent.
+async fn renew_leases(
+    pool: &PgPool,
+    instances: &mut HashMap<usize, LeasedInstance>,
+    tunnel_cache: &mut HashMap<(usize, usize), Tunnel>,
+    commands: &mpsc::Sender<InstanceCommand>,
+) -> bool {
+    let held: Vec<(usize, i64)> = instances
+        .iter()
+        .map(|(&instance_id, instance)| (instance_id, instance.fence))
+        .collect();
+
+    for (instance_id, fence) in held {
+        let renewed = leases::renew_lease(pool, instance_id as i64, fence).await;
+        if !renewed && !relinquish_instance(instance_id, instances, tunnel_cache, commands).await {
+            return false;
         }
     }
 
