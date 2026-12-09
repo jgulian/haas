@@ -133,6 +133,7 @@ def run(plan: Plan) -> None:
                 {"Firecracker": {"image": str(IMAGES / "alpine-firecracker")}},
             )
             haas.configure_codex_harness(
+                haas_session,
                 agent,
                 workspace,
                 {

@@ -1,3 +1,4 @@
+use machine::SessionInstance;
 use sqlx::{PgPool, query};
 
 use super::LEASE_DURATION;
@@ -5,16 +6,18 @@ use super::LEASE_DURATION;
 /// Extends `instance`'s lease to `LEASE_DURATION` from now, if it's still
 /// active under `fence`, and gives whether it was: an ended or expired lease
 /// isn't brought back.
-pub(crate) async fn renew_lease(pool: &PgPool, instance: i64, fence: i64) -> bool {
+pub(crate) async fn renew_lease(pool: &PgPool, instance: SessionInstance, fence: i64) -> bool {
     let renewed = query(
         "UPDATE instances
-         SET lease_expires_at = now() + make_interval(secs => $3)
-         WHERE id = $1
-             AND fence = $2
+         SET lease_expires_at = now() + make_interval(secs => $4)
+         WHERE session = $1
+             AND id = $2
+             AND fence = $3
              AND worker IS NOT NULL
              AND lease_expires_at > now()",
     )
-    .bind(instance)
+    .bind(instance.session)
+    .bind(instance.id as i64)
     .bind(fence)
     .bind(LEASE_DURATION.as_secs_f64())
     .execute(pool)
@@ -60,7 +63,7 @@ mod tests {
         )
         .await;
         let session = leases::add_session(&pool).await;
-        let instance = leases::add_instance(
+        leases::add_instance(
             &pool,
             session,
             &InstanceConfig {
@@ -81,7 +84,7 @@ mod tests {
         let taken = leases::take_lease(&pool, worker).await.unwrap();
 
         // Execution
-        let renewed = super::renew_lease(&pool, instance, taken.fence).await;
+        let renewed = super::renew_lease(&pool, taken.instance, taken.fence).await;
 
         // Checks
         assert!(renewed);

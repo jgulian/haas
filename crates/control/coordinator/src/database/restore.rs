@@ -20,7 +20,10 @@ pub enum RestoreError {
 /// Restores a frozen `session` to `checkpoint`, overriding its instances and
 /// metadata with the checkpoint's configuration. If `from_session` is set and
 /// unfrozen, `session` is also unfrozen and starts from the restored
-/// checkpoint.
+/// checkpoint. The copies of `from_session`'s instances keep their IDs, so the
+/// configurations and saved state they're copied with name them rightly, and
+/// `session`'s next instance ID is past both theirs and its own, so none is
+/// reused in it.
 pub(crate) async fn restore(
     pool: &PgPool,
     file_store: &impl FileStore,
@@ -88,29 +91,35 @@ pub(crate) async fn restore(
             .await
             .expect("Postgres is reachable");
 
-            let from_instances: Vec<i64> = query_scalar(
-                "SELECT id FROM instances
-                 WHERE session = $1 AND ended_reason IS NULL
-                 ORDER BY id",
+            let instances: Vec<i64> = query_scalar(
+                "INSERT INTO instances (session, id, kind, config)
+                 SELECT $1, id, kind, config FROM instances
+                 WHERE session = $2 AND ended_reason IS NULL
+                 RETURNING id",
             )
+            .bind(session)
             .bind(from_session)
             .fetch_all(&mut *transaction)
             .await
             .expect("Postgres is reachable");
-            for from_instance in from_instances {
-                let to_instance: i64 = query_scalar(
-                    "INSERT INTO instances (session, kind, config)
-                     SELECT $1, kind, config FROM instances WHERE id = $2
-                     RETURNING id",
-                )
-                .bind(session)
-                .bind(from_instance)
-                .fetch_one(&mut *transaction)
-                .await
-                .expect("Postgres is reachable");
 
-                let from_root = instance_checkpoint_root(&from_base, from_instance);
-                let to_root = instance_checkpoint_root(&to_base, to_instance);
+            query(
+                "UPDATE sessions
+                 SET next_instance = GREATEST(
+                     next_instance,
+                     (SELECT next_instance FROM sessions WHERE id = $2)
+                 )
+                 WHERE id = $1",
+            )
+            .bind(session)
+            .bind(from_session)
+            .execute(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+
+            for instance in instances {
+                let from_root = instance_checkpoint_root(&from_base, instance);
+                let to_root = instance_checkpoint_root(&to_base, instance);
                 let keys = file_store
                     .list(&from_root)
                     .await

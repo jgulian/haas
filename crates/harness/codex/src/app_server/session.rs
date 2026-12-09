@@ -232,7 +232,7 @@ impl Session {
 /// Sends `event` to the harness capability on `control`'s machine.
 fn tell_harness(control: &Control, event: AgentEvent) {
     let harness = CapabilityAddress {
-        machine: control.machine(),
+        machine: control.instance().id,
         name: <HarnessCapability<CodexModelTranslator> as Capability>::name().to_owned(),
     };
     let message = rmpv::Value::from(event);

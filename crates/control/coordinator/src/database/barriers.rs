@@ -1,5 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use machine::SessionInstance;
 use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
 use crate::database::leases;
@@ -21,16 +22,15 @@ pub(crate) async fn raise_barrier(connection: &mut PgConnection, session: i64) -
 
 pub(crate) async fn reach_barrier(
     pool: &PgPool,
-    instance: i64,
+    instance: SessionInstance,
     fence: i64,
     reached: i64,
     paused_at: Option<SystemTime>,
 ) -> bool {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
-    let row: Option<(i64, i64, bool, i64, bool, Option<i64>)> = query_as(
+    let row: Option<(i64, bool, i64, bool, Option<i64>)> = query_as(
         "SELECT
-             session.id,
              session.barrier,
              session.barrier_active,
              instance.fence,
@@ -38,19 +38,19 @@ pub(crate) async fn reach_barrier(
              instance.reached_barrier
          FROM sessions AS session
          JOIN instances AS instance ON instance.session = session.id
-         WHERE instance.id = $1
+         WHERE session.id = $1 AND instance.id = $2
          FOR UPDATE OF session",
     )
-    .bind(instance)
+    .bind(instance.session)
+    .bind(instance.id as i64)
     .fetch_optional(&mut *transaction)
     .await
     .expect("Postgres is reachable");
 
-    let Some((session, barrier, barrier_active, current_fence, lease_active, reached_barrier)) =
-        row
-    else {
+    let Some((barrier, barrier_active, current_fence, lease_active, reached_barrier)) = row else {
         return false;
     };
+    let session = instance.session;
 
     if current_fence != fence || !lease_active {
         return false;
@@ -58,7 +58,7 @@ pub(crate) async fn reach_barrier(
 
     debug_assert_eq!(
         reached, barrier,
-        "Instance {instance} reaches its session's only live barrier"
+        "Instance {instance:?} reaches its session's only live barrier"
     );
 
     if !barrier_active || reached_barrier == Some(barrier) {
@@ -101,8 +101,9 @@ pub(crate) async fn reach_barrier(
         .expect("Postgres is reachable");
     }
 
-    query("UPDATE instances SET reached_barrier = $2 WHERE id = $1")
-        .bind(instance)
+    query("UPDATE instances SET reached_barrier = $3 WHERE session = $1 AND id = $2")
+        .bind(session)
+        .bind(instance.id as i64)
         .bind(barrier)
         .execute(&mut *transaction)
         .await
@@ -233,32 +234,37 @@ pub(crate) async fn reach_barrier(
 /// Faults the session of `instance`, which can't reach its session's barrier,
 /// with `reason`, as [`leases::revoke_session`] does, if `fence` is still its
 /// active lease's. Returns false if it isn't.
-pub(crate) async fn fail_barrier(pool: &PgPool, instance: i64, fence: i64, reason: &str) -> bool {
+pub(crate) async fn fail_barrier(
+    pool: &PgPool,
+    instance: SessionInstance,
+    fence: i64,
+    reason: &str,
+) -> bool {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
-    let row: Option<(i64, i64, bool)> = query_as(
+    let row: Option<(i64, bool)> = query_as(
         "SELECT
-             session.id,
              instance.fence,
              instance.worker IS NOT NULL AND instance.lease_expires_at > now()
          FROM sessions AS session
          JOIN instances AS instance ON instance.session = session.id
-         WHERE instance.id = $1
+         WHERE session.id = $1 AND instance.id = $2
          FOR UPDATE OF session",
     )
-    .bind(instance)
+    .bind(instance.session)
+    .bind(instance.id as i64)
     .fetch_optional(&mut *transaction)
     .await
     .expect("Postgres is reachable");
 
-    let Some((session, current_fence, lease_active)) = row else {
+    let Some((current_fence, lease_active)) = row else {
         return false;
     };
     if current_fence != fence || !lease_active {
         return false;
     }
 
-    leases::revoke_session(&mut transaction, session, Some(reason)).await;
+    leases::revoke_session(&mut transaction, instance.session, Some(reason)).await;
 
     transaction.commit().await.expect("Postgres is reachable");
 
@@ -301,7 +307,8 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use futures_util::StreamExt;
-    use sqlx::{PgPool, query_scalar};
+    use machine::SessionInstance;
+    use sqlx::{PgPool, query, query_scalar};
 
     use crate::database::checkpoints::{self, CheckpointEvent};
     use testing::TestDatabase;
@@ -330,14 +337,13 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let instance: i64 = query_scalar(
-            "INSERT INTO instances (session, kind, config, worker, lease_expires_at)
-             VALUES ($1, 'qemu', '{}', $2, now() + INTERVAL '1 minute')
-             RETURNING id",
+        query(
+            "INSERT INTO instances (session, id, kind, config, worker, lease_expires_at)
+             VALUES ($1, 1, 'qemu', '{}', $2, now() + INTERVAL '1 minute')",
         )
         .bind(session)
         .bind(worker)
-        .fetch_one(&pool)
+        .execute(&pool)
         .await
         .unwrap();
         let checkpoint: i64 =
@@ -350,6 +356,7 @@ mod tests {
 
         // Execution
         let paused_at = UNIX_EPOCH + Duration::from_secs(60);
+        let instance = SessionInstance { session, id: 1 };
         super::reach_barrier(&pool, instance, 0, 1, Some(paused_at)).await;
         let released = events.next().await;
 

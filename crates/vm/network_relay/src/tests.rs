@@ -10,7 +10,7 @@ use domain::{Domain, Fault};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use guest_tools::{GuestTools, GuestToolsConfig};
-use machine::Machine;
+use machine::{Machine, SessionInstance};
 use qemu::{QemuSpecification, QemuVm, Resources};
 
 const CLIENT_MACHINE: usize = 1;
@@ -182,14 +182,28 @@ where
     let client_scratch = testing::scratch();
     let server_scratch = testing::scratch();
     let client = Arc::new(
-        Machine::<D>::create(CLIENT_MACHINE, specification.clone(), client_scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: CLIENT_MACHINE,
+            },
+            specification.clone(),
+            client_scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
     let server = Arc::new(
-        Machine::<D>::create(SERVER_MACHINE, specification, server_scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: SERVER_MACHINE,
+            },
+            specification,
+            server_scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
 
     client
@@ -279,14 +293,28 @@ where
     let client_scratch = testing::scratch();
     let server_scratch = testing::scratch();
     let client = Arc::new(
-        Machine::<D>::create(CLIENT_MACHINE, specification.clone(), client_scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: CLIENT_MACHINE,
+            },
+            specification.clone(),
+            client_scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
     let server = Arc::new(
-        Machine::<D>::create(SERVER_MACHINE, specification.clone(), server_scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: SERVER_MACHINE,
+            },
+            specification.clone(),
+            server_scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
 
     client
@@ -390,7 +418,10 @@ where
     let restored_server_scratch = testing::scratch();
     let restored_client = Arc::new(
         Machine::<D>::restore(
-            CLIENT_MACHINE,
+            SessionInstance {
+                session: 1,
+                id: CLIENT_MACHINE,
+            },
             specification.clone(),
             &client_save,
             "client",
@@ -402,7 +433,10 @@ where
     );
     let restored_server = Arc::new(
         Machine::<D>::restore(
-            SERVER_MACHINE,
+            SessionInstance {
+                session: 1,
+                id: SERVER_MACHINE,
+            },
             specification,
             &server_save,
             "server",

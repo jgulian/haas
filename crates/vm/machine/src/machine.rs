@@ -9,7 +9,9 @@ use rmpv::Value;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::control::MachineStateHandle;
-use crate::{Capability, CapabilityMessage, CheckpointRequest, Control, MachineSave};
+use crate::{
+    Capability, CapabilityMessage, CheckpointRequest, Control, MachineSave, SessionInstance,
+};
 use channel::Channel;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::{Domain, DomainDrive, DriveError, Fault, PROGRAMS};
@@ -42,9 +44,10 @@ impl<D: Domain> Machine<D> {
         &self.state.state
     }
 
-    /// A created VM, not yet booted, with its channel set up on the drive.
+    /// A created VM, not yet booted, with its channel set up on the drive,
+    /// that runs as `instance`.
     pub async fn create(
-        id: usize,
+        instance: SessionInstance,
         specification: D::Specification,
         directory: &Path,
     ) -> Result<Machine<D>, Fault> {
@@ -70,7 +73,7 @@ impl<D: Domain> Machine<D> {
 
         Ok(Machine {
             state: Arc::new(MachineStateHandle {
-                id,
+                instance,
                 state: Arc::new(Mutex::new(state)),
                 checkpoint_requests_sender,
                 to_guest: StdMutex::new(to_guest),
@@ -82,9 +85,9 @@ impl<D: Domain> Machine<D> {
     }
 
     /// The VM restored from `save`, as [`Domain::restore`] does, with its
-    /// channel as it was saved.
+    /// channel as it was saved, that runs as `instance`.
     pub async fn restore(
-        id: usize,
+        instance: SessionInstance,
         specification: D::Specification,
         save: &MachineSave<D::State>,
         remote_checkpoint_root: &str,
@@ -120,7 +123,7 @@ impl<D: Domain> Machine<D> {
 
         Ok(Machine {
             state: Arc::new(MachineStateHandle {
-                id,
+                instance,
                 state: Arc::new(Mutex::new(state)),
                 checkpoint_requests_sender,
                 to_guest: StdMutex::new(to_guest),
@@ -294,7 +297,7 @@ impl<D: Domain> Machine<D> {
         mut capability_messages_out: CheckpointedSender<CapabilityMessage>,
         mut capability_messages_in: CheckpointedReceiver<CapabilityMessage>,
     ) -> Result<(), Fault> {
-        let id = self.state.id;
+        let id = self.state.instance.id;
         let (
             mut channel,
             mut streams,

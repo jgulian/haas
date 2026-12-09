@@ -1,12 +1,14 @@
 use sqlx::PgPool;
 
+use machine::SessionInstance;
+
 /// Marks `agent`'s first `length` entries in `history_entries` that aren't
 /// committed yet as committed by `checkpoint`, and removes its entries after
 /// them, which no checkpoint that the agent runs on from holds. It notifies
 /// `agent_history_changed` with the agent's session.
 pub(crate) async fn commit_history_entries(
     pool: &PgPool,
-    agent: i64,
+    agent: SessionInstance,
     checkpoint: i64,
     length: i64,
 ) {
@@ -14,19 +16,20 @@ pub(crate) async fn commit_history_entries(
         "WITH ordered AS (
              SELECT id, row_number() OVER (ORDER BY id) AS position
              FROM history_entries
-             WHERE agent = $1
+             WHERE session = $1 AND agent = $2
          ), removed AS (
              DELETE FROM history_entries
-             WHERE id IN (SELECT id FROM ordered WHERE position > $3)
+             WHERE id IN (SELECT id FROM ordered WHERE position > $4)
          ), committed AS (
              UPDATE history_entries
-             SET entry = entry || jsonb_build_object('checkpoint', $2::BIGINT, 'committed', TRUE)
-             WHERE id IN (SELECT id FROM ordered WHERE position <= $3)
+             SET entry = entry || jsonb_build_object('checkpoint', $3::BIGINT, 'committed', TRUE)
+             WHERE id IN (SELECT id FROM ordered WHERE position <= $4)
                  AND entry -> 'committed' = 'false'
          )
-         SELECT pg_notify('agent_history_changed', session::TEXT) FROM instances WHERE id = $1",
+         SELECT pg_notify('agent_history_changed', $1::TEXT)",
     )
-    .bind(agent)
+    .bind(agent.session)
+    .bind(agent.id as i64)
     .bind(checkpoint)
     .bind(length)
     .execute(pool)
@@ -39,6 +42,7 @@ mod tests {
     use sqlx::PgPool;
 
     use crate::database::{self, HistoryEntry};
+    use machine::SessionInstance;
     use open_responses::Item;
     use testing::TestDatabase;
 
@@ -50,13 +54,6 @@ mod tests {
             .await
             .unwrap();
         database::create_tables(&pool).await;
-        sqlx::raw_sql(
-            "CREATE TABLE instances (id BIGINT, session BIGINT);
-             INSERT INTO instances VALUES (2, 1);",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
         let item: Item = serde_json::from_value(serde_json::json!({
             "type": "function_call",
             "call_id": "call",
@@ -69,10 +66,11 @@ mod tests {
             committed: false,
             item: item.clone(),
         };
-        database::add_history_entries(&pool, 2, &[added.clone(), added]).await;
+        let agent = SessionInstance { session: 1, id: 2 };
+        database::add_history_entries(&pool, agent, &[added.clone(), added]).await;
 
         // Execution
-        database::commit_history_entries(&pool, 2, 7, 1).await;
+        database::commit_history_entries(&pool, agent, 7, 1).await;
 
         // Checks
         let committed = HistoryEntry {

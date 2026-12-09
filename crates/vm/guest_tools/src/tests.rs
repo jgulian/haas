@@ -12,7 +12,7 @@ use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::{Domain, Fault};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use machine::{CapabilityAddress, CapabilityMessage, Machine};
+use machine::{CapabilityAddress, CapabilityMessage, Machine, SessionInstance};
 use qemu::{QemuSpecification, QemuVm, Resources};
 
 const MACHINE_ID: usize = 1;
@@ -177,9 +177,16 @@ impl GuestToolsClient {
 async fn guest_tools_run_a_command_and_give_its_output<D: Domain>(specification: D::Specification) {
     let scratch = testing::scratch();
     let machine = Arc::new(
-        Machine::<D>::create(MACHINE_ID, specification, scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: MACHINE_ID,
+            },
+            specification,
+            scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
     machine
         .add_capability::<GuestTools>(GuestToolsConfig.into())
@@ -199,9 +206,16 @@ async fn guest_tools_run_a_command_and_give_its_output<D: Domain>(specification:
 async fn guest_tools_run_commands_in_parallel<D: Domain>(specification: D::Specification) {
     let scratch = testing::scratch();
     let machine = Arc::new(
-        Machine::<D>::create(MACHINE_ID, specification, scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: MACHINE_ID,
+            },
+            specification,
+            scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
     machine
         .add_capability::<GuestTools>(GuestToolsConfig.into())
@@ -230,9 +244,16 @@ async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore<D: D
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
     let machine = Arc::new(
-        Machine::<D>::create(MACHINE_ID, specification.clone(), scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: MACHINE_ID,
+            },
+            specification.clone(),
+            scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
     machine
         .add_capability::<GuestTools>(GuestToolsConfig.into())
@@ -253,7 +274,10 @@ async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore<D: D
     let restored = testing::scratch();
     let machine = Arc::new(
         Machine::<D>::restore(
-            MACHINE_ID,
+            SessionInstance {
+                session: 1,
+                id: MACHINE_ID,
+            },
             specification,
             &save,
             "first",

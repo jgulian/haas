@@ -3,7 +3,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     frozen BOOLEAN NOT NULL DEFAULT TRUE,
     fault TEXT,
     barrier BIGINT NOT NULL DEFAULT 0,
-    barrier_active BOOLEAN NOT NULL DEFAULT FALSE
+    barrier_active BOOLEAN NOT NULL DEFAULT FALSE,
+    -- The ID the session's next added instance gets, so no two of its instances ever have one ID.
+    next_instance BIGINT NOT NULL DEFAULT 1
 );
 
 -- Postgres has no CREATE TYPE IF NOT EXISTS, so each type is made in a block that ignores one
@@ -40,8 +42,10 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
+-- An instance's ID is unique only within its session: a copy made by a restore from another
+-- session keeps the ID of the instance it copies.
 CREATE TABLE IF NOT EXISTS instances (
-    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    id BIGINT NOT NULL,
     session BIGINT NOT NULL REFERENCES sessions,
 
     kind instance_kind NOT NULL,
@@ -52,5 +56,7 @@ CREATE TABLE IF NOT EXISTS instances (
     lease_expires_at TIMESTAMPTZ,
 
     reached_barrier BIGINT,
-    ended_reason TEXT
+    ended_reason TEXT,
+
+    PRIMARY KEY (session, id)
 );

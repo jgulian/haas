@@ -14,7 +14,7 @@ mod testing_capability;
 pub use self::capability::Capability;
 pub use self::control::{
     CapabilityAddress, CapabilityMessage, CheckpointRequest, Control, DriveGuard, MessageTarget,
-    VmStateChange,
+    SessionInstance, VmStateChange,
 };
 pub use self::machine::Machine;
 pub use self::machine_save::MachineSave;

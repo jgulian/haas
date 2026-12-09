@@ -4,6 +4,10 @@ use sqlx::{PgPool, query_scalar};
 
 use super::{InstanceKind, SessionError};
 
+/// Adds an instance with `config` to the Frozen `session`, and gives its ID,
+/// the session's next ([`machine::SessionInstance`]). The session's row is
+/// locked until the instance is added, so concurrent adds to it take turns,
+/// and each takes its own ID.
 pub(crate) async fn add_instance(
     pool: &PgPool,
     session: i64,
@@ -24,8 +28,14 @@ pub(crate) async fn add_instance(
     }
 
     let instance = query_scalar(
-        "INSERT INTO instances (session, kind, config)
-         VALUES ($1, $2, $3)
+        "WITH added AS (
+             UPDATE sessions
+             SET next_instance = next_instance + 1
+             WHERE id = $1
+             RETURNING next_instance - 1 AS id
+         )
+         INSERT INTO instances (session, id, kind, config)
+         SELECT $1, added.id, $2, $3 FROM added
          RETURNING id",
     )
     .bind(session)
@@ -78,13 +88,14 @@ mod tests {
         let instance = super::add_instance(&pool, session, &config).await.unwrap();
 
         // Checks
-        let (stored_session, kind, Json(stored_config)): (i64, InstanceKind, Json<InstanceConfig>) =
-            query_as("SELECT session, kind, config FROM instances WHERE id = $1")
+        let (kind, Json(stored_config)): (InstanceKind, Json<InstanceConfig>) =
+            query_as("SELECT kind, config FROM instances WHERE session = $1 AND id = $2")
+                .bind(session)
                 .bind(instance)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!((stored_session, kind), (session, InstanceKind::Qemu));
+        assert_eq!((instance, kind), (1, InstanceKind::Qemu));
         assert_eq!(stored_config.capabilities, config.capabilities);
     }
 }

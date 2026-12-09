@@ -79,9 +79,12 @@ pub async fn router<F: FileStore + 'static>(
             routing::post(restore_session::<F>),
         )
         .route("/sessions/{session}/instances", routing::post(add_instance))
-        .route("/instances/{instance}", routing::delete(delete_instance))
         .route(
-            "/instances/{instance}/codex_harness",
+            "/sessions/{session}/instances/{instance}",
+            routing::delete(delete_instance),
+        )
+        .route(
+            "/sessions/{session}/instances/{instance}/codex_harness",
             routing::put(configure_codex_harness),
         )
         .with_state(CoordinatorRoutesState {

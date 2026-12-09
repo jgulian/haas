@@ -20,13 +20,8 @@ pub(crate) struct SendMessageListener {
 }
 
 impl SendMessageListener {
-    /// A listener on the requests of the session `agent` is an instance of.
-    pub(crate) async fn new(pool: &PgPool, agent: i64) -> SendMessageListener {
-        let session = sqlx::query_scalar("SELECT session FROM instances WHERE id = $1")
-            .bind(agent)
-            .fetch_one(pool)
-            .await
-            .expect("Postgres is reachable and a running agent is an instance");
+    /// A listener on `session`'s requests.
+    pub(crate) async fn new(pool: &PgPool, session: i64) -> SendMessageListener {
         let mut listener = PgListener::connect_with(pool)
             .await
             .expect("Postgres is reachable");

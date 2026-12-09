@@ -9,7 +9,10 @@ use rmpv::Value;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::{Capability, CapabilityAddress, CapabilityMessage, Control, Machine, MessageTarget};
+use crate::{
+    Capability, CapabilityAddress, CapabilityMessage, Control, Machine, MessageTarget,
+    SessionInstance,
+};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::shell::{CommandOutput, GuestCommand};
 use domain::{Domain, DomainMetadata, DomainState, DriveError, Fault, PROGRAMS};
@@ -339,9 +342,16 @@ async fn reading_a_file_the_drive_doesnt_have_is_not_found<D: Domain>(
 async fn an_added_capability_s_program_echoes_the_host<D: Domain>(specification: D::Specification) {
     let scratch = testing::scratch();
     let machine = Arc::new(
-        Machine::<D>::create(MACHINE_ID, specification, scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: MACHINE_ID,
+            },
+            specification,
+            scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
     machine.add_capability::<Echo>(Value::Nil).await.unwrap();
     machine.boot(SystemTime::now()).await.unwrap();
@@ -375,9 +385,16 @@ async fn a_message_sent_before_a_checkpoint_is_echoed_first_after_a_restore<D: D
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
     let machine = Arc::new(
-        Machine::<D>::create(MACHINE_ID, specification.clone(), scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: MACHINE_ID,
+            },
+            specification.clone(),
+            scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
     machine.add_capability::<Echo>(Value::Nil).await.unwrap();
     let sent = machine.get_capability::<Echo>().await.unwrap().sent.clone();
@@ -421,7 +438,10 @@ async fn a_message_sent_before_a_checkpoint_is_echoed_first_after_a_restore<D: D
     let restored = testing::scratch();
     let machine = Arc::new(
         Machine::<D>::restore(
-            MACHINE_ID,
+            SessionInstance {
+                session: 1,
+                id: MACHINE_ID,
+            },
             specification,
             &save,
             "first",
@@ -456,9 +476,16 @@ async fn a_resumed_guest_s_clock_reads_the_time_it_resumed_at<D: Domain>(
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
     let machine = Arc::new(
-        Machine::<D>::create(MACHINE_ID, specification, scratch.path())
-            .await
-            .unwrap(),
+        Machine::<D>::create(
+            SessionInstance {
+                session: 1,
+                id: MACHINE_ID,
+            },
+            specification,
+            scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
     machine.add_capability::<Echo>(Value::Nil).await.unwrap();
     machine.boot(SystemTime::now()).await.unwrap();

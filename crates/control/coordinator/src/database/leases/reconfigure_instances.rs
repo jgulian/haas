@@ -11,8 +11,6 @@ pub enum ReconfigureError {
     InstanceNotFound,
     /// An instance was listed more than once.
     InstanceRepeated,
-    /// The instances aren't all in one session.
-    DifferentSessions,
     /// The instances' session was Unfrozen, so its VMs may be on, either when
     /// the capabilities were read or when the new ones were to be stored.
     SessionUnfrozen,
@@ -21,8 +19,8 @@ pub enum ReconfigureError {
     ConfigurationChanged,
 }
 
-/// Replaces the capabilities of `instances`, which are in one session, with
-/// what `reconfigure` makes of their current ones, both in the order of
+/// Replaces the capabilities of `session`'s `instances` with what
+/// `reconfigure` makes of their current ones, both in the order of
 /// `instances`. The new capabilities are stored together or not at all, and
 /// only if the session is Frozen both before and after `reconfigure` runs and
 /// the configurations `reconfigure` was given are still the stored ones,
@@ -34,15 +32,16 @@ pub enum ReconfigureError {
 /// they are.
 pub(crate) async fn reconfigure_instances<const N: usize>(
     pool: &PgPool,
+    session: i64,
     instances: [i64; N],
     reconfigure: impl FnOnce([CapabilitiesConfig; N]) -> [CapabilitiesConfig; N],
 ) -> Result<(), ReconfigureError> {
-    let given = frozen_instance_configs(pool, instances).await?;
+    let given = frozen_instance_configs(pool, session, instances).await?;
     let reconfigured = reconfigure(given.clone().map(|config| config.capabilities));
 
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
-    let stored = frozen_instance_configs(&mut *transaction, instances).await?;
+    let stored = frozen_instance_configs(&mut *transaction, session, instances).await?;
     if stored != given {
         return Err(ReconfigureError::ConfigurationChanged);
     }
@@ -53,7 +52,8 @@ pub(crate) async fn reconfigure_instances<const N: usize>(
             capabilities,
         };
 
-        query("UPDATE instances SET config = $2 WHERE id = $1")
+        query("UPDATE instances SET config = $3 WHERE session = $1 AND id = $2")
+            .bind(session)
             .bind(instance)
             .bind(Json(config))
             .execute(&mut *transaction)
@@ -67,25 +67,27 @@ pub(crate) async fn reconfigure_instances<const N: usize>(
 }
 
 /// The stored configurations of `instances`, in their order, which are distinct
-/// instances of one Frozen session. The session and the instances stay locked
+/// instances of the Frozen `session`. The session and the instances stay locked
 /// until `executor`'s transaction ends, so inside one the session stays Frozen
 /// and the configurations stay the stored ones.
 async fn frozen_instance_configs<const N: usize>(
     executor: impl PgExecutor<'_>,
+    session: i64,
     instances: [i64; N],
 ) -> Result<[InstanceConfig; N], ReconfigureError> {
     if HashSet::from(instances).len() != N {
         return Err(ReconfigureError::InstanceRepeated);
     }
 
-    let rows: Vec<(i64, i64, bool, Json<InstanceConfig>)> = query_as(
-        "SELECT instance.id, session.id, session.frozen, instance.config
+    let rows: Vec<(i64, bool, Json<InstanceConfig>)> = query_as(
+        "SELECT instance.id, session.frozen, instance.config
          FROM sessions AS session
          JOIN instances AS instance ON instance.session = session.id
-         WHERE instance.id = ANY($1)
+         WHERE session.id = $1 AND instance.id = ANY($2)
          ORDER BY instance.id
          FOR UPDATE OF session, instance",
     )
+    .bind(session)
     .bind(instances.as_slice())
     .fetch_all(executor)
     .await
@@ -95,18 +97,13 @@ async fn frozen_instance_configs<const N: usize>(
         return Err(ReconfigureError::InstanceNotFound);
     }
 
-    let sessions: HashSet<i64> = rows.iter().map(|(_, session, _, _)| *session).collect();
-    if sessions.len() > 1 {
-        return Err(ReconfigureError::DifferentSessions);
-    }
-
-    if rows.iter().any(|(_, _, frozen, _)| !frozen) {
+    if rows.iter().any(|(_, frozen, _)| !frozen) {
         return Err(ReconfigureError::SessionUnfrozen);
     }
 
     let mut configs: HashMap<i64, InstanceConfig> = rows
         .into_iter()
-        .map(|(instance, _, _, Json(config))| (instance, config))
+        .map(|(instance, _, Json(config))| (instance, config))
         .collect();
 
     Ok(instances.map(|instance| {
@@ -121,44 +118,12 @@ mod tests {
     use std::path::PathBuf;
 
     use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
+    use machine::SessionInstance;
     use network_relay::NetworkRelayConfig;
     use sqlx::PgPool;
 
-    use super::ReconfigureError;
     use crate::database::{leases, reads};
     use testing::TestDatabase;
-
-    #[tokio::test]
-    async fn reconfiguring_instances_of_different_sessions_is_rejected() {
-        // Setup
-        let test_database = TestDatabase::create().await;
-        let pool = PgPool::connect_with(test_database.connect_options.clone())
-            .await
-            .unwrap();
-        crate::database::create_tables(&pool).await;
-        let config = InstanceConfig {
-            vm: VmConfig::Firecracker {
-                image: PathBuf::from("/images/alpine-firecracker"),
-            },
-            capabilities: CapabilitiesConfig::default(),
-        };
-        let session = leases::add_session(&pool).await;
-        let instance = leases::add_instance(&pool, session, &config).await.unwrap();
-        let other_session = leases::add_session(&pool).await;
-        let other_instance = leases::add_instance(&pool, other_session, &config)
-            .await
-            .unwrap();
-
-        // Execution
-        let reconfigured =
-            super::reconfigure_instances(&pool, [instance, other_instance], |capabilities| {
-                capabilities
-            })
-            .await;
-
-        // Checks
-        assert_eq!(reconfigured, Err(ReconfigureError::DifferentSessions));
-    }
 
     #[tokio::test]
     async fn reconfiguring_instances_stores_the_capabilities_the_closure_returns() {
@@ -179,18 +144,26 @@ mod tests {
         let instance = leases::add_instance(&pool, session, &config).await.unwrap();
 
         // Execution
-        let reconfigured = super::reconfigure_instances(&pool, [instance], |[capabilities]| {
-            [CapabilitiesConfig {
-                network_relay: Some(NetworkRelayConfig::default()),
-                ..capabilities
-            }]
-        })
-        .await;
+        let reconfigured =
+            super::reconfigure_instances(&pool, session, [instance], |[capabilities]| {
+                [CapabilitiesConfig {
+                    network_relay: Some(NetworkRelayConfig::default()),
+                    ..capabilities
+                }]
+            })
+            .await;
 
         // Checks
         assert_eq!(reconfigured, Ok(()));
         assert_eq!(
-            reads::instance_config(&pool, instance).await,
+            reads::instance_config(
+                &pool,
+                SessionInstance {
+                    session,
+                    id: instance as usize
+                }
+            )
+            .await,
             InstanceConfig {
                 vm,
                 capabilities: CapabilitiesConfig {

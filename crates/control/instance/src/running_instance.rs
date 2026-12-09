@@ -3,6 +3,7 @@ use std::sync::Arc;
 use coordinator::{InstanceCommand, InstanceHandle};
 use file_store::FileStore;
 use instance_config::InstanceConfig;
+use machine::SessionInstance;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -19,10 +20,10 @@ pub(crate) struct RunningInstance {
 }
 
 impl RunningInstance {
-    /// Spawns a task that creates or restores `instance_id`, reaches `barrier`
+    /// Spawns a task that creates or restores `instance`, reaches `barrier`
     /// once that is done, and processes commands forwarded to it.
     pub(crate) fn spawn<F: FileStore + 'static>(
-        instance_id: usize,
+        instance: SessionInstance,
         config: InstanceConfig,
         checkpoint_root: Option<String>,
         handle: InstanceHandle,
@@ -31,7 +32,7 @@ impl RunningInstance {
     ) -> RunningInstance {
         let (commands, receiver) = mpsc::unbounded_channel();
         let task = tokio::spawn(run_instance(
-            instance_id,
+            instance,
             config,
             checkpoint_root,
             handle,
@@ -49,11 +50,11 @@ impl RunningInstance {
 
     /// Starts running the instance, creating a stop channel that pauses it on
     /// the next control command.
-    pub(crate) fn run(&mut self, instance_id: usize, command: InstanceCommand) {
+    pub(crate) fn run(&mut self, instance: SessionInstance, command: InstanceCommand) {
         let (stop_tx, stop_rx) = oneshot::channel();
         assert!(
             self.stop.replace(stop_tx).is_none(),
-            "Instance {instance_id} is not already running"
+            "Instance {instance:?} is not already running"
         );
         let _ = self.commands.send((command, Some(stop_rx)));
     }
@@ -87,7 +88,7 @@ impl RunningInstance {
 /// fault, through [`InstanceHandle::request_checkpoint`], and the task saves
 /// the instance into it when told to.
 async fn run_instance<F: FileStore>(
-    instance_id: usize,
+    session_instance: SessionInstance,
     config: InstanceConfig,
     checkpoint_root: Option<String>,
     handle: InstanceHandle,
@@ -97,14 +98,14 @@ async fn run_instance<F: FileStore>(
 ) {
     let started = match checkpoint_root {
         Some(checkpoint_root) => {
-            Instance::restore(instance_id, config, &checkpoint_root, &*file_store).await
+            Instance::restore(session_instance, config, &checkpoint_root, &*file_store).await
         }
-        None => Instance::create(instance_id, config).await,
+        None => Instance::create(session_instance, config).await,
     };
     let mut instance = match started {
         Ok(instance) => instance,
         Err(fault) => {
-            warn!("Instance {instance_id} can't start: {fault:?}");
+            warn!("Instance {session_instance:?} can't start: {fault:?}");
             handle.barrier_failed(format!("{fault:?}"));
             return;
         }
@@ -120,7 +121,7 @@ async fn run_instance<F: FileStore>(
             } => {
                 let stop = stop.expect("Run command carries a stop receiver");
                 if let Err(fault) = instance.run(&handle, resume_at, checkpoint, stop).await {
-                    warn!("Instance {instance_id} faulted while running: {fault:?}");
+                    warn!("Instance {session_instance:?} faulted while running: {fault:?}");
                     handle.request_checkpoint(true, Some(format!("{fault:?}")));
                 }
             }
@@ -135,14 +136,14 @@ async fn run_instance<F: FileStore>(
                 {
                     Ok(time) => handle.barrier_reached(barrier, Some(time)),
                     Err(fault) => {
-                        warn!("Instance {instance_id} can't be saved: {fault:?}");
+                        warn!("Instance {session_instance:?} can't be saved: {fault:?}");
                         handle.barrier_failed(format!("{fault:?}"));
                         return;
                     }
                 }
             }
             InstanceCommand::Start { .. } | InstanceCommand::Stop { .. } => {
-                panic!("Instance {instance_id} task only receives Run and PauseAndSave")
+                panic!("Instance {session_instance:?} task only receives Run and PauseAndSave")
             }
         }
     }

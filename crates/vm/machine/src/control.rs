@@ -31,8 +31,8 @@ impl DerefMut for DriveGuard {
 
 #[async_trait]
 pub(crate) trait MachineControl: Send + Sync {
-    /// The machine's ID, which is its instance's.
-    fn id(&self) -> usize;
+    /// The instance the machine runs as.
+    fn instance(&self) -> SessionInstance;
 
     fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange);
 
@@ -50,7 +50,7 @@ pub(crate) trait MachineControl: Send + Sync {
 /// `D`, creating a reference cycle, or contending with async VM calls on
 /// [`MachineState`].
 pub(crate) struct MachineStateHandle<D: Domain> {
-    pub(crate) id: usize,
+    pub(crate) instance: SessionInstance,
     pub(crate) state: Arc<Mutex<MachineState<D>>>,
     pub(crate) checkpoint_requests_sender: mpsc::UnboundedSender<CheckpointRequest>,
     pub(crate) to_guest: StdMutex<CheckpointedSender<(String, Value)>>,
@@ -59,8 +59,8 @@ pub(crate) struct MachineStateHandle<D: Domain> {
 
 #[async_trait]
 impl<D: Domain> MachineControl for MachineStateHandle<D> {
-    fn id(&self) -> usize {
-        self.id
+    fn instance(&self) -> SessionInstance {
+        self.instance
     }
 
     fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange) {
@@ -77,7 +77,7 @@ impl<D: Domain> MachineControl for MachineStateHandle<D> {
             }
             MessageTarget::Capability(to) => {
                 let from = CapabilityAddress {
-                    machine: self.id,
+                    machine: self.instance.id,
                     name: capability.to_owned(),
                 };
                 self.outgoing_capability_messages_sender
@@ -148,9 +148,10 @@ impl Control {
             .expect("Machine is alive when using Control")
     }
 
-    /// The ID of the capability's machine, which is its instance's.
-    pub fn machine(&self) -> usize {
-        self.state().id()
+    /// The instance the capability's machine runs as, whose ID names the
+    /// machine in capability addresses.
+    pub fn instance(&self) -> SessionInstance {
+        self.state().instance()
     }
 
     pub fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange) {
@@ -194,6 +195,15 @@ pub struct CheckpointRequest {
 pub enum MessageTarget {
     Channel(String),
     Capability(CapabilityAddress),
+}
+
+/// An instance of a session. Its `id` is unique only within its session,
+/// where it alone names the instance, as [`CapabilityAddress::machine`] does,
+/// so outside its session the instance is named by both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SessionInstance {
+    pub session: i64,
+    pub id: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -21,7 +21,7 @@ class Client:
 
     def add_instance(self, session: int, vm: dict[str, Any]) -> int:
         """Adds an instance running `vm`, the API's `VmConfig` JSON, to the frozen `session`.
-        Returns the instance's ID."""
+        Returns the instance's ID, which is unique only within `session`."""
         response = self._http.post(
             f"/coordinator/sessions/{session}/instances", json=vm
         )
@@ -29,20 +29,22 @@ class Client:
         return response.json()["instance"]
 
     def configure_codex_harness(
-        self, agent: int, workspace: int, harness: dict[str, Any]
+        self, session: int, agent: int, workspace: int, harness: dict[str, Any]
     ) -> None:
-        """Gives the frozen session of the instances `agent` and `workspace` a Codex harness:
-        `agent` runs the agent and `workspace` runs its commands. `harness` is the API's
-        `CodexHarness` JSON. Sending it again changes nothing."""
+        """Gives the frozen `session` a Codex harness: its instance `agent` runs the agent and its
+        instance `workspace` runs its commands. `harness` is the API's `CodexHarness` JSON. Sending
+        it again changes nothing."""
         response = self._http.put(
-            f"/coordinator/instances/{agent}/codex_harness",
+            f"/coordinator/sessions/{session}/instances/{agent}/codex_harness",
             json={"workspace": workspace, "harness": harness},
         )
         response.raise_for_status()
 
-    def delete_instance(self, instance: int) -> None:
-        """Deletes `instance` from its session, which is frozen."""
-        response = self._http.delete(f"/coordinator/instances/{instance}")
+    def delete_instance(self, session: int, instance: int) -> None:
+        """Deletes `instance` from the frozen `session`."""
+        response = self._http.delete(
+            f"/coordinator/sessions/{session}/instances/{instance}"
+        )
         response.raise_for_status()
 
     def freeze(self, session: int) -> None:

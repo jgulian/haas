@@ -1,11 +1,17 @@
-use sqlx::{PgPool, query, query_scalar};
+use machine::SessionInstance;
+use sqlx::{PgPool, query};
 
 use super::{EndReason, NOTIFY_FREE_LEASE};
 
 /// Ends `instance`'s lease if `fence` is still its fence. An instance that ends
 /// with an error also abandons its session's taking checkpoint, since its part
 /// of it will never come.
-pub(crate) async fn end_lease(pool: &PgPool, instance: i64, fence: i64, reason: &EndReason) {
+pub(crate) async fn end_lease(
+    pool: &PgPool,
+    instance: SessionInstance,
+    fence: i64,
+    reason: &EndReason,
+) {
     let ended_reason = match reason {
         EndReason::CouldNotStart(error) | EndReason::Faulted(error) => Some(error.as_str()),
         EndReason::Frozen | EndReason::Restored | EndReason::Lost => None,
@@ -13,29 +19,29 @@ pub(crate) async fn end_lease(pool: &PgPool, instance: i64, fence: i64, reason: 
 
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
-    let session: Option<i64> = query_scalar(
+    let ended = query(
         "UPDATE instances
-         SET worker = NULL, lease_expires_at = NULL, ended_reason = $3
-         WHERE id = $1 AND fence = $2
-         RETURNING session",
+         SET worker = NULL, lease_expires_at = NULL, ended_reason = $4
+         WHERE session = $1 AND id = $2 AND fence = $3",
     )
-    .bind(instance)
+    .bind(instance.session)
+    .bind(instance.id as i64)
     .bind(fence)
     .bind(ended_reason)
-    .fetch_optional(&mut *transaction)
+    .execute(&mut *transaction)
     .await
     .expect("Postgres is reachable");
 
-    let Some(session) = session else {
+    if ended.rows_affected() == 0 {
         return;
-    };
+    }
 
     if ended_reason.is_some() {
         query(
             "UPDATE checkpoints SET status = 'abandoned'
              WHERE session = $1 AND status = 'taking'",
         )
-        .bind(session)
+        .bind(instance.session)
         .execute(&mut *transaction)
         .await
         .expect("Postgres is reachable");
@@ -86,7 +92,7 @@ mod tests {
         )
         .await;
         let session = leases::add_session(&pool).await;
-        let instance = leases::add_instance(
+        leases::add_instance(
             &pool,
             session,
             &InstanceConfig {
@@ -107,12 +113,13 @@ mod tests {
         let taken = leases::take_lease(&pool, worker).await.unwrap();
 
         // Execution
-        super::end_lease(&pool, instance, taken.fence, &EndReason::Frozen).await;
+        super::end_lease(&pool, taken.instance, taken.fence, &EndReason::Frozen).await;
 
         // Checks
         let instance_worker: Option<i64> =
-            query_scalar("SELECT worker FROM instances WHERE id = $1")
-                .bind(instance)
+            query_scalar("SELECT worker FROM instances WHERE session = $1 AND id = $2")
+                .bind(taken.instance.session)
+                .bind(taken.instance.id as i64)
                 .fetch_one(&pool)
                 .await
                 .unwrap();

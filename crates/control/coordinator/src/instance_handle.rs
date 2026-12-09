@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::SystemTime;
 
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
-use machine::CapabilityMessage;
+use machine::{CapabilityMessage, SessionInstance};
 use tokio::sync::{Mutex, oneshot};
 
 /// Event sent from an [`InstanceHandle`] to the coordinator worker. Each
@@ -13,31 +13,31 @@ use tokio::sync::{Mutex, oneshot};
 #[derive(Clone, Debug, PartialEq)]
 pub enum InstanceEvent {
     RequestCheckpoint {
-        instance_id: usize,
+        instance: SessionInstance,
         fence: i64,
         frozen: bool,
         fault: Option<String>,
     },
     Send {
-        instance_id: usize,
+        instance: SessionInstance,
         fence: i64,
         message: CapabilityMessage,
     },
     BarrierReached {
-        instance_id: usize,
+        instance: SessionInstance,
         fence: i64,
         barrier: i64,
         paused_at: Option<SystemTime>,
     },
     BarrierFailed {
-        instance_id: usize,
+        instance: SessionInstance,
         fence: i64,
         reason: String,
     },
 }
 
 pub struct InstanceHandle {
-    instance_id: usize,
+    instance: SessionInstance,
     /// The fence of the lease this handle was made for, which every event it
     /// sends carries.
     fence: i64,
@@ -47,13 +47,13 @@ pub struct InstanceHandle {
 
 impl InstanceHandle {
     pub(crate) fn new(
-        instance_id: usize,
+        instance: SessionInstance,
         fence: i64,
         events: Arc<StdMutex<CheckpointedSender<InstanceEvent>>>,
         incoming: CheckpointedReceiver<CapabilityMessage>,
     ) -> InstanceHandle {
         InstanceHandle {
-            instance_id,
+            instance,
             fence,
             events,
             incoming: Mutex::new(incoming),
@@ -65,7 +65,7 @@ impl InstanceHandle {
     /// for tests.
     #[cfg(feature = "testing")]
     pub fn testing(
-        instance_id: usize,
+        instance: SessionInstance,
     ) -> (
         InstanceHandle,
         CheckpointedSender<CapabilityMessage>,
@@ -74,7 +74,7 @@ impl InstanceHandle {
         let (events_sender, events) = checkpoint_queue::channel();
         let (incoming_sender, incoming) = checkpoint_queue::channel();
         let handle = InstanceHandle::new(
-            instance_id,
+            instance,
             0,
             Arc::new(StdMutex::new(events_sender)),
             incoming,
@@ -88,7 +88,7 @@ impl InstanceHandle {
             .lock()
             .unwrap()
             .send(InstanceEvent::RequestCheckpoint {
-                instance_id: self.instance_id,
+                instance: self.instance,
                 fence: self.fence,
                 frozen,
                 fault,
@@ -97,7 +97,7 @@ impl InstanceHandle {
 
     pub fn send(&self, message: CapabilityMessage) {
         self.events.lock().unwrap().send(InstanceEvent::Send {
-            instance_id: self.instance_id,
+            instance: self.instance,
             fence: self.fence,
             message,
         });
@@ -111,7 +111,7 @@ impl InstanceHandle {
             .lock()
             .unwrap()
             .send(InstanceEvent::BarrierReached {
-                instance_id: self.instance_id,
+                instance: self.instance,
                 fence: self.fence,
                 barrier,
                 paused_at,
@@ -126,7 +126,7 @@ impl InstanceHandle {
             .lock()
             .unwrap()
             .send(InstanceEvent::BarrierFailed {
-                instance_id: self.instance_id,
+                instance: self.instance,
                 fence: self.fence,
                 reason,
             });

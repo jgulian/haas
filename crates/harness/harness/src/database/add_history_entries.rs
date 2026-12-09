@@ -5,24 +5,28 @@ use sqlx::PgPool;
 use sqlx::types::Json;
 
 use super::HistoryEntry;
+use machine::SessionInstance;
 
 /// Adds `entries` after `agent`'s entries in `history_entries`, one row per
 /// entry in order, and notifies `agent_history_changed` with the agent's
 /// session. Each U+0000 in them is stored as U+FFFD, as [`storable`] makes
 /// them.
-pub(crate) async fn add_history_entries(pool: &PgPool, agent: i64, entries: &[HistoryEntry]) {
+pub(crate) async fn add_history_entries(
+    pool: &PgPool,
+    agent: SessionInstance,
+    entries: &[HistoryEntry],
+) {
     sqlx::query(
-        "WITH agent AS (
-             SELECT id, session FROM instances WHERE id = $1
-         ), added AS (
+        "WITH added AS (
              INSERT INTO history_entries (agent, session, entry)
-             SELECT agent.id, agent.session, entry.value
-             FROM agent, jsonb_array_elements($2) WITH ORDINALITY AS entry
+             SELECT $2, $1, entry.value
+             FROM jsonb_array_elements($3) WITH ORDINALITY AS entry
              ORDER BY entry.ordinality
          )
-         SELECT pg_notify('agent_history_changed', session::TEXT) FROM agent",
+         SELECT pg_notify('agent_history_changed', $1::TEXT)",
     )
-    .bind(agent)
+    .bind(agent.session)
+    .bind(agent.id as i64)
     .bind(Json(storable(entries)))
     .execute(pool)
     .await
@@ -62,6 +66,7 @@ mod tests {
     use sqlx::PgPool;
 
     use crate::database::{self, HistoryEntry};
+    use machine::SessionInstance;
     use open_responses::Item;
     use testing::TestDatabase;
 
@@ -73,13 +78,6 @@ mod tests {
             .await
             .unwrap();
         database::create_tables(&pool).await;
-        sqlx::raw_sql(
-            "CREATE TABLE instances (id BIGINT, session BIGINT);
-             INSERT INTO instances VALUES (2, 1);",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
         let output = |text: &str| -> Item {
             serde_json::from_value(serde_json::json!({
                 "type": "function_call_output",
@@ -95,7 +93,8 @@ mod tests {
         };
 
         // Execution
-        database::add_history_entries(&pool, 2, &[entry(output("a\0b"))]).await;
+        let agent = SessionInstance { session: 1, id: 2 };
+        database::add_history_entries(&pool, agent, &[entry(output("a\0b"))]).await;
 
         // Checks
         assert_eq!(

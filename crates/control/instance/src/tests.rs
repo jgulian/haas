@@ -9,7 +9,7 @@ use coordinator::{
 use file_store::local::LocalFileStore;
 use guest_tools::GuestTools;
 use machine::{
-    CapabilityAddress, CapabilityMessage, TestingAction, TestingCapability,
+    CapabilityAddress, CapabilityMessage, SessionInstance, TestingAction, TestingCapability,
     TestingCapabilityConfig, VmStateChange,
 };
 use qemu::Resources;
@@ -101,7 +101,7 @@ async fn an_instance_can_be_created(vm: VmConfig) {
     client.unfreeze_session(session).await.unwrap();
 
     let InstanceCommand::Start {
-        instance_id,
+        instance: session_instance,
         config,
         checkpoint_root,
         ..
@@ -109,10 +109,16 @@ async fn an_instance_can_be_created(vm: VmConfig) {
     else {
         panic!("Expected Start command for newly added instance");
     };
-    assert_eq!(instance_id, id as usize);
+    assert_eq!(
+        session_instance,
+        SessionInstance {
+            session: session as i64,
+            id: id as usize
+        }
+    );
     assert!(checkpoint_root.is_none());
 
-    let instance = Instance::create(instance_id, config).await.unwrap();
+    let instance = Instance::create(session_instance, config).await.unwrap();
     drop(instance);
 
     drop(commands);
@@ -140,7 +146,7 @@ fn testing_instance_config(vm: VmConfig) -> InstanceConfig {
 async fn request_checkpoint(
     instance: &mut Instance,
     handle: &InstanceHandle,
-    instance_id: usize,
+    session_instance: SessionInstance,
     to_instance: &mut CheckpointedSender<CapabilityMessage>,
     events: &mut CheckpointedReceiver<InstanceEvent>,
     state_change: VmStateChange,
@@ -149,7 +155,7 @@ async fn request_checkpoint(
 ) {
     to_instance.send(CapabilityMessage {
         from: test_address(),
-        to: TestingCapability::address(instance_id),
+        to: TestingCapability::address(session_instance.id),
         value: TestingAction::RequestCheckpoint {
             frozen: false,
             state_change,
@@ -172,7 +178,7 @@ async fn request_checkpoint(
     assert_eq!(
         event,
         Some(InstanceEvent::RequestCheckpoint {
-            instance_id,
+            instance: session_instance,
             fence: 0,
             frozen: false,
             fault: None,
@@ -210,17 +216,17 @@ async fn run_command(
 }
 
 async fn an_instance_can_boot_via_checkpoint_request(vm: VmConfig) {
-    let instance_id = 1;
-    let (handle, mut to_instance, mut events) = InstanceHandle::testing(instance_id);
+    let session_instance = SessionInstance { session: 1, id: 1 };
+    let (handle, mut to_instance, mut events) = InstanceHandle::testing(session_instance);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(instance_id, config).await.unwrap();
+    let mut instance = Instance::create(session_instance, config).await.unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
 
     request_checkpoint(
         &mut instance,
         &handle,
-        instance_id,
+        session_instance,
         &mut to_instance,
         &mut events,
         VmStateChange::Boot,
@@ -235,17 +241,19 @@ async fn an_instance_can_boot_via_checkpoint_request(vm: VmConfig) {
 }
 
 async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
-    let instance_id = 1;
-    let (handle, mut to_instance, mut events) = InstanceHandle::testing(instance_id);
+    let session_instance = SessionInstance { session: 1, id: 1 };
+    let (handle, mut to_instance, mut events) = InstanceHandle::testing(session_instance);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(instance_id, config.clone()).await.unwrap();
+    let mut instance = Instance::create(session_instance, config.clone())
+        .await
+        .unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
 
     request_checkpoint(
         &mut instance,
         &handle,
-        instance_id,
+        session_instance,
         &mut to_instance,
         &mut events,
         VmStateChange::Boot,
@@ -268,8 +276,8 @@ async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
         .unwrap();
     drop(instance);
 
-    let (handle, _to_instance, _events) = InstanceHandle::testing(instance_id);
-    let mut restored = Instance::restore(instance_id, config, "running", &file_store)
+    let (handle, _to_instance, _events) = InstanceHandle::testing(session_instance);
+    let mut restored = Instance::restore(session_instance, config, "running", &file_store)
         .await
         .unwrap();
     let (exit, output) = run_command(&mut restored, &handle, &["cat", "/root/note.txt"]).await;
@@ -278,9 +286,11 @@ async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
 }
 
 async fn a_shutdown_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
-    let instance_id = 1;
+    let session_instance = SessionInstance { session: 1, id: 1 };
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(instance_id, config.clone()).await.unwrap();
+    let mut instance = Instance::create(session_instance, config.clone())
+        .await
+        .unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
 
@@ -290,14 +300,14 @@ async fn a_shutdown_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
         .unwrap();
     drop(instance);
 
-    let (handle, mut to_instance, mut events) = InstanceHandle::testing(instance_id);
-    let mut restored = Instance::restore(instance_id, config, "shutdown", &file_store)
+    let (handle, mut to_instance, mut events) = InstanceHandle::testing(session_instance);
+    let mut restored = Instance::restore(session_instance, config, "shutdown", &file_store)
         .await
         .unwrap();
     request_checkpoint(
         &mut restored,
         &handle,
-        instance_id,
+        session_instance,
         &mut to_instance,
         &mut events,
         VmStateChange::Boot,
@@ -312,17 +322,17 @@ async fn a_shutdown_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
 }
 
 async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
-    let instance_id = 1;
-    let (handle, mut to_instance, mut events) = InstanceHandle::testing(instance_id);
+    let session_instance = SessionInstance { session: 1, id: 1 };
+    let (handle, mut to_instance, mut events) = InstanceHandle::testing(session_instance);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(instance_id, config).await.unwrap();
+    let mut instance = Instance::create(session_instance, config).await.unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
 
     request_checkpoint(
         &mut instance,
         &handle,
-        instance_id,
+        session_instance,
         &mut to_instance,
         &mut events,
         VmStateChange::Boot,
@@ -341,7 +351,7 @@ async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
     request_checkpoint(
         &mut instance,
         &handle,
-        instance_id,
+        session_instance,
         &mut to_instance,
         &mut events,
         VmStateChange::Shutdown,
@@ -353,7 +363,7 @@ async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
     request_checkpoint(
         &mut instance,
         &handle,
-        instance_id,
+        session_instance,
         &mut to_instance,
         &mut events,
         VmStateChange::Boot,
@@ -367,7 +377,7 @@ async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
     request_checkpoint(
         &mut instance,
         &handle,
-        instance_id,
+        session_instance,
         &mut to_instance,
         &mut events,
         VmStateChange::Shutdown,

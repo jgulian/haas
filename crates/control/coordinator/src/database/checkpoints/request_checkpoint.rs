@@ -1,3 +1,4 @@
+use machine::SessionInstance;
 use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
 use crate::database::barriers;
@@ -32,35 +33,36 @@ pub(crate) async fn request_checkpoint(
 
 pub(crate) async fn request_checkpoint_for_lease(
     pool: &PgPool,
-    instance: i64,
+    instance: SessionInstance,
     fence: i64,
     frozen: bool,
     fault: Option<&str>,
 ) -> Option<i64> {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
-    let row: Option<(i64, bool, i64, bool)> = query_as(
+    let row: Option<(bool, i64, bool)> = query_as(
         "SELECT
-             session.id,
              session.frozen,
              instance.fence,
              instance.worker IS NOT NULL AND instance.lease_expires_at > now()
          FROM sessions AS session
          JOIN instances AS instance ON instance.session = session.id
-         WHERE instance.id = $1
+         WHERE session.id = $1 AND instance.id = $2
          FOR UPDATE OF session",
     )
-    .bind(instance)
+    .bind(instance.session)
+    .bind(instance.id as i64)
     .fetch_optional(&mut *transaction)
     .await
     .expect("Postgres is reachable");
 
-    let (session, session_frozen, current_fence, lease_active) = row?;
+    let (session_frozen, current_fence, lease_active) = row?;
     if session_frozen || current_fence != fence || !lease_active {
         return None;
     }
 
-    let checkpoint = upsert_taking_checkpoint(&mut transaction, session, frozen, fault).await;
+    let checkpoint =
+        upsert_taking_checkpoint(&mut transaction, instance.session, frozen, fault).await;
 
     transaction.commit().await.expect("Postgres is reachable");
 

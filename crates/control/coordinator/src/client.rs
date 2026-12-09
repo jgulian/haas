@@ -1,5 +1,6 @@
 use file_store::FileStore;
 use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
+use machine::SessionInstance;
 use sqlx::PgPool;
 
 pub use crate::database::leases::{ReconfigureError, SessionError};
@@ -61,8 +62,9 @@ impl CoordinatorClient {
         .await
     }
 
-    /// Adds an instance running `vm` to `session`. It has no capabilities
-    /// beyond the ones every instance has;
+    /// Adds an instance running `vm` to `session`, and gives its ID, which is
+    /// unique within the session ([`leases::add_instance`]). It has no
+    /// capabilities beyond the ones every instance has;
     /// [`CoordinatorClient::reconfigure_instances`] gives it more.
     pub async fn add_instance(&self, session: u64, vm: VmConfig) -> Result<u64, SessionError> {
         let config = InstanceConfig {
@@ -75,20 +77,26 @@ impl CoordinatorClient {
             .map(|instance| instance as u64)
     }
 
-    /// Replaces the capabilities of `instances` with what `reconfigure` makes
-    /// of their current ones, under the guarantees of
+    /// Replaces the capabilities of `session`'s `instances` with what
+    /// `reconfigure` makes of their current ones, under the guarantees of
     /// [`leases::reconfigure_instances`].
     pub async fn reconfigure_instances<const N: usize>(
         &self,
+        session: u64,
         instances: [u64; N],
         reconfigure: impl FnOnce([CapabilitiesConfig; N]) -> [CapabilitiesConfig; N],
     ) -> Result<(), ReconfigureError> {
         let instances = instances.map(|instance| instance as i64);
 
-        leases::reconfigure_instances(&self.pool, instances, reconfigure).await
+        leases::reconfigure_instances(&self.pool, session as i64, instances, reconfigure).await
     }
 
-    pub async fn delete_instance(&self, instance: u64) -> Result<(), SessionError> {
-        leases::delete_instance(&self.pool, instance as i64).await
+    pub async fn delete_instance(&self, session: u64, instance: u64) -> Result<(), SessionError> {
+        let instance = SessionInstance {
+            session: session as i64,
+            id: instance as usize,
+        };
+
+        leases::delete_instance(&self.pool, instance).await
     }
 }

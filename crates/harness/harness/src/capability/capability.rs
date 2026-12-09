@@ -97,7 +97,7 @@ impl<T: ModelTranslator> HarnessCapability<T> {
     /// The address of the harness capability on `control`'s machine.
     fn address(control: &Control) -> CapabilityAddress {
         CapabilityAddress {
-            machine: control.machine(),
+            machine: control.instance().id,
             name: <Self as Capability>::name().to_owned(),
         }
     }
@@ -116,9 +116,9 @@ impl<T: ModelTranslator> HarnessCapability<T> {
     }
 
     /// Makes `effect`. The history it changes is that of the agent on this
-    /// capability's machine.
+    /// capability's machine, the instance it runs as ([`Control::instance`]).
     async fn make(&self, effect: HarnessEffect) {
-        let agent_instance = self.control.machine() as i64;
+        let agent = self.control.instance();
         match effect {
             HarnessEffect::RequestCheckpoint(change) => {
                 self.control.request_checkpoint(false, change);
@@ -141,11 +141,10 @@ impl<T: ModelTranslator> HarnessCapability<T> {
                         item,
                     })
                     .collect();
-                database::add_history_entries(&database(), agent_instance, &entries).await;
+                database::add_history_entries(&database(), agent, &entries).await;
             }
             HarnessEffect::CommitHistoryEntries { checkpoint, length } => {
-                database::commit_history_entries(&database(), agent_instance, checkpoint, length)
-                    .await;
+                database::commit_history_entries(&database(), agent, checkpoint, length).await;
             }
         }
     }
@@ -381,7 +380,7 @@ async fn read_requests(
 ) {
     let pool = database();
     database::create_tables(&pool).await;
-    let mut requests = SendMessageListener::new(&pool, control.machine() as i64).await;
+    let mut requests = SendMessageListener::new(&pool, control.instance().session).await;
 
     loop {
         let after = reading_after

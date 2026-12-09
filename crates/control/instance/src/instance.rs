@@ -18,7 +18,7 @@ use harness::{HarnessCapability, OpenResponsesTranslator};
 use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
 #[cfg(feature = "testing")]
 use machine::{Capability, Control, TestingCapability};
-use machine::{Machine, VmStateChange};
+use machine::{Machine, SessionInstance, VmStateChange};
 use network_relay::NetworkRelay;
 use qemu::{QemuSpecification, QemuVm};
 
@@ -36,15 +36,18 @@ pub struct Instance {
 }
 
 impl Instance {
-    /// Creates an instance for `config` with all configured capabilities
+    /// Creates `instance` for `config` with all configured capabilities
     /// prepared, starting in [`LifecycleState::Shutdown`].
-    pub async fn create(id: usize, config: InstanceConfig) -> Result<Instance, Fault> {
+    pub async fn create(
+        instance: SessionInstance,
+        config: InstanceConfig,
+    ) -> Result<Instance, Fault> {
         let directory = tempfile::tempdir().expect("A temporary directory can be made");
         let machine = match &config.vm {
             VmConfig::Qemu { image, resources } => {
                 let specification = QemuSpecification::new(image.clone(), *resources);
                 let machine =
-                    Machine::<QemuVm>::create(id, specification, directory.path()).await?;
+                    Machine::<QemuVm>::create(instance, specification, directory.path()).await?;
                 add_capabilities(&machine, &config.capabilities).await?;
 
                 InstanceMachine::Qemu(machine)
@@ -52,7 +55,8 @@ impl Instance {
             VmConfig::Firecracker { image } => {
                 let specification = FirecrackerSpecification::new(image.clone());
                 let machine =
-                    Machine::<FirecrackerVm>::create(id, specification, directory.path()).await?;
+                    Machine::<FirecrackerVm>::create(instance, specification, directory.path())
+                        .await?;
                 add_capabilities(&machine, &config.capabilities).await?;
 
                 InstanceMachine::Firecracker(machine)
@@ -66,10 +70,10 @@ impl Instance {
         })
     }
 
-    /// Restores an instance from `remote_checkpoint_root` in `file_store`,
+    /// Restores `instance` from `remote_checkpoint_root` in `file_store`,
     /// verifying that the saved [`InstanceConfig`] matches `config`.
     pub async fn restore(
-        id: usize,
+        instance: SessionInstance,
         config: InstanceConfig,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
@@ -84,7 +88,7 @@ impl Instance {
             (VmConfig::Qemu { image, resources }, MachineCheckpoint::Qemu(machine_save)) => {
                 let specification = QemuSpecification::new(image.clone(), *resources);
                 let machine = Machine::<QemuVm>::restore(
-                    id,
+                    instance,
                     specification,
                     machine_save,
                     remote_checkpoint_root,
@@ -99,7 +103,7 @@ impl Instance {
             (VmConfig::Firecracker { image }, MachineCheckpoint::Firecracker(machine_save)) => {
                 let specification = FirecrackerSpecification::new(image.clone());
                 let machine = Machine::<FirecrackerVm>::restore(
-                    id,
+                    instance,
                     specification,
                     machine_save,
                     remote_checkpoint_root,

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use coordinator::{InstanceCommand, WorkerConfig, register_worker};
 use domain::Fault;
 use file_store::FileStore;
+use machine::SessionInstance;
 use sqlx::PgPool;
 
 use crate::running_instance::RunningInstance;
@@ -16,43 +17,43 @@ pub async fn manage<F: FileStore + 'static>(
     config: WorkerConfig,
 ) -> Result<(), Fault> {
     let (mut commands, worker_task) = register_worker(pool, config).await;
-    let mut instances: HashMap<usize, RunningInstance> = HashMap::new();
+    let mut instances: HashMap<SessionInstance, RunningInstance> = HashMap::new();
 
     while let Some(command) = commands.recv().await {
         match command {
             InstanceCommand::Start {
-                instance_id,
+                instance,
                 config,
                 checkpoint_root,
                 handle,
                 barrier,
             } => {
                 let running = RunningInstance::spawn(
-                    instance_id,
+                    instance,
                     config,
                     checkpoint_root,
                     handle,
                     barrier,
                     Arc::clone(&file_store),
                 );
-                let previous = instances.insert(instance_id, running);
-                assert!(previous.is_none(), "Instance {instance_id} is started once");
+                let previous = instances.insert(instance, running);
+                assert!(previous.is_none(), "Instance {instance:?} is started once");
             }
-            InstanceCommand::Run { instance_id, .. } => {
-                let instance = instances
-                    .get_mut(&instance_id)
-                    .unwrap_or_else(|| panic!("Run targets started instance {instance_id}"));
-                instance.run(instance_id, command);
+            InstanceCommand::Run { instance, .. } => {
+                let running = instances
+                    .get_mut(&instance)
+                    .unwrap_or_else(|| panic!("Run targets started instance {instance:?}"));
+                running.run(instance, command);
             }
-            InstanceCommand::PauseAndSave { instance_id, .. } => {
-                let instance = instances.get_mut(&instance_id).unwrap_or_else(|| {
-                    panic!("PauseAndSave targets started instance {instance_id}")
+            InstanceCommand::PauseAndSave { instance, .. } => {
+                let running = instances.get_mut(&instance).unwrap_or_else(|| {
+                    panic!("PauseAndSave targets started instance {instance:?}")
                 });
-                instance.pause_and_save(command);
+                running.pause_and_save(command);
             }
-            InstanceCommand::Stop { instance_id } => {
-                if let Some(instance) = instances.remove(&instance_id) {
-                    instance.stop().await;
+            InstanceCommand::Stop { instance } => {
+                if let Some(running) = instances.remove(&instance) {
+                    running.stop().await;
                 }
             }
         }

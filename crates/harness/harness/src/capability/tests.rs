@@ -18,7 +18,7 @@ use crate::{
 use domain::Fault;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use guest_tools::{GuestTools, GuestToolsConfig};
-use machine::Machine;
+use machine::{Machine, SessionInstance};
 
 const MACHINE_ID: usize = 1;
 
@@ -35,9 +35,16 @@ impl HarnessTestMachine {
         let scratch = testing::scratch();
         let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
         let machine = Arc::new(
-            Machine::<FirecrackerVm>::create(MACHINE_ID, specification, scratch.path())
-                .await
-                .unwrap(),
+            Machine::<FirecrackerVm>::create(
+                SessionInstance {
+                    session: 1,
+                    id: MACHINE_ID,
+                },
+                specification,
+                scratch.path(),
+            )
+            .await
+            .unwrap(),
         );
         machine
             .add_capability::<GuestTools>(GuestToolsConfig.into())

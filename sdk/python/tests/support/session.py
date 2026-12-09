@@ -32,6 +32,7 @@ def start_session(
         session, {"Firecracker": {"image": str(image("alpine-firecracker"))}}
     )
     haas.configure_codex_harness(
+        session,
         agent,
         workspace,
         {

@@ -17,7 +17,7 @@ use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use harness::{
     HarnessCapability, HarnessConfiguration, ModelCallFailure, ModelRequestHandler, UserMessage,
 };
-use machine::{Capability, CapabilityAddress, CapabilityMessage, Machine};
+use machine::{Capability, CapabilityAddress, CapabilityMessage, Machine, SessionInstance};
 
 const MACHINE_ID: usize = 1;
 
@@ -69,9 +69,16 @@ async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
     let scratch = testing::scratch();
     let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
     let machine = Arc::new(
-        Machine::<FirecrackerVm>::create(MACHINE_ID, specification, scratch.path())
-            .await
-            .unwrap(),
+        Machine::<FirecrackerVm>::create(
+            SessionInstance {
+                session: 1,
+                id: MACHINE_ID,
+            },
+            specification,
+            scratch.path(),
+        )
+        .await
+        .unwrap(),
     );
     machine
         .add_capability::<HarnessCapability<CodexModelTranslator>>(harness_config.into())

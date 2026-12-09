@@ -70,6 +70,7 @@ def run_agent(
         session, {"Firecracker": {"image": str(IMAGES / "alpine-firecracker")}}
     )
     haas.configure_codex_harness(
+        session,
         agent,
         workspace,
         {

@@ -10,8 +10,8 @@
   - `unfreeze_session(session)`
   - `restore_session(file_store, session, from_session, checkpoint)`
   - `add_instance(session, vm)`
-  - `reconfigure_instances(instances: [instance; N], reconfigure: FnOnce([CapabilitiesConfig; N]) -> [CapabilitiesConfig; N])`
-  - `delete_instance(instance)`
+  - `reconfigure_instances(session, instances: [instance; N], reconfigure: FnOnce([CapabilitiesConfig; N]) -> [CapabilitiesConfig; N])`
+  - `delete_instance(session, instance)`
 - **Worker lifecycle:**
   - `register_worker(pool, WorkerConfig)`
 - **Instance -> Coordinator (`InstanceHandle` + command replies):**
@@ -22,12 +22,12 @@
 
 ### Coming OUT of `coordinator`
 - **Coordinator -> Instance (`InstanceCommand`):**
-  - `Start { instance_id, config, checkpoint_root, handle, barrier }`
-  - `Run { instance_id, resume_at, checkpoint }` (`checkpoint` is the session's latest committed
+  - `Start { instance, config, checkpoint_root, handle, barrier }`
+  - `Run { instance, resume_at, checkpoint }` (`checkpoint` is the session's latest committed
     checkpoint, which the instance runs on from, or `None` if it has none; the instance tells its
     capabilities about it through `Capability::checkpoint_complete` before it runs)
-  - `PauseAndSave { instance_id, checkpoint_root, barrier }`
-  - `Stop { instance_id }`
+  - `PauseAndSave { instance, checkpoint_root, barrier }`
+  - `Stop { instance }`
 - **Coordinator -> Instance (`InstanceHandle::receive`):**
   - Incoming `CapabilityMessage` (forwarded from peer tunnels)
 
@@ -99,9 +99,9 @@ stateDiagram-v2
 | `checkpoint_session(session, frozen)` | Session is Unfrozen and its start barrier is complete (the only barrier that may be active is a `Taking` checkpoint's) | API request fails | Bump barrier and mark checkpoint `Taking` (recording `frozen` on the checkpoint; if already `Taking`, overwrite `frozen`) | Tell leases to checkpoint | Always waits on the barrier so concurrent checkpoint requests coalesce cleanly. **Draft:** a request while instances are still starting is rejected instead of killing the starting instances. |
 | `unfreeze_session(session)` | Session is Frozen (not Faulted) | API request fails | Session becomes Unfrozen | Instance available (coordinators take leases and send `Start`) | |
 | `restore_session(session, from_session, checkpoint)` | Session is Frozen (not Faulted) | API request fails | Session's instances and metadata are overridden by the checkpoint configuration | If `from_session` is set and Unfrozen, the session becomes Unfrozen and `Start` commands are sent | **Draft:** restore never clears a fault, so restoring a Faulted session is rejected. Recovering a Faulted session is a later feature. |
-| `add_instance(session, vm)` | Session is Frozen | API request fails | Add instance to session | X | The instance starts with no capabilities; `reconfigure_instances` gives it them. |
-| `reconfigure_instances(instances, reconfigure)` | Instances are distinct and in one session; that session is Frozen both when the capabilities are read and when the new ones are stored, and the stored configurations are still the ones `reconfigure` was given | API request fails | Instances' capabilities become what `reconfigure` returns, all together or not at all | X | The VM configurations never change. No transaction is open while `reconfigure` runs. `reconfigure` must be idempotent. |
-| `delete_instance(instance)` | Session is Frozen | API request fails | Delete instance from session | X | |
+| `add_instance(session, vm)` | Session is Frozen | API request fails | Add instance to session, with the session's next instance ID | X | The instance starts with no capabilities; `reconfigure_instances` gives it them. An instance's ID is unique only within its session, so outside it the instance is named by both. |
+| `reconfigure_instances(session, instances, reconfigure)` | Instances are distinct; their session is Frozen both when the capabilities are read and when the new ones are stored, and the stored configurations are still the ones `reconfigure` was given | API request fails | Instances' capabilities become what `reconfigure` returns, all together or not at all | X | The VM configurations never change. No transaction is open while `reconfigure` runs. `reconfigure` must be idempotent. |
+| `delete_instance(session, instance)` | Session is Frozen | API request fails | Delete instance from session | X | |
 | `register_worker(config)` | Address is not used by another worker | Panic | Add worker to workers table | Spawn the worker's lease renewal task (see `renew_lease`) | |
 | `request_checkpoint(frozen, fault)` | Instance holds an active lease; session's start barrier is complete | No active lease: relinquish instance. Start barrier incomplete: the request is dropped (**Draft, open:** the instance gets no reply, so its guest may wait forever) | Mark a checkpoint requested in the database; if one is already requested / in progress, overwrite `frozen` | Send checkpoint signal | `fault` is only set if it is a fault. |
 | `send(CapabilityMessage)` | Instance holds an active lease | Relinquish instance | Open/cache peer tunnel if not already open | Send message over peer tunnel to target's `receive` | |

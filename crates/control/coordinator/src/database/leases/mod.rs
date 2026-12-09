@@ -13,6 +13,7 @@ mod unfreeze_session;
 use std::time::Duration;
 
 use instance_config::{InstanceConfig, VmConfig};
+use machine::SessionInstance;
 use sqlx::Type;
 
 pub(crate) use add_instance::add_instance;
@@ -66,8 +67,7 @@ impl InstanceKind {
 }
 
 pub(crate) struct TakenLease {
-    pub(crate) instance: i64,
-    pub(crate) session: i64,
+    pub(crate) instance: SessionInstance,
     pub(crate) kind: InstanceKind,
     pub(crate) fence: i64,
     /// The session's barrier when the lease was taken, which the instance
