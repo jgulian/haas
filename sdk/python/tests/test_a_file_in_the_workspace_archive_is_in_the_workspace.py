@@ -2,27 +2,17 @@ import io
 import tarfile
 
 import psycopg
-import pytest
 from support.history import history_items, wait_for_committed_history
+from support.session import start_session
 
 
-@pytest.mark.skip(reason="The API has no workspace archive upload")
 def test_a_file_in_the_workspace_archive_is_in_the_workspace(haas, model, postgres):
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w:gz") as tar:
         notes = tarfile.TarInfo("notes.txt")
         notes.size = len(b"hello\n")
         tar.addfile(notes, io.BytesIO(b"hello\n"))
-    session = haas.create_session(
-        model="open-test-model",
-        model_url=model.url,
-        model_credentials="test",
-        context_window=272_000,
-        memory_gbs=1,
-        cpus=1,
-        disk_gbs=1,
-        workspace_archive=archive.getvalue(),
-    )
+    session = start_session(haas, model, workspace_archive=archive.getvalue())
 
     with psycopg.connect(postgres, autocommit=True) as connection:
         connection.execute("LISTEN agent_history_changed")

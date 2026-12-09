@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use rmpv::Value;
 
 use super::config::ExecServerConfig;
+use super::workspace_archive::WorkspaceArchive;
 use crate::binary;
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault, PROGRAMS};
@@ -24,25 +25,43 @@ const EXEC_SERVER_BINARY_NAME: &str = "codex-exec-server";
 const EXEC_SERVER_BINARY_SHA256: &str =
     "79e4b41b564bc3190146389ecc95d6c05ba2a20d6503e025e5fcafb47db05849";
 
+/// Where on the drive the workspace archive waits, from prepare until the VM's
+/// first boot unpacks it into [`WORKSPACE`] and removes it.
+fn workspace_archive_path() -> PathBuf {
+    Path::new(PROGRAMS).join("workspace.tar.gz")
+}
+
 /// Guest setup capability that installs and starts `codex-exec-server` over
 /// WebSocket.
 pub struct ExecServer {
     control: Control,
+    /// The archive [`Capability::on_prepare`] puts on the drive, which it no
+    /// longer holds once it has.
+    workspace_archive: Option<WorkspaceArchive>,
 }
 
 #[async_trait]
 impl Capability for ExecServer {
     fn load(state: Value, control: Control) -> Self {
-        let _ = ExecServerConfig::from(state);
+        let ExecServerConfig { workspace_archive } = ExecServerConfig::from(state);
 
-        ExecServer { control }
+        ExecServer {
+            control,
+            workspace_archive,
+        }
     }
 
+    /// Saves the archive it still holds: none once it's prepared.
     fn save(&self) -> Value {
-        Value::Nil
+        Value::from(ExecServerConfig {
+            workspace_archive: self.workspace_archive.clone(),
+        })
     }
 
+    /// Puts `codex-exec-server` on the drive, and the workspace archive, if
+    /// there is one, for [`Capability::on_boot`] to unpack.
     fn on_prepare(&mut self) -> Result<(), Fault> {
+        let workspace_archive = self.workspace_archive.take();
         let mut drive = self
             .control
             .drive()
@@ -52,6 +71,9 @@ impl Capability for ExecServer {
                 &Path::new(PROGRAMS).join("exec_server.py"),
                 include_bytes!("exec_server.py"),
             )?;
+            if let Some(WorkspaceArchive(archive)) = &workspace_archive {
+                drive.write(&workspace_archive_path(), archive)?;
+            }
             binary::install(
                 EXEC_SERVER_BINARY_NAME,
                 EXEC_SERVER_BINARY_SHA256,
@@ -67,14 +89,26 @@ impl Capability for ExecServer {
     }
 
     /// Makes [`WORKSPACE`], the directory the agent's commands run in, if it
-    /// isn't there yet, and starts `codex-exec-server`.
+    /// isn't there yet, unpacks the workspace archive into it if the drive
+    /// still holds one, then removes the archive, and starts
+    /// `codex-exec-server`. An archive `tar` can't unpack fails the boot
+    /// with the guest's fault.
     async fn on_boot(&self) -> Result<(), Fault> {
         let mut shell = self
             .control
             .shell()
             .await
             .expect("A machine's shell is available on boot");
-        let make_workspace = GuestCommand::new(&["mkdir", "-p", WORKSPACE]);
+        let workspace_archive = workspace_archive_path();
+        let make_workspace = GuestCommand::new(&[
+            "sh",
+            "-c",
+            r#"mkdir -p "$0" && if [ -e "$1" ]; then tar -xzf "$1" -C "$0" && rm "$1"; fi"#,
+            WORKSPACE,
+            workspace_archive
+                .to_str()
+                .expect("The workspace archive's path is UTF-8"),
+        ]);
         shell.run(&make_workspace).await?.succeeded()?;
         let launch = GuestCommand::new(&[
             "sh",

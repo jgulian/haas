@@ -25,6 +25,7 @@ fn configuring_a_codex_harness_again_changes_nothing() {
             url: "http://model.test".to_owned(),
             credentials: "secret".to_owned(),
         },
+        workspace_archive: None,
     };
     let capabilities = CapabilitiesConfig {
         network_relay: Some(NetworkRelayConfig {
@@ -41,8 +42,8 @@ fn configuring_a_codex_harness_again_changes_nothing() {
     // Execution
     let agent = harness.agent_capabilities(capabilities.clone(), workspace);
     let agent_again = harness.agent_capabilities(agent.clone(), workspace);
-    let workspace_capabilities = CodexHarness::workspace_capabilities(capabilities);
-    let workspace_again = CodexHarness::workspace_capabilities(workspace_capabilities.clone());
+    let workspace_capabilities = harness.workspace_capabilities(capabilities);
+    let workspace_again = harness.workspace_capabilities(workspace_capabilities.clone());
 
     // Checks
     assert_eq!(
@@ -63,6 +64,7 @@ fn a_codex_agent_s_harness_tells_the_workspace_s_exec_server_about_its_turns() {
             url: "http://model.test".to_owned(),
             credentials: "secret".to_owned(),
         },
+        workspace_archive: None,
     };
     let workspace = 2;
 

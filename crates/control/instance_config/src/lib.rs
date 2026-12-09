@@ -1,5 +1,4 @@
 mod codex_harness;
-mod exec_server_enabled;
 
 use std::path::PathBuf;
 
@@ -42,7 +41,6 @@ pub struct CapabilitiesConfig {
     pub network_relay: Option<NetworkRelayConfig>,
     pub harness: Option<HarnessConfiguration>,
     pub codex_app_server: Option<AppServerConfig>,
-    #[serde(with = "exec_server_enabled", default)]
     pub codex_exec_server: Option<ExecServerConfig>,
     #[cfg(feature = "testing")]
     pub testing: Option<TestingCapabilityConfig>,

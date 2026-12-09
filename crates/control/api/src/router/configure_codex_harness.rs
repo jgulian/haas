@@ -31,7 +31,7 @@ pub(super) async fn configure_codex_harness(
             |[agent_capabilities, workspace_capabilities]| {
                 [
                     harness.agent_capabilities(agent_capabilities, workspace as usize),
-                    CodexHarness::workspace_capabilities(workspace_capabilities),
+                    harness.workspace_capabilities(workspace_capabilities),
                 ]
             },
         )

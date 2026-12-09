@@ -4,7 +4,7 @@ mod tests;
 use std::collections::HashMap;
 
 use codex::app_server::AppServerConfig;
-use codex::exec_server::{self, ExecServer, ExecServerConfig};
+use codex::exec_server::{self, ExecServer, ExecServerConfig, WorkspaceArchive};
 use harness::{HarnessConfiguration, McpServer, ModelRequestHandler};
 use machine::{Capability, CapabilityAddress};
 use network_relay::{Match, NetworkRelayConfig, Route};
@@ -28,6 +28,11 @@ pub struct CodexHarness {
     pub mcp_servers: HashMap<String, McpServer>,
     /// Where the agent's model calls go.
     pub model_request_handler: ModelRequestHandler,
+    /// The archive unpacked into the workspace before the agent's first
+    /// command, if there is one.
+    // TODO: we need a better way to pass big data through than just uploading
+    // it, the api and the config need to work together somehow or something.
+    pub workspace_archive: Option<WorkspaceArchive>,
 }
 
 impl CodexHarness {
@@ -74,15 +79,17 @@ impl CodexHarness {
         }
     }
 
-    /// `capabilities` with a Codex harness's workspace on them: the exec server
-    /// the agent's commands run through, and a relay for the agent to reach
-    /// it by, keeping the relay's routes if there is one already. It's
-    /// idempotent: the capabilities it returns come back unchanged when
-    /// given to it again.
-    pub fn workspace_capabilities(capabilities: CapabilitiesConfig) -> CapabilitiesConfig {
+    /// `capabilities` with this harness's workspace on them: the exec server
+    /// the agent's commands run through, with the workspace archive, and a
+    /// relay for the agent to reach it by, keeping the relay's routes if
+    /// there is one already. It's idempotent: the capabilities it returns
+    /// come back unchanged when given to it again.
+    pub fn workspace_capabilities(&self, capabilities: CapabilitiesConfig) -> CapabilitiesConfig {
         CapabilitiesConfig {
             network_relay: Some(capabilities.network_relay.unwrap_or_default()),
-            codex_exec_server: Some(ExecServerConfig),
+            codex_exec_server: Some(ExecServerConfig {
+                workspace_archive: self.workspace_archive.clone(),
+            }),
             ..capabilities
         }
     }
