@@ -83,7 +83,13 @@ def run_agent(
                 }
             },
             "model_request_handler": {
-                "remote": {"url": model.url, "credentials": model.credentials}
+                "remote": {
+                    "url": model.url,
+                    "credentials": model.credentials,
+                    # The free model rate-limits (429, 503), so a failed call is answered 502 for
+                    # the agent to retry, instead of faulting the session.
+                    "on_failure": "bad_gateway",
+                }
             },
             "workspace_archive": None
             if workspace_archive is None

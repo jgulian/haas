@@ -73,8 +73,12 @@ struct Answering {
 enum OwnMessage {
     /// The request reader read this request.
     Request(SendMessageRequest),
-    /// The guest's request `id` was answered with `answer`.
-    Answer { id: u64, answer: GuestAnswer },
+    /// The guest's request `id` was answered with `answer`, or the model call
+    /// it made failed for the reason it gives ([`GuestRequest::answer`]).
+    Answer {
+        id: u64,
+        answer: Result<GuestAnswer, String>,
+    },
 }
 
 impl<T: ModelTranslator> Drop for HarnessCapability<T> {
@@ -168,16 +172,24 @@ impl<T: ModelTranslator> HarnessCapability<T> {
     /// on the boot that made the request, whose
     /// requests [`Capability::on_boot`] forgets. A restored harness can be
     /// passed two answers to one request, the one its save's messages held
-    /// and the one it made again, and gives the first.
-    fn give_answer(&self, id: u64, answer: GuestAnswer) {
-        let answered = self.unanswered.lock().unwrap().remove(&id);
+    /// and the one it made again, and gives the first. When the answer is why
+    /// the request's model call failed, it faults with [`Fault::Model`]
+    /// instead, and the request stays unanswered, so a restore from the
+    /// checkpoint the fault takes makes the call again.
+    fn give_answer(&self, id: u64, answer: Result<GuestAnswer, String>) -> Result<(), Fault> {
         let vm_on = self.control.drive().is_none();
-        if answered.is_some() && vm_on {
-            self.control.send_message(
-                MessageTarget::Channel(CHANNEL_NAME.to_owned()),
-                answer.encode(id),
-            );
+        let mut unanswered = self.unanswered.lock().unwrap();
+        if !vm_on || !unanswered.contains_key(&id) {
+            return Ok(());
         }
+        let answer = answer.map_err(Fault::Model)?;
+        unanswered.remove(&id);
+        self.control.send_message(
+            MessageTarget::Channel(CHANNEL_NAME.to_owned()),
+            answer.encode(id),
+        );
+
+        Ok(())
     }
 }
 
@@ -332,7 +344,7 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
 
         match rmpv::ext::from_value(message).expect("A harness sends itself OwnMessages") {
             OwnMessage::Request(request) => self.handle(HarnessEvent::Request(request)).await,
-            OwnMessage::Answer { id, answer } => self.give_answer(id, answer),
+            OwnMessage::Answer { id, answer } => self.give_answer(id, answer)?,
         }
 
         Ok(())

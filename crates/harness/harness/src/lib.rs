@@ -6,7 +6,7 @@ mod translation;
 
 pub use self::capability::{
     AgentEvent, HarnessCapability, HarnessConfiguration, MCP_PATH, MODEL_PATH, McpServer,
-    ModelRequestHandler, PORT, ROOT_AGENT_THREAD, TurnEvent, WORKSPACE,
+    ModelCallFailure, ModelRequestHandler, PORT, ROOT_AGENT_THREAD, TurnEvent, WORKSPACE,
 };
 pub use self::router::router;
 pub use self::state::{HarnessState, HarnessStateSave, MetadataUpdate, UserMessage};

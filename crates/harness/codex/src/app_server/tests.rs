@@ -14,7 +14,9 @@ use tokio::sync::{mpsc, oneshot};
 use super::messages::ThreadReadResponse;
 use super::{AppServer, AppServerConfig, CodexModelTranslator};
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use harness::{HarnessCapability, HarnessConfiguration, ModelRequestHandler, UserMessage};
+use harness::{
+    HarnessCapability, HarnessConfiguration, ModelCallFailure, ModelRequestHandler, UserMessage,
+};
 use machine::{Capability, CapabilityAddress, CapabilityMessage, Machine};
 
 const MACHINE_ID: usize = 1;
@@ -53,6 +55,7 @@ async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
         model_request_handler: ModelRequestHandler::Remote {
             url: format!("http://{address}/v1/responses"),
             credentials: "model-secret".into(),
+            on_failure: ModelCallFailure::Fault,
         },
         turn_listeners: Vec::new(),
     };

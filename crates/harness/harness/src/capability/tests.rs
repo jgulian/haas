@@ -12,7 +12,9 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::{HarnessCapability, PORT};
-use crate::{HarnessConfiguration, McpServer, ModelRequestHandler, OpenResponsesTranslator};
+use crate::{
+    HarnessConfiguration, McpServer, ModelCallFailure, ModelRequestHandler, OpenResponsesTranslator,
+};
 use domain::Fault;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use guest_tools::{GuestTools, GuestToolsConfig};
@@ -119,6 +121,7 @@ async fn a_guest_s_mcp_request_is_forwarded_to_the_configured_server() {
         model_request_handler: ModelRequestHandler::Remote {
             url: "http://127.0.0.1:1/unused".into(),
             credentials: String::new(),
+            on_failure: ModelCallFailure::Fault,
         },
         turn_listeners: Vec::new(),
     };
@@ -182,6 +185,7 @@ async fn a_guest_s_model_request_is_forwarded_to_the_model_handler() {
         model_request_handler: ModelRequestHandler::Remote {
             url: format!("http://{address}/v1/responses"),
             credentials: "model-secret".into(),
+            on_failure: ModelCallFailure::Fault,
         },
         turn_listeners: Vec::new(),
     };
@@ -209,6 +213,60 @@ async fn a_guest_s_model_request_is_forwarded_to_the_model_handler() {
     assert_eq!(
         request.input,
         Some(open_responses::Input::Text("hello".into()))
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
+async fn a_failed_model_call_faults_the_machine_with_why_it_failed_by_default() {
+    let app = Router::new().route(
+        "/v1/responses",
+        post(|| async { (StatusCode::TOO_MANY_REQUESTS, "slow down") }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = HarnessConfiguration {
+        mcp_servers: HashMap::new(),
+        model_request_handler: ModelRequestHandler::Remote {
+            url: format!("http://{address}/v1/responses"),
+            credentials: String::new(),
+            on_failure: ModelCallFailure::default(),
+        },
+        turn_listeners: Vec::new(),
+    };
+    let mut vm = HarnessTestMachine::start(config).await;
+    let guest_tools = vm.machine.get_capability::<GuestTools>().await.unwrap();
+
+    let body = r#"{"model":"test-model","input":"hello"}"#;
+    let mut calling = tokio::spawn(async move {
+        guest_tools
+            .run(
+                &[
+                    "wget",
+                    "-qO-",
+                    "--header=Content-Type: application/json",
+                    &format!("--post-data={body}"),
+                    &format!("http://127.0.0.1:{PORT}/v1/responses"),
+                ],
+                b"",
+            )
+            .await
+    });
+    let fault = tokio::select! {
+        ran = &mut vm.run_task => ran.unwrap().unwrap_err(),
+        called = &mut calling => panic!("The guest's call was answered: {called:?}"),
+    };
+    calling.abort();
+    vm.machine.shutdown(true).await.unwrap();
+    server.abort();
+
+    assert_eq!(
+        format!("{fault:?}"),
+        r#"Model("The model answered 429 Too Many Requests: slow down")"#
     );
 }
 
@@ -246,6 +304,7 @@ async fn a_machine_stops_and_runs_again_while_its_guest_s_model_call_waits_for_t
         model_request_handler: ModelRequestHandler::Remote {
             url: format!("http://{address}/v1/responses"),
             credentials: String::new(),
+            on_failure: ModelCallFailure::Fault,
         },
         turn_listeners: Vec::new(),
     };

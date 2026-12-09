@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use file_store::local::LocalFileStore;
 use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
 use tokio::net::TcpListener;
+use tracing_subscriber::filter::LevelFilter;
 
 /// Runs haas's services on one Postgres database and one file store.
 #[derive(Parser)]
@@ -109,9 +111,13 @@ async fn run_worker(config: WorkerConfig, pool: &PgPool, file_store: Arc<LocalFi
 }
 
 /// Runs the services the command line names, on the Postgres server and file
-/// store it names.
+/// store it names. The warnings and errors the services log go to stderr.
 #[tokio::main]
 async fn main() {
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_max_level(LevelFilter::WARN)
+        .init();
     let arguments = Arguments::parse();
     let pool = PgPool::connect_with(arguments.postgres_url)
         .await

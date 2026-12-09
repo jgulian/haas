@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use codex::exec_server::ExecServer;
-use harness::{McpServer, ModelRequestHandler};
+use harness::{McpServer, ModelCallFailure, ModelRequestHandler};
 use machine::{Capability, CapabilityAddress};
 use network_relay::{Match, NetworkRelayConfig, Route};
 
@@ -24,6 +24,7 @@ fn configuring_a_codex_harness_again_changes_nothing() {
         model_request_handler: ModelRequestHandler::Remote {
             url: "http://model.test".to_owned(),
             credentials: "secret".to_owned(),
+            on_failure: ModelCallFailure::Fault,
         },
         workspace_archive: None,
     };
@@ -63,6 +64,7 @@ fn a_codex_agent_s_harness_tells_the_workspace_s_exec_server_about_its_turns() {
         model_request_handler: ModelRequestHandler::Remote {
             url: "http://model.test".to_owned(),
             credentials: "secret".to_owned(),
+            on_failure: ModelCallFailure::Fault,
         },
         workspace_archive: None,
     };

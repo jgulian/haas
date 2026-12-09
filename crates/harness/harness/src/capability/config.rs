@@ -22,11 +22,31 @@ pub struct HarnessConfiguration {
     pub turn_listeners: Vec<CapabilityAddress>,
 }
 
-/// Where the agent's model calls go, and the credentials they're sent with.
+/// Where the agent's model calls go, the credentials they're sent with, and
+/// what a failed call does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelRequestHandler {
-    Remote { url: String, credentials: String },
+    Remote {
+        url: String,
+        credentials: String,
+        #[serde(default)]
+        on_failure: ModelCallFailure,
+    },
+}
+
+/// What a model call that fails does: one that can't be sent, whose answer
+/// can't be read, that the model answers with an error status, or whose answer
+/// isn't an Open Responses answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCallFailure {
+    /// The session faults with why the call failed: it takes a frozen
+    /// checkpoint that carries the fault.
+    #[default]
+    Fault,
+    /// The guest is answered 502 Bad Gateway, so the agent can retry the call.
+    BadGateway,
 }
 
 /// A remote MCP server. `credentials`, for a server that takes them, are sent

@@ -139,6 +139,9 @@ pub enum Fault {
     /// A failure of a tunnel to another worker, like its other end closing it.
     Tunnel(&'static str),
     Unsupported(&'static str),
+    /// A model call that failed, with why, as the model's provider said
+    /// where it said anything.
+    Model(String),
 }
 
 pub const PROGRAMS: &str = "/opt/haas";
