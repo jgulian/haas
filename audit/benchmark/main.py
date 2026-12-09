@@ -1,8 +1,10 @@
 """Benchmarks the haas at `HAAS_URL`, whose database is at `HAAS_POSTGRES_URL`, by running a plan,
 from `--plan` or generated from the plan options. Each tenant starts a session and has its
 conversation, sending each message once the agent has answered the last, and sessions are forked
-where the plan says. The agents call the benchmark's own model at 127.0.0.1, which answers as the
-plan says."""
+where the plan says. A session is frozen once its conversation ends, which frees its worker's room
+for the next. The agents call the benchmark's own model at 127.0.0.1, which answers as the plan
+says. The sessions' VMs run the reference images, which `images/<name>/build.sh` builds in
+`target/images/<name>`."""
 
 import argparse
 import json
@@ -16,7 +18,7 @@ from pathlib import Path
 
 import psycopg
 from haas import Client
-from model import Model, message
+from model import Model, message, message_number
 from plan import MAX_SLEEP_SECONDS, Config, Plan, generate
 
 ANSWER_TIMEOUT = 600
@@ -26,6 +28,9 @@ MODEL = "open-test-model"
 """The model name Codex is started with. The benchmark's own model answers whatever it's called."""
 
 CONTEXT_WINDOW = 272_000
+
+IMAGES = Path(__file__).parents[2] / "target/images"
+"""Where the reference images are built."""
 
 
 def main() -> None:
@@ -95,58 +100,82 @@ def run(plan: Plan) -> None:
         ThreadPoolExecutor(max_workers=plan.config.active) as pool,
     ):
 
-        def start_session(
-            session: int, *, frozen: bool
-        ) -> tuple[int, psycopg.Connection]:
-            """Creates `session`'s haas session, and a connection that hears each time its agent
-            answers."""
-            haas_session = haas.create_session(
-                model=MODEL,
-                model_url=model.url,
-                model_credentials="benchmark",
-                context_window=CONTEXT_WINDOW,
-                memory_gbs=1,
-                cpus=1,
-                disk_gbs=1,
-                frozen=frozen,
-            )
+        def create_session(session: int) -> int:
+            """Creates `session`'s haas session, frozen."""
+            haas_session = haas.create_session()
             with lock:
                 haas_sessions[session] = haas_session
-            model.add_session(haas_session, session)
-            answers = psycopg.connect(postgres, autocommit=True)
-            # The agent's history changes each time it ends a turn, which is when it has answered.
-            answers.execute("LISTEN agent_history_changed")
 
-            return haas_session, answers
+            return haas_session
+
+        def listen_for_history(haas_session: int) -> psycopg.Connection:
+            """A connection that hears each change to `haas_session`'s history, as
+            `_wait_for_answer` waits on."""
+            history_changes = psycopg.connect(postgres, autocommit=True)
+            history_changes.execute("LISTEN agent_history_changed")
+
+            return history_changes
 
         def tenant(session: int) -> list[float]:
             started_at = time.monotonic()
-            haas_session, answers = start_session(session, frozen=False)
+            haas_session = create_session(session)
+            workspace = haas.add_instance(
+                haas_session,
+                {
+                    "Qemu": {
+                        "image": str(IMAGES / "alpine-qemu"),
+                        "resources": {"cpus": 1, "memory_mib": 1024, "disk_gib": 1},
+                    }
+                },
+            )
+            agent = haas.add_instance(
+                haas_session,
+                {"Firecracker": {"image": str(IMAGES / "alpine-firecracker")}},
+            )
+            haas.configure_codex_harness(
+                agent,
+                workspace,
+                {
+                    "model": MODEL,
+                    "reasoning_effort": None,
+                    "context_window": CONTEXT_WINDOW,
+                    "mcp_servers": {},
+                    "model_request_handler": {
+                        "remote": {"url": model.url, "credentials": "benchmark"}
+                    },
+                },
+            )
+            history_changes = listen_for_history(haas_session)
+            haas.unfreeze(haas_session)
 
-            return converse(session, haas_session, answers, started_at)
+            return converse(session, haas_session, history_changes, started_at)
 
         def converse(
             session: int,
             haas_session: int,
-            answers: psycopg.Connection,
+            history_changes: psycopg.Connection,
             started_at: float | None = None,
         ) -> list[float]:
-            """Has `session`'s conversation. Gives how many seconds its agent took to answer each of
-            its messages, the first counted from `started_at` when it's given."""
+            """Has `session`'s conversation, hearing its answers on `history_changes`, then freezes
+            its haas session. Gives how many seconds its agent took to answer each of its messages,
+            the first counted from `started_at` when it's given."""
             planned = plan.sessions[session]
             first_turn, _ = plan.start(session)
             answer_times = []
-            with answers:
+            with history_changes:
                 if planned.fork is not None:
                     # A fork's first turn is the rest of its parent's, which it has no message for.
-                    _wait_for_answer(answers, haas_session)
+                    _wait_for_answer(haas, history_changes, haas_session, first_turn)
                 for turn in range(planned.fork is not None, len(planned.turns)):
                     sent_at = time.monotonic()
                     if started_at is not None and not answer_times:
                         sent_at = started_at
-                    haas.send_message(haas_session, message(first_turn + turn))
-                    _wait_for_answer(answers, haas_session)
+                    haas.send_message(haas_session, message(first_turn + turn, session))
+                    _wait_for_answer(
+                        haas, history_changes, haas_session, first_turn + turn
+                    )
                     answer_times.append(time.monotonic() - sent_at)
+            haas.freeze(haas_session)
 
             print(f"Session {session} is done", flush=True)
             return answer_times
@@ -172,12 +201,17 @@ def run(plan: Plan) -> None:
                     raise TimeoutError(f"Session {parent}'s checkpoint didn't finish")
 
             for child in children:
-                haas_session, answers = start_session(child, frozen=True)
+                haas_session = create_session(child)
+                history_changes = listen_for_history(haas_session)
+                # The parent is unfrozen, so this unfreezes the fork too.
                 haas.restore(haas_session, checkpoint, from_session=parent_haas_session)
                 fork_times.append(time.monotonic() - started_at)
                 with lock:
                     conversations.append(
-                        (child, pool.submit(converse, child, haas_session, answers))
+                        (
+                            child,
+                            pool.submit(converse, child, haas_session, history_changes),
+                        )
                     )
 
         model.before_answering = fork
@@ -218,12 +252,33 @@ def run(plan: Plan) -> None:
     _summarize("Forks, from checkpointing the parent to restoring the fork", fork_times)
 
 
-def _wait_for_answer(answers: psycopg.Connection, haas_session: int) -> None:
-    for notification in answers.notifies(timeout=ANSWER_TIMEOUT):
-        if notification.payload == str(haas_session):
+def _wait_for_answer(
+    haas: Client,
+    history_changes: psycopg.Connection,
+    haas_session: int,
+    number: int,
+) -> None:
+    """Waits on `history_changes`, which listens on `agent_history_changed`, until
+    `haas_session`'s history is all committed and holds the message numbered `number`, which a fork
+    may have from the session it's forked from. The harness adds a turn's entries, its message
+    among them, when the turn ends and commits them at the next checkpoint
+    (`crates/harness/harness/SPEC.md`), so that is once the agent answered the message. The channel
+    is also notified for every checkpoint that completes, so a notification for `haas_session` is
+    only a reason to read its history again."""
+    for change in history_changes.notifies(timeout=ANSWER_TIMEOUT):
+        if change.payload != str(haas_session):
+            continue
+        history = haas.history(haas_session)
+        sent = [
+            message_number(content.get("text", ""))
+            for entry in history
+            if entry["item"]["type"] == "message" and entry["item"]["role"] == "user"
+            for content in entry["item"]["content"]
+        ]
+        if all(entry["committed"] for entry in history) and number in sent:
             return
 
-    raise TimeoutError(f"Session {haas_session} didn't answer")
+    raise TimeoutError(f"Session {haas_session} didn't answer message {number}")
 
 
 def _summarize(name: str, seconds: list[float]) -> None:

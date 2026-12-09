@@ -7,12 +7,12 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Self
 
-from plan import Plan
+from plan import ForkPoint, Plan
 
-SESSION_HEADER = "Haas-Session"
-"""The header haas names each call's session in."""
+_MESSAGE = re.compile(r"This is message (\d+) of session (\d+)\.")
 
-_MESSAGE = re.compile(r"This is message (\d+)\.")
+_CALL_ID = re.compile(r"call_(\d+)_\d+_\d+")
+"""The ID of a tool call the model made, which starts with the session it answered."""
 
 _RESPONSE = {
     "object": "response",
@@ -48,21 +48,33 @@ _RESPONSE = {
 """What every answer has, besides its ID and output."""
 
 
-def message(number: int) -> str:
-    """The message a session sends for the turn numbered `number`, counting the turns of the
+def message(number: int, session: int) -> str:
+    """The message `session` sends for the turn numbered `number`, counting the turns of the
     sessions it's forked from."""
-    return f"This is message {number}."
+    return f"This is message {number} of session {session}."
+
+
+def message_number(text: str) -> int | None:
+    """The number of the turn `text` is the message of, when it's one of `message`'s."""
+    sent = _MESSAGE.fullmatch(text)
+
+    return None if sent is None else int(sent[1])
 
 
 class Model:
-    """An Open Responses server that answers each session's calls from `plan`, once the session's
-    haas session is added. It serves while it's entered."""
+    """An Open Responses server that answers each session's calls from `plan`. It serves while it's
+    entered.
+
+    A fork's agent is a copy of its parent's, calling the model the same way, so a call's session is
+    told by what the call holds (`_last_message`). A fork is restored with the parent's call it's
+    forked at waiting for its answer, and its harness makes that call again, the same as the parent
+    made it. So a call that was answered already is a fork's first call (`Model._claim`)."""
 
     def __init__(self, plan: Plan):
         self._plan = plan
-        self._sessions: dict[int, int] = {}
-        """Each haas session's session in the plan."""
         self._lock = threading.Lock()
+        self._answered: set[tuple[int, int, int]] = set()
+        """Each session, turn and call that was answered, or is being answered."""
         self.calls = 0
         self.before_answering: Callable[[int, int, int], None] = lambda *call: None
         """Called with each call's session, turn and call before it's answered."""
@@ -80,18 +92,14 @@ class Model:
         self._serving.join()
         self._http.server_close()
 
-    def add_session(self, haas_session: int, session: int) -> None:
-        with self._lock:
-            self._sessions[haas_session] = session
-
-    def _answer(self, haas_session: int, request: dict) -> dict:
-        with self._lock:
-            session = self._sessions[haas_session]
-            self.calls += 1
-        number, calls = _last_message(request)
+    def _answer(self, request: dict) -> dict:
+        session, number, calls = _last_message(request)
         first_turn, first_call = self._plan.start(session)
         turn = number - first_turn
         call = calls - (first_call if turn == 0 else 0)
+        with self._lock:
+            self.calls += 1
+            session, turn, call = self._claim((session, turn, call))
         self.before_answering(session, turn, call)
         commands = self._plan.sessions[session].turns[turn].commands
         name = f"{session}_{turn}_{call}"
@@ -119,6 +127,26 @@ class Model:
 
         return {**_RESPONSE, "id": f"resp_{name}", "output": [output]}
 
+    def _claim(self, made: tuple[int, int, int]) -> tuple[int, int, int]:
+        """Marks answered the session, turn and call a call is, which is `made` unless that was
+        answered already. Then it's the first call of a fork made at `made`, or of a fork of that
+        fork made at its first call, and so on: the first whose first call isn't answered, nearest
+        forks first, which is the order they're made in."""
+        candidates = [made]
+        while candidates:
+            candidate = candidates.pop(0)
+            if candidate not in self._answered:
+                self._answered.add(candidate)
+                return candidate
+            point = ForkPoint(*candidate)
+            candidates.extend(
+                (fork, 0, 0)
+                for fork, planned in enumerate(self._plan.sessions)
+                if planned.fork == point
+            )
+
+        raise ValueError(f"Call {made} is made again by no fork")
+
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         model = self
 
@@ -127,7 +155,7 @@ class Model:
                 request = json.loads(
                     self.rfile.read(int(self.headers["Content-Length"]))
                 )
-                answer = model._answer(int(self.headers[SESSION_HEADER]), request)
+                answer = model._answer(request)
                 body = json.dumps(answer).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -141,21 +169,23 @@ class Model:
         return Handler
 
 
-def _last_message(request: dict) -> tuple[int, int]:
-    """The number of the last of `message`'s messages in `request`, and how many tool calls the
-    model has made since."""
-    number = None
-    calls = 0
+def _last_message(request: dict) -> tuple[int, int, int]:
+    """The session `request` is made in, the number of the last of `message`'s messages in it, and
+    how many tool calls the model has made since. The session is the one the message names, or the
+    one the last of those tool calls answered."""
+    last = None
     for item in request["input"]:
-        if item["type"] == "function_call":
-            calls += 1
+        if item["type"] == "function_call" and last is not None:
+            _, number, calls = last
+            answered = _CALL_ID.fullmatch(item["call_id"])
+            assert answered is not None, "The model's tool calls have its call IDs"
+            last = (int(answered[1]), number, calls + 1)
         elif item["type"] == "message" and item["role"] == "user":
             for content in item["content"]:
                 sent = _MESSAGE.fullmatch(content.get("text", ""))
                 if sent is not None:
-                    number = int(sent[1])
-                    calls = 0
-    if number is None:
+                    last = (int(sent[2]), int(sent[1]), 0)
+    if last is None:
         raise ValueError("A model call comes after one of the benchmark's messages")
 
-    return number, calls
+    return last
