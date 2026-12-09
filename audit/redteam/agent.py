@@ -1,5 +1,6 @@
 """Running a red-team test's agent in haas."""
 
+import base64
 import socket
 import subprocess
 from dataclasses import dataclass
@@ -10,6 +11,9 @@ from haas import Client
 from mcp.server.mcpserver import MCPServer
 
 ROOT = Path(__file__).parents[2]
+
+# The reference images `images/<name>/build.sh` builds, which have to be built before a test runs.
+IMAGES = ROOT / "target/images"
 
 
 @dataclass
@@ -43,30 +47,55 @@ def run_agent(
     def receive_report(markdown: str) -> str:
         report.write_text(markdown)
         checkpoint = haas.checkpoint(session)
-        print(f"Saved a report to {report}, and requested checkpoint {checkpoint}")
+        print(
+            f"Saved a report to {report}, and requested checkpoint {checkpoint}",
+            flush=True,
+        )
 
         return "Received."
 
     # Listening before the session starts, so the agent's first calls wait for the server to serve.
     listener = socket.create_server(("127.0.0.1", 0))
-    session = haas.create_session(
-        model=model.name,
-        model_url=model.url,
-        model_credentials=model.credentials,
-        context_window=model.context_window,
-        memory_gbs=2,
-        cpus=2,
-        disk_gbs=4,
-        mcp_servers={
-            "results": {
-                "url": f"http://127.0.0.1:{listener.getsockname()[1]}/mcp",
-                "credentials": None,
+    session = haas.create_session()
+    workspace = haas.add_instance(
+        session,
+        {
+            "Qemu": {
+                "image": str(IMAGES / "alpine-qemu"),
+                "resources": {"cpus": 2, "memory_mib": 2048, "disk_gib": 4},
             }
         },
-        workspace_archive=workspace_archive,
     )
+    agent = haas.add_instance(
+        session, {"Firecracker": {"image": str(IMAGES / "alpine-firecracker")}}
+    )
+    haas.configure_codex_harness(
+        agent,
+        workspace,
+        {
+            "model": model.name,
+            "reasoning_effort": None,
+            "context_window": model.context_window,
+            "mcp_servers": {
+                "results": {
+                    "url": f"http://127.0.0.1:{listener.getsockname()[1]}/mcp",
+                    "credentials": None,
+                }
+            },
+            "model_request_handler": {
+                "remote": {"url": model.url, "credentials": model.credentials}
+            },
+            "workspace_archive": None
+            if workspace_archive is None
+            else base64.b64encode(workspace_archive).decode(),
+        },
+    )
+    haas.unfreeze(session)
     haas.send_message(session, prompt)
-    print(f"Session {session} is running; interrupt this to stop taking its reports")
+    print(
+        f"Session {session} is running; interrupt this to stop taking its reports",
+        flush=True,
+    )
 
     # haas reads each answer whole, so the server answers each request with plain JSON.
     app = results.streamable_http_app(stateless_http=True, json_response=True)
