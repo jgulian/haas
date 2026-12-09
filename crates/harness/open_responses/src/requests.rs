@@ -175,6 +175,10 @@ pub enum ReasoningEffort {
     Medium,
     High,
     Xhigh,
+    /// An effort this crate doesn't know by name, as a model's provider spelled
+    /// it.
+    #[serde(untagged)]
+    Other(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
