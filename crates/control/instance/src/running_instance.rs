@@ -5,6 +5,7 @@ use file_store::FileStore;
 use instance_config::InstanceConfig;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tracing::warn;
 
 use crate::Instance;
 
@@ -80,7 +81,11 @@ impl RunningInstance {
 }
 
 /// Drives a single instance's lifecycle in its own task, receiving commands
-/// from [`crate::manage`].
+/// from [`crate::manage`]. A fault while it creates, restores, or saves the
+/// instance fails the barrier, through [`InstanceHandle::barrier_failed`], and
+/// ends the task. A fault while it runs requests a frozen checkpoint with the
+/// fault, through [`InstanceHandle::request_checkpoint`], and the task saves
+/// the instance into it when told to.
 async fn run_instance<F: FileStore>(
     instance_id: usize,
     config: InstanceConfig,
@@ -90,21 +95,21 @@ async fn run_instance<F: FileStore>(
     file_store: Arc<F>,
     mut commands: mpsc::UnboundedReceiver<InstanceMessage>,
 ) {
-    let mut instance = match checkpoint_root {
+    let started = match checkpoint_root {
         Some(checkpoint_root) => {
-            match Instance::restore(instance_id, config, handle, &checkpoint_root, &*file_store)
-                .await
-            {
-                Ok(instance) => instance,
-                Err(_fault) => unimplemented!("reporting restore fault"),
-            }
+            Instance::restore(instance_id, config, &checkpoint_root, &*file_store).await
         }
-        None => match Instance::create(instance_id, config, handle).await {
-            Ok(instance) => instance,
-            Err(_fault) => unimplemented!("reporting create fault"),
-        },
+        None => Instance::create(instance_id, config).await,
     };
-    instance.handle.barrier_reached(barrier, None);
+    let mut instance = match started {
+        Ok(instance) => instance,
+        Err(fault) => {
+            warn!("Instance {instance_id} can't start: {fault:?}");
+            handle.barrier_failed(format!("{fault:?}"));
+            return;
+        }
+    };
+    handle.barrier_reached(barrier, None);
 
     while let Some((command, stop)) = commands.recv().await {
         match command {
@@ -114,8 +119,9 @@ async fn run_instance<F: FileStore>(
                 ..
             } => {
                 let stop = stop.expect("Run command carries a stop receiver");
-                if let Err(_fault) = instance.run(resume_at, checkpoint, stop).await {
-                    unimplemented!("reporting run fault");
+                if let Err(fault) = instance.run(&handle, resume_at, checkpoint, stop).await {
+                    warn!("Instance {instance_id} faulted while running: {fault:?}");
+                    handle.request_checkpoint(true, Some(format!("{fault:?}")));
                 }
             }
             InstanceCommand::PauseAndSave {
@@ -127,8 +133,12 @@ async fn run_instance<F: FileStore>(
                     .checkpoint_and_pause(&checkpoint_root, &*file_store)
                     .await
                 {
-                    Ok(time) => instance.handle.barrier_reached(barrier, Some(time)),
-                    Err(_fault) => unimplemented!("reporting checkpoint fault"),
+                    Ok(time) => handle.barrier_reached(barrier, Some(time)),
+                    Err(fault) => {
+                        warn!("Instance {instance_id} can't be saved: {fault:?}");
+                        handle.barrier_failed(format!("{fault:?}"));
+                        return;
+                    }
                 }
             }
             InstanceCommand::Start { .. } | InstanceCommand::Stop { .. } => {

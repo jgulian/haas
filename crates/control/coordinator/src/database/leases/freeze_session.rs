@@ -1,4 +1,4 @@
-use sqlx::{PgPool, query, query_scalar};
+use sqlx::{PgConnection, PgPool, query, query_scalar};
 
 use super::SessionError;
 
@@ -17,10 +17,26 @@ pub(crate) async fn freeze_session(pool: &PgPool, session: i64) -> Result<(), Se
         Some(false) => {}
     }
 
+    revoke_session(&mut transaction, session, None).await;
+
+    transaction.commit().await.expect("Postgres is reachable");
+
+    Ok(())
+}
+
+/// Freezes `session` at its last committed checkpoint, faulted with `fault`
+/// unless it already has a fault: abandons its taking checkpoint, ends its
+/// barrier, and revokes every lease of it, telling workers with `free_lease`
+/// and [`crate::database::checkpoints::CheckpointEvent::Revoked`].
+pub(crate) async fn revoke_session(
+    connection: &mut PgConnection,
+    session: i64,
+    fault: Option<&str>,
+) {
     query(
         "WITH frozen_session AS (
              UPDATE sessions
-             SET frozen = TRUE, barrier_active = FALSE
+             SET frozen = TRUE, barrier_active = FALSE, fault = COALESCE(fault, $2)
              WHERE id = $1
          ),
          revoked_instances AS (
@@ -47,11 +63,8 @@ pub(crate) async fn freeze_session(pool: &PgPool, session: i64) -> Result<(), Se
              )",
     )
     .bind(session)
-    .execute(&mut *transaction)
+    .bind(fault)
+    .execute(connection)
     .await
     .expect("Postgres is reachable");
-
-    transaction.commit().await.expect("Postgres is reachable");
-
-    Ok(())
 }

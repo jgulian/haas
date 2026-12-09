@@ -18,6 +18,7 @@
   - `request_checkpoint(frozen, fault)`
   - `send(CapabilityMessage)`
   - `barrier_reached(barrier, paused_at: Option<SystemTime>)` (reply after `Start` or `PauseAndSave`)
+  - `barrier_failed(reason)` (reply after `Start` or `PauseAndSave`)
 
 ### Coming OUT of `coordinator`
 - **Coordinator -> Instance (`InstanceCommand`):**
@@ -105,7 +106,7 @@ stateDiagram-v2
 | `request_checkpoint(frozen, fault)` | Instance holds an active lease; session's start barrier is complete | No active lease: relinquish instance. Start barrier incomplete: the request is dropped (**Draft, open:** the instance gets no reply, so its guest may wait forever) | Mark a checkpoint requested in the database; if one is already requested / in progress, overwrite `frozen` | Send checkpoint signal | `fault` is only set if it is a fault. |
 | `send(CapabilityMessage)` | Instance holds an active lease | Relinquish instance | Open/cache peer tunnel if not already open | Send message over peer tunnel to target's `receive` | |
 | `barrier_reached(barrier, paused_at)` | Instance holds an active lease and requested barrier is the currently active barrier | Relinquish instance | Bump barrier reached count (and update `resume_at = max(resume_at, paused_at)` if checkpoint barrier); if final reached, mark barrier complete (commit checkpoint if checkpoint barrier; mark session `Frozen` if frozen) | If barrier is complete: if frozen, stop/end leases; otherwise send `Run` to each lease holder with `resume_at` and `checkpoint`: the checkpoint just committed, or for a `Start` barrier the latest committed checkpoint the instances started from (`None` if the session has none) | Covers both `Start` (`paused_at = None`) and `PauseAndSave` (`paused_at = Some(t)`). `barrier` is the number the command carried; a lease holder's reply always names the session's current barrier (debug assert), since only one barrier is alive at a time. A frozen checkpoint has no `Run`; its capabilities hear about it from the first `Run` after the session is unfrozen, whose `Start` barrier names it. |
-| `barrier_failed(reason)` (**Draft**, reply after `Start` or `PauseAndSave`) | Instance holds an active lease | Relinquish instance | Abandon the `Taking` checkpoint if there is one; barrier becomes inactive; session becomes Faulted (`Frozen` with `reason`) | Revoke every lease of the session (`Stop`) | **Draft:** lets an instance that cannot start or cannot save say so, so a fault never waits on the faulted instance reaching the barrier. The session freezes at its previous committed checkpoint. |
+| `barrier_failed(reason)` (reply after `Start` or `PauseAndSave`) | Instance holds an active lease | Relinquish instance | Abandon the `Taking` checkpoint if there is one; barrier becomes inactive; session becomes Faulted (`Frozen` with `reason`) | Revoke every lease of the session (`Stop`) | Lets an instance that cannot start or cannot save say so, so a fault never waits on the faulted instance reaching the barrier. The session freezes at its previous committed checkpoint. |
 
 ### Internal / Environment Actions
 

@@ -2,6 +2,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
+use crate::database::leases;
+
 /// Raises a new barrier on `session` and returns its number, which is one more
 /// than the session's last barrier.
 pub(crate) async fn raise_barrier(connection: &mut PgConnection, session: i64) -> i64 {
@@ -222,6 +224,41 @@ pub(crate) async fn reach_barrier(
             }
         }
     }
+
+    transaction.commit().await.expect("Postgres is reachable");
+
+    true
+}
+
+/// Faults the session of `instance`, which can't reach its session's barrier,
+/// with `reason`, as [`leases::revoke_session`] does, if `fence` is still its
+/// active lease's. Returns false if it isn't.
+pub(crate) async fn fail_barrier(pool: &PgPool, instance: i64, fence: i64, reason: &str) -> bool {
+    let mut transaction = pool.begin().await.expect("Postgres is reachable");
+
+    let row: Option<(i64, i64, bool)> = query_as(
+        "SELECT
+             session.id,
+             instance.fence,
+             instance.worker IS NOT NULL AND instance.lease_expires_at > now()
+         FROM sessions AS session
+         JOIN instances AS instance ON instance.session = session.id
+         WHERE instance.id = $1
+         FOR UPDATE OF session",
+    )
+    .bind(instance)
+    .fetch_optional(&mut *transaction)
+    .await
+    .expect("Postgres is reachable");
+
+    let Some((session, current_fence, lease_active)) = row else {
+        return false;
+    };
+    if current_fence != fence || !lease_active {
+        return false;
+    }
+
+    leases::revoke_session(&mut transaction, session, Some(reason)).await;
 
     transaction.commit().await.expect("Postgres is reachable");
 

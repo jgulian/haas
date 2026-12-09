@@ -19,7 +19,7 @@ pub(crate) use add_instance::add_instance;
 pub(crate) use add_session::add_session;
 pub(crate) use delete_instance::delete_instance;
 pub(crate) use end_lease::end_lease;
-pub(crate) use freeze_session::freeze_session;
+pub(crate) use freeze_session::{freeze_session, revoke_session};
 pub(crate) use has_active_lease::has_active_lease;
 pub(crate) use listen_for_free_leases::listen_for_free_leases;
 pub use reconfigure_instances::ReconfigureError;

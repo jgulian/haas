@@ -27,13 +27,10 @@ enum InstanceMachine {
     Firecracker(Machine<FirecrackerVm>),
 }
 
-/// A managed VM instance: its [`Machine`], coordinator [`InstanceHandle`],
-/// working directory, and [`InstanceState`].
+/// A managed VM instance: its [`Machine`], working directory, and
+/// [`InstanceState`].
 pub struct Instance {
     machine: InstanceMachine,
-    /// The coordinator's end of this instance, which the instance's task in
-    /// [`crate::manage`] also answers the coordinator's commands through.
-    pub(crate) handle: InstanceHandle,
     _directory: TempDir,
     state: InstanceState,
 }
@@ -41,11 +38,7 @@ pub struct Instance {
 impl Instance {
     /// Creates an instance for `config` with all configured capabilities
     /// prepared, starting in [`LifecycleState::Shutdown`].
-    pub async fn create(
-        id: usize,
-        config: InstanceConfig,
-        handle: InstanceHandle,
-    ) -> Result<Instance, Fault> {
+    pub async fn create(id: usize, config: InstanceConfig) -> Result<Instance, Fault> {
         let directory = tempfile::tempdir().expect("A temporary directory can be made");
         let machine = match &config.vm {
             VmConfig::Qemu { image, resources } => {
@@ -68,7 +61,6 @@ impl Instance {
 
         Ok(Instance {
             machine,
-            handle,
             _directory: directory,
             state: InstanceState::new(config),
         })
@@ -79,7 +71,6 @@ impl Instance {
     pub async fn restore(
         id: usize,
         config: InstanceConfig,
-        handle: InstanceHandle,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
     ) -> Result<Instance, Fault> {
@@ -125,18 +116,18 @@ impl Instance {
 
         Ok(Instance {
             machine,
-            handle,
             _directory: directory,
             state: saved.state,
         })
     }
 
     /// Resumes the machine and drives [`Machine::run`] alongside the
-    /// coordinator [`InstanceHandle`] until `stop` fires or a fault occurs.
+    /// coordinator's `handle` until `stop` fires or a fault occurs.
     /// `checkpoint` is the committed checkpoint the run follows, if there
     /// is one.
     pub async fn run(
         &mut self,
+        handle: &InstanceHandle,
         resume_at: SystemTime,
         checkpoint: Option<i64>,
         stop: oneshot::Receiver<()>,
@@ -145,7 +136,7 @@ impl Instance {
             InstanceMachine::Qemu(machine) => {
                 run_machine(
                     machine,
-                    &self.handle,
+                    handle,
                     self.state.lifecycle,
                     &mut self.state.requested_lifecycle,
                     resume_at,
@@ -157,7 +148,7 @@ impl Instance {
             InstanceMachine::Firecracker(machine) => {
                 run_machine(
                     machine,
-                    &self.handle,
+                    handle,
                     self.state.lifecycle,
                     &mut self.state.requested_lifecycle,
                     resume_at,

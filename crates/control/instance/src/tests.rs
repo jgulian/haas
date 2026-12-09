@@ -104,7 +104,6 @@ async fn an_instance_can_be_created(vm: VmConfig) {
         instance_id,
         config,
         checkpoint_root,
-        handle,
         ..
     } = commands.recv().await.unwrap()
     else {
@@ -113,7 +112,7 @@ async fn an_instance_can_be_created(vm: VmConfig) {
     assert_eq!(instance_id, id as usize);
     assert!(checkpoint_root.is_none());
 
-    let instance = Instance::create(instance_id, config, handle).await.unwrap();
+    let instance = Instance::create(instance_id, config).await.unwrap();
     drop(instance);
 
     drop(commands);
@@ -137,8 +136,10 @@ fn testing_instance_config(vm: VmConfig) -> InstanceConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn request_checkpoint(
     instance: &mut Instance,
+    handle: &InstanceHandle,
     instance_id: usize,
     to_instance: &mut CheckpointedSender<CapabilityMessage>,
     events: &mut CheckpointedReceiver<InstanceEvent>,
@@ -157,12 +158,15 @@ async fn request_checkpoint(
     });
 
     let (stop_tx, stop_rx) = oneshot::channel();
-    let (run_result, event) = tokio::join!(instance.run(SystemTime::now(), None, stop_rx), async {
-        let event = events.receive().await;
-        let _ = stop_tx.send(());
+    let (run_result, event) = tokio::join!(
+        instance.run(handle, SystemTime::now(), None, stop_rx),
+        async {
+            let event = events.receive().await;
+            let _ = stop_tx.send(());
 
-        event
-    });
+            event
+        }
+    );
     run_result.unwrap();
 
     assert_eq!(
@@ -181,7 +185,11 @@ async fn request_checkpoint(
         .unwrap();
 }
 
-async fn run_command(instance: &mut Instance, command: &[&str]) -> (i32, Vec<u8>) {
+async fn run_command(
+    instance: &mut Instance,
+    handle: &InstanceHandle,
+    command: &[&str],
+) -> (i32, Vec<u8>) {
     let tools = instance
         .get_capability::<GuestTools>()
         .await
@@ -194,7 +202,7 @@ async fn run_command(instance: &mut Instance, command: &[&str]) -> (i32, Vec<u8>
 
             result
         },
-        instance.run(SystemTime::now(), None, stop_rx),
+        instance.run(handle, SystemTime::now(), None, stop_rx),
     );
     run_result.unwrap();
 
@@ -205,12 +213,13 @@ async fn an_instance_can_boot_via_checkpoint_request(vm: VmConfig) {
     let instance_id = 1;
     let (handle, mut to_instance, mut events) = InstanceHandle::testing(instance_id);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(instance_id, config, handle).await.unwrap();
+    let mut instance = Instance::create(instance_id, config).await.unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
 
     request_checkpoint(
         &mut instance,
+        &handle,
         instance_id,
         &mut to_instance,
         &mut events,
@@ -220,7 +229,7 @@ async fn an_instance_can_boot_via_checkpoint_request(vm: VmConfig) {
     )
     .await;
 
-    let (exit, output) = run_command(&mut instance, &["echo", "hello"]).await;
+    let (exit, output) = run_command(&mut instance, &handle, &["echo", "hello"]).await;
 
     assert_eq!((exit, output.as_slice()), (0, &b"hello\n"[..]));
 }
@@ -229,14 +238,13 @@ async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
     let instance_id = 1;
     let (handle, mut to_instance, mut events) = InstanceHandle::testing(instance_id);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(instance_id, config.clone(), handle)
-        .await
-        .unwrap();
+    let mut instance = Instance::create(instance_id, config.clone()).await.unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
 
     request_checkpoint(
         &mut instance,
+        &handle,
         instance_id,
         &mut to_instance,
         &mut events,
@@ -248,6 +256,7 @@ async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
 
     let (exit, _) = run_command(
         &mut instance,
+        &handle,
         &["sh", "-c", "echo persisted > /root/note.txt"],
     )
     .await;
@@ -260,21 +269,18 @@ async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
     drop(instance);
 
     let (handle, _to_instance, _events) = InstanceHandle::testing(instance_id);
-    let mut restored = Instance::restore(instance_id, config, handle, "running", &file_store)
+    let mut restored = Instance::restore(instance_id, config, "running", &file_store)
         .await
         .unwrap();
-    let (exit, output) = run_command(&mut restored, &["cat", "/root/note.txt"]).await;
+    let (exit, output) = run_command(&mut restored, &handle, &["cat", "/root/note.txt"]).await;
 
     assert_eq!((exit, output.as_slice()), (0, &b"persisted\n"[..]));
 }
 
 async fn a_shutdown_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
     let instance_id = 1;
-    let (handle, _to_instance, _events) = InstanceHandle::testing(instance_id);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(instance_id, config.clone(), handle)
-        .await
-        .unwrap();
+    let mut instance = Instance::create(instance_id, config.clone()).await.unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
 
@@ -285,11 +291,12 @@ async fn a_shutdown_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
     drop(instance);
 
     let (handle, mut to_instance, mut events) = InstanceHandle::testing(instance_id);
-    let mut restored = Instance::restore(instance_id, config, handle, "shutdown", &file_store)
+    let mut restored = Instance::restore(instance_id, config, "shutdown", &file_store)
         .await
         .unwrap();
     request_checkpoint(
         &mut restored,
+        &handle,
         instance_id,
         &mut to_instance,
         &mut events,
@@ -299,7 +306,7 @@ async fn a_shutdown_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
     )
     .await;
 
-    let (exit, output) = run_command(&mut restored, &["echo", "hello"]).await;
+    let (exit, output) = run_command(&mut restored, &handle, &["echo", "hello"]).await;
 
     assert_eq!((exit, output.as_slice()), (0, &b"hello\n"[..]));
 }
@@ -308,12 +315,13 @@ async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
     let instance_id = 1;
     let (handle, mut to_instance, mut events) = InstanceHandle::testing(instance_id);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(instance_id, config, handle).await.unwrap();
+    let mut instance = Instance::create(instance_id, config).await.unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
 
     request_checkpoint(
         &mut instance,
+        &handle,
         instance_id,
         &mut to_instance,
         &mut events,
@@ -322,11 +330,17 @@ async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
         &file_store,
     )
     .await;
-    let (exit, _) = run_command(&mut instance, &["sh", "-c", "echo first > /root/cycle.txt"]).await;
+    let (exit, _) = run_command(
+        &mut instance,
+        &handle,
+        &["sh", "-c", "echo first > /root/cycle.txt"],
+    )
+    .await;
     assert_eq!(exit, 0);
 
     request_checkpoint(
         &mut instance,
+        &handle,
         instance_id,
         &mut to_instance,
         &mut events,
@@ -338,6 +352,7 @@ async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
 
     request_checkpoint(
         &mut instance,
+        &handle,
         instance_id,
         &mut to_instance,
         &mut events,
@@ -346,11 +361,12 @@ async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
         &file_store,
     )
     .await;
-    let (exit, output) = run_command(&mut instance, &["cat", "/root/cycle.txt"]).await;
+    let (exit, output) = run_command(&mut instance, &handle, &["cat", "/root/cycle.txt"]).await;
     assert_eq!((exit, output.as_slice()), (0, &b"first\n"[..]));
 
     request_checkpoint(
         &mut instance,
+        &handle,
         instance_id,
         &mut to_instance,
         &mut events,

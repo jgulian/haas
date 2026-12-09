@@ -337,6 +337,18 @@ async fn handle_instance_event(
                 return relinquish_instance(instance_id, instances, tunnel_cache, commands).await;
             }
         }
+        InstanceEvent::BarrierFailed {
+            instance_id,
+            fence,
+            reason,
+        } => {
+            if !holds_lease(instances, instance_id, fence) {
+                return true;
+            }
+            if !barriers::fail_barrier(pool, instance_id as i64, fence, &reason).await {
+                return relinquish_instance(instance_id, instances, tunnel_cache, commands).await;
+            }
+        }
     }
 
     true

@@ -29,6 +29,11 @@ pub enum InstanceEvent {
         barrier: i64,
         paused_at: Option<SystemTime>,
     },
+    BarrierFailed {
+        instance_id: usize,
+        fence: i64,
+        reason: String,
+    },
 }
 
 pub struct InstanceHandle {
@@ -110,6 +115,20 @@ impl InstanceHandle {
                 fence: self.fence,
                 barrier,
                 paused_at,
+            });
+    }
+
+    /// Tells the coordinator the instance can't reach the barrier its `Start`
+    /// or `PauseAndSave` command carried, because of `reason`, which faults
+    /// its session.
+    pub fn barrier_failed(&self, reason: String) {
+        self.events
+            .lock()
+            .unwrap()
+            .send(InstanceEvent::BarrierFailed {
+                instance_id: self.instance_id,
+                fence: self.fence,
+                reason,
             });
     }
 
