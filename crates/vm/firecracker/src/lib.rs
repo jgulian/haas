@@ -319,16 +319,12 @@ impl Domain for FirecrackerVm {
         })
     }
 
-    /// Resumes the paused VM, with the guest's clock set to `at`.
-    async fn resume(&self, at: SystemTime) -> Result<(), Fault> {
+    async fn resume(&self) -> Result<(), Fault> {
         let mut state = self.state.lock().await;
         let running = state.running();
         running.guest_connections.end_connections();
-        running.api.set_state(VmState::Resumed).await?;
 
-        let mut shell = running.shell.lock().await;
-
-        domain::set_clock(&mut *shell, at).await
+        running.api.set_state(VmState::Resumed).await
     }
 
     async fn metadata(&self) -> Result<DomainMetadata, Fault> {

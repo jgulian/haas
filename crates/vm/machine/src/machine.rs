@@ -236,7 +236,10 @@ impl<D: Domain> Machine<D> {
         })
     }
 
-    /// Resumes the VM, as [`Domain::resume`] does.
+    /// Resumes the VM, as [`Domain::resume`] does, and queues the message that
+    /// sets the guest's clock to `at`, [`channel::clock_message`], ahead of
+    /// anything sent after it. The guest's clock reads the time it paused at
+    /// until [`Machine::run`] delivers it.
     pub async fn resume(&self, at: SystemTime) -> Result<(), Fault> {
         let mut state = self.state().lock().await;
         if let Some(remaining) = state.saved_capabilities.take() {
@@ -246,7 +249,12 @@ impl<D: Domain> Machine<D> {
                 remaining.keys().collect::<Vec<_>>()
             );
         }
-        state.vm.resume(at).await?;
+        state.vm.resume().await?;
+        self.state
+            .to_guest
+            .lock()
+            .unwrap()
+            .send(channel::clock_message(at));
 
         Ok(())
     }

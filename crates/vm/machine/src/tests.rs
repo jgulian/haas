@@ -80,6 +80,7 @@ define_vm_tests!(
     reading_a_file_the_drive_doesnt_have_is_not_found,
     an_added_capability_s_program_echoes_the_host,
     a_message_sent_before_a_checkpoint_is_echoed_first_after_a_restore,
+    a_resumed_guest_s_clock_reads_the_time_it_resumed_at,
 );
 
 fn qemu_specification() -> QemuSpecification {
@@ -226,12 +227,10 @@ async fn a_checkpoint_pauses_the_domain_until_it_resumes<D: Domain>(
 
     vm.checkpoint_and_pause("first", &file_store).await.unwrap();
     let paused = vm.metadata().await.unwrap();
-    vm.resume(SystemTime::now()).await.unwrap();
+    vm.resume().await.unwrap();
     let wrote = run_shell(&vm, &["sh", "-c", "echo hi > /root/notes.txt && sync"]).await;
     vm.checkpoint_and_pause("next", &file_store).await.unwrap();
-    let at = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
-    vm.resume(at).await.unwrap();
-    let dated = run_shell(&vm, &["date", "+%s"]).await;
+    vm.resume().await.unwrap();
     let running = vm.metadata().await.unwrap();
     vm.shutdown(true).await.unwrap();
 
@@ -248,12 +247,6 @@ async fn a_checkpoint_pauses_the_domain_until_it_resumes<D: Domain>(
         }
     );
     assert_eq!((wrote.output.as_str(), wrote.exit_code), ("", 0));
-    assert_eq!(dated.exit_code, 0);
-    let clock: u64 = dated.output.trim().parse().unwrap();
-    assert!(
-        (2_000_000_000..2_000_000_005).contains(&clock),
-        "The guest's clock is set: {clock}"
-    );
 }
 
 async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
@@ -270,7 +263,7 @@ async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
     // A domain may build a save on the one before it, so the restore is from the
     // second.
     vm.checkpoint_and_pause("first", &file_store).await.unwrap();
-    vm.resume(SystemTime::now()).await.unwrap();
+    vm.resume().await.unwrap();
     let write = "echo disk > /root/disk.txt && sync && echo memory > /root/memory.txt";
     let wrote = run_shell(&vm, &["sh", "-c", write]).await;
     assert_eq!(wrote.exit_code, 0);
@@ -281,7 +274,7 @@ async fn a_restored_guest_finds_its_files_where_it_left_them<D: Domain>(
     let (vm, _streams) = D::restore(specification, &save, "next", &file_store, restored.path())
         .await
         .unwrap();
-    vm.resume(SystemTime::now()).await.unwrap();
+    vm.resume().await.unwrap();
     // Dropping the clean pages reads disk.txt from the restored disk. memory.txt
     // was never written out, so only the restored RAM has it.
     let dropped = run_shell(&vm, &["sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"]).await;
@@ -455,4 +448,46 @@ async fn a_message_sent_before_a_checkpoint_is_echoed_first_after_a_restore<D: D
     let echo = Value::Map(vec![(Value::from("echo"), Value::from("before"))]);
     assert_eq!(echoed, Some(echo));
     assert_eq!(echoed_again, echoed);
+}
+
+async fn a_resumed_guest_s_clock_reads_the_time_it_resumed_at<D: Domain>(
+    specification: D::Specification,
+) {
+    let scratch = testing::scratch();
+    let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let machine = Arc::new(
+        Machine::<D>::create(MACHINE_ID, specification, scratch.path())
+            .await
+            .unwrap(),
+    );
+    machine.add_capability::<Echo>(Value::Nil).await.unwrap();
+    machine.boot(SystemTime::now()).await.unwrap();
+    machine
+        .checkpoint_and_pause("first", &file_store)
+        .await
+        .unwrap();
+
+    let at = UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+    machine.resume(at).await.unwrap();
+    let (cap_out_tx, mut cap_out_rx) = checkpoint_queue::channel();
+    let (mut cap_in_tx, cap_in_rx) = checkpoint_queue::channel();
+    let running = RunningMachine::start(&machine, cap_out_tx, cap_in_rx);
+    // The guest sets its clock before it hands on a message sent after, so
+    // once this one is echoed the clock is set.
+    cap_in_tx.send(CapabilityMessage {
+        from: test_address(),
+        to: echo_address(),
+        value: Value::from("hi"),
+    });
+    cap_out_rx.receive().await.unwrap();
+    let dated = run_shell(&machine.state().lock().await.vm, &["date", "+%s"]).await;
+    running.stop().await;
+    machine.shutdown(true).await.unwrap();
+
+    assert_eq!(dated.exit_code, 0);
+    let clock: u64 = dated.output.trim().parse().unwrap();
+    assert!(
+        (2_000_000_000..2_000_000_005).contains(&clock),
+        "The guest's clock is set: {clock}"
+    );
 }

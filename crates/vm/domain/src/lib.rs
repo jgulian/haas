@@ -44,7 +44,9 @@ pub trait Domain: Sized + Send + Sync + 'static {
         file_store: &impl FileStore,
     ) -> Result<Self::State, Fault>;
 
-    async fn resume(&self, at: SystemTime) -> Result<(), Fault>;
+    /// Resumes the paused VM without touching the guest's clock, which still
+    /// reads the time it paused at.
+    async fn resume(&self) -> Result<(), Fault>;
 
     /// What the domain is doing, as its hypervisor reports it while it runs.
     async fn metadata(&self) -> Result<DomainMetadata, Fault>;

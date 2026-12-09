@@ -328,15 +328,12 @@ impl Domain for QemuVm {
         })
     }
 
-    /// Resumes the paused VM, with the guest's clock set to `at`.
-    async fn resume(&self, at: SystemTime) -> Result<(), Fault> {
+    async fn resume(&self) -> Result<(), Fault> {
         let mut state = self.state.lock().await;
         let running = state.running();
         running.qmp.execute(Cont {}).await?;
 
-        let mut shell = running.shell.lock().await;
-
-        domain::set_clock(&mut *shell, at).await
+        Ok(())
     }
 
     async fn metadata(&self) -> Result<DomainMetadata, Fault> {
