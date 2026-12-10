@@ -82,3 +82,8 @@ httparse = "1"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 rstest = "0.28"
+
+# A QEMU checkpoint hashes the VM's disk and RAM, which unoptimized SHA-256 does
+# about 50 times slower.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -9,5 +9,11 @@ workspace = true
 
 [dependencies]
 domain.workspace = true
+file_store.workspace = true
 rustix.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+testing.workspace = true
