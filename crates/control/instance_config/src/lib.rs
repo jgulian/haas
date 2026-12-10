@@ -10,7 +10,6 @@ use harness::HarnessConfiguration;
 #[cfg(feature = "testing")]
 use machine::TestingCapabilityConfig;
 use network_relay::NetworkRelayConfig;
-use qemu::Resources;
 
 pub use codex_harness::CodexHarness;
 
@@ -27,10 +26,11 @@ pub struct InstanceConfig {
 pub enum VmConfig {
     Qemu {
         image: PathBuf,
-        resources: Resources,
+        resources: qemu::Resources,
     },
     Firecracker {
         image: PathBuf,
+        resources: firecracker::Resources,
     },
 }
 

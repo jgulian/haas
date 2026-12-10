@@ -52,8 +52,8 @@ impl Instance {
 
                 InstanceMachine::Qemu(machine)
             }
-            VmConfig::Firecracker { image } => {
-                let specification = FirecrackerSpecification::new(image.clone());
+            VmConfig::Firecracker { image, resources } => {
+                let specification = FirecrackerSpecification::new(image.clone(), *resources);
                 let machine =
                     Machine::<FirecrackerVm>::create(instance, specification, directory.path())
                         .await?;
@@ -100,8 +100,11 @@ impl Instance {
 
                 InstanceMachine::Qemu(machine)
             }
-            (VmConfig::Firecracker { image }, MachineCheckpoint::Firecracker(machine_save)) => {
-                let specification = FirecrackerSpecification::new(image.clone());
+            (
+                VmConfig::Firecracker { image, resources },
+                MachineCheckpoint::Firecracker(machine_save),
+            ) => {
+                let specification = FirecrackerSpecification::new(image.clone(), *resources);
                 let machine = Machine::<FirecrackerVm>::restore(
                     instance,
                     specification,

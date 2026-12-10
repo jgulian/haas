@@ -130,7 +130,12 @@ def run(plan: Plan) -> None:
             )
             agent = haas.add_instance(
                 haas_session,
-                {"Firecracker": {"image": str(IMAGES / "alpine-firecracker")}},
+                {
+                    "Firecracker": {
+                        "image": str(IMAGES / "alpine-firecracker"),
+                        "resources": {"cpus": 1, "memory_mib": 1024},
+                    }
+                },
             )
             haas.configure_codex_harness(
                 haas_session,

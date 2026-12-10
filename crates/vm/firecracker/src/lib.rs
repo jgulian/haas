@@ -6,6 +6,7 @@ mod image;
 mod unix_socket;
 
 use std::fs::OpenOptions;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -37,16 +38,9 @@ const DISK: &str = "rootfs.ext4";
 
 const VSOCK: &str = "vsock.socket";
 
-/// How many virtual CPUs every Firecracker VM has.
-const VCPUS: u8 = 1;
-
-/// How much memory every Firecracker VM has, in mebibytes. Firecracker's own
-/// default is too little for codex to run a turn.
-const MEMORY_MIB: u32 = 1024;
-
 pub struct FirecrackerVm {
     drive: Drive,
-    image: PathBuf,
+    specification: FirecrackerSpecification,
     disk: PathBuf,
     directory: PathBuf,
     state: Mutex<FirecrackerState>,
@@ -78,15 +72,26 @@ pub struct FirecrackerCheckpointState {
     state: SavedFirecrackerState,
 }
 
+/// What a Firecracker VM is given: the image it boots and how large it is.
 #[derive(Clone)]
 pub struct FirecrackerSpecification {
     image: PathBuf,
+    resources: Resources,
 }
 
 impl FirecrackerSpecification {
-    pub fn new(image: PathBuf) -> FirecrackerSpecification {
-        FirecrackerSpecification { image }
+    pub fn new(image: PathBuf, resources: Resources) -> FirecrackerSpecification {
+        FirecrackerSpecification { image, resources }
     }
+}
+
+/// How large a Firecracker VM is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resources {
+    /// How many virtual CPUs the VM has.
+    pub cpus: NonZeroU16,
+    /// How much memory the VM has, in mebibytes.
+    pub memory_mib: NonZeroU32,
 }
 
 impl FirecrackerState {
@@ -123,7 +128,7 @@ impl Domain for FirecrackerVm {
 
         Ok(FirecrackerVm {
             drive,
-            image: specification.image,
+            specification,
             disk,
             directory: directory.to_path_buf(),
             state: Mutex::new(FirecrackerState::ShutDown),
@@ -148,7 +153,7 @@ impl Domain for FirecrackerVm {
         if state.state == SavedFirecrackerState::ShutDown {
             let vm = FirecrackerVm {
                 drive,
-                image: specification.image,
+                specification,
                 disk,
                 directory: directory.to_path_buf(),
                 state: Mutex::new(FirecrackerState::ShutDown),
@@ -183,7 +188,7 @@ impl Domain for FirecrackerVm {
 
         let vm = FirecrackerVm {
             drive,
-            image: specification.image,
+            specification,
             disk,
             directory: directory.to_path_buf(),
             state: Mutex::new(FirecrackerState::Running(RunningFirecracker {
@@ -204,14 +209,18 @@ impl Domain for FirecrackerVm {
             FirecrackerState::Running(_) => panic!("A running Firecracker VM isn't booted"),
         }
         self.drive.set_online(true);
-        let image = Image::open(&self.image);
+        let image = Image::open(&self.specification.image);
+        let resources = self.specification.resources;
         let directory = &self.directory;
         let config = directory.join("firecracker.json");
         let (guest_connections, streams) =
             UnixSocketListener::listen(&directory.join(format!("{VSOCK}_{GUEST_CID}")))?;
         let mut json = image.config(Path::new(DISK));
         json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": VSOCK });
-        json["machine-config"] = json!({ "vcpu_count": VCPUS, "mem_size_mib": MEMORY_MIB });
+        json["machine-config"] = json!({
+            "vcpu_count": resources.cpus,
+            "mem_size_mib": resources.memory_mib,
+        });
         let json = serde_json::to_vec(&json).expect("A config is JSON");
         tokio::fs::write(&config, json)
             .await

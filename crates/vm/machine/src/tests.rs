@@ -18,7 +18,7 @@ use domain::shell::{CommandOutput, GuestCommand};
 use domain::{Domain, DomainMetadata, DomainState, DriveError, Fault, PROGRAMS};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use qemu::{QemuSpecification, QemuVm, Resources};
+use qemu::{QemuSpecification, QemuVm};
 
 const MACHINE_ID: usize = 1;
 const TEST_MACHINE_ID: usize = 0;
@@ -87,7 +87,7 @@ define_vm_tests!(
 );
 
 fn qemu_specification() -> QemuSpecification {
-    let resources = Resources {
+    let resources = qemu::Resources {
         cpus: NonZeroU16::MIN,
         memory_mib: NonZeroU32::new(256).unwrap(),
         disk_gib: NonZeroU32::MIN,
@@ -97,7 +97,12 @@ fn qemu_specification() -> QemuSpecification {
 }
 
 fn firecracker_specification() -> FirecrackerSpecification {
-    FirecrackerSpecification::new(testing::alpine_firecracker())
+    let resources = firecracker::Resources {
+        cpus: NonZeroU16::MIN,
+        memory_mib: NonZeroU32::new(1024).unwrap(),
+    };
+
+    FirecrackerSpecification::new(testing::alpine_firecracker(), resources)
 }
 
 async fn run_shell<D: Domain>(vm: &D, argv: &[&str]) -> CommandOutput {

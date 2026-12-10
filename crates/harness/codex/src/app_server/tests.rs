@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::pending;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -13,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::messages::ThreadReadResponse;
 use super::{AppServer, AppServerConfig, CodexModelTranslator};
-use firecracker::{FirecrackerSpecification, FirecrackerVm};
+use firecracker::{FirecrackerSpecification, FirecrackerVm, Resources};
 use harness::{
     HarnessCapability, HarnessConfiguration, ModelCallFailure, ModelRequestHandler, UserMessage,
 };
@@ -67,7 +68,11 @@ async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
     };
 
     let scratch = testing::scratch();
-    let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+    let resources = Resources {
+        cpus: NonZeroU16::MIN,
+        memory_mib: NonZeroU32::new(1024).unwrap(),
+    };
+    let specification = FirecrackerSpecification::new(testing::alpine_firecracker(), resources);
     let machine = Arc::new(
         Machine::<FirecrackerVm>::create(
             SessionInstance {

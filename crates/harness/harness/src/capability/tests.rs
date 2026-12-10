@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -16,7 +17,7 @@ use crate::{
     HarnessConfiguration, McpServer, ModelCallFailure, ModelRequestHandler, OpenResponsesTranslator,
 };
 use domain::Fault;
-use firecracker::{FirecrackerSpecification, FirecrackerVm};
+use firecracker::{FirecrackerSpecification, FirecrackerVm, Resources};
 use guest_tools::{GuestTools, GuestToolsConfig};
 use machine::{Machine, SessionInstance};
 
@@ -33,7 +34,11 @@ struct HarnessTestMachine {
 impl HarnessTestMachine {
     async fn start(config: HarnessConfiguration) -> HarnessTestMachine {
         let scratch = testing::scratch();
-        let specification = FirecrackerSpecification::new(testing::alpine_firecracker());
+        let resources = Resources {
+            cpus: NonZeroU16::MIN,
+            memory_mib: NonZeroU32::new(1024).unwrap(),
+        };
+        let specification = FirecrackerSpecification::new(testing::alpine_firecracker(), resources);
         let machine = Arc::new(
             Machine::<FirecrackerVm>::create(
                 SessionInstance {

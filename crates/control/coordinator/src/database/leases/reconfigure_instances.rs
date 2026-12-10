@@ -115,6 +115,7 @@ async fn frozen_instance_configs<const N: usize>(
 
 #[cfg(test)]
 mod tests {
+    use std::num::{NonZeroU16, NonZeroU32};
     use std::path::PathBuf;
 
     use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
@@ -136,6 +137,10 @@ mod tests {
         let session = leases::add_session(&pool).await;
         let vm = VmConfig::Firecracker {
             image: PathBuf::from("/images/alpine-firecracker"),
+            resources: firecracker::Resources {
+                cpus: NonZeroU16::MIN,
+                memory_mib: NonZeroU32::new(1024).unwrap(),
+            },
         };
         let config = InstanceConfig {
             vm: vm.clone(),

@@ -12,7 +12,6 @@ use machine::{
     CapabilityAddress, CapabilityMessage, SessionInstance, TestingAction, TestingCapability,
     TestingCapabilityConfig, VmStateChange,
 };
-use qemu::Resources;
 use sqlx::PgPool;
 use testing::TestDatabase;
 use tokio::sync::oneshot;
@@ -62,7 +61,7 @@ define_vm_tests!(
 fn qemu_vm_config() -> VmConfig {
     VmConfig::Qemu {
         image: testing::alpine_qemu(),
-        resources: Resources {
+        resources: qemu::Resources {
             cpus: NonZeroU16::MIN,
             memory_mib: NonZeroU32::new(256).unwrap(),
             disk_gib: NonZeroU32::MIN,
@@ -73,6 +72,10 @@ fn qemu_vm_config() -> VmConfig {
 fn firecracker_vm_config() -> VmConfig {
     VmConfig::Firecracker {
         image: testing::alpine_firecracker(),
+        resources: firecracker::Resources {
+            cpus: NonZeroU16::MIN,
+            memory_mib: NonZeroU32::new(1024).unwrap(),
+        },
     }
 }
 

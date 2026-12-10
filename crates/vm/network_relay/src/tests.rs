@@ -11,7 +11,7 @@ use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use guest_tools::{GuestTools, GuestToolsConfig};
 use machine::{Machine, SessionInstance};
-use qemu::{QemuSpecification, QemuVm, Resources};
+use qemu::{QemuSpecification, QemuVm};
 
 const CLIENT_MACHINE: usize = 1;
 const SERVER_MACHINE: usize = 2;
@@ -114,7 +114,7 @@ macro_rules! define_vm_tests {
 define_vm_tests!(a_guest_talks_to_a_server_on_another_machine, checkpointed,);
 
 fn qemu_specification() -> QemuSpecification {
-    let resources = Resources {
+    let resources = qemu::Resources {
         cpus: NonZeroU16::MIN,
         memory_mib: NonZeroU32::new(256).unwrap(),
         disk_gib: NonZeroU32::MIN,
@@ -124,7 +124,12 @@ fn qemu_specification() -> QemuSpecification {
 }
 
 fn firecracker_specification() -> FirecrackerSpecification {
-    FirecrackerSpecification::new(testing::alpine_firecracker())
+    let resources = firecracker::Resources {
+        cpus: NonZeroU16::MIN,
+        memory_mib: NonZeroU32::new(1024).unwrap(),
+    };
+
+    FirecrackerSpecification::new(testing::alpine_firecracker(), resources)
 }
 
 fn start_pair<D: Domain>(

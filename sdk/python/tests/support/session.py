@@ -29,7 +29,13 @@ def start_session(
         },
     )
     agent = haas.add_instance(
-        session, {"Firecracker": {"image": str(image("alpine-firecracker"))}}
+        session,
+        {
+            "Firecracker": {
+                "image": str(image("alpine-firecracker")),
+                "resources": {"cpus": 1, "memory_mib": 1024},
+            }
+        },
     )
     haas.configure_codex_harness(
         session,

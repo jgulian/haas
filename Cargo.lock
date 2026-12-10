@@ -448,6 +448,7 @@ dependencies = [
  "clap",
  "coordinator",
  "file_store",
+ "firecracker",
  "futures-util",
  "instance_config",
  "machine",
@@ -1308,6 +1309,7 @@ name = "instance_config"
 version = "0.1.0"
 dependencies = [
  "codex",
+ "firecracker",
  "harness",
  "instance_config",
  "machine",

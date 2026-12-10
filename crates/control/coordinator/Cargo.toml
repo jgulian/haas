@@ -28,6 +28,7 @@ tunnel.workspace = true
 
 [dev-dependencies]
 coordinator = { workspace = true, features = ["testing"] }
+firecracker.workspace = true
 network_relay.workspace = true
 qemu.workspace = true
 testing.workspace = true

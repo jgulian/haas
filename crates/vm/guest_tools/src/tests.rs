@@ -13,7 +13,7 @@ use domain::{Domain, Fault};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use machine::{CapabilityAddress, CapabilityMessage, Machine, SessionInstance};
-use qemu::{QemuSpecification, QemuVm, Resources};
+use qemu::{QemuSpecification, QemuVm};
 
 const MACHINE_ID: usize = 1;
 const TEST_MACHINE_ID: usize = 0;
@@ -57,7 +57,7 @@ define_vm_tests!(
 );
 
 fn qemu_specification() -> QemuSpecification {
-    let resources = Resources {
+    let resources = qemu::Resources {
         cpus: NonZeroU16::MIN,
         memory_mib: NonZeroU32::new(256).unwrap(),
         disk_gib: NonZeroU32::MIN,
@@ -67,7 +67,12 @@ fn qemu_specification() -> QemuSpecification {
 }
 
 fn firecracker_specification() -> FirecrackerSpecification {
-    FirecrackerSpecification::new(testing::alpine_firecracker())
+    let resources = firecracker::Resources {
+        cpus: NonZeroU16::MIN,
+        memory_mib: NonZeroU32::new(1024).unwrap(),
+    };
+
+    FirecrackerSpecification::new(testing::alpine_firecracker(), resources)
 }
 
 fn test_address() -> CapabilityAddress {
