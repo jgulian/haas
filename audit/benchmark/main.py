@@ -32,6 +32,16 @@ CONTEXT_WINDOW = 272_000
 IMAGES = Path(__file__).parents[2] / "target/images"
 """Where the reference images are built."""
 
+VM_KINDS = ("firecracker", "qemu")
+"""The kinds of VM a session's agent and workspace can run in."""
+
+VM_SIZE = {"cpus": 1, "memory_mib": 1024}
+"""How large each session's agent and workspace VMs are, in either kind, so layouts compare."""
+
+QEMU_DISK_GIB = 1
+"""How much a QEMU VM's disk grows its image's by. A Firecracker VM's disk is its image's, as haas
+has no disk size for it."""
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -39,6 +49,18 @@ def main() -> None:
         "--plan", type=Path, help="runs this plan file instead of generating one"
     )
     parser.add_argument("--save-plan", type=Path, help="writes the generated plan here")
+    parser.add_argument(
+        "--harness-vm",
+        choices=VM_KINDS,
+        default="firecracker",
+        help="the kind of VM each session's agent, with its harness, runs in",
+    )
+    parser.add_argument(
+        "--workspace-vm",
+        choices=VM_KINDS,
+        default="qemu",
+        help="the kind of VM each session's workspace, where the agent's commands run, is",
+    )
     options = parser.add_argument_group(
         "plan options",
         "generate a plan when there's no --plan, with the defaults in plan.Config",
@@ -55,6 +77,8 @@ def main() -> None:
     arguments = vars(parser.parse_args())
     plan_file = arguments.pop("plan")
     save_plan = arguments.pop("save_plan")
+    harness_vm = arguments.pop("harness_vm")
+    workspace_vm = arguments.pop("workspace_vm")
     given = {name: value for name, value in arguments.items() if value is not None}
 
     if plan_file is not None:
@@ -75,10 +99,25 @@ def main() -> None:
         if save_plan is not None:
             plan.save(save_plan)
 
-    run(plan)
+    run(plan, harness_vm, workspace_vm)
 
 
-def run(plan: Plan) -> None:
+def vm_config(kind: str) -> dict:
+    """The API's `VmConfig` JSON for a `kind` VM of `VM_SIZE` that runs `kind`'s reference
+    image."""
+    if kind == "qemu":
+        resources = {**VM_SIZE, "disk_gib": QEMU_DISK_GIB}
+        return {"Qemu": {"image": str(IMAGES / "alpine-qemu"), "resources": resources}}
+
+    return {
+        "Firecracker": {
+            "image": str(IMAGES / "alpine-firecracker"),
+            "resources": VM_SIZE,
+        }
+    }
+
+
+def run(plan: Plan, harness_vm: str, workspace_vm: str) -> None:
     haas = Client(os.environ["HAAS_URL"])
     postgres = os.environ["HAAS_POSTGRES_URL"]
     forks_at: dict[tuple[int, int, int], list[int]] = defaultdict(list)
@@ -119,24 +158,8 @@ def run(plan: Plan) -> None:
         def tenant(session: int) -> list[float]:
             started_at = time.monotonic()
             haas_session = create_session(session)
-            workspace = haas.add_instance(
-                haas_session,
-                {
-                    "Qemu": {
-                        "image": str(IMAGES / "alpine-qemu"),
-                        "resources": {"cpus": 1, "memory_mib": 1024, "disk_gib": 1},
-                    }
-                },
-            )
-            agent = haas.add_instance(
-                haas_session,
-                {
-                    "Firecracker": {
-                        "image": str(IMAGES / "alpine-firecracker"),
-                        "resources": {"cpus": 1, "memory_mib": 1024},
-                    }
-                },
-            )
+            workspace = haas.add_instance(haas_session, vm_config(workspace_vm))
+            agent = haas.add_instance(haas_session, vm_config(harness_vm))
             haas.configure_codex_harness(
                 haas_session,
                 agent,
@@ -236,7 +259,8 @@ def run(plan: Plan) -> None:
 
     print(
         f"{len(plan.sessions)} sessions, {plan.config.forks} of them forks,"
-        f" {plan.config.active} at a time, took {took:.1f}s and {model.calls} model calls"
+        f" {plan.config.active} at a time, with the harness in {harness_vm} and the workspace in"
+        f" {workspace_vm}, took {took:.1f}s and {model.calls} model calls"
     )
     tenants = plan.config.tenants
     _summarize(
