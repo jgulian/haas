@@ -3,6 +3,10 @@ use sqlx::{PgPool, query, query_as, query_scalar};
 
 use super::{InstanceKind, LEASE_DURATION, TakenLease};
 
+/// The first instance, by session and ID, that the worker `$1` can take. An
+/// instance fits on the worker when the memory and CPUs its VM's resources
+/// name, added to those of every instance of its kind the worker holds, are
+/// within what the worker has for that kind.
 const TAKEABLE_INSTANCE: &str = "
     SELECT
         instance.session,
@@ -18,36 +22,21 @@ const TAKEABLE_INSTANCE: &str = "
             SELECT FROM checkpoints
             WHERE checkpoints.session = session.id AND checkpoints.status = 'taking'
         ))
-        AND CASE instance.kind
-            WHEN 'qemu' THEN
-                (instance.config->'vm'->'Qemu'->'resources'->>'memory_mib')::BIGINT + (
-                    SELECT COALESCE(
-                        SUM((held.config->'vm'->'Qemu'->'resources'->>'memory_mib')::BIGINT),
-                        0
-                    )
-                    FROM instances AS held
-                    WHERE held.worker = worker.id
-                        AND held.kind = 'qemu'
-                        AND (held.session, held.id) <> (instance.session, instance.id)
-                ) <= worker.qemu_memory_gb * 1024
-                AND (instance.config->'vm'->'Qemu'->'resources'->>'cpus')::BIGINT + (
-                    SELECT COALESCE(
-                        SUM((held.config->'vm'->'Qemu'->'resources'->>'cpus')::BIGINT),
-                        0
-                    )
-                    FROM instances AS held
-                    WHERE held.worker = worker.id
-                        AND held.kind = 'qemu'
-                        AND (held.session, held.id) <> (instance.session, instance.id)
-                ) <= worker.qemu_cpus
-            WHEN 'firecracker' THEN (
-                SELECT COUNT(*)
-                FROM instances AS held
-                WHERE held.worker = worker.id
-                    AND held.kind = 'firecracker'
-                    AND (held.session, held.id) <> (instance.session, instance.id)
-            ) < worker.firecracker_instances
-        END
+        AND (
+            SELECT
+                SUM((resources->>'memory_mib')::BIGINT) <= 1024 * CASE instance.kind
+                    WHEN 'qemu' THEN worker.qemu_memory_gb
+                    WHEN 'firecracker' THEN worker.firecracker_memory_gb
+                END
+                AND SUM((resources->>'cpus')::BIGINT) <= CASE instance.kind
+                    WHEN 'qemu' THEN worker.qemu_cpus
+                    WHEN 'firecracker' THEN worker.firecracker_cpus
+                END
+            FROM instances AS held,
+                jsonb_path_query_first(held.config, '$.vm.*.resources') AS resources
+            WHERE (held.session, held.id) = (instance.session, instance.id)
+                OR (held.worker = worker.id AND held.kind = instance.kind)
+        )
     ORDER BY instance.session, instance.id
     LIMIT 1
     FOR UPDATE OF instance SKIP LOCKED";
@@ -120,7 +109,8 @@ mod tests {
         let worker = workers::register_worker(
             &pool,
             &WorkerConfig {
-                firecracker_instances: 0,
+                firecracker_memory_gb: 0,
+                firecracker_cpus: 0,
                 qemu_memory_gb: 4,
                 qemu_cpus: 4,
                 address: None,
@@ -162,6 +152,58 @@ mod tests {
                 taken.fence
             ),
             (session, instance, InstanceKind::Qemu, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_worker_takes_no_firecracker_instance_beyond_its_firecracker_memory() {
+        // Setup
+        let test_database = TestDatabase::create().await;
+        let pool = PgPool::connect_with(test_database.connect_options.clone())
+            .await
+            .unwrap();
+        crate::database::create_tables(&pool).await;
+        let (certificate, key) = testing::tunnel_certificate();
+        let worker = workers::register_worker(
+            &pool,
+            &WorkerConfig {
+                firecracker_memory_gb: 1,
+                firecracker_cpus: 2,
+                qemu_memory_gb: 0,
+                qemu_cpus: 0,
+                address: None,
+                certificate,
+                key: key.into(),
+            },
+            "worker:1",
+        )
+        .await;
+        let session = leases::add_session(&pool).await;
+        let config = InstanceConfig {
+            vm: VmConfig::Firecracker {
+                image: PathBuf::from("/images/alpine-firecracker"),
+                resources: firecracker::Resources {
+                    cpus: NonZeroU16::MIN,
+                    memory_mib: NonZeroU32::new(1024).unwrap(),
+                },
+            },
+            capabilities: CapabilitiesConfig::default(),
+        };
+        let first = leases::add_instance(&pool, session, &config).await.unwrap();
+        leases::add_instance(&pool, session, &config).await.unwrap();
+        leases::unfreeze_session(&pool, session).await.unwrap();
+
+        // Execution
+        let first_taken = super::take_lease(&pool, worker).await;
+        let second_taken = super::take_lease(&pool, worker).await;
+
+        // Checks
+        assert_eq!(
+            (
+                first_taken.map(|taken| taken.instance.id as i64),
+                second_taken.map(|taken| taken.instance.id as i64)
+            ),
+            (Some(first), None)
         );
     }
 }

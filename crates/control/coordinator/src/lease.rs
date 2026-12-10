@@ -30,9 +30,12 @@ use crate::instance_handle::{InstanceEvent, InstanceHandle};
 /// command-line options.
 #[derive(Args)]
 pub struct WorkerConfig {
-    /// How many Firecracker instances the worker runs at once.
+    /// The memory, in GB, the worker has for its Firecracker instances.
     #[arg(long)]
-    pub firecracker_instances: usize,
+    pub firecracker_memory_gb: usize,
+    /// The CPUs the worker has for its Firecracker instances.
+    #[arg(long)]
+    pub firecracker_cpus: usize,
     /// The memory, in GB, the worker has for its QEMU instances.
     #[arg(long)]
     pub qemu_memory_gb: usize,

@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS workers (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     address TEXT NOT NULL UNIQUE,
-    firecracker_instances BIGINT NOT NULL,
+    firecracker_memory_gb BIGINT NOT NULL,
+    firecracker_cpus BIGINT NOT NULL,
     qemu_memory_gb BIGINT NOT NULL,
     qemu_cpus BIGINT NOT NULL
 );

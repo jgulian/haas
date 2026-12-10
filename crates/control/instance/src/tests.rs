@@ -88,7 +88,8 @@ async fn an_instance_can_be_created(vm: VmConfig) {
     let (mut commands, worker_task) = register_worker(
         &pool,
         WorkerConfig {
-            firecracker_instances: 1,
+            firecracker_memory_gb: 1,
+            firecracker_cpus: 1,
             qemu_memory_gb: 1,
             qemu_cpus: 1,
             address: None,

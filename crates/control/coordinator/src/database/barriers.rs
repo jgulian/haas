@@ -322,8 +322,10 @@ mod tests {
             .unwrap();
         crate::database::create_tables(&pool).await;
         let worker: i64 = query_scalar(
-            "INSERT INTO workers (address, firecracker_instances, qemu_memory_gb, qemu_cpus)
-             VALUES ('worker:1', 0, 0, 0)
+            "INSERT INTO workers (
+                 address, firecracker_memory_gb, firecracker_cpus, qemu_memory_gb, qemu_cpus
+             )
+             VALUES ('worker:1', 0, 0, 0, 0)
              RETURNING id",
         )
         .fetch_one(&pool)

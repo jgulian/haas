@@ -52,7 +52,8 @@ mod tests {
         let worker = workers::register_worker(
             &pool,
             &WorkerConfig {
-                firecracker_instances: 0,
+                firecracker_memory_gb: 0,
+                firecracker_cpus: 0,
                 qemu_memory_gb: 4,
                 qemu_cpus: 4,
                 address: None,
