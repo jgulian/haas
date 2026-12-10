@@ -5,7 +5,7 @@ mod api;
 mod image;
 mod unix_socket;
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, mpsc};
 use self::api::{Api, VmState};
 use self::image::Image;
 use self::unix_socket::UnixSocketListener;
-use disk::Drive;
+use disk::{Drive, SavedImage};
 use domain::shell::{ConsoleShell, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainSave, DomainState, Fault};
 use file_store::FileStore;
@@ -36,10 +36,20 @@ const API_SOCKET: &str = "firecracker.socket";
 
 const DISK: &str = "rootfs.ext4";
 
+/// The name of the disk's image in a save ([`SavedImage`]).
+const SAVED_DISK: &str = "disk";
+
+/// The guest memory file of a snapshot in the VM's directory, and the name of
+/// the memory's image in a save ([`SavedImage`]).
+const MEMORY: &str = "memory";
+
 const VSOCK: &str = "vsock.socket";
 
 pub struct FirecrackerVm {
     drive: Drive,
+    /// Where the VM's last save or restore holds the disk, which its next save
+    /// builds on, or `None` before the first.
+    saved_disk: Mutex<Option<SavedImage>>,
     specification: FirecrackerSpecification,
     disk: PathBuf,
     directory: PathBuf,
@@ -47,13 +57,17 @@ pub struct FirecrackerVm {
 }
 
 enum FirecrackerState {
-    Running(RunningFirecracker),
+    Running(Box<RunningFirecracker>),
     ShutDown,
 }
 
 struct RunningFirecracker {
     child: Child,
     api: Api,
+    /// Where the last save or restore since Firecracker started holds the
+    /// memory, which the next save builds on, or `None` before the first: a
+    /// booted guest's memory starts anew.
+    saved_memory: Option<SavedImage>,
     shell: Arc<Mutex<ConsoleShell<Join<Receiver, Sender>>>>,
     guest_connections: UnixSocketListener,
 }
@@ -62,13 +76,19 @@ struct RunningFirecracker {
 /// shut-down disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum SavedFirecrackerState {
-    Running,
+    /// The save also holds the paused VM's snapshot, and its memory as a chain
+    /// of `memory_layers` layers ([`SavedImage`]).
+    Running {
+        memory_layers: usize,
+    },
     ShutDown,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct FirecrackerCheckpointState {
     paused_at: SystemTime,
+    /// How many layers the save's chain of the disk has ([`SavedImage`]).
+    disk_layers: usize,
     state: SavedFirecrackerState,
 }
 
@@ -128,6 +148,7 @@ impl Domain for FirecrackerVm {
 
         Ok(FirecrackerVm {
             drive,
+            saved_disk: Mutex::new(None),
             specification,
             disk,
             directory: directory.to_path_buf(),
@@ -135,6 +156,8 @@ impl Domain for FirecrackerVm {
         })
     }
 
+    /// Rebuilds the disk, and a running VM's memory, from the save's chains
+    /// ([`SavedImage::restore`]), which the VM's next save builds on.
     async fn restore(
         specification: FirecrackerSpecification,
         state: &FirecrackerCheckpointState,
@@ -143,16 +166,23 @@ impl Domain for FirecrackerVm {
         directory: &Path,
     ) -> Result<(FirecrackerVm, Option<mpsc::Receiver<Stream>>), Fault> {
         let disk = directory.join(DISK);
-        let disk_key = format!("{remote_checkpoint_root}/disk");
-        file_store
-            .fetch(&disk_key, &disk)
-            .await
-            .map_err(|_| Fault::Domain("File store: Fetching a save's file failed"))?;
+        let disk_file = File::create_new(&disk)
+            .map_err(|_| Fault::Domain("firecracker: Making the disk file failed"))?;
+        let saved_disk = SavedImage::restore(
+            SAVED_DISK,
+            state.disk_layers,
+            remote_checkpoint_root,
+            directory,
+            file_store,
+            &disk_file,
+        )
+        .await?;
         let drive = Drive::new(disk.clone());
 
-        if state.state == SavedFirecrackerState::ShutDown {
+        let SavedFirecrackerState::Running { memory_layers } = state.state else {
             let vm = FirecrackerVm {
                 drive,
+                saved_disk: Mutex::new(Some(saved_disk)),
                 specification,
                 disk,
                 directory: directory.to_path_buf(),
@@ -160,17 +190,25 @@ impl Domain for FirecrackerVm {
             };
 
             return Ok((vm, None));
-        }
+        };
 
         let snapshot = directory.join("snapshot");
-        let memory = directory.join("memory");
-        for (name, path) in [("snapshot", &snapshot), ("memory", &memory)] {
-            let key = format!("{remote_checkpoint_root}/{name}");
-            file_store
-                .fetch(&key, path)
-                .await
-                .map_err(|_| Fault::Domain("File store: Fetching a save's file failed"))?;
-        }
+        file_store
+            .fetch(&format!("{remote_checkpoint_root}/snapshot"), &snapshot)
+            .await
+            .map_err(|_| Fault::Domain("File store: Fetching a save's file failed"))?;
+        let memory = directory.join(MEMORY);
+        let memory_file = File::create_new(&memory)
+            .map_err(|_| Fault::Domain("firecracker: Making the memory file failed"))?;
+        let saved_memory = SavedImage::restore(
+            MEMORY,
+            memory_layers,
+            remote_checkpoint_root,
+            directory,
+            file_store,
+            &memory_file,
+        )
+        .await?;
 
         drive.set_online(true);
 
@@ -188,15 +226,17 @@ impl Domain for FirecrackerVm {
 
         let vm = FirecrackerVm {
             drive,
+            saved_disk: Mutex::new(Some(saved_disk)),
             specification,
             disk,
             directory: directory.to_path_buf(),
-            state: Mutex::new(FirecrackerState::Running(RunningFirecracker {
+            state: Mutex::new(FirecrackerState::Running(Box::new(RunningFirecracker {
                 child,
                 api,
+                saved_memory: Some(saved_memory),
                 shell: Arc::new(Mutex::new(ConsoleShell::attach(console))),
                 guest_connections,
-            })),
+            }))),
         };
 
         Ok((vm, Some(streams)))
@@ -229,12 +269,13 @@ impl Domain for FirecrackerVm {
         let mut shell = ConsoleShell::start(console).await?;
         domain::set_clock(&mut shell, at).await?;
 
-        *state = FirecrackerState::Running(RunningFirecracker {
+        *state = FirecrackerState::Running(Box::new(RunningFirecracker {
             child,
             api: Api::new(&directory.join(API_SOCKET)),
+            saved_memory: None,
             shell: Arc::new(Mutex::new(shell)),
             guest_connections,
-        });
+        }));
 
         Ok(streams)
     }
@@ -276,7 +317,9 @@ impl Domain for FirecrackerVm {
 
     /// Pauses the VM if running, puts its save's files in `file_store` under
     /// `remote_checkpoint_root`, and returns when it paused. A running VM stays
-    /// paused until `resume`.
+    /// paused until `resume`. The disk, and the memory of a running VM's full
+    /// snapshot, are saved on the chains of the last save or restore
+    /// ([`SavedImage::save`]).
     async fn checkpoint_and_pause(
         &self,
         remote_checkpoint_root: &str,
@@ -287,28 +330,46 @@ impl Domain for FirecrackerVm {
             running.api.set_state(VmState::Paused).await?;
         }
         let paused_at = SystemTime::now();
-        let disk_key = format!("{remote_checkpoint_root}/disk");
-        file_store
-            .put(&disk_key, &self.disk)
-            .await
-            .map_err(|_| Fault::Domain("File store: Putting a save's file failed"))?;
+        let mut saved_disk = self.saved_disk.lock().await;
+        let disk_file = File::open(&self.disk)
+            .map_err(|_| Fault::Domain("firecracker: Opening the disk file failed"))?;
+        let disk = SavedImage::save(
+            saved_disk.as_ref(),
+            SAVED_DISK,
+            &disk_file,
+            remote_checkpoint_root,
+            &self.directory,
+            file_store,
+        )
+        .await?;
+        let disk_layers = disk.layers();
+        *saved_disk = Some(disk);
         let FirecrackerState::Running(running) = &mut *state else {
             return Ok(FirecrackerCheckpointState {
                 paused_at,
+                disk_layers,
                 state: SavedFirecrackerState::ShutDown,
             });
         };
 
         let snapshot = self.directory.join("snapshot");
-        let memory = self.directory.join("memory");
+        let memory = self.directory.join(MEMORY);
         running.api.create_snapshot(&snapshot, &memory).await?;
+        let memory_file = File::open(&memory)
+            .map_err(|_| Fault::Domain("firecracker: Opening the memory file failed"))?;
+        let saved_memory = SavedImage::save(
+            running.saved_memory.as_ref(),
+            MEMORY,
+            &memory_file,
+            remote_checkpoint_root,
+            &self.directory,
+            file_store,
+        )
+        .await?;
+        let memory_layers = saved_memory.layers();
 
         let log = self.directory.join(FIRECRACKER_LOG);
-        let saved: [(&str, &Path); 3] = [
-            ("snapshot", &snapshot),
-            ("memory", &memory),
-            (FIRECRACKER_LOG, &log),
-        ];
+        let saved: [(&str, &Path); 2] = [("snapshot", &snapshot), (FIRECRACKER_LOG, &log)];
         for (name, path) in saved {
             let key = format!("{remote_checkpoint_root}/{name}");
             file_store
@@ -321,10 +382,12 @@ impl Domain for FirecrackerVm {
                 .await
                 .map_err(|_| Fault::Domain("firecracker: Removing a snapshot file failed"))?;
         }
+        running.saved_memory = Some(saved_memory);
 
         Ok(FirecrackerCheckpointState {
             paused_at,
-            state: SavedFirecrackerState::Running,
+            disk_layers,
+            state: SavedFirecrackerState::Running { memory_layers },
         })
     }
 
