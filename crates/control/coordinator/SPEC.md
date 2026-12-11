@@ -8,7 +8,7 @@
   - `freeze_session(session)`
   - `checkpoint_session(session, frozen)`
   - `unfreeze_session(session)`
-  - `restore_session(file_store, session, from_session, checkpoint)`
+  - `restore_session(session, checkpoint)`
   - `add_instance(session, vm)`
   - `reconfigure_instances(session, instances: [instance; N], reconfigure: FnOnce([CapabilitiesConfig; N]) -> [CapabilitiesConfig; N])`
   - `delete_instance(session, instance)`
@@ -23,9 +23,9 @@
 ### Coming OUT of `coordinator`
 - **Coordinator -> Instance (`InstanceCommand`):**
   - `Start { instance, config, checkpoint_root, handle, barrier }`
-  - `Run { instance, checkpoint }` (`checkpoint` is the session's latest committed
-    checkpoint, which the instance runs on from, or `None` if it has none; the instance tells its
-    capabilities about it through `Capability::checkpoint_complete` before it runs)
+  - `Run { instance, checkpoint }` (`checkpoint` is the checkpoint the session runs on from, or
+    `None` if it has none; the instance tells its capabilities about it through
+    `Capability::checkpoint_complete` before it runs)
   - `PauseAndSave { instance, checkpoint_root, barrier }`
   - `Stop { instance }`
 - **Coordinator -> Instance (`InstanceHandle::receive`):**
@@ -48,7 +48,7 @@ stateDiagram-v2
 - **Freeze:** `freeze_session` moves a session to `Frozen`; `checkpoint` also moves it to `Frozen` if `freeze` is set.
 - **Unfreeze:** only `unfreeze` can unfreeze a session, and only if it has not faulted.
 - **Faulted:** represented as `Frozen` with an error.
-- **Restore:** does not change frozen status, unless `from_session` is set, `from_session` is `Unfrozen`, and the current session is `Frozen`. Restoring over an `Unfrozen` session is rejected.
+- **Restore:** does not change frozen status. Restoring over an `Unfrozen` session is rejected.
 
 ### Instance
 
@@ -89,6 +89,7 @@ stateDiagram-v2
 ```
 
 - **User or internal:** a checkpoint is the user's when the user asked for it through `checkpoint_session`, and internal when only the session's instances asked for it through `request_checkpoint`. Requests that join one `Taking` checkpoint make it the user's if any of them was the user's.
+- **Runs on from:** a session runs on from one `Committed` checkpoint, the last one it committed or was restored to. A `Committed` checkpoint holds the instances its session had when it committed, and its files are its own, so any session can be restored to it.
 
 ## Action Table
 
@@ -100,14 +101,14 @@ stateDiagram-v2
 | `freeze_session(session)` | Session is Unfrozen | API request fails | Session becomes Frozen | Revoke leases | Freezing an active session freezes at the previous checkpoint; if the user wants a new checkpoint, call `checkpoint` with `frozen = true`. |
 | `checkpoint_session(session, frozen)` | Session is Unfrozen and its start barrier is complete (the only barrier that may be active is a `Taking` checkpoint's) | API request fails | Bump barrier and mark checkpoint `Taking` (recording `frozen` on the checkpoint; if already `Taking`, overwrite `frozen`) | Tell leases to checkpoint | Always waits on the barrier so concurrent checkpoint requests coalesce cleanly. **Draft:** a request while instances are still starting is rejected instead of killing the starting instances. |
 | `unfreeze_session(session)` | Session is Frozen (not Faulted) | API request fails | Session becomes Unfrozen | Instance available (coordinators take leases and send `Start`) | |
-| `restore_session(session, from_session, checkpoint)` | Session is Frozen (not Faulted) | API request fails | Session's instances and metadata are overridden by the checkpoint configuration | If `from_session` is set and Unfrozen, the session becomes Unfrozen and `Start` commands are sent | **Draft:** restore never clears a fault, so restoring a Faulted session is rejected. Recovering a Faulted session is a later feature. |
+| `restore_session(session, checkpoint)` | Session is Frozen (not Faulted); checkpoint is `Committed` | API request fails | Session's instances become the checkpoint's, and the session runs on from the checkpoint | X | Instances added to the session since the checkpoint are dropped. **Draft:** restore never clears a fault, so restoring a Faulted session is rejected. Recovering a Faulted session is a later feature. |
 | `add_instance(session, vm)` | Session is Frozen | API request fails | Add instance to session, with the session's next instance ID | X | The instance starts with no capabilities; `reconfigure_instances` gives it them. An instance's ID is unique only within its session, so outside it the instance is named by both. |
 | `reconfigure_instances(session, instances, reconfigure)` | Instances are distinct; their session is Frozen both when the capabilities are read and when the new ones are stored, and the stored configurations are still the ones `reconfigure` was given | API request fails | Instances' capabilities become what `reconfigure` returns, all together or not at all | X | The VM configurations never change. No transaction is open while `reconfigure` runs. `reconfigure` must be idempotent. |
 | `delete_instance(session, instance)` | Session is Frozen | API request fails | Delete instance from session | X | |
 | `register_worker(config)` | Address is not used by another worker | Panic | Add worker to workers table | Spawn the worker's lease renewal task (see `renew_lease`) | |
 | `request_checkpoint(frozen, fault)` | Instance holds an active lease; session's start barrier is complete | No active lease: relinquish instance. Start barrier incomplete: the request is dropped (**Draft, open:** the instance gets no reply, so its guest may wait forever) | Mark a checkpoint requested in the database; if one is already requested / in progress, overwrite `frozen` | Send checkpoint signal | `fault` is only set if it is a fault. |
 | `send(CapabilityMessage)` | Instance holds an active lease | Relinquish instance | Open/cache peer tunnel if not already open | Send message over peer tunnel to target's `receive` | |
-| `barrier_reached(barrier, kind)` | Instance holds an active lease and requested barrier number and kind match the active barrier | Relinquish instance | Bump barrier reached count; if final reached, mark barrier complete (commit checkpoint if checkpoint barrier; mark session `Frozen` if frozen) | If barrier is complete: if frozen, stop/end leases; otherwise send `Run` to each lease holder with `checkpoint`: the checkpoint just committed, or for a `Start` barrier the latest committed checkpoint the instances started from (`None` if the session has none) | `kind` identifies the completed command, `Start` or `PauseAndSave`. `barrier` is the number the command carried; a lease holder's reply always names the session's current barrier (debug assert), since only one barrier is alive at a time. A frozen checkpoint has no `Run`; its capabilities hear about it from the first `Run` after the session is unfrozen, whose `Start` barrier names it. |
+| `barrier_reached(barrier, kind)` | Instance holds an active lease and requested barrier number and kind match the active barrier | Relinquish instance | Bump barrier reached count; if final reached, mark barrier complete (commit checkpoint if checkpoint barrier; mark session `Frozen` if frozen) | If barrier is complete: if frozen, stop/end leases; otherwise send `Run` to each lease holder with `checkpoint`: the checkpoint just committed, or for a `Start` barrier the checkpoint the session runs on from, which the instances started from (`None` if the session has none) | `kind` identifies the completed command, `Start` or `PauseAndSave`. `barrier` is the number the command carried; a lease holder's reply always names the session's current barrier (debug assert), since only one barrier is alive at a time. A frozen checkpoint has no `Run`; its capabilities hear about it from the first `Run` after the session is unfrozen, whose `Start` barrier names it. |
 | `barrier_failed(reason)` (reply after `Start` or `PauseAndSave`) | Instance holds an active lease | Relinquish instance | Abandon the `Taking` checkpoint if there is one; barrier becomes inactive; session becomes Faulted (`Frozen` with `reason`) | Revoke every lease of the session (`Stop`) | Lets an instance that cannot start or cannot save say so, so a fault never waits on the faulted instance reaching the barrier. The session freezes at its previous committed checkpoint. |
 
 ### Internal / Environment Actions
@@ -124,6 +125,7 @@ stateDiagram-v2
 - At most one active lease per instance.
 - At most one active barrier per session at a time.
 - No `restore` on an `Unfrozen` session.
+- A `restore` changes no checkpoint, so a `Committed` checkpoint stays restorable.
 - A checkpoint only commits once all live instances have saved and exchanged tunnel marks.
 - Old or revoked leases never share a tunnel with new leases.
 

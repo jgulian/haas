@@ -232,8 +232,8 @@ def run(plan: Plan, harness_vm: str, workspace_vm: str) -> None:
             for child in children:
                 haas_session = create_session(child)
                 history_changes = listen_for_history(haas_session)
-                # The parent is unfrozen, so this unfreezes the fork too.
-                haas.restore(haas_session, checkpoint, from_session=parent_haas_session)
+                haas.restore(haas_session, checkpoint)
+                haas.unfreeze(haas_session)
                 fork_times.append(time.monotonic() - started_at)
                 with lock:
                     conversations.append(

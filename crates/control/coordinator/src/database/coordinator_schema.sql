@@ -27,8 +27,10 @@ END $$;
 CREATE TABLE IF NOT EXISTS checkpoints (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session BIGINT NOT NULL REFERENCES sessions,
+    -- A checkpoint's files are its own, outside any session's, since any session can be restored
+    -- to it.
     file_store_base_location TEXT NOT NULL
-        GENERATED ALWAYS AS (session::TEXT || '/checkpoint/' || id::TEXT) STORED,
+        GENERATED ALWAYS AS ('checkpoint/' || id::TEXT) STORED,
     status checkpoint_status NOT NULL DEFAULT 'taking',
     frozen BOOLEAN NOT NULL DEFAULT FALSE,
     fault TEXT,
@@ -39,6 +41,10 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_checkpoint_at_a_time ON checkpoints (session)
     WHERE status = 'taking';
+
+-- The committed checkpoint the session runs on from: the last one it committed or was restored
+-- to. It's added here, since sessions are made before the checkpoints it points at.
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS checkpoint BIGINT REFERENCES checkpoints;
 
 DO $$ BEGIN
     CREATE TYPE instance_kind AS ENUM ('qemu', 'firecracker');
@@ -62,4 +68,15 @@ CREATE TABLE IF NOT EXISTS instances (
     ended_reason TEXT,
 
     PRIMARY KEY (session, id)
+);
+
+-- The instances a committed checkpoint holds: its session's live instances when it committed.
+CREATE TABLE IF NOT EXISTS checkpoint_instances (
+    checkpoint BIGINT NOT NULL REFERENCES checkpoints,
+    id BIGINT NOT NULL,
+
+    kind instance_kind NOT NULL,
+    config JSONB NOT NULL,
+
+    PRIMARY KEY (checkpoint, id)
 );

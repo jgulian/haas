@@ -119,6 +119,22 @@ pub(crate) async fn reach_barrier(
         .await
         .expect("Postgres is reachable");
 
+        if let Some((checkpoint, ..)) = committed {
+            query(
+                "WITH held_instances AS (
+                     INSERT INTO checkpoint_instances (checkpoint, id, kind, config)
+                     SELECT $2, id, kind, config FROM instances
+                     WHERE session = $1 AND ended_reason IS NULL
+                 )
+                 UPDATE sessions SET checkpoint = $2 WHERE id = $1",
+            )
+            .bind(session)
+            .bind(checkpoint)
+            .execute(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+        }
+
         match committed {
             Some((_, frozen, fault)) if frozen || fault.is_some() => {
                 query(
@@ -223,8 +239,9 @@ pub(crate) async fn fail_barrier(
     true
 }
 
-/// Releases `session`'s instances to run on from `checkpoint`, its latest
-/// committed checkpoint, through [`super::checkpoints::CheckpointEvent::BarrierRelease`].
+/// Releases `session`'s instances to run on from `checkpoint`, the checkpoint
+/// it runs on from, through
+/// [`super::checkpoints::CheckpointEvent::BarrierRelease`].
 async fn notify_barrier_run(connection: &mut PgConnection, session: i64, checkpoint: Option<i64>) {
     query(
         "SELECT pg_notify(

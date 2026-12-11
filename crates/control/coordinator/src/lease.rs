@@ -539,9 +539,9 @@ pub enum InstanceCommand {
     },
     Run {
         instance: SessionInstance,
-        /// The session's latest committed checkpoint, which the instance runs
-        /// on from: the one it just saved into, or the one it was
-        /// started from. `None` if the session has none.
+        /// The checkpoint the session runs on from: the one the instance just
+        /// saved into, or the one it was started from. `None` if the session
+        /// has none.
         checkpoint: Option<i64>,
     },
     PauseAndSave {

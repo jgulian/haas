@@ -44,7 +44,7 @@ def test_a_session_restored_from_another_session_s_checkpoint_finishes_its_turn(
 
         # Restore the checkpoint into another session
         other_session = haas.create_session()
-        haas.restore(other_session, checkpoint, from_session=session)
+        haas.restore(other_session, checkpoint)
         haas.unfreeze(other_session)
 
         # Finish the thing in the other session

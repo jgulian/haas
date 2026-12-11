@@ -64,7 +64,6 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "coordinator",
- "file_store",
  "harness",
  "instance_config",
  "network_relay",
@@ -455,7 +454,6 @@ dependencies = [
  "checkpoint_queue",
  "clap",
  "coordinator",
- "file_store",
  "firecracker",
  "futures-util",
  "instance_config",

@@ -14,7 +14,6 @@ testing = []
 [dependencies]
 checkpoint_queue.workspace = true
 clap.workspace = true
-file_store.workspace = true
 futures-util.workspace = true
 instance_config.workspace = true
 machine.workspace = true

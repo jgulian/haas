@@ -1,4 +1,3 @@
-use file_store::FileStore;
 use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
 use machine::SessionInstance;
 use sqlx::PgPool;
@@ -45,21 +44,8 @@ impl CoordinatorClient {
         leases::unfreeze_session(&self.pool, session as i64).await
     }
 
-    pub async fn restore_session(
-        &self,
-        file_store: &impl FileStore,
-        session: u64,
-        from_session: Option<u64>,
-        checkpoint: u64,
-    ) -> Result<(), RestoreError> {
-        restore::restore(
-            &self.pool,
-            file_store,
-            session as i64,
-            from_session.map(|session| session as i64),
-            checkpoint as i64,
-        )
-        .await
+    pub async fn restore_session(&self, session: u64, checkpoint: u64) -> Result<(), RestoreError> {
+        restore::restore(&self.pool, session as i64, checkpoint as i64).await
     }
 
     /// Adds an instance running `vm` to `session`, and gives its ID, which is

@@ -22,9 +22,9 @@ pub(crate) enum CheckpointEvent {
     BarrierRelease {
         session: i64,
         frozen: bool,
-        /// The session's latest committed checkpoint, which an unfrozen session
-        /// runs on from. `None` if the session has none, and on a
-        /// frozen release.
+        /// The checkpoint an unfrozen session runs on from, the last one it
+        /// committed or was restored to. `None` if the session has none, and
+        /// on a frozen release.
         checkpoint: Option<i64>,
     },
 }

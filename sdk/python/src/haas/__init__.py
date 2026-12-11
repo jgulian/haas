@@ -67,15 +67,13 @@ class Client:
         response.raise_for_status()
         return response.json()["checkpoint"]
 
-    def restore(
-        self, session: int, checkpoint: int, *, from_session: int | None = None
-    ) -> None:
-        """Restores the frozen `session` to `checkpoint`, which is `from_session`'s when it's
-        set. Then `session`'s instances are replaced by copies of `from_session`'s, and
-        `session` is unfrozen if `from_session` is."""
+    def restore(self, session: int, checkpoint: int) -> None:
+        """Restores the frozen `session` to `checkpoint`, which can be any session's: `session`'s
+        instances become the checkpoint's, and it runs on from the checkpoint once it's
+        unfrozen."""
         response = self._http.post(
             f"/coordinator/sessions/{session}/restore",
-            json={"checkpoint": checkpoint, "from_session": from_session},
+            json={"checkpoint": checkpoint},
         )
         response.raise_for_status()
 

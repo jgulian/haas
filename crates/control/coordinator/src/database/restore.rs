@@ -1,8 +1,4 @@
-use file_store::FileStore;
-use sqlx::{PgPool, query, query_as, query_scalar};
-
-use super::barriers;
-use super::checkpoints::instance_checkpoint_root;
+use sqlx::{PgPool, query, query_scalar};
 
 /// Why a session can't be restored to a checkpoint.
 #[derive(Debug, PartialEq, Eq)]
@@ -11,172 +7,151 @@ pub enum RestoreError {
     SessionNotFound,
     /// The target session is not frozen.
     SessionUnfrozen,
-    /// The checkpoint isn't one of its session's committed checkpoints.
+    /// There's no committed checkpoint with the ID.
     NoCheckpoint,
-    /// The file store couldn't copy the checkpoint's files.
-    FileStore,
 }
 
-/// Restores a frozen `session` to `checkpoint`, overriding its instances and
-/// metadata with the checkpoint's configuration. If `from_session` is set and
-/// unfrozen, `session` is also unfrozen and starts from the restored
-/// checkpoint. The copies of `from_session`'s instances keep their IDs, so the
-/// configurations and saved state they're copied with name them rightly, and
-/// `session`'s next instance ID is past both theirs and its own, so none is
-/// reused in it.
+/// Restores the frozen `session` to `checkpoint`, a committed checkpoint of
+/// any session: the session's instances become the ones the checkpoint holds,
+/// with their IDs, and the session runs on from it once it's unfrozen. Its
+/// fault is cleared. No checkpoint changes, so every committed checkpoint can
+/// still be restored after. The instances the session already has keep their
+/// fences, and its next instance ID is raised past the checkpoint's
+/// instances, so none is reused in it.
 pub(crate) async fn restore(
     pool: &PgPool,
-    file_store: &impl FileStore,
     session: i64,
-    from_session: Option<i64>,
     checkpoint: i64,
 ) -> Result<(), RestoreError> {
-    let from_session = from_session.filter(|from_session| *from_session != session);
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
-    let target_frozen: Option<bool> =
-        query_scalar("SELECT frozen FROM sessions WHERE id = $1 FOR UPDATE")
-            .bind(session)
-            .fetch_optional(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
+    let frozen: Option<bool> = query_scalar("SELECT frozen FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(session)
+        .fetch_optional(&mut *transaction)
+        .await
+        .expect("Postgres is reachable");
 
-    match target_frozen {
+    match frozen {
         None => return Err(RestoreError::SessionNotFound),
         Some(false) => return Err(RestoreError::SessionUnfrozen),
         Some(true) => {}
     }
 
-    let from_base: String = query_scalar(
-        "SELECT file_store_base_location FROM checkpoints
-         WHERE id = $1 AND session = $2 AND status = 'committed'",
+    let committed: bool = query_scalar(
+        "SELECT EXISTS (SELECT FROM checkpoints WHERE id = $1 AND status = 'committed')",
     )
     .bind(checkpoint)
-    .bind(from_session.unwrap_or(session))
-    .fetch_optional(&mut *transaction)
+    .fetch_one(&mut *transaction)
     .await
-    .expect("Postgres is reachable")
-    .ok_or(RestoreError::NoCheckpoint)?;
+    .expect("Postgres is reachable");
 
-    let should_unfreeze = match from_session {
-        Some(from_session) => {
-            let from_frozen: bool = query_scalar("SELECT frozen FROM sessions WHERE id = $1")
-                .bind(from_session)
-                .fetch_one(&mut *transaction)
-                .await
-                .expect("Postgres is reachable");
-
-            !from_frozen
-        }
-        None => false,
-    };
-
-    let restored_checkpoint = match from_session {
-        None => checkpoint,
-        Some(from_session) => {
-            query("DELETE FROM instances WHERE session = $1")
-                .bind(session)
-                .execute(&mut *transaction)
-                .await
-                .expect("Postgres is reachable");
-
-            let (copy, to_base): (i64, String) = query_as(
-                "INSERT INTO checkpoints (session, status, frozen)
-                 SELECT $1, 'committed', frozen FROM checkpoints WHERE id = $2
-                 RETURNING id, file_store_base_location",
-            )
-            .bind(session)
-            .bind(checkpoint)
-            .fetch_one(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
-
-            let instances: Vec<i64> = query_scalar(
-                "INSERT INTO instances (session, id, kind, config)
-                 SELECT $1, id, kind, config FROM instances
-                 WHERE session = $2 AND ended_reason IS NULL
-                 RETURNING id",
-            )
-            .bind(session)
-            .bind(from_session)
-            .fetch_all(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
-
-            query(
-                "UPDATE sessions
-                 SET next_instance = GREATEST(
-                     next_instance,
-                     (SELECT next_instance FROM sessions WHERE id = $2)
-                 )
-                 WHERE id = $1",
-            )
-            .bind(session)
-            .bind(from_session)
-            .execute(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
-
-            for instance in instances {
-                let from_root = instance_checkpoint_root(&from_base, instance);
-                let to_root = instance_checkpoint_root(&to_base, instance);
-                let keys = file_store
-                    .list(&from_root)
-                    .await
-                    .map_err(|_| RestoreError::FileStore)?;
-                for key in keys {
-                    let name = key
-                        .strip_prefix(&from_root)
-                        .expect("A listed key is under its prefix");
-                    file_store
-                        .copy(&key, &format!("{to_root}{name}"))
-                        .await
-                        .map_err(|_| RestoreError::FileStore)?;
-                }
-            }
-
-            copy
-        }
-    };
+    if !committed {
+        return Err(RestoreError::NoCheckpoint);
+    }
 
     query(
-        "UPDATE checkpoints SET status = 'abandoned'
-         WHERE session = $1 AND id > $2 AND status = 'committed'",
+        "DELETE FROM instances
+         WHERE session = $1
+             AND id NOT IN (SELECT id FROM checkpoint_instances WHERE checkpoint = $2)",
     )
     .bind(session)
-    .bind(restored_checkpoint)
+    .bind(checkpoint)
     .execute(&mut *transaction)
     .await
     .expect("Postgres is reachable");
 
-    if should_unfreeze {
-        barriers::raise_barrier(&mut transaction, session).await;
+    query(
+        "INSERT INTO instances (session, id, kind, config)
+         SELECT $1, id, kind, config FROM checkpoint_instances WHERE checkpoint = $2
+         ON CONFLICT (session, id) DO UPDATE
+         SET kind = EXCLUDED.kind, config = EXCLUDED.config, ended_reason = NULL",
+    )
+    .bind(session)
+    .bind(checkpoint)
+    .execute(&mut *transaction)
+    .await
+    .expect("Postgres is reachable");
 
-        query("UPDATE sessions SET frozen = FALSE, fault = NULL WHERE id = $1")
-            .bind(session)
-            .execute(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
-
-        query("UPDATE instances SET reached_barrier = NULL WHERE session = $1")
-            .bind(session)
-            .execute(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
-
-        query("SELECT pg_notify('free_lease', '')")
-            .execute(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
-    } else {
-        query("UPDATE sessions SET fault = NULL WHERE id = $1")
-            .bind(session)
-            .execute(&mut *transaction)
-            .await
-            .expect("Postgres is reachable");
-    }
+    query(
+        "UPDATE sessions
+         SET checkpoint = $2,
+             fault = NULL,
+             next_instance = GREATEST(
+                 next_instance,
+                 (SELECT MAX(id) + 1 FROM checkpoint_instances WHERE checkpoint = $2)
+             )
+         WHERE id = $1",
+    )
+    .bind(session)
+    .bind(checkpoint)
+    .execute(&mut *transaction)
+    .await
+    .expect("Postgres is reachable");
 
     transaction.commit().await.expect("Postgres is reachable");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{PgPool, query_scalar};
+
+    use crate::database::{leases, reads};
+    use testing::TestDatabase;
+
+    /// Adds a committed checkpoint of session `$1` holding its instances 1 to
+    /// `$2`, and gives its ID.
+    const COMMITTED_CHECKPOINT: &str = "
+        WITH checkpoint AS (
+            INSERT INTO checkpoints (session, status)
+            VALUES ($1, 'committed')
+            RETURNING id
+        ), held_instances AS (
+            INSERT INTO checkpoint_instances (checkpoint, id, kind, config)
+            SELECT checkpoint.id, instance, 'qemu', '{}'
+            FROM checkpoint, generate_series(1, $2) AS instance
+        )
+        SELECT id FROM checkpoint";
+
+    #[tokio::test]
+    async fn a_session_restored_to_its_first_checkpoint_then_its_second_runs_on_from_the_second() {
+        // Setup
+        let test_database = TestDatabase::create().await;
+        let pool = PgPool::connect_with(test_database.connect_options.clone())
+            .await
+            .unwrap();
+        crate::database::create_tables(&pool).await;
+        let session = leases::add_session(&pool).await;
+        let first: i64 = query_scalar(COMMITTED_CHECKPOINT)
+            .bind(session)
+            .bind(1)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let second: i64 = query_scalar(COMMITTED_CHECKPOINT)
+            .bind(session)
+            .bind(2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        // Execution
+        super::restore(&pool, session, first).await.unwrap();
+        super::restore(&pool, session, second).await.unwrap();
+
+        // Checks
+        let recovery_line = reads::recovery_line(&pool, session).await.unwrap();
+        let instances: Vec<i64> =
+            query_scalar("SELECT id FROM instances WHERE session = $1 ORDER BY id")
+                .bind(session)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            recovery_line.file_store_base_location,
+            format!("checkpoint/{second}")
+        );
+        assert_eq!(instances, [1, 2]);
+    }
 }

@@ -24,7 +24,7 @@ pub(crate) async fn freeze_session(pool: &PgPool, session: i64) -> Result<(), Se
     Ok(())
 }
 
-/// Freezes `session` at its last committed checkpoint, faulted with `fault`
+/// Freezes `session` at the checkpoint it runs on from, faulted with `fault`
 /// unless it already has a fault: abandons its taking checkpoint, ends its
 /// barrier, and revokes every lease of it, telling workers with `free_lease`
 /// and [`crate::database::checkpoints::CheckpointEvent::Revoked`].

@@ -58,13 +58,10 @@ impl Services {
     /// returns, since neither [`ApiConfig::serve`] nor [`run_worker`] does.
     async fn run(self, pool: &PgPool, file_store: Arc<LocalFileStore>) {
         match self {
-            Services::Api(api) => api.serve(pool, file_store).await,
+            Services::Api(api) => api.serve(pool).await,
             Services::Worker(worker) => run_worker(worker, pool, file_store).await,
             Services::ApiAndWorker { api, worker } => {
-                tokio::join!(
-                    api.serve(pool, Arc::clone(&file_store)),
-                    run_worker(worker, pool, file_store),
-                );
+                tokio::join!(api.serve(pool), run_worker(worker, pool, file_store));
             }
         }
     }
@@ -80,13 +77,12 @@ struct ApiConfig {
 
 impl ApiConfig {
     /// Serves [`api::router`] on [`ApiConfig::address`], with its state on
-    /// `pool` and its files in `file_store`. Once it's listening, it prints
-    /// `API listening on <address>` on its own line of stdout, with the
-    /// address it's listening on. It never returns, which [`axum::serve`]
-    /// guarantees.
-    async fn serve(&self, pool: &PgPool, file_store: Arc<LocalFileStore>) {
+    /// `pool`. Once it's listening, it prints `API listening on <address>` on
+    /// its own line of stdout, with the address it's listening on. It never
+    /// returns, which [`axum::serve`] guarantees.
+    async fn serve(&self, pool: &PgPool) {
         let coordinator = CoordinatorClient::new(pool.clone()).await;
-        let router = api::router(coordinator, file_store, pool.clone()).await;
+        let router = api::router(coordinator, pool.clone()).await;
         let listener = TcpListener::bind(self.address)
             .await
             .expect("The API's address is free");

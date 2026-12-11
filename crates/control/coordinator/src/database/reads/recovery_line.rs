@@ -7,17 +7,17 @@ pub(crate) struct RecoveryLine {
     pub(crate) file_store_base_location: String,
 }
 
-/// The latest committed checkpoint of `session`, if any.
+/// The checkpoint `session` runs on from, the last one it committed or was
+/// restored to, or `None` if there is none.
 pub(crate) async fn recovery_line(
     executor: impl PgExecutor<'_>,
     session: i64,
 ) -> Option<RecoveryLine> {
     query_as(
-        "SELECT id, file_store_base_location
-         FROM checkpoints
-         WHERE session = $1 AND status = 'committed'
-         ORDER BY id DESC
-         LIMIT 1",
+        "SELECT checkpoint.id, checkpoint.file_store_base_location
+         FROM sessions AS session
+         JOIN checkpoints AS checkpoint ON checkpoint.id = session.checkpoint
+         WHERE session.id = $1",
     )
     .bind(session)
     .fetch_optional(executor)
@@ -44,8 +44,15 @@ mod tests {
             .await
             .unwrap();
         let checkpoint: i64 = query_scalar(
-            "INSERT INTO checkpoints (session, status)
-             VALUES ($1, 'committed') RETURNING id",
+            "WITH checkpoint AS (
+                 INSERT INTO checkpoints (session, status)
+                 VALUES ($1, 'committed')
+                 RETURNING id
+             ),
+             runs_on_from AS (
+                 UPDATE sessions SET checkpoint = (SELECT id FROM checkpoint) WHERE id = $1
+             )
+             SELECT id FROM checkpoint",
         )
         .bind(session)
         .fetch_one(&pool)
@@ -59,7 +66,7 @@ mod tests {
         assert_eq!(recovery_line.id, checkpoint);
         assert_eq!(
             recovery_line.file_store_base_location,
-            format!("{session}/checkpoint/{checkpoint}")
+            format!("checkpoint/{checkpoint}")
         );
     }
 }
