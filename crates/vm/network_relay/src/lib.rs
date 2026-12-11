@@ -1,5 +1,6 @@
 //! Relays TCP/HTTP streams between guests and peer machines over the `network`
-//! channel.
+//! channel, and IPv4 packets between guests' tun interfaces over the
+//! `interface` channel.
 
 #[cfg(test)]
 mod tests;

@@ -35,6 +35,7 @@ fn configuring_a_codex_harness_again_changes_nothing() {
                 machine: 7,
                 port: 80,
             }],
+            ..NetworkRelayConfig::default()
         }),
         ..CapabilitiesConfig::default()
     };

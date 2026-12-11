@@ -7,7 +7,7 @@ use codex::app_server::AppServerConfig;
 use codex::exec_server::{self, ExecServer, ExecServerConfig, WorkspaceArchive};
 use harness::{HarnessConfiguration, McpServer, ModelRequestHandler};
 use machine::{Capability, CapabilityAddress};
-use network_relay::{Match, NetworkRelayConfig, Route};
+use network_relay::{Match, Route};
 use open_responses::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 
@@ -39,8 +39,8 @@ impl CodexHarness {
     /// `capabilities` with this harness's agent on them: the harness, which
     /// tells the exec server in the instance `workspace` when the agent's
     /// turns start and end, the Codex app server, and a relay route from
-    /// [`exec_server::RELAY_PATH`] to that exec server. Other relay routes
-    /// are kept. It's idempotent: the capabilities it returns come back
+    /// [`exec_server::RELAY_PATH`] to that exec server. The rest of the relay's
+    /// config is kept. It's idempotent: the capabilities it returns come back
     /// unchanged when given to it again.
     pub fn agent_capabilities(
         &self,
@@ -48,9 +48,11 @@ impl CodexHarness {
         workspace: usize,
     ) -> CapabilitiesConfig {
         let exec_server_route = Match::Path(exec_server::RELAY_PATH.to_owned());
-        let mut routes = capabilities.network_relay.unwrap_or_default().routes;
-        routes.retain(|route| route.matches != exec_server_route);
-        routes.push(Route {
+        let mut relay = capabilities.network_relay.unwrap_or_default();
+        relay
+            .routes
+            .retain(|route| route.matches != exec_server_route);
+        relay.routes.push(Route {
             matches: exec_server_route,
             machine: workspace,
             port: exec_server::PORT,
@@ -60,7 +62,7 @@ impl CodexHarness {
         mcp_server_names.sort();
 
         CapabilitiesConfig {
-            network_relay: Some(NetworkRelayConfig { routes }),
+            network_relay: Some(relay),
             harness: Some(HarnessConfiguration {
                 mcp_servers: self.mcp_servers.clone(),
                 model_request_handler: self.model_request_handler.clone(),

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 
@@ -15,6 +17,8 @@ use qemu::{QemuSpecification, QemuVm};
 const CLIENT_MACHINE: usize = 1;
 const SERVER_MACHINE: usize = 2;
 const SERVER_PORT: u16 = 4500;
+const CLIENT_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+const SERVER_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
 
 const GUEST_HTTP_SERVER: &str = r#"from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
@@ -46,13 +50,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-server = HTTPServer(("127.0.0.1", 4500), Handler)
+server = HTTPServer(("0.0.0.0", 4500), Handler)
 if os.fork():
     os._exit(0)
 server.serve_forever()
 "#;
 
-const GUEST_STREAMING_CLIENT: &str = r#"import os, urllib.request
+const GUEST_STREAMING_CLIENT: &str = r#"import os, sys, urllib.request
 
 DONE = "/tmp/done"
 if os.path.exists(DONE):
@@ -66,7 +70,7 @@ if os.fork():
 os.close(loaded)
 os.setsid()
 
-response = urllib.request.urlopen("http://127.0.0.1:8080/stream")
+response = urllib.request.urlopen(sys.argv[1])
 first = response.readline()
 assert first == b"started\n", first
 os.write(loading, b"\n")
@@ -110,7 +114,11 @@ macro_rules! define_vm_tests {
     };
 }
 
-define_vm_tests!(a_guest_talks_to_a_server_on_another_machine, checkpointed,);
+define_vm_tests!(
+    a_guest_talks_to_a_server_on_another_machine,
+    checkpointed,
+    a_connection_to_another_guest_s_address_survives_a_restore,
+);
 
 fn qemu_specification() -> QemuSpecification {
     let resources = qemu::Resources {
@@ -222,6 +230,7 @@ where
                     machine: SERVER_MACHINE,
                     port: SERVER_PORT,
                 }],
+                ..NetworkRelayConfig::default()
             }
             .into(),
         )
@@ -332,6 +341,7 @@ where
                     machine: SERVER_MACHINE,
                     port: SERVER_PORT,
                 }],
+                ..NetworkRelayConfig::default()
             }
             .into(),
         )
@@ -372,8 +382,9 @@ where
             &[
                 "sh",
                 "-c",
-                r#"python3 -c "$0" </dev/null >/dev/null 2>&1"#,
+                r#"python3 -c "$0" "$1" </dev/null >/dev/null 2>&1"#,
                 GUEST_STREAMING_CLIENT,
+                "http://127.0.0.1:8080/stream",
             ],
         )
         .await,
@@ -495,4 +506,167 @@ where
         restored_body,
         (0, b"started\nfinished after restore\n".to_vec())
     );
+}
+
+async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
+    specification: D::Specification,
+) where
+    D::Specification: Clone,
+{
+    let store_scratch = testing::scratch();
+    let file_store = LocalFileStore::open(store_scratch.path().join("file-store"));
+    let relay = NetworkRelayConfig {
+        addresses: BTreeMap::from([
+            (CLIENT_ADDRESS, CLIENT_MACHINE),
+            (SERVER_ADDRESS, SERVER_MACHINE),
+        ]),
+        ..NetworkRelayConfig::default()
+    };
+
+    let client_scratch = testing::scratch();
+    let server_scratch = testing::scratch();
+    let client = Machine::<D>::create(
+        SessionInstance {
+            session: 1,
+            id: CLIENT_MACHINE,
+        },
+        specification.clone(),
+        client_scratch.path(),
+    )
+    .await
+    .unwrap();
+    let server = Machine::<D>::create(
+        SessionInstance {
+            session: 1,
+            id: SERVER_MACHINE,
+        },
+        specification.clone(),
+        server_scratch.path(),
+    )
+    .await
+    .unwrap();
+    for machine in [&client, &server] {
+        machine
+            .add_capability::<GuestTools>(GuestToolsConfig.into())
+            .await
+            .unwrap();
+        machine
+            .add_capability::<NetworkRelay>(relay.clone().into())
+            .await
+            .unwrap();
+    }
+
+    let (client, server) = (Arc::new(client), Arc::new(server));
+    client.boot().await.unwrap();
+    server.boot().await.unwrap();
+    let (stop_client, stop_server, client_task, server_task) = start_pair(&client, &server);
+
+    // The client reads the first chunk of a response that stays open.
+    assert_eq!(
+        run_in_guest(
+            &server,
+            &[
+                "sh",
+                "-c",
+                r#"python3 -c "$0" </dev/null >/dev/null 2>&1"#,
+                GUEST_HTTP_SERVER,
+            ],
+        )
+        .await,
+        (0, Vec::new())
+    );
+    assert_eq!(
+        run_in_guest(
+            &client,
+            &[
+                "sh",
+                "-c",
+                r#"python3 -c "$0" "$1" </dev/null >/dev/null 2>&1"#,
+                GUEST_STREAMING_CLIENT,
+                &format!("http://{SERVER_ADDRESS}:{SERVER_PORT}/stream"),
+            ],
+        )
+        .await,
+        (0, Vec::new())
+    );
+
+    let _ = stop_client.send(());
+    let _ = stop_server.send(());
+    client_task.await.unwrap().unwrap();
+    server_task.await.unwrap().unwrap();
+    let client_save = client
+        .checkpoint_and_pause("client", &file_store)
+        .await
+        .unwrap();
+    let server_save = server
+        .checkpoint_and_pause("server", &file_store)
+        .await
+        .unwrap();
+    client.shutdown(true).await.unwrap();
+    server.shutdown(true).await.unwrap();
+
+    // The restored server finishes the response, which reaches the restored
+    // client over the connection it had open.
+    let restored_client_scratch = testing::scratch();
+    let restored_server_scratch = testing::scratch();
+    let restored_client = Machine::<D>::restore(
+        SessionInstance {
+            session: 1,
+            id: CLIENT_MACHINE,
+        },
+        specification.clone(),
+        &client_save,
+        "client",
+        &file_store,
+        restored_client_scratch.path(),
+    )
+    .await
+    .unwrap();
+    let restored_server = Machine::<D>::restore(
+        SessionInstance {
+            session: 1,
+            id: SERVER_MACHINE,
+        },
+        specification,
+        &server_save,
+        "server",
+        &file_store,
+        restored_server_scratch.path(),
+    )
+    .await
+    .unwrap();
+    for machine in [&restored_client, &restored_server] {
+        machine
+            .add_capability::<GuestTools>(GuestToolsConfig.into())
+            .await
+            .unwrap();
+        machine
+            .add_capability::<NetworkRelay>(relay.clone().into())
+            .await
+            .unwrap();
+    }
+
+    let (restored_client, restored_server) = (Arc::new(restored_client), Arc::new(restored_server));
+    restored_client.resume().await.unwrap();
+    restored_server.resume().await.unwrap();
+    let (stop_client, stop_server, client_task, server_task) =
+        start_pair(&restored_client, &restored_server);
+    assert_eq!(
+        run_in_guest(
+            &restored_server,
+            &["sh", "-c", "printf 'finished\\n' > /tmp/finish"],
+        )
+        .await,
+        (0, Vec::new())
+    );
+    let body = run_in_guest(&restored_client, &["cat", "/tmp/done"]).await;
+
+    let _ = stop_client.send(());
+    let _ = stop_server.send(());
+    client_task.await.unwrap().unwrap();
+    server_task.await.unwrap().unwrap();
+    restored_client.shutdown(true).await.unwrap();
+    restored_server.shutdown(true).await.unwrap();
+
+    assert_eq!(body, (0, b"started\nfinished\n".to_vec()));
 }
