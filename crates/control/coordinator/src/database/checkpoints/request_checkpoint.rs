@@ -24,7 +24,7 @@ pub(crate) async fn request_checkpoint(
         Some(false) => {}
     }
 
-    let checkpoint = upsert_taking_checkpoint(&mut transaction, session, frozen, None).await;
+    let checkpoint = upsert_taking_checkpoint(&mut transaction, session, frozen, None, true).await;
 
     transaction.commit().await.expect("Postgres is reachable");
 
@@ -62,29 +62,35 @@ pub(crate) async fn request_checkpoint_for_lease(
     }
 
     let checkpoint =
-        upsert_taking_checkpoint(&mut transaction, instance.session, frozen, fault).await;
+        upsert_taking_checkpoint(&mut transaction, instance.session, frozen, fault, false).await;
 
     transaction.commit().await.expect("Postgres is reachable");
 
     Some(checkpoint)
 }
 
+/// Joins a request to `session`'s taking checkpoint, or starts one with a new
+/// barrier, and returns its ID. The checkpoint is the user's if any request
+/// it joins is: `requested_by_user` says whether this one is.
 async fn upsert_taking_checkpoint(
     connection: &mut PgConnection,
     session: i64,
     frozen: bool,
     fault: Option<&str>,
+    requested_by_user: bool,
 ) -> i64 {
     let existing: Option<i64> = query_scalar(
         "UPDATE checkpoints
          SET frozen = $2 OR fault IS NOT NULL OR $3 IS NOT NULL,
-             fault = COALESCE(fault, $3)
+             fault = COALESCE(fault, $3),
+             requested_by_user = requested_by_user OR $4
          WHERE session = $1 AND status = 'taking'
          RETURNING id",
     )
     .bind(session)
     .bind(frozen)
     .bind(fault)
+    .bind(requested_by_user)
     .fetch_optional(&mut *connection)
     .await
     .expect("Postgres is reachable");
@@ -94,13 +100,14 @@ async fn upsert_taking_checkpoint(
     }
 
     let (checkpoint, file_store_base_location): (i64, String) = query_as(
-        "INSERT INTO checkpoints (session, frozen, fault)
-         VALUES ($1, $2 OR $3 IS NOT NULL, $3)
+        "INSERT INTO checkpoints (session, frozen, fault, requested_by_user)
+         VALUES ($1, $2 OR $3 IS NOT NULL, $3, $4)
          RETURNING id, file_store_base_location",
     )
     .bind(session)
     .bind(frozen)
     .bind(fault)
+    .bind(requested_by_user)
     .fetch_one(&mut *connection)
     .await
     .expect("Postgres is reachable");

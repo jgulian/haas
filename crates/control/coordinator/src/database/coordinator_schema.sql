@@ -31,7 +31,10 @@ CREATE TABLE IF NOT EXISTS checkpoints (
         GENERATED ALWAYS AS (session::TEXT || '/checkpoint/' || id::TEXT) STORED,
     status checkpoint_status NOT NULL DEFAULT 'taking',
     frozen BOOLEAN NOT NULL DEFAULT FALSE,
-    fault TEXT
+    fault TEXT,
+    -- Whether the user asked for the checkpoint through the API, rather than only the session's
+    -- instances asking for it themselves.
+    requested_by_user BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_checkpoint_at_a_time ON checkpoints (session)

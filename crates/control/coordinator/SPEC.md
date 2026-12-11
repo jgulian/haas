@@ -88,6 +88,8 @@ stateDiagram-v2
     Taking --> Abandoned
 ```
 
+- **User or internal:** a checkpoint is the user's when the user asked for it through `checkpoint_session`, and internal when only the session's instances asked for it through `request_checkpoint`. Requests that join one `Taking` checkpoint make it the user's if any of them was the user's.
+
 ## Action Table
 
 ### External Actions
