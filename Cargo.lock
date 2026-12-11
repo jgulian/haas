@@ -930,6 +930,7 @@ dependencies = [
  "domain",
  "file_store",
  "firecracker",
+ "haas_guest_tools",
  "machine",
  "qemu",
  "rmpv",
@@ -951,6 +952,24 @@ dependencies = [
  "sqlx",
  "tokio",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "haas_channel"
+version = "0.1.0"
+dependencies = [
+ "rmpv",
+ "serde",
+]
+
+[[package]]
+name = "haas_guest_tools"
+version = "0.1.0"
+dependencies = [
+ "haas_channel",
+ "rustix",
+ "serde",
+ "serde_bytes",
 ]
 
 [[package]]

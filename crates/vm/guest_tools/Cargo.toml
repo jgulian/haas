@@ -16,6 +16,7 @@ firecracker = []
 [dependencies]
 checkpoint_queue.workspace = true
 domain.workspace = true
+haas_guest_tools.workspace = true
 machine.workspace = true
 async-trait.workspace = true
 rmpv.workspace = true

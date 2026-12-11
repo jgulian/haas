@@ -4,13 +4,16 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 RUN cargo build --release --locked --package haas
 
-FROM ubuntu:26.04 AS images
+FROM rust:1.99 AS images
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl e2fsprogs qemu-utils util-linux \
     && rm -rf /var/lib/apt/lists/*
-COPY images /haas/images
-RUN /haas/images/alpine-firecracker/build.sh /images/alpine-firecracker \
-    && rm /images/alpine-qemu/cloud.qcow2
+WORKDIR /haas
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+COPY images images
+RUN images/alpine-firecracker/build.sh /images/alpine-firecracker \
+    && rm -r /images/alpine-qemu/cloud.qcow2 /images/guest-programs
 
 FROM ubuntu:26.04
 RUN apt-get update \

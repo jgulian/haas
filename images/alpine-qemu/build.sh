@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the reference Alpine image in our format into the directory given: Alpine's pinned cloud
-# image, kept as cloud.qcow2, with the inittab beside this script, msgpack for the guest's Python
-# and cloud-init disabled, as the raw ext4 base.raw, and metadata.json.
+# image, kept as cloud.qcow2, with the inittab beside this script, msgpack for the guest's Python,
+# haas's guest programs in /usr/local/bin and cloud-init disabled, as the raw ext4 base.raw, and
+# metadata.json. The guest programs are built beside the directory, in guest-programs/.
 # What's already built and current is kept, and builds running at once take turns.
 set -eu
 
@@ -13,6 +14,10 @@ msgpack_sha256=3b60763c1373dd60f398488069bcdc703cd08a711477b5d480eecc9f9626f47e
 site_packages=/usr/lib/python3.14/site-packages
 here=$(dirname "$(readlink -f "$0")")
 image=$1
+# The Firecracker image's build uses them too.
+programs=$(dirname "$image")/guest-programs
+
+"$here/../guest-programs/build.sh" "$programs"
 
 mkdir -p "$image"
 exec 9>"$image/.lock"
@@ -51,7 +56,8 @@ if [ "$(cat "$image/msgpack.sha256" 2>/dev/null)" != "$msgpack_sha256" ] \
 fi
 
 if [ "$image/cloud.qcow2" -nt "$image/base.raw" ] || [ "$here/inittab" -nt "$image/base.raw" ] \
-    || [ "$image/msgpack.debugfs" -nt "$image/base.raw" ] || [ "$0" -nt "$image/base.raw" ]; then
+    || [ "$image/msgpack.debugfs" -nt "$image/base.raw" ] || [ "$programs/bin" -nt "$image/base.raw" ] \
+    || [ "$0" -nt "$image/base.raw" ]; then
     rm -f "$image/base.raw.part"
     qemu-img convert -O raw "$image/cloud.qcow2" "$image/base.raw.part"
     e2fsck -fy "$image/base.raw.part" >/dev/null 2>&1
@@ -61,11 +67,18 @@ if [ "$image/cloud.qcow2" -nt "$image/base.raw" ] || [ "$here/inittab" -nt "$ima
         install "$here/inittab" /etc/inittab 0100644
         install /dev/null /etc/cloud/cloud-init.disabled 0100644
         cat "$image/msgpack.debugfs"
+        for program in "$programs"/bin/*; do
+            install "$program" "/usr/local/bin/${program##*/}" 0100755
+        done
     } | debugfs -w -f - "$image/base.raw.part" >/dev/null 2>&1
     debugfs -R "cat /etc/inittab" "$image/base.raw.part" 2>/dev/null | cmp -s - "$here/inittab"
     debugfs -R "ls /etc/cloud" "$image/base.raw.part" 2>/dev/null | grep -q cloud-init.disabled
     debugfs -R "cat $site_packages/msgpack/fallback.py" "$image/base.raw.part" 2>/dev/null \
         | cmp -s - "$image/msgpack/fallback.py"
+    for program in "$programs"/bin/*; do
+        debugfs -R "cat /usr/local/bin/${program##*/}" "$image/base.raw.part" 2>/dev/null \
+            | cmp -s - "$program"
+    done
     mv "$image/base.raw.part" "$image/base.raw"
 fi
 

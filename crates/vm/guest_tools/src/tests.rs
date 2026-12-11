@@ -6,12 +6,12 @@ use std::time::SystemTime;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::messages::{GuestMessage, io_request, shell_request};
 use crate::{GuestTools, GuestToolsConfig};
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::{Domain, Fault};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
+use haas_guest_tools::{Reply, Request};
 use machine::{CapabilityAddress, CapabilityMessage, Machine, SessionInstance};
 use qemu::{QemuSpecification, QemuVm};
 
@@ -118,57 +118,64 @@ impl GuestToolsClient {
     }
 
     async fn start_command(&mut self, id: u64, command: &[&str]) {
-        self.to_machine.send(CapabilityMessage {
-            from: test_address(),
-            to: guest_tools_address(),
-            value: shell_request(id, command),
-        });
+        let argv = command
+            .iter()
+            .map(|&argument| argument.to_owned())
+            .collect();
+        self.send(&Request::Shell { id, argv });
         let reply = self.next_message_for(id).await;
-        assert!(matches!(reply, GuestMessage::Started { id: reply_id } if reply_id == id));
+        assert!(matches!(reply, Reply::Started { id: reply_id } if reply_id == id));
     }
 
     async fn run_to_exit(&mut self, id: u64, mut input: &[u8]) -> (Vec<u8>, i32) {
         let mut output = Vec::new();
         let mut completed = false;
         loop {
-            self.to_machine.send(CapabilityMessage {
-                from: test_address(),
-                to: guest_tools_address(),
-                value: io_request(id, input),
+            self.send(&Request::Io {
+                id,
+                input: input.to_vec(),
             });
             input = b"";
-            let io = loop {
+            let (printed, exit) = loop {
                 match self.next_message_for(id).await {
-                    GuestMessage::Io { io, .. } => break io,
-                    GuestMessage::Completed { .. } => completed = true,
-                    GuestMessage::Started { .. } => panic!("unexpected started reply during io"),
-                    GuestMessage::Refused { why, .. } => panic!("guest_tools refused io: {why}"),
+                    Reply::Io { output, exit, .. } => break (output, exit),
+                    Reply::Completed { .. } => completed = true,
+                    Reply::Started { .. } => panic!("unexpected started reply during io"),
+                    Reply::Refused { why, .. } => panic!("guest_tools refused io: {why}"),
                 }
             };
-            output.extend(io.output);
-            if let Some(exit) = io.exit {
+            output.extend(printed);
+            if let Some(exit) = exit {
                 return (output, exit);
             }
             if !completed {
                 let signal = self.next_message_for(id).await;
-                assert!(matches!(signal, GuestMessage::Completed { .. }));
+                assert!(matches!(signal, Reply::Completed { .. }));
                 completed = true;
             }
         }
     }
 
-    async fn next_message_for(&mut self, id: u64) -> GuestMessage {
+    fn send(&mut self, request: &Request) {
+        self.to_machine.send(CapabilityMessage {
+            from: test_address(),
+            to: guest_tools_address(),
+            value: rmpv::ext::to_value(request).unwrap(),
+        });
+    }
+
+    async fn next_message_for(&mut self, id: u64) -> Reply {
         loop {
             let message = self.from_machine.receive().await.unwrap();
-            let parsed = GuestMessage::parse(&message.value).unwrap();
-            let message_id = match &parsed {
-                GuestMessage::Started { id }
-                | GuestMessage::Io { id, .. }
-                | GuestMessage::Refused { id, .. }
-                | GuestMessage::Completed { id } => *id,
+            let reply = rmpv::ext::from_value(message.value).unwrap();
+            let reply_id = match &reply {
+                Reply::Started { id }
+                | Reply::Io { id, .. }
+                | Reply::Refused { id, .. }
+                | Reply::Completed { id } => *id,
             };
-            if message_id == id {
-                return parsed;
+            if reply_id == id {
+                return reply;
             }
         }
     }

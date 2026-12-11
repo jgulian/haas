@@ -8,6 +8,7 @@ members = [
     "crates/control/instance",
     "crates/control/instance_config",
     "crates/control/tunnel",
+    "crates/guest/*",
     "crates/harness/*",
     "crates/vm/*",
     "crates/primitives/*",
@@ -41,6 +42,8 @@ domain = { path = "crates/vm/domain" }
 file_store = { path = "crates/primitives/file_store" }
 firecracker = { path = "crates/vm/firecracker" }
 guest_tools = { path = "crates/vm/guest_tools" }
+haas_channel = { path = "crates/guest/channel" }
+haas_guest_tools = { path = "crates/guest/guest_tools" }
 harness = { path = "crates/harness/harness" }
 instance = { path = "crates/control/instance" }
 instance_config = { path = "crates/control/instance_config" }

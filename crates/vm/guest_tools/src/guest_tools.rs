@@ -1,16 +1,19 @@
-use std::path::Path;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use rmpv::Value;
 
-use crate::messages::{self, GuestMessage, Io, Refused};
+use crate::messages::{Io, Refused};
 use crate::state::State;
+use domain::Fault;
 use domain::shell::GuestCommand;
-use domain::{DriveError, Fault, PROGRAMS};
+use haas_guest_tools::{Reply, Request};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
 
 const CHANNEL_NAME: &str = "guest_tools";
+
+/// The guest's end, `haas-guest-tools`, where the images put it.
+const PROGRAM: &str = "/usr/local/bin/haas-guest-tools";
 
 /// Host end of the `guest_tools` capability.
 pub struct GuestTools {
@@ -24,9 +27,11 @@ impl GuestTools {
     pub async fn start(&self, command: &[&str]) -> Result<u64, Refused> {
         assert!(!command.is_empty(), "A command names its program");
         let (id, receiver) = self.state.lock().unwrap().allocate_start();
-        let request = messages::shell_request(id, command);
-        self.control
-            .send_message(MessageTarget::Channel(CHANNEL_NAME.to_owned()), request);
+        let argv = command
+            .iter()
+            .map(|&argument| argument.to_owned())
+            .collect();
+        self.send(&Request::Shell { id, argv });
 
         receiver
             .await
@@ -91,13 +96,19 @@ impl GuestTools {
     /// guest, and waits for the guest's `io` reply.
     async fn send_io(&self, id: u64, stdin: &[u8]) -> Result<Io, Refused> {
         let receiver = self.state.lock().unwrap().register_io(id);
-        let request = messages::io_request(id, stdin);
-        self.control
-            .send_message(MessageTarget::Channel(CHANNEL_NAME.to_owned()), request);
+        let input = stdin.to_vec();
+        self.send(&Request::Io { id, input });
 
         receiver
             .await
             .expect("The io response channel stays open while a request is in flight")
+    }
+
+    /// Sends `request` to the guest.
+    fn send(&self, request: &Request) {
+        let request = rmpv::ext::to_value(request).expect("A request serializes to msgpack");
+        self.control
+            .send_message(MessageTarget::Channel(CHANNEL_NAME.to_owned()), request);
     }
 }
 
@@ -121,22 +132,6 @@ impl Capability for GuestTools {
     }
 
     fn on_prepare(&mut self) -> Result<(), Fault> {
-        let mut drive = self
-            .control
-            .drive()
-            .expect("A machine's drive is offline during prepare");
-        drive
-            .write(
-                &Path::new(PROGRAMS).join("guest_tools.py"),
-                include_bytes!("guest_tools.py"),
-            )
-            .map_err(|error| match error {
-                DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for guest_tools"),
-                error => {
-                    panic!("Putting guest_tools on the drive only fails on a full disk: {error:?}")
-                }
-            })?;
-        drop(drive);
         self.control.open_channel(CHANNEL_NAME);
 
         Ok(())
@@ -148,12 +143,7 @@ impl Capability for GuestTools {
             .shell()
             .await
             .expect("A machine's shell is available on boot");
-        let start = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"python3 -B "$0/guest_tools.py" </dev/null >/dev/null 2>&1"#,
-            PROGRAMS,
-        ]);
+        let start = GuestCommand::new(&["sh", "-c", r#""$0" </dev/null >/dev/null 2>&1"#, PROGRAM]);
         shell.run(&start).await?.succeeded()?;
 
         Ok(())
@@ -165,9 +155,10 @@ impl Capability for GuestTools {
             "GuestTools only receives messages from its own channel"
         );
 
-        let parsed = GuestMessage::parse(&message)?;
-        match parsed {
-            GuestMessage::Started { id } => {
+        let reply = rmpv::ext::from_value(message.clone())
+            .map_err(|_| Fault::Guest("guest_tools: A message that isn't the expected one"))?;
+        match reply {
+            Reply::Started { id } => {
                 if let Some(target) = self.state.lock().unwrap().forwarded_target(id, false) {
                     self.control
                         .send_message(MessageTarget::Capability(target), message);
@@ -181,7 +172,8 @@ impl Capability for GuestTools {
                 };
                 let _ = waiter.send(Ok(()));
             }
-            GuestMessage::Io { id, io } => {
+            Reply::Io { id, output, exit } => {
+                let io = Io { output, exit };
                 if let Some(target) = self
                     .state
                     .lock()
@@ -200,7 +192,7 @@ impl Capability for GuestTools {
                 };
                 let _ = waiter.send(Ok(io));
             }
-            GuestMessage::Refused { id, why } => {
+            Reply::Refused { id, why } => {
                 if let Some(target) = self.state.lock().unwrap().forwarded_target(id, true) {
                     self.control
                         .send_message(MessageTarget::Capability(target), message);
@@ -220,7 +212,7 @@ impl Capability for GuestTools {
                     ));
                 }
             }
-            GuestMessage::Completed { id } => {
+            Reply::Completed { id } => {
                 if let Some(target) = self.state.lock().unwrap().forwarded_target(id, false) {
                     self.control
                         .send_message(MessageTarget::Capability(target), message);
@@ -240,10 +232,12 @@ impl Capability for GuestTools {
         machine: CapabilityAddress,
         message: Value,
     ) -> Result<(), Fault> {
-        let id = message["id"]
-            .as_u64()
-            .expect("A capability message to guest_tools carries a command id");
-        self.state.lock().unwrap().track_forwarded(id, machine);
+        let request: Request = rmpv::ext::from_value(message.clone())
+            .expect("A capability message to guest_tools is a request");
+        self.state
+            .lock()
+            .unwrap()
+            .track_forwarded(request.id(), machine);
         self.control
             .send_message(MessageTarget::Channel(CHANNEL_NAME.to_owned()), message);
 
