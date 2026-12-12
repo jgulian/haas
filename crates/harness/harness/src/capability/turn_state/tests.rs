@@ -58,17 +58,11 @@ fn a_steer_after_a_turn_ends_is_read_once_a_checkpoint_holds_the_vm_shut_down() 
             ],
             Vec::new(),
             vec![
-                HarnessEffect::CommitHistoryEntries {
-                    checkpoint: 1,
-                    length: 0,
-                },
+                HarnessEffect::CommitHistoryEntries { checkpoint: 1 },
                 HarnessEffect::RequestCheckpoint(VmStateChange::Shutdown),
             ],
             Vec::new(),
-            vec![HarnessEffect::CommitHistoryEntries {
-                checkpoint: 2,
-                length: 0,
-            }],
+            vec![HarnessEffect::CommitHistoryEntries { checkpoint: 2 }],
             vec![
                 HarnessEffect::RequestCheckpoint(VmStateChange::Boot),
                 HarnessEffect::TellTurnListeners(TurnEvent::Started),

@@ -17,6 +17,9 @@ pub(super) struct HarnessSave {
     /// The guest's requests the guest hadn't been given an answer to, by the ID
     /// `haas-harness-proxy` waits for each under.
     pub(super) unanswered: BTreeMap<u64, GuestRequest>,
+    /// The last entry of the agent's history in the database, or `None` before
+    /// the first.
+    pub(super) history_end: Option<i64>,
 }
 
 impl From<HarnessSave> for Value {

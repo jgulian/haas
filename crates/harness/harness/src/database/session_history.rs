@@ -3,15 +3,26 @@ use sqlx::types::Json;
 
 use super::HistoryEntry;
 
-/// The entries of `session`'s agent from `history_entries`, oldest first, which
-/// is empty until its history is first set.
+/// The entries of `session`'s history, oldest first: the path from its end in
+/// `history_ends` back to its first entry, which is empty while it has no end.
 pub(crate) async fn session_history(pool: &PgPool, session: i64) -> Vec<HistoryEntry> {
-    let entries: Vec<Json<HistoryEntry>> =
-        sqlx::query_scalar("SELECT entry FROM history_entries WHERE session = $1 ORDER BY id")
-            .bind(session)
-            .fetch_all(pool)
-            .await
-            .expect("Postgres is reachable");
+    let entries: Vec<Json<HistoryEntry>> = sqlx::query_scalar(
+        "WITH RECURSIVE history AS (
+             SELECT entry.parent, entry.entry, 1 AS depth
+             FROM history_ends AS history_end
+             JOIN history_entries AS entry ON entry.id = history_end.entry
+             WHERE history_end.session = $1
+             UNION ALL
+             SELECT entry.parent, entry.entry, history.depth + 1
+             FROM history_entries AS entry
+             JOIN history ON entry.id = history.parent
+         )
+         SELECT entry FROM history ORDER BY depth DESC",
+    )
+    .bind(session)
+    .fetch_all(pool)
+    .await
+    .expect("Postgres is reachable");
 
     entries.into_iter().map(|Json(entry)| entry).collect()
 }
@@ -45,14 +56,24 @@ mod tests {
                 "item": {"type": "function_call_output", "call_id": "call", "output": "done"},
             }),
         ];
+        let mut end: Option<i64> = None;
         for entry in &entries {
-            sqlx::query("INSERT INTO history_entries (agent, session, entry) VALUES (2, $1, $2)")
-                .bind(session)
-                .bind(entry)
-                .execute(&pool)
-                .await
-                .unwrap();
+            let added = sqlx::query_scalar(
+                "INSERT INTO history_entries (parent, entry) VALUES ($1, $2) RETURNING id",
+            )
+            .bind(end)
+            .bind(entry)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            end = Some(added);
         }
+        sqlx::query("INSERT INTO history_ends (session, entry) VALUES ($1, $2)")
+            .bind(session)
+            .bind(end)
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // Execution
         let history = super::session_history(&pool, session).await;

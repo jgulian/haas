@@ -6,7 +6,7 @@ use open_responses::Item;
 /// this JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct HistoryEntry {
-    /// The checkpoint that holds this entry, or none until one does.
+    /// The first checkpoint that held this entry, or none until one does.
     pub(crate) checkpoint: Option<i64>,
     /// Whether `checkpoint` is committed.
     pub(crate) committed: bool,

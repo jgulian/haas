@@ -78,9 +78,10 @@ pub(super) enum HarnessEffect {
     /// Add these items after the agent's history entries in the database, not
     /// committed yet.
     AddHistoryEntries(Vec<Item>),
-    /// Commit the agent's first `length` history entries with `checkpoint`, as
-    /// [`crate::database::commit_history_entries`] does.
-    CommitHistoryEntries { checkpoint: i64, length: i64 },
+    /// Commit the agent's history with `checkpoint`, as
+    /// [`crate::database::commit_history_entries`] does. It ends where it did
+    /// when `checkpoint` saved the harness, since no event comes in between.
+    CommitHistoryEntries { checkpoint: i64 },
 }
 
 impl TurnState {
@@ -213,10 +214,7 @@ impl TurnState {
     /// the machine forwards only the first request of a run.
     fn checkpoint_complete(&mut self, checkpoint: i64, vm_shut_down: bool) -> Vec<HarnessEffect> {
         self.checkpoint_requested = false;
-        let mut effects = vec![HarnessEffect::CommitHistoryEntries {
-            checkpoint,
-            length: self.history_length,
-        }];
+        let mut effects = vec![HarnessEffect::CommitHistoryEntries { checkpoint }];
         match self.phase {
             TurnPhase::Booting { .. } if vm_shut_down => {
                 effects.push(self.request_checkpoint(VmStateChange::Boot));

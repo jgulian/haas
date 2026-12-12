@@ -33,7 +33,7 @@ mod tests {
             .await
             .unwrap();
         super::create_tables(&pool).await;
-        sqlx::query("INSERT INTO history_entries (agent, session, entry) VALUES (2, 1, '{}')")
+        sqlx::query("INSERT INTO history_entries (entry) VALUES ('{}')")
             .execute(&pool)
             .await
             .unwrap();
@@ -42,10 +42,10 @@ mod tests {
         super::create_tables(&pool).await;
 
         // Checks
-        let logged: Vec<(i64, i64)> = sqlx::query_as("SELECT agent, session FROM history_entries")
+        let logged: Vec<String> = sqlx::query_scalar("SELECT entry::TEXT FROM history_entries")
             .fetch_all(&pool)
             .await
             .unwrap();
-        assert_eq!(logged, [(2, 1)]);
+        assert_eq!(logged, ["{}"]);
     }
 }

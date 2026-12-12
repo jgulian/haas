@@ -52,6 +52,10 @@ pub struct HarnessCapability<T: ModelTranslator> {
     /// The guest's requests the guest hasn't been given an answer to, by the ID
     /// `haas-harness-proxy` waits for each under.
     unanswered: StdMutex<BTreeMap<u64, Answering>>,
+    /// The last entry of the agent's history in the database, or `None` before
+    /// the first. Only [`HarnessCapability::make`] changes it, so it changes
+    /// under `turn`.
+    history_end: StdMutex<Option<i64>>,
 }
 
 /// A request of the guest's being answered, and the task answering it
@@ -111,10 +115,12 @@ impl<T: ModelTranslator> HarnessCapability<T> {
             .send_if_modified(|now| mem::replace(now, reading_after) != reading_after);
     }
 
-    /// Makes `effect`. The history it changes is that of the agent on this
-    /// capability's machine, the instance it runs as ([`Control::instance`]).
+    /// Makes `effect`. The history it changes is that of the session this
+    /// capability's machine is an instance of ([`Control::instance`]):
+    /// entries are added after `history_end`, which moves to the last of
+    /// them, and a commit makes `history_end` the session's end.
     async fn make(&self, effect: HarnessEffect) {
-        let agent = self.control.instance();
+        let session = self.control.instance().session;
         match effect {
             HarnessEffect::RequestCheckpoint(change) => {
                 self.control.request_checkpoint(false, change);
@@ -137,10 +143,14 @@ impl<T: ModelTranslator> HarnessCapability<T> {
                         item,
                     })
                     .collect();
-                database::add_history_entries(&database(), agent, &entries).await;
+                let after = *self.history_end.lock().unwrap();
+                let end =
+                    database::add_history_entries(&database(), session, after, &entries).await;
+                *self.history_end.lock().unwrap() = end;
             }
-            HarnessEffect::CommitHistoryEntries { checkpoint, length } => {
-                database::commit_history_entries(&database(), agent, checkpoint, length).await;
+            HarnessEffect::CommitHistoryEntries { checkpoint } => {
+                let end = *self.history_end.lock().unwrap();
+                database::commit_history_entries(&database(), session, checkpoint, end).await;
             }
         }
     }
@@ -215,6 +225,7 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
             reading_after,
             reader,
             unanswered: StdMutex::new(BTreeMap::new()),
+            history_end: StdMutex::new(save.history_end),
         };
 
         let unanswered = save
@@ -232,9 +243,9 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         harness
     }
 
-    /// Saves the configuration, the turn state, which no event holds, since the
-    /// machine saves its capabilities only between hooks, and the requests
-    /// the guest waits for answers to.
+    /// Saves the configuration, the turn state and the history end, which no
+    /// event holds, since the machine saves its capabilities only between
+    /// hooks, and the requests the guest waits for answers to.
     fn save(&self) -> Value {
         let turn = self
             .turn
@@ -252,6 +263,7 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
             configuration: self.config.clone(),
             turn: turn.clone(),
             unanswered,
+            history_end: *self.history_end.lock().unwrap(),
         })
     }
 

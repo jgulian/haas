@@ -11,10 +11,13 @@ it boots and shuts down the VM, and when the agent's history reaches the databas
 - **History count:** how many of the agent's history entries (the steers it was given and what it
   did, as the agent's `TurnEnded` reports them) the harness has added to the database. It is part
   of the harness's saved state.
-- **Commit the history:** mark the agent's entries in the database, up to the history count a
-  completed checkpoint saved, as committed with that checkpoint's ID, and remove any after them.
-  The API reads the session's history from there. An entry is a JSON value with its `checkpoint`,
-  whether it is `committed`, and its `item` in the Open Responses item format.
+- **History end:** the last of the agent's history entries in the database, or none before the
+  first. The harness adds its next entries after it. It is part of the harness's saved state.
+- **Commit the history:** mark the entries from the history end a completed checkpoint saved back
+  to the first, those not committed yet, as committed with that checkpoint's ID, and make that end
+  the session's. The API reads the session's history back from its end. An entry is a JSON value
+  with its `checkpoint`, whether it is `committed`, and its `item` in the Open Responses item
+  format.
 
 ## Signals
 
@@ -64,8 +67,8 @@ stateDiagram-v2
 - **Running:** the VM is on and the agent is in a turn. Roughly "within a turn".
 - **ShuttingDown:** the turn ended, and no completed checkpoint holds the VM shut down yet.
 
-The state, the cursor, the history count and whether a checkpoint request is outstanding are saved
-together as one value.
+The state, the cursor, the history count, the history end and whether a checkpoint request is
+outstanding are saved together as one value.
 
 Every row of the action table is atomic: the harness handles one event at a time under mutual
 exclusion, and a save sees the value only between events.
@@ -87,7 +90,7 @@ request of a run: a request is outstanding until the next checkpoint completes.
 | `Running` | Read `Steer` | Move the cursor | Give the agent the steer, then request a checkpoint unless one is outstanding | The steer joins the running turn. An outstanding checkpoint records it too. |
 | `Running` | Read `Interrupt` | Move the cursor | Give the agent the interrupt | The state changes only when the agent answers with `TurnEnded`. |
 | `Running` | `checkpoint_complete` | X | Commit the history | Any completed checkpoint does this, not only the one the harness asked for. |
-| `Running` | `TurnEnded` | Set the history count to the agent's, become `ShuttingDown` | Add the entries past the old count to the database, not committed. Request a checkpoint with `Shutdown` and tell the turn listeners `Ended`, now or once the outstanding checkpoint completes | Same path for a turn that finished and a turn that was interrupted. |
+| `Running` | `TurnEnded` | Set the history count to the agent's, become `ShuttingDown` | Add the entries past the old count to the database after the history end, not committed, and move the history end, and the session's, to the last of them. Request a checkpoint with `Shutdown` and tell the turn listeners `Ended`, now or once the outstanding checkpoint completes | Same path for a turn that finished and a turn that was interrupted. |
 | `ShuttingDown` | Any request | X | X | Not read. It waits in the database. |
 | `ShuttingDown` | `checkpoint_complete` | Become `Shutdown` if the VM is off | Commit the history. If the VM is on, request a checkpoint with `Shutdown`, telling the turn listeners `Ended` if that is the first request | Any completed checkpoint comes here, so only one that holds the VM shut down ends the shutdown. |
 
@@ -95,13 +98,14 @@ request of a run: a request is outstanding until the next checkpoint completes.
 
 ### Safety
 - The database's history never marks committed an entry that is not in a committed checkpoint.
-  Entries are committed only on `checkpoint_complete`, up to the history count that checkpoint
+  Entries are committed only on `checkpoint_complete`, up to the history end that checkpoint
   saved.
 - No request is read while the VM is booting or shutting down.
 - A boot is never requested while a shutdown is outstanding, and the other way round.
 - A request is given to the agent at most once after any one checkpoint, because the cursor is
   saved in the same value as the state, and a read is one event with its effects.
-- After a restore to a checkpoint, the database's history holds no entry from a later checkpoint.
+- From the first `checkpoint_complete` after a restore, the session's history is the restored
+  checkpoint's, whichever session took it.
 
 ### Liveness
 - Every steer read in `Shutdown` leads to a boot.
@@ -109,12 +113,11 @@ request of a run: a request is outstanding until the next checkpoint completes.
 
 ## Restore
 
-Every history entry in the database carries the ID of the checkpoint that committed it. Checkpoint
-IDs only grow, so a restore of a session to checkpoint `C` deletes the session's entries whose
-checkpoint is after `C`. Nothing has to be read from the checkpoint itself.
-
-A restore from another session replaces the session's entries with copies of that session's
-entries up to `C`, since entries are stored under their own session.
+History entries form a tree that is never trimmed: each entry follows its parent, and each session
+has an end, the last entry of its history. A checkpoint's save names its history end, so a restore,
+into the checkpoint's session or another, needs nothing else: the first `checkpoint_complete` after
+it names the restored checkpoint, and its commit makes the saved end the session's. The entries
+only later checkpoints hold stay in the tree, for any session restored to one of them.
 
 ## Scope
 
@@ -132,7 +135,8 @@ user messages is handled separately.
    checkpoint later, after the state moved on.
 2. **A frozen checkpoint's history.** A capability hears `checkpoint_complete` at its next `Run`. A
    frozen checkpoint has no next `Run`, so its history is not committed until the session is
-   unfrozen.
-3. **Requests after a restore.** Every request after the restored cursor is read again. That is
-   right for a lost lease. For a restore, they could be deleted like the history entries, using
-   the `checkpoint` column `send_message_requests` already has.
+   unfrozen. Likewise, a restored session shows its old history, or none, until it is unfrozen.
+3. **Requests after a restore.** Every request after the restored cursor is read again, including
+   one a later checkpoint of the session already answered. That is right for a lost lease. For a
+   restore, they could be skipped, using the `checkpoint` column `send_message_requests` already
+   has.

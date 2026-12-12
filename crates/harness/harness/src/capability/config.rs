@@ -65,6 +65,7 @@ impl From<HarnessConfiguration> for Value {
             configuration,
             turn: TurnState::default(),
             unanswered: BTreeMap::new(),
+            history_end: None,
         })
     }
 }

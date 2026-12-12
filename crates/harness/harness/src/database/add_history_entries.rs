@@ -1,43 +1,56 @@
 use std::mem;
 
 use serde_json::Value;
-use sqlx::PgPool;
 use sqlx::types::Json;
+use sqlx::{PgPool, query, query_scalar};
 
-use super::HistoryEntry;
-use machine::SessionInstance;
+use super::{HistoryEntry, set_history_end};
 
-/// Adds `entries` after `agent`'s entries in `history_entries`, one row per
-/// entry in order, and notifies `agent_history_changed` with the agent's
-/// session. Each U+0000 in them is stored as U+FFFD, as [`storable`] makes
-/// them.
+/// Adds `entries` to `session`'s history after its entry `after`, or as its
+/// first entries when that's `None`, each following the one before it, and
+/// makes the last of them the session's end ([`set_history_end`]). Gives that
+/// end, which is `after` when `entries` is empty. It notifies
+/// `agent_history_changed` with the session. Each U+0000 in the entries is
+/// stored as U+FFFD, as [`storable`] makes them.
 pub(crate) async fn add_history_entries(
     pool: &PgPool,
-    agent: SessionInstance,
+    session: i64,
+    after: Option<i64>,
     entries: &[HistoryEntry],
-) {
-    sqlx::query(
-        "WITH added AS (
-             INSERT INTO history_entries (agent, session, entry)
-             SELECT $2, $1, entry.value
-             FROM jsonb_array_elements($3) WITH ORDINALITY AS entry
-             ORDER BY entry.ordinality
-         )
-         SELECT pg_notify('agent_history_changed', $1::TEXT)",
-    )
-    .bind(agent.session)
-    .bind(agent.id as i64)
-    .bind(Json(storable(entries)))
-    .execute(pool)
-    .await
-    .expect("Postgres is reachable");
+) -> Option<i64> {
+    let mut transaction = pool.begin().await.expect("Postgres is reachable");
+
+    let mut end = after;
+    for entry in entries {
+        let added = query_scalar(
+            "INSERT INTO history_entries (parent, entry) VALUES ($1, $2) RETURNING id",
+        )
+        .bind(end)
+        .bind(Json(storable(entry)))
+        .fetch_one(&mut *transaction)
+        .await
+        .expect("Postgres is reachable");
+        end = Some(added);
+    }
+
+    set_history_end(&mut transaction, session, end).await;
+
+    query("SELECT pg_notify('agent_history_changed', $1::TEXT)")
+        .bind(session)
+        .execute(&mut *transaction)
+        .await
+        .expect("Postgres is reachable");
+
+    transaction.commit().await.expect("Postgres is reachable");
+
+    end
 }
 
-/// `entries` as JSON that `jsonb` can hold. `jsonb` has no way to hold U+0000,
+/// `entry` as JSON that `jsonb` can hold. `jsonb` has no way to hold U+0000,
 /// which a guest's command output or a model's text can have, so each one in a
 /// string or a key becomes U+FFFD.
-fn storable(entries: &[HistoryEntry]) -> Value {
-    let mut json = serde_json::to_value(entries).expect("History entries serialize to JSON");
+fn storable(entry: &HistoryEntry) -> Value {
+    let mut json = serde_json::to_value(entry).expect("A history entry serializes to JSON");
     replace_nul(&mut json);
 
     json
@@ -66,7 +79,6 @@ mod tests {
     use sqlx::PgPool;
 
     use crate::database::{self, HistoryEntry};
-    use machine::SessionInstance;
     use open_responses::Item;
     use testing::TestDatabase;
 
@@ -93,8 +105,7 @@ mod tests {
         };
 
         // Execution
-        let agent = SessionInstance { session: 1, id: 2 };
-        database::add_history_entries(&pool, agent, &[entry(output("a\0b"))]).await;
+        database::add_history_entries(&pool, 1, None, &[entry(output("a\0b"))]).await;
 
         // Checks
         assert_eq!(
