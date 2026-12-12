@@ -18,14 +18,22 @@ pub(super) struct ConfigureCodexHarnessRequest {
 /// Makes `session`'s `agent` the agent of the body's harness and the body's
 /// `workspace` its workspace, both in one
 /// [`CoordinatorClient::reconfigure_instances`] with the capabilities
-/// [`CodexHarness`] gives. It's a 204, or the status
-/// [`reconfigure_error_status`] gives.
+/// [`CodexHarness`] gives. It's a 204, a 400 when the agent or the workspace
+/// has no address on the session's network ([`network_relay::address`]), or
+/// the status [`reconfigure_error_status`] gives.
 pub(super) async fn configure_codex_harness(
     State(coordinator): State<CoordinatorClient>,
     Path((session, agent)): Path<(u64, u64)>,
     Json(request): Json<ConfigureCodexHarnessRequest>,
 ) -> StatusCode {
     let ConfigureCodexHarnessRequest { workspace, harness } = request;
+    if [agent, workspace]
+        .into_iter()
+        .any(|instance| network_relay::address(instance as usize).is_none())
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+
     let reconfigured = coordinator
         .reconfigure_instances(
             session,

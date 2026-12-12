@@ -9,7 +9,7 @@ use super::config::AppServerConfig;
 use super::save::AppServerSave;
 use super::session::Session;
 use crate::binary;
-use crate::exec_server::RELAY_PATH;
+use crate::exec_server::PORT as EXEC_SERVER_PORT;
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault};
 use haas_guest_tools::PATH as GUEST_TOOLS_PATH;
@@ -123,7 +123,10 @@ impl Capability for AppServer {
             CHANNEL_NAME,
             "env",
             &format!("CODEX_HOME={HOME}"),
-            &format!("CODEX_EXEC_SERVER_URL=ws://127.0.0.1:8080{RELAY_PATH}"),
+            &format!(
+                "CODEX_EXEC_SERVER_URL=ws://{}:{EXEC_SERVER_PORT}",
+                self.config.exec_server
+            ),
             "/usr/local/bin/codex-app-server",
             "--listen",
             "stdio://",

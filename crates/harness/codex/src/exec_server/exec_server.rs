@@ -12,15 +12,8 @@ use haas_guest_tools::PATH as GUEST_TOOLS_PATH;
 use harness::{TurnEvent, WORKSPACE};
 use machine::{Capability, CapabilityAddress, Control, VmStateChange};
 
-/// Loopback TCP port `codex-exec-server` listens on inside the guest.
+/// TCP port `codex-exec-server` listens on, on each of the guest's addresses.
 pub const PORT: u16 = 4501;
-
-/// The path on an agent's network relay that the app server reaches the exec
-/// server by, which the agent's relay has to route to [`PORT`] in the exec
-/// server's machine. It's the root because the relay forwards a request's path
-/// unchanged and `codex-exec-server` only answers on the root, so for now this
-/// route takes every path on the agent's relay.
-pub const RELAY_PATH: &str = "/";
 
 const EXEC_SERVER_BINARY_NAME: &str = "codex-exec-server";
 const EXEC_SERVER_BINARY_SHA256: &str =
@@ -117,7 +110,7 @@ impl Capability for ExecServer {
             "ws://",
             "/usr/local/bin/codex-exec-server",
             "--listen",
-            &format!("ws://127.0.0.1:{PORT}"),
+            &format!("ws://0.0.0.0:{PORT}"),
         ]);
         shell.run(&launch).await?.succeeded()?;
 

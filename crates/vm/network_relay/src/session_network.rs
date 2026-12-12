@@ -7,7 +7,7 @@ pub(crate) const PREFIX_LENGTH: u8 = 24;
 /// The address of `instance` on its session's network, 10.0.0.N for instance
 /// N. Instances past 254 have none, until the caller can give instances their
 /// addresses.
-pub(crate) fn address(instance: usize) -> Option<Ipv4Addr> {
+pub fn address(instance: usize) -> Option<Ipv4Addr> {
     let host = u8::try_from(instance).ok()?;
 
     (1..=254)

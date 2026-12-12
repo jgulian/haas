@@ -67,6 +67,7 @@ dependencies = [
  "file_store",
  "harness",
  "instance_config",
+ "network_relay",
  "serde",
  "sqlx",
 ]

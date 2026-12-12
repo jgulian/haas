@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::future::pending;
+use std::net::Ipv4Addr;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 
@@ -64,6 +65,7 @@ async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
         reasoning_effort: None,
         context_window: 100_000,
         mcp_servers: Vec::new(),
+        exec_server: Ipv4Addr::LOCALHOST,
     };
 
     let scratch = testing::scratch();
