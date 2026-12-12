@@ -8,6 +8,7 @@ use super::workspace_archive::WorkspaceArchive;
 use crate::binary;
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault, PROGRAMS};
+use haas_guest_tools::PATH as GUEST_TOOLS_PATH;
 use harness::{TurnEvent, WORKSPACE};
 use machine::{Capability, CapabilityAddress, Control, VmStateChange};
 
@@ -67,10 +68,6 @@ impl Capability for ExecServer {
             .drive()
             .expect("A machine's drive is offline during prepare");
         let mut write = || -> Result<(), DriveError> {
-            drive.write(
-                &Path::new(PROGRAMS).join("exec_server.py"),
-                include_bytes!("exec_server.py"),
-            )?;
             if let Some(WorkspaceArchive(archive)) = &workspace_archive {
                 drive.write(&workspace_archive_path(), archive)?;
             }
@@ -113,8 +110,11 @@ impl Capability for ExecServer {
         let launch = GuestCommand::new(&[
             "sh",
             "-c",
-            r#"python3 -B "$0/exec_server.py" "$@" </dev/null >/dev/null 2>&1"#,
-            PROGRAMS,
+            r#""$0" "$@" </dev/null >/dev/null 2>&1"#,
+            GUEST_TOOLS_PATH,
+            "start",
+            "--ready-line",
+            "ws://",
             "/usr/local/bin/codex-exec-server",
             "--listen",
             &format!("ws://127.0.0.1:{PORT}"),

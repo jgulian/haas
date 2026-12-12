@@ -12,6 +12,7 @@ use crate::binary;
 use crate::exec_server::RELAY_PATH;
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault};
+use haas_guest_tools::PATH as GUEST_TOOLS_PATH;
 use harness::{MCP_PATH, PORT as HARNESS_PORT, UserMessage};
 use machine::{Capability, CapabilityAddress, Control};
 
@@ -85,10 +86,6 @@ impl Capability for AppServer {
         let mut write = || -> Result<(), DriveError> {
             drive.create_directory(Path::new(HOME))?;
             drive.write(
-                &Path::new(HOME).join("app_server.py"),
-                include_bytes!("app_server.py"),
-            )?;
-            drive.write(
                 &Path::new(HOME).join("model_catalog.json"),
                 self.model_catalog.to_string().as_bytes(),
             )?;
@@ -119,8 +116,11 @@ impl Capability for AppServer {
         let launch = GuestCommand::new(&[
             "sh",
             "-c",
-            r#"python3 -B "$0/app_server.py" "$@" </dev/null >/dev/null 2>&1"#,
-            HOME,
+            r#""$0" "$@" </dev/null >/dev/null 2>&1"#,
+            GUEST_TOOLS_PATH,
+            "start",
+            "--channel",
+            CHANNEL_NAME,
             "env",
             &format!("CODEX_HOME={HOME}"),
             &format!("CODEX_EXEC_SERVER_URL=ws://127.0.0.1:8080{RELAY_PATH}"),

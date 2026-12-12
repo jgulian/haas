@@ -413,6 +413,7 @@ dependencies = [
  "checkpoint_queue",
  "domain",
  "firecracker",
+ "haas_guest_tools",
  "harness",
  "machine",
  "open_responses",

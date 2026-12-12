@@ -13,6 +13,7 @@ firecracker = []
 
 [dependencies]
 domain.workspace = true
+haas_guest_tools.workspace = true
 harness.workspace = true
 machine.workspace = true
 open_responses.workspace = true

@@ -4,6 +4,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Where the images put `haas-guest-tools`. The guest's console doesn't have
+/// it on its `PATH`.
+pub const PATH: &str = "/usr/local/bin/haas-guest-tools";
+
 /// What the host asks of the guest about the command it numbered `id`.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {

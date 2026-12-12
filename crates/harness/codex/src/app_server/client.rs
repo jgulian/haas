@@ -146,10 +146,10 @@ impl Client {
             .any(|request| matches!(request, Request::SteerTurn { .. }))
     }
 
-    /// Reads one JSON-RPC message received from `app_server.py`. An answer has
-    /// to be to an unanswered request, and the answer to `initialize` is
-    /// followed by the `initialized` notification, which finishes Codex's
-    /// handshake.
+    /// Reads one JSON-RPC message received from `codex-app-server`. An answer
+    /// has to be to an unanswered request, and the answer to `initialize`
+    /// is followed by the `initialized` notification, which finishes
+    /// Codex's handshake.
     pub(super) fn on_message(
         &mut self,
         control: &Control,
@@ -203,7 +203,7 @@ pub(super) fn read_result<T: DeserializeOwned>(result: Value) -> Result<T, Fault
         .map_err(|_| Fault::Guest("codex app server: An answer we can't read"))
 }
 
-/// Sends `message` to `app_server.py`.
+/// Sends `message` to `codex-app-server`.
 fn send(control: &Control, message: Value) {
     control.send_message(
         MessageTarget::Channel(CHANNEL_NAME.to_owned()),
