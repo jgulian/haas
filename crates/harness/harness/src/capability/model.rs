@@ -5,9 +5,9 @@ use std::future::Future;
 
 use reqwest::Client;
 
-use super::guest_request::GuestAnswer;
 use crate::{ModelCallFailure, ModelRequestHandler, ModelTranslator};
 use domain::Fault;
+use haas_harness_proxy::GuestAnswer;
 
 pub const MODEL_PATH: &str = "/v1/";
 

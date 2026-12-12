@@ -13,6 +13,8 @@ firecracker = []
 [dependencies]
 checkpoint_queue.workspace = true
 domain.workspace = true
+haas_guest_tools.workspace = true
+haas_harness_proxy.workspace = true
 machine.workspace = true
 open_responses.workspace = true
 async-trait.workspace = true
@@ -20,7 +22,6 @@ axum.workspace = true
 reqwest.workspace = true
 rmpv.workspace = true
 serde.workspace = true
-serde_bytes.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true

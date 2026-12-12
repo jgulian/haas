@@ -12,9 +12,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use super::{HarnessCapability, PORT};
+use super::HarnessCapability;
 use crate::{
-    HarnessConfiguration, McpServer, ModelCallFailure, ModelRequestHandler, OpenResponsesTranslator,
+    HarnessConfiguration, McpServer, ModelCallFailure, ModelRequestHandler,
+    OpenResponsesTranslator, PORT,
 };
 use domain::Fault;
 use firecracker::{FirecrackerSpecification, FirecrackerVm, Resources};

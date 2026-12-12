@@ -6,7 +6,7 @@
 set -eu
 
 target=x86_64-unknown-linux-musl
-binaries=haas-guest-tools
+binaries="haas-guest-tools haas-harness-proxy"
 here=$(dirname "$(readlink -f "$0")")
 programs=$1
 

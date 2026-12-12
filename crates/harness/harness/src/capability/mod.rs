@@ -12,7 +12,7 @@ mod turn_event;
 mod turn_state;
 
 pub use self::agent_event::AgentEvent;
-pub use self::capability::{HarnessCapability, PORT};
+pub use self::capability::HarnessCapability;
 pub use self::config::{
     HarnessConfiguration, McpServer, ModelCallFailure, ModelRequestHandler, ROOT_AGENT_THREAD,
     WORKSPACE,

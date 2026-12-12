@@ -1,7 +1,6 @@
 use std::any::type_name;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::path::Path;
 use std::sync::Mutex as StdMutex;
 use std::{env, mem};
 
@@ -14,19 +13,16 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use super::config::HarnessConfiguration;
-use super::guest_request::{GuestAnswer, GuestRequest};
+use super::guest_request;
 use super::save::HarnessSave;
 use super::turn_event::TurnEvent;
 use super::turn_state::{HarnessEffect, HarnessEvent, TurnState};
 use crate::ModelTranslator;
 use crate::database::{self, HistoryEntry, SendMessageListener, SendMessageRequest};
+use domain::Fault;
 use domain::shell::GuestCommand;
-use domain::{DriveError, Fault, PROGRAMS};
+use haas_harness_proxy::{GuestAnswer, GuestRequest};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
-
-/// Loopback TCP port `harness.py` listens on inside the guest for `/mcp/` and
-/// `/v1/` requests.
-pub const PORT: u16 = 8081;
 
 const CHANNEL_NAME: &str = "harness";
 
@@ -54,7 +50,7 @@ pub struct HarnessCapability<T: ModelTranslator> {
     /// stopped when the capability is dropped.
     reader: JoinHandle<()>,
     /// The guest's requests the guest hasn't been given an answer to, by the ID
-    /// `harness.py` waits for each under.
+    /// `haas-harness-proxy` waits for each under.
     unanswered: StdMutex<BTreeMap<u64, Answering>>,
 }
 
@@ -74,7 +70,7 @@ enum OwnMessage {
     /// The request reader read this request.
     Request(SendMessageRequest),
     /// The guest's request `id` was answered with `answer`, or the model call
-    /// it made failed for the reason it gives ([`GuestRequest::answer`]).
+    /// it made failed for the reason it gives ([`guest_request::answer`]).
     Answer {
         id: u64,
         answer: Result<GuestAnswer, String>,
@@ -149,11 +145,11 @@ impl<T: ModelTranslator> HarnessCapability<T> {
         }
     }
 
-    /// Starts answering the guest's request `id`, as [`GuestRequest::answer`]
+    /// Starts answering the guest's request `id`, as [`guest_request::answer`]
     /// does, in a task that passes the answer on to this harness as
     /// [`OwnMessage::Answer`].
     fn start_answering(&self, id: u64, request: GuestRequest) -> Result<Answering, Fault> {
-        let answer = request.answer::<T>(&self.client, &self.config)?;
+        let answer = guest_request::answer::<T>(&request, &self.client, &self.config)?;
         let control = self.control.clone();
         let harness = Self::address(&control);
         let task = tokio::spawn(async move {
@@ -183,10 +179,9 @@ impl<T: ModelTranslator> HarnessCapability<T> {
         }
         let answer = answer.map_err(Fault::Model)?;
         unanswered.remove(&id);
-        self.control.send_message(
-            MessageTarget::Channel(CHANNEL_NAME.to_owned()),
-            answer.encode(id),
-        );
+        let answer = rmpv::ext::to_value((id, answer)).expect("An answer serializes to msgpack");
+        self.control
+            .send_message(MessageTarget::Channel(CHANNEL_NAME.to_owned()), answer);
 
         Ok(())
     }
@@ -261,29 +256,13 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
     }
 
     fn on_prepare(&mut self) -> Result<(), Fault> {
-        let mut drive = self
-            .control
-            .drive()
-            .expect("A machine's drive is offline during prepare");
-        drive
-            .write(
-                &Path::new(PROGRAMS).join("harness.py"),
-                include_bytes!("harness.py"),
-            )
-            .map_err(|error| match error {
-                DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for harness"),
-                error => {
-                    panic!("Putting harness on the drive only fails on a full disk: {error:?}")
-                }
-            })?;
-        drop(drive);
         self.control.open_channel(CHANNEL_NAME);
 
         Ok(())
     }
 
-    /// Starts `harness.py`, after forgetting the requests of the guest's last
-    /// boot, which no one waits for an answer to any more.
+    /// Starts `haas-harness-proxy`, after forgetting the requests of the
+    /// guest's last boot, which no one waits for an answer to any more.
     async fn on_boot(&self) -> Result<(), Fault> {
         self.unanswered.lock().unwrap().clear();
         let mut shell = self
@@ -294,8 +273,12 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         let start = GuestCommand::new(&[
             "sh",
             "-c",
-            r#"python3 -B "$0/harness.py" </dev/null >/dev/null 2>&1"#,
-            PROGRAMS,
+            r#""$0" "$@" </dev/null >/dev/null 2>&1"#,
+            haas_guest_tools::PATH,
+            "start",
+            "--ready-line",
+            "http://",
+            haas_harness_proxy::PATH,
         ]);
         shell.run(&start).await?.succeeded()?;
 
@@ -309,7 +292,8 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
             channel, CHANNEL_NAME,
             "HarnessCapability only receives messages from its own channel"
         );
-        let (id, request) = GuestRequest::parse(&message)?;
+        let (id, request): (u64, GuestRequest) = rmpv::ext::from_value(message)
+            .map_err(|_| Fault::Guest("harness: A message that isn't an HTTP request"))?;
         let mut unanswered = self.unanswered.lock().unwrap();
         if unanswered.contains_key(&id) {
             return Err(Fault::Guest(

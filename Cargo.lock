@@ -974,6 +974,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "haas_harness_proxy"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "haas_channel",
+ "serde",
+ "serde_bytes",
+ "tokio",
+]
+
+[[package]]
 name = "harness"
 version = "0.1.0"
 dependencies = [
@@ -983,12 +994,13 @@ dependencies = [
  "domain",
  "firecracker",
  "guest_tools",
+ "haas_guest_tools",
+ "haas_harness_proxy",
  "machine",
  "open_responses",
  "reqwest",
  "rmpv",
  "serde",
- "serde_bytes",
  "serde_json",
  "sqlx",
  "tempfile",

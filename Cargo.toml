@@ -44,6 +44,7 @@ firecracker = { path = "crates/vm/firecracker" }
 guest_tools = { path = "crates/vm/guest_tools" }
 haas_channel = { path = "crates/guest/channel" }
 haas_guest_tools = { path = "crates/guest/guest_tools" }
+haas_harness_proxy = { path = "crates/guest/harness_proxy" }
 harness = { path = "crates/harness/harness" }
 instance = { path = "crates/control/instance" }
 instance_config = { path = "crates/control/instance_config" }

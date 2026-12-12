@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use reqwest::{Client, Method};
 
-use super::guest_request::GuestAnswer;
 use crate::McpServer;
+use haas_harness_proxy::GuestAnswer;
 
 pub const MCP_PATH: &str = "/mcp/";
 

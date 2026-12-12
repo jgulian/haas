@@ -4,8 +4,8 @@ use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
 use super::config::HarnessConfiguration;
-use super::guest_request::GuestRequest;
 use super::turn_state::TurnState;
+use haas_harness_proxy::GuestRequest;
 
 /// What a [`super::HarnessCapability`] keeps across a checkpoint.
 #[derive(Serialize, Deserialize)]
@@ -15,7 +15,7 @@ pub(super) struct HarnessSave {
     /// Where the agent's turns are.
     pub(super) turn: TurnState,
     /// The guest's requests the guest hadn't been given an answer to, by the ID
-    /// `harness.py` waits for each under.
+    /// `haas-harness-proxy` waits for each under.
     pub(super) unanswered: BTreeMap<u64, GuestRequest>,
 }
 
