@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
@@ -17,8 +16,9 @@ use qemu::{QemuSpecification, QemuVm};
 const CLIENT_MACHINE: usize = 1;
 const SERVER_MACHINE: usize = 2;
 const SERVER_PORT: u16 = 4500;
-const CLIENT_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
-const SERVER_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
+/// The server's address on the session's network, which comes from its
+/// instance ID.
+const SERVER_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
 const GUEST_HTTP_SERVER: &str = r#"from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
@@ -230,7 +230,6 @@ where
                     machine: SERVER_MACHINE,
                     port: SERVER_PORT,
                 }],
-                ..NetworkRelayConfig::default()
             }
             .into(),
         )
@@ -341,7 +340,6 @@ where
                     machine: SERVER_MACHINE,
                     port: SERVER_PORT,
                 }],
-                ..NetworkRelayConfig::default()
             }
             .into(),
         )
@@ -515,13 +513,6 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
 {
     let store_scratch = testing::scratch();
     let file_store = LocalFileStore::open(store_scratch.path().join("file-store"));
-    let relay = NetworkRelayConfig {
-        addresses: BTreeMap::from([
-            (CLIENT_ADDRESS, CLIENT_MACHINE),
-            (SERVER_ADDRESS, SERVER_MACHINE),
-        ]),
-        ..NetworkRelayConfig::default()
-    };
 
     let client_scratch = testing::scratch();
     let server_scratch = testing::scratch();
@@ -551,7 +542,7 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
             .await
             .unwrap();
         machine
-            .add_capability::<NetworkRelay>(relay.clone().into())
+            .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
             .await
             .unwrap();
     }
@@ -641,7 +632,7 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
             .await
             .unwrap();
         machine
-            .add_capability::<NetworkRelay>(relay.clone().into())
+            .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
             .await
             .unwrap();
     }

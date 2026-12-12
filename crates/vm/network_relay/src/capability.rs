@@ -6,6 +6,7 @@ use rmpv::Value;
 
 use crate::config::NetworkRelayConfig;
 use crate::packet::Packet;
+use crate::session_network::{self, PREFIX_LENGTH};
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault, PROGRAMS};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
@@ -21,11 +22,11 @@ const INTERFACE: &str = "haas0";
 /// guest's `network` channel and peer machines' `NetworkRelay` capabilities.
 ///
 /// It also forwards IPv4 packets between the guest's tun interface, over the
-/// `interface` channel, and the relays of the instances that own their
-/// destinations ([`NetworkRelayConfig::addresses`]). Between relays a packet is
-/// a msgpack binary value. It keeps no state of its own for the interface: the
-/// interface is in the VM, and packets on their way are in the machine's
-/// channel and capability messages, which
+/// `interface` channel, and the relays of the instances whose addresses on the
+/// session's network ([`session_network::address`]) are their destinations.
+/// Between relays a packet is a msgpack binary value. It keeps no state of its
+/// own for the interface: the interface is in the VM, and packets on their way
+/// are in the machine's channel and capability messages, which
 /// [`machine::Machine::checkpoint_and_pause`] saves.
 ///
 /// Eventually it will probably make sense to use `smoltcp` (or similar) to
@@ -46,25 +47,21 @@ impl NetworkRelay {
     }
 
     /// The guest command that brings the tun interface up with this
-    /// instance's own addresses, and routes the other instances' addresses
-    /// to it.
+    /// instance's address on the session's network, which routes the rest of
+    /// the network to it. An instance without an address only brings it up.
     fn configure_interface(&self) -> GuestCommand {
-        let instance = self.control.instance().id;
-        let mut commands = vec![format!("ip link set {INTERFACE} up")];
-        for (address, owner) in &self.config.addresses {
-            let command = if *owner == instance {
-                format!("ip address add {address}/32 dev {INTERFACE}")
-            } else {
-                format!("ip route add {address}/32 dev {INTERFACE}")
-            };
-            commands.push(command);
+        let mut command = format!("ip link set {INTERFACE} up");
+        if let Some(address) = session_network::address(self.control.instance().id) {
+            command.push_str(&format!(
+                " && ip address add {address}/{PREFIX_LENGTH} dev {INTERFACE}"
+            ));
         }
 
-        GuestCommand::new(&["sh", "-c", &commands.join(" && ")])
+        GuestCommand::new(&["sh", "-c", &command])
     }
 
     /// Sends `message`, a packet the guest wrote to its tun interface, to the
-    /// relay of the instance [`NetworkRelayConfig::next_hop`] gives. A packet
+    /// relay of the instance [`session_network::next_hop`] gives. A packet
     /// that goes nowhere is dropped, as a network drops what it can't deliver.
     fn forward_packet(&self, message: Value) -> Result<(), Fault> {
         let Value::Binary(packet) = message else {
@@ -72,9 +69,12 @@ impl NetworkRelay {
                 "network: An interface message that isn't a packet",
             ));
         };
-        let Some(owner) = self.config.next_hop(self.control.instance().id, &packet) else {
+        let Some(owner) = session_network::next_hop(self.control.instance().id, &packet) else {
             return Ok(());
         };
+        // TODO: Check the config for whether `owner` is an instance this one can
+        // send to. Right now a packet can be sent to an instance that doesn't
+        // exist, which is a bug.
         self.control.send_message(
             MessageTarget::Capability(NetworkRelay::address(owner)),
             Value::Binary(packet),

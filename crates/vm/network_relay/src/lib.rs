@@ -9,6 +9,7 @@ mod capability;
 mod config;
 mod packet;
 mod route;
+mod session_network;
 
 pub use self::capability::NetworkRelay;
 pub use self::config::NetworkRelayConfig;

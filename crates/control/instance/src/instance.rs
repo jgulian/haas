@@ -310,8 +310,9 @@ async fn run_machine<D: Domain>(
     }
 }
 
-/// Loads and registers guest tools, which every instance has, and every
-/// capability enabled in `capabilities` on `machine`.
+/// Loads and registers guest tools and the network relay, which every instance
+/// has, so every instance is on its session's network, and every capability
+/// enabled in `capabilities` on `machine`.
 async fn add_capabilities<D: Domain>(
     machine: &Machine<D>,
     capabilities: &CapabilitiesConfig,
@@ -319,11 +320,8 @@ async fn add_capabilities<D: Domain>(
     machine
         .add_capability::<GuestTools>(GuestToolsConfig.into())
         .await?;
-    if let Some(config) = &capabilities.network_relay {
-        machine
-            .add_capability::<NetworkRelay>(config.clone().into())
-            .await?;
-    }
+    let relay = capabilities.network_relay.clone().unwrap_or_default();
+    machine.add_capability::<NetworkRelay>(relay.into()).await?;
     if let Some(config) = &capabilities.harness {
         if capabilities.codex_app_server.is_some() {
             machine
