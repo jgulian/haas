@@ -4,6 +4,12 @@
 //!
 //! The host starts it once after boot. It returns once its channel is open, and
 //! carries on in a session of its own.
+//!
+//! `haas-guest-tools start --ready-line <start> <program> [<argument>...]` and
+//! `haas-guest-tools start --channel <name> <program> [<argument>...]` start a
+//! long-lived program the same way, as [`start`] says.
+
+mod start;
 
 use std::collections::HashMap;
 use std::io::{self, PipeReader, Read, Write};
@@ -15,50 +21,70 @@ use std::{env, mem, thread};
 use haas_channel::Channel;
 use haas_guest_tools::{Reply, Request};
 
+use crate::start::Ready;
+
 const CHANNEL_NAME: &str = "guest_tools";
 
-/// The argument [`launch`] starts [`serve`] with.
-const SERVE: &str = "serve";
+/// The argument [`launch`] starts this program again with, before its own.
+const DETACHED: &str = "detached";
 
 /// The most bytes of output one [`Reply::Io`] carries, and the most a command's
 /// kept output holds before the command waits to print more.
 const OUTPUT_PIECE: usize = 512 * 1024;
 
 fn main() {
-    if env::args().nth(1).as_deref() == Some(SERVE) {
-        serve();
-    }
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let [DETACHED, task @ ..] = arguments.as_slice() else {
+        launch(&arguments);
+    };
 
-    launch();
+    rustix::process::setsid().expect("A started program doesn't lead a process group");
+    match task {
+        [] => serve(),
+        ["start", "--ready-line", line_start, argv @ ..] => {
+            start::start(argv, &Ready::Line(line_start))
+        }
+        ["start", "--channel", channel_name, argv @ ..] => {
+            start::start(argv, &Ready::Channel(channel_name))
+        }
+        _ => panic!("haas starts haas-guest-tools with arguments it takes: {task:?}"),
+    }
 }
 
-/// Starts this program again to [`serve`], and exits once that opened its
-/// channel: with 0 then, or with 1 if it ended first.
-fn launch() -> ! {
-    let mut serving = Command::new(env::current_exe().expect("A program knows its own path"))
-        .arg(SERVE)
+/// Starts this program again in a session of its own with `arguments`, after
+/// [`DETACHED`], and exits once that tells it it's [`ready`]: with 0 then, or
+/// with 1 if it ended first.
+fn launch(arguments: &[&str]) -> ! {
+    let mut detached = Command::new(env::current_exe().expect("A program knows its own path"))
+        .arg(DETACHED)
+        .args(arguments)
         .stdout(Stdio::piped())
         .spawn()
         .expect("A program can start itself");
-    let mut opened = [0];
-    let read = serving
+    let mut ready = [0];
+    let read = detached
         .stdout
         .take()
         .expect("Its stdout is piped")
-        .read(&mut opened);
+        .read(&mut ready);
 
     process::exit(if matches!(read, Ok(1)) { 0 } else { 1 })
 }
 
-/// Opens the channel in a session of its own, tells [`launch`] through stdout,
-/// and answers the host's requests.
-fn serve() -> ! {
-    rustix::process::setsid().expect("A started program doesn't lead a process group");
-    let channel = Arc::new(Channel::open(CHANNEL_NAME));
+/// Tells [`launch`] it's ready, through stdout.
+fn ready() {
     io::stdout()
         .write_all(b"\n")
         .and_then(|()| io::stdout().flush())
-        .expect("The launch waits to hear the channel is open");
+        .expect("The launch waits to hear it's ready");
+}
+
+/// Opens the channel, tells [`launch`] it's [`ready`], and answers the host's
+/// requests.
+fn serve() -> ! {
+    let channel = Arc::new(Channel::open(CHANNEL_NAME));
+    ready();
 
     let mut commands = Commands::default();
     loop {
