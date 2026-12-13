@@ -8,11 +8,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aws-sdk-s3.workspace = true
 clap.workspace = true
+percent-encoding.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+s3s.workspace = true
+s3s-fs.workspace = true
 testing.workspace = true

@@ -5,7 +5,7 @@ mod tests;
 
 use std::fs::{self, File};
 use std::io::{self, Cursor, ErrorKind, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::{env, panic};
 
 use clap::Args;
@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
 use tokio::task::spawn_blocking;
 
-use super::{FileStore, StoreFault};
+use super::{FileStore, StoreFault, check_key, deserialize, publish, serialize};
 
 /// A file store on a directory: `files/` holds each file at its key's path, and
 /// `incoming/` holds a put's copy until it's whole, so `files/` only ever has
@@ -47,10 +47,7 @@ impl LocalFileStore {
 
     /// Where the file under `key` is.
     fn path(&self, key: &str) -> PathBuf {
-        let relative = Path::new(key)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)));
-        assert!(relative, "A key is a relative path: {key}");
+        check_key(key);
 
         self.root.join("files").join(key)
     }
@@ -132,7 +129,7 @@ impl FileStore for LocalFileStore {
         key: &str,
         object: &(impl Serialize + Sync),
     ) -> Result<(), StoreFault> {
-        let serialized = rmp_serde::to_vec_named(object).expect("An object is msgpack");
+        let serialized = serialize(object);
 
         self.put_contents(key, move || Ok(Cursor::new(serialized)))
             .await
@@ -145,7 +142,7 @@ impl FileStore for LocalFileStore {
         let path = self.path(key);
         let serialized = blocking(move || fs::read(path)).await?;
 
-        Ok(rmp_serde::from_slice(&serialized).expect("An object is what was put under its key"))
+        Ok(deserialize(&serialized))
     }
 
     async fn contains(&self, key: &str) -> Result<bool, StoreFault> {
@@ -222,13 +219,7 @@ fn copy_whole(mut from: impl Read, to: &Path, through: &Path) -> io::Result<()> 
     io::copy(&mut from, copy.as_file_mut())?;
     copy.as_file().sync_all()?;
 
-    match copy.persist_noclobber(to) {
-        Ok(_) => Ok(()),
-        Err(failed) if failed.error.kind() == ErrorKind::AlreadyExists => {
-            panic!("A file is never written over: {}", to.display())
-        }
-        Err(failed) => Err(failed.error),
-    }
+    publish(copy, to)
 }
 
 /// Adds the key of every file under `directory` to `keys`, where `files` holds
