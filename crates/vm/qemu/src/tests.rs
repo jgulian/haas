@@ -1,6 +1,5 @@
 use std::fs;
 use std::num::{NonZeroU16, NonZeroU32};
-use std::time::SystemTime;
 
 use tempfile::TempDir;
 
@@ -14,7 +13,7 @@ use ::domain::Domain;
 async fn a_booted_vm_says_it_runs_over_qmp() {
     let (root, spec) = setup();
     let vm = QemuVm::create(spec, &root.path().join("vm")).await.unwrap();
-    vm.boot(SystemTime::now()).await.unwrap();
+    vm.boot().await.unwrap();
 
     let status = vm
         .state

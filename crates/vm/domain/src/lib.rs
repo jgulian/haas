@@ -7,18 +7,17 @@ use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, mpsc};
 
-use self::shell::{GuestCommand, GuestShell};
+use self::shell::GuestShell;
 use file_store::FileStore;
 use stream::Stream;
 
 pub trait Domain: Sized + Send + Sync + 'static {
     type Specification;
-    type State: DomainSave;
+    type State;
 
     async fn create(specification: Self::Specification, directory: &Path) -> Result<Self, Fault>;
 
@@ -32,9 +31,9 @@ pub trait Domain: Sized + Send + Sync + 'static {
         directory: &Path,
     ) -> Result<(Self, Option<mpsc::Receiver<Stream>>), Fault>;
 
-    /// Returns once the guest's shell answers, with its clock at `at`, with
-    /// each stream the guest connects on.
-    async fn boot(&self, at: SystemTime) -> Result<mpsc::Receiver<Stream>, Fault>;
+    /// Returns once the guest's shell answers, with each stream the
+    /// guest connects on.
+    async fn boot(&self) -> Result<mpsc::Receiver<Stream>, Fault>;
 
     async fn shutdown(&self, forceful: bool) -> Result<(), Fault>;
 
@@ -44,8 +43,7 @@ pub trait Domain: Sized + Send + Sync + 'static {
         file_store: &impl FileStore,
     ) -> Result<Self::State, Fault>;
 
-    /// Resumes the paused VM without touching the guest's clock, which still
-    /// reads the time it paused at.
+    /// Resumes the paused VM.
     async fn resume(&self) -> Result<(), Fault>;
 
     /// What the domain is doing, as its hypervisor reports it while it runs.
@@ -126,11 +124,6 @@ pub enum DriveError {
     Corrupted,
 }
 
-pub trait DomainSave {
-    /// The host's time when the domain paused for this save.
-    fn system_time(&self) -> SystemTime;
-}
-
 /// A failure that isn't a bug. Bugs still panic.
 #[derive(Debug)]
 pub enum Fault {
@@ -147,17 +140,6 @@ pub enum Fault {
 }
 
 pub const PROGRAMS: &str = "/opt/haas";
-
-pub async fn set_clock(shell: &mut impl GuestShell, at: SystemTime) -> Result<(), Fault> {
-    let seconds = at
-        .duration_since(UNIX_EPOCH)
-        .expect("The session clock is after 1970")
-        .as_secs();
-    let date = GuestCommand::new(&["date", "-s", &format!("@{seconds}")]);
-    shell.run(&date).await?.succeeded()?;
-
-    Ok(())
-}
 
 /// Our end of a socket pair, and the VM process's as an fd for it to inherit.
 pub fn socket_pair() -> (UnixStream, OwnedFd) {

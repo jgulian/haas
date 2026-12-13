@@ -1,9 +1,8 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use machine::SessionInstance;
 use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
-use crate::database::leases;
+use crate::BarrierKind;
+use crate::database::{leases, reads};
 
 /// Raises a new barrier on `session` and returns its number, which is one more
 /// than the session's last barrier.
@@ -25,7 +24,7 @@ pub(crate) async fn reach_barrier(
     instance: SessionInstance,
     fence: i64,
     reached: i64,
-    paused_at: Option<SystemTime>,
+    kind: BarrierKind,
 ) -> bool {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
@@ -76,29 +75,8 @@ pub(crate) async fn reach_barrier(
     .await
     .expect("Postgres is reachable");
 
-    if has_taking_checkpoint != paused_at.is_some() {
+    if has_taking_checkpoint != (kind == BarrierKind::PauseAndSave) {
         return false;
-    }
-
-    if let Some(paused_at) = paused_at {
-        let paused_at_micros = paused_at
-            .duration_since(UNIX_EPOCH)
-            .expect("An instance pauses after the Unix epoch")
-            .as_micros() as i64;
-
-        query(
-            "UPDATE checkpoints
-             SET resume_at = GREATEST(
-                 resume_at,
-                 'epoch'::TIMESTAMPTZ + $2::BIGINT * INTERVAL '1 microsecond'
-             )
-             WHERE session = $1 AND status = 'taking'",
-        )
-        .bind(session)
-        .bind(paused_at_micros)
-        .execute(&mut *transaction)
-        .await
-        .expect("Postgres is reachable");
     }
 
     query("UPDATE instances SET reached_barrier = $3 WHERE session = $1 AND id = $2")
@@ -130,15 +108,11 @@ pub(crate) async fn reach_barrier(
             .await
             .expect("Postgres is reachable");
 
-        let committed: Option<(i64, bool, Option<String>, i64)> = query_as(
+        let committed: Option<(i64, bool, Option<String>)> = query_as(
             "UPDATE checkpoints
              SET status = 'committed'
              WHERE session = $1 AND status = 'taking'
-             RETURNING
-                 id,
-                 frozen,
-                 fault,
-                 (EXTRACT(EPOCH FROM COALESCE(resume_at, now())) * 1000000)::BIGINT",
+             RETURNING id, frozen, fault",
         )
         .bind(session)
         .fetch_optional(&mut *transaction)
@@ -146,7 +120,7 @@ pub(crate) async fn reach_barrier(
         .expect("Postgres is reachable");
 
         match committed {
-            Some((_, frozen, fault, _)) if frozen || fault.is_some() => {
+            Some((_, frozen, fault)) if frozen || fault.is_some() => {
                 query(
                     "UPDATE sessions
                      SET frozen = TRUE, fault = COALESCE(fault, $2)
@@ -181,7 +155,6 @@ pub(crate) async fn reach_barrier(
                                  json_build_object(
                                      'session', $1::BIGINT,
                                      'frozen', TRUE,
-                                     'resume_at_micros', NULL,
                                      'checkpoint', NULL
                                  )
                              )::TEXT
@@ -192,36 +165,15 @@ pub(crate) async fn reach_barrier(
                 .await
                 .expect("Postgres is reachable");
             }
-            Some((checkpoint, _, _, resume_at_micros)) => {
-                notify_barrier_run(
-                    &mut transaction,
-                    session,
-                    resume_at_micros,
-                    Some(checkpoint),
-                )
-                .await;
+            Some((checkpoint, _, _)) => {
+                notify_barrier_run(&mut transaction, session, Some(checkpoint)).await;
             }
             None => {
-                let (checkpoint, resume_at_micros): (Option<i64>, i64) = query_as(
-                    "WITH latest AS (
-                         SELECT id, resume_at FROM checkpoints
-                         WHERE session = $1 AND status = 'committed'
-                         ORDER BY id DESC
-                         LIMIT 1
-                     )
-                     SELECT
-                         (SELECT id FROM latest),
-                         (EXTRACT(EPOCH FROM COALESCE(
-                             (SELECT resume_at FROM latest),
-                             now()
-                         )) * 1000000)::BIGINT",
-                )
-                .bind(session)
-                .fetch_one(&mut *transaction)
-                .await
-                .expect("Postgres is reachable");
+                let checkpoint = reads::recovery_line(&mut *transaction, session)
+                    .await
+                    .map(|line| line.id);
 
-                notify_barrier_run(&mut transaction, session, resume_at_micros, checkpoint).await;
+                notify_barrier_run(&mut transaction, session, checkpoint).await;
             }
         }
     }
@@ -272,14 +224,8 @@ pub(crate) async fn fail_barrier(
 }
 
 /// Releases `session`'s instances to run on from `checkpoint`, its latest
-/// committed checkpoint, at `resume_at_micros`, with a
-/// [`super::checkpoints::CheckpointEvent::BarrierRelease`].
-async fn notify_barrier_run(
-    connection: &mut PgConnection,
-    session: i64,
-    resume_at_micros: i64,
-    checkpoint: Option<i64>,
-) {
+/// committed checkpoint, through [`super::checkpoints::CheckpointEvent::BarrierRelease`].
+async fn notify_barrier_run(connection: &mut PgConnection, session: i64, checkpoint: Option<i64>) {
     query(
         "SELECT pg_notify(
              'checkpoint',
@@ -288,14 +234,12 @@ async fn notify_barrier_run(
                  json_build_object(
                      'session', $1::BIGINT,
                      'frozen', FALSE,
-                     'resume_at_micros', $2::BIGINT,
-                     'checkpoint', $3::BIGINT
+                     'checkpoint', $2::BIGINT
                  )
              )::TEXT
          )",
     )
     .bind(session)
-    .bind(resume_at_micros)
     .bind(checkpoint)
     .execute(connection)
     .await
@@ -304,12 +248,11 @@ async fn notify_barrier_run(
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
-
     use futures_util::StreamExt;
     use machine::SessionInstance;
     use sqlx::{PgPool, query, query_scalar};
 
+    use crate::BarrierKind;
     use crate::database::checkpoints::{self, CheckpointEvent};
     use testing::TestDatabase;
 
@@ -357,9 +300,9 @@ mod tests {
         let mut events = checkpoints::listen_for_checkpoint_events(&pool).await;
 
         // Execution
-        let paused_at = UNIX_EPOCH + Duration::from_secs(60);
         let instance = SessionInstance { session, id: 1 };
-        super::reach_barrier(&pool, instance, 0, 1, Some(paused_at)).await;
+        assert!(!super::reach_barrier(&pool, instance, 0, 1, BarrierKind::Start).await);
+        assert!(super::reach_barrier(&pool, instance, 0, 1, BarrierKind::PauseAndSave).await);
         let released = events.next().await;
 
         // Checks
@@ -368,7 +311,6 @@ mod tests {
             Some(CheckpointEvent::BarrierRelease {
                 session,
                 frozen: false,
-                resume_at_micros: Some(60_000_000),
                 checkpoint: Some(checkpoint),
             })
         );

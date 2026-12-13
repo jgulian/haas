@@ -14,7 +14,6 @@ mod vsock;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use tokio::fs;
@@ -29,7 +28,7 @@ pub use self::specification::{QemuSpecification, Resources};
 use self::vsock::VsockListener;
 use ::disk::{Drive, SavedImage};
 use domain::shell::{ConsoleShell, GuestCommand, GuestShell};
-use domain::{Domain, DomainDrive, DomainMetadata, DomainSave, DomainState, Fault};
+use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault};
 use file_store::FileStore;
 use stream::Stream;
 
@@ -86,7 +85,6 @@ enum SavedQemuState {
 
 #[derive(Serialize, Deserialize)]
 pub struct QemuCheckpointState {
-    paused_at: SystemTime,
     /// How many layers the save's chain of the disk has ([`SavedImage`]).
     disk_layers: usize,
     /// Which files the save holds.
@@ -100,12 +98,6 @@ impl QemuState {
         };
 
         running
-    }
-}
-
-impl DomainSave for QemuCheckpointState {
-    fn system_time(&self) -> SystemTime {
-        self.paused_at
     }
 }
 
@@ -227,7 +219,7 @@ impl Domain for QemuVm {
         Ok((vm, Some(streams)))
     }
 
-    async fn boot(&self, at: SystemTime) -> Result<mpsc::Receiver<Stream>, Fault> {
+    async fn boot(&self) -> Result<mpsc::Receiver<Stream>, Fault> {
         let mut state = self.state.lock().await;
         match *state {
             QemuState::ShutDown => {}
@@ -249,8 +241,7 @@ impl Domain for QemuVm {
         )
         .spawn()?;
         let qmp = Qmp::start(qmp).await?;
-        let mut shell = ConsoleShell::start(console).await?;
-        domain::set_clock(&mut shell, at).await?;
+        let shell = ConsoleShell::start(console).await?;
 
         *state = QemuState::Running(Box::new(RunningQemu {
             child,
@@ -302,9 +293,9 @@ impl Domain for QemuVm {
         Ok(())
     }
 
-    /// Pauses the VM if running, puts its save's files in `file_store` under
-    /// `remote_checkpoint_root`, and returns when it paused. A running VM stays
-    /// paused until `resume`. The disk, and a running VM's RAM, are saved on
+    /// Saves the VM under `remote_checkpoint_root` in `file_store`. A running
+    /// VM stays paused until [`Domain::resume`].
+    /// The disk, and a running VM's RAM, are saved on
     /// the chains of the last save or restore ([`SavedImage::save`]).
     async fn checkpoint_and_pause(
         &self,
@@ -315,7 +306,6 @@ impl Domain for QemuVm {
         if let QemuState::Running(running) = &*state {
             running.qmp.execute(Stop {}).await?;
         }
-        let paused_at = SystemTime::now();
         let mut saved_disk = self.saved_disk.lock().await;
         let disk_file = File::open(self.directory.join(DISK))
             .map_err(|_| Fault::Domain("qemu: Opening the disk file failed"))?;
@@ -332,7 +322,6 @@ impl Domain for QemuVm {
         *saved_disk = Some(disk);
         let QemuState::Running(running) = &mut *state else {
             return Ok(QemuCheckpointState {
-                paused_at,
                 disk_layers,
                 state: SavedQemuState::ShutDown,
             });
@@ -371,7 +360,6 @@ impl Domain for QemuVm {
         running.saved_ram = Some(ram);
 
         Ok(QemuCheckpointState {
-            paused_at,
             disk_layers,
             state: SavedQemuState::Running { ram_layers },
         })

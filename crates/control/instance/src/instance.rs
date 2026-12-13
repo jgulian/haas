@@ -1,6 +1,5 @@
 #[cfg(feature = "testing")]
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -135,7 +134,6 @@ impl Instance {
     pub async fn run(
         &mut self,
         handle: &InstanceHandle,
-        resume_at: SystemTime,
         checkpoint: Option<i64>,
         stop: oneshot::Receiver<()>,
     ) -> Result<(), Fault> {
@@ -146,7 +144,6 @@ impl Instance {
                     handle,
                     self.state.lifecycle,
                     &mut self.state.requested_lifecycle,
-                    resume_at,
                     checkpoint,
                     stop,
                 )
@@ -158,7 +155,6 @@ impl Instance {
                     handle,
                     self.state.lifecycle,
                     &mut self.state.requested_lifecycle,
-                    resume_at,
                     checkpoint,
                     stop,
                 )
@@ -168,13 +164,13 @@ impl Instance {
     }
 
     /// Applies any pending [`InstanceState::requested_lifecycle`] transition,
-    /// checkpoints and pauses the machine, saves [`InstanceSave`] to
-    /// `file_store`, and returns when it paused.
+    /// checkpoints and pauses the machine, then saves [`InstanceSave`] to
+    /// `file_store`.
     pub async fn checkpoint_and_pause(
         &mut self,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
-    ) -> Result<SystemTime, Fault> {
+    ) -> Result<(), Fault> {
         let requested = std::mem::replace(&mut self.state.requested_lifecycle, VmStateChange::None);
         let machine = match &self.machine {
             InstanceMachine::Qemu(machine) => {
@@ -194,14 +190,11 @@ impl Instance {
                 )
             }
         };
-        let paused_at = machine.system_time();
         let save = InstanceSave {
             state: self.state.clone(),
             machine,
         };
-        save.put(remote_checkpoint_root, file_store).await?;
-
-        Ok(paused_at)
+        save.put(remote_checkpoint_root, file_store).await
     }
 
     /// Returns the registered capability of type `C`, if present on this
@@ -233,7 +226,7 @@ async fn apply_state_change<D: Domain>(
     match change {
         VmStateChange::None => {}
         VmStateChange::Boot => {
-            machine.boot(SystemTime::now()).await?;
+            machine.boot().await?;
             *lifecycle = LifecycleState::Booted;
         }
         VmStateChange::Shutdown => {
@@ -258,7 +251,6 @@ async fn run_machine<D: Domain>(
     handle: &InstanceHandle,
     lifecycle: LifecycleState,
     requested_lifecycle: &mut VmStateChange,
-    resume_at: SystemTime,
     checkpoint: Option<i64>,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), Fault> {
@@ -267,7 +259,7 @@ async fn run_machine<D: Domain>(
     }
 
     if lifecycle == LifecycleState::Booted {
-        machine.resume(resume_at).await?;
+        machine.resume().await?;
     }
 
     let (capability_out_sender, mut capability_out_receiver) = checkpoint_queue::channel();

@@ -1,5 +1,4 @@
 use std::num::{NonZeroU16, NonZeroU32};
-use std::time::SystemTime;
 
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use coordinator::{
@@ -168,15 +167,12 @@ async fn request_checkpoint(
     });
 
     let (stop_tx, stop_rx) = oneshot::channel();
-    let (run_result, event) = tokio::join!(
-        instance.run(handle, SystemTime::now(), None, stop_rx),
-        async {
-            let event = events.receive().await;
-            let _ = stop_tx.send(());
+    let (run_result, event) = tokio::join!(instance.run(handle, None, stop_rx), async {
+        let event = events.receive().await;
+        let _ = stop_tx.send(());
 
-            event
-        }
-    );
+        event
+    });
     run_result.unwrap();
 
     assert_eq!(
@@ -212,7 +208,7 @@ async fn run_command(
 
             result
         },
-        instance.run(handle, SystemTime::now(), None, stop_rx),
+        instance.run(handle, None, stop_rx),
     );
     run_result.unwrap();
 

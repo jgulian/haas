@@ -22,7 +22,6 @@ pub(crate) enum CheckpointEvent {
     BarrierRelease {
         session: i64,
         frozen: bool,
-        resume_at_micros: Option<i64>,
         /// The session's latest committed checkpoint, which an unfrozen session
         /// runs on from. `None` if the session has none, and on a
         /// frozen release.

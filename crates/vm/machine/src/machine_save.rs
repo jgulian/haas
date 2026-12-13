@@ -1,12 +1,10 @@
 use std::collections::BTreeMap;
-use std::time::SystemTime;
 
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
 use channel::ChannelState;
 use checkpoint_queue::CheckpointState;
-use domain::DomainSave;
 
 use crate::CapabilityMessage;
 
@@ -22,10 +20,4 @@ pub struct MachineSave<S> {
         CheckpointState<CapabilityMessage>,
         CheckpointState<CapabilityMessage>,
     ),
-}
-
-impl<S: DomainSave> DomainSave for MachineSave<S> {
-    fn system_time(&self) -> SystemTime {
-        self.domain.system_time()
-    }
 }

@@ -1,5 +1,4 @@
 use std::num::{NonZeroU16, NonZeroU32};
-use std::time::SystemTime;
 
 use super::{FirecrackerSpecification, FirecrackerVm, Resources};
 use ::domain::Domain;
@@ -21,7 +20,7 @@ async fn a_booted_vm_says_it_runs_over_its_api() {
     let vm = FirecrackerVm::create(specification, scratch.path())
         .await
         .unwrap();
-    vm.boot(SystemTime::now()).await.unwrap();
+    vm.boot().await.unwrap();
 
     let info = vm
         .state
@@ -53,7 +52,7 @@ async fn a_second_checkpoint_saves_the_memory_as_a_layer_on_the_first() {
     let vm = FirecrackerVm::create(specification, scratch.path())
         .await
         .unwrap();
-    vm.boot(SystemTime::now()).await.unwrap();
+    vm.boot().await.unwrap();
     vm.checkpoint_and_pause("first", &file_store).await.unwrap();
     vm.resume().await.unwrap();
 

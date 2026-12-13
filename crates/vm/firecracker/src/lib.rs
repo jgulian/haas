@@ -10,7 +10,6 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,7 +23,7 @@ use self::image::Image;
 use self::unix_socket::UnixSocketListener;
 use disk::{Drive, SavedImage};
 use domain::shell::{ConsoleShell, GuestShell};
-use domain::{Domain, DomainDrive, DomainMetadata, DomainSave, DomainState, Fault};
+use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault};
 use file_store::FileStore;
 use stream::Stream;
 
@@ -86,7 +85,6 @@ enum SavedFirecrackerState {
 
 #[derive(Serialize, Deserialize)]
 pub struct FirecrackerCheckpointState {
-    paused_at: SystemTime,
     /// How many layers the save's chain of the disk has ([`SavedImage`]).
     disk_layers: usize,
     state: SavedFirecrackerState,
@@ -121,12 +119,6 @@ impl FirecrackerState {
         };
 
         running
-    }
-}
-
-impl DomainSave for FirecrackerCheckpointState {
-    fn system_time(&self) -> SystemTime {
-        self.paused_at
     }
 }
 
@@ -242,7 +234,7 @@ impl Domain for FirecrackerVm {
         Ok((vm, Some(streams)))
     }
 
-    async fn boot(&self, at: SystemTime) -> Result<mpsc::Receiver<Stream>, Fault> {
+    async fn boot(&self) -> Result<mpsc::Receiver<Stream>, Fault> {
         let mut state = self.state.lock().await;
         match *state {
             FirecrackerState::ShutDown => {}
@@ -266,8 +258,7 @@ impl Domain for FirecrackerVm {
             .await
             .map_err(|_| Fault::Domain("firecracker: Writing the config failed"))?;
         let (child, console) = start_firecracker(directory, Some(&config))?;
-        let mut shell = ConsoleShell::start(console).await?;
-        domain::set_clock(&mut shell, at).await?;
+        let shell = ConsoleShell::start(console).await?;
 
         *state = FirecrackerState::Running(Box::new(RunningFirecracker {
             child,
@@ -315,9 +306,9 @@ impl Domain for FirecrackerVm {
         Ok(())
     }
 
-    /// Pauses the VM if running, puts its save's files in `file_store` under
-    /// `remote_checkpoint_root`, and returns when it paused. A running VM stays
-    /// paused until `resume`. The disk, and the memory of a running VM's full
+    /// Saves the VM under `remote_checkpoint_root` in `file_store`. A running
+    /// VM stays paused until [`Domain::resume`].
+    /// The disk, and the memory of a running VM's full
     /// snapshot, are saved on the chains of the last save or restore
     /// ([`SavedImage::save`]).
     async fn checkpoint_and_pause(
@@ -329,7 +320,6 @@ impl Domain for FirecrackerVm {
         if let FirecrackerState::Running(running) = &mut *state {
             running.api.set_state(VmState::Paused).await?;
         }
-        let paused_at = SystemTime::now();
         let mut saved_disk = self.saved_disk.lock().await;
         let disk_file = File::open(&self.disk)
             .map_err(|_| Fault::Domain("firecracker: Opening the disk file failed"))?;
@@ -346,7 +336,6 @@ impl Domain for FirecrackerVm {
         *saved_disk = Some(disk);
         let FirecrackerState::Running(running) = &mut *state else {
             return Ok(FirecrackerCheckpointState {
-                paused_at,
                 disk_layers,
                 state: SavedFirecrackerState::ShutDown,
             });
@@ -385,7 +374,6 @@ impl Domain for FirecrackerVm {
         running.saved_memory = Some(saved_memory);
 
         Ok(FirecrackerCheckpointState {
-            paused_at,
             disk_layers,
             state: SavedFirecrackerState::Running { memory_layers },
         })

@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::future::pending;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
@@ -93,7 +92,7 @@ async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
         .add_capability::<AppServer>(app_server_config.into())
         .await
         .unwrap();
-    machine.boot(SystemTime::now()).await.unwrap();
+    machine.boot().await.unwrap();
 
     let (cap_out_tx, _cap_out_rx) = checkpoint_queue::channel();
     let (mut cap_in_tx, cap_in_rx) = checkpoint_queue::channel();

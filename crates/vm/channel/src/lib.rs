@@ -13,18 +13,11 @@
 mod channel;
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use rmpv::Value;
 
 use domain::shell::{GuestCommand, GuestShell};
 use domain::{DomainDrive, DriveError, Fault, PROGRAMS};
 
 pub use self::channel::{Channel, ChannelState};
-
-/// The channel `channel.py` keeps for itself, as its `CLOCK_CHANNEL`, rather
-/// than handing to a client: a message on it sets the guest's clock.
-const CLOCK_CHANNEL: &str = "clock";
 
 /// The guest's side of the channel: `channel.py`, and what it imports from
 /// beside it.
@@ -71,16 +64,4 @@ pub async fn on_boot(shell: &mut dyn GuestShell) -> Result<(), Fault> {
     shell.run(&start).await?.succeeded()?;
 
     Ok(())
-}
-
-/// The message that sets the guest's clock to `at` once `channel.py` reads it,
-/// which is before it hands on any message sent after this one.
-pub fn clock_message(at: SystemTime) -> (String, Value) {
-    let nanoseconds = at
-        .duration_since(UNIX_EPOCH)
-        .expect("The session clock is after 1970")
-        .as_nanos();
-    let nanoseconds = u64::try_from(nanoseconds).expect("The session clock is before 2554");
-
-    (CLOCK_CHANNEL.to_owned(), Value::from(nanoseconds))
 }

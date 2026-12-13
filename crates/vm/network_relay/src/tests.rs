@@ -1,6 +1,5 @@
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -237,9 +236,8 @@ where
         .await
         .unwrap();
 
-    let now = SystemTime::now();
-    client.boot(now).await.unwrap();
-    server.boot(now).await.unwrap();
+    client.boot().await.unwrap();
+    server.boot().await.unwrap();
 
     let (stop_client, stop_server, mut client_task, mut server_task) = start_pair(&client, &server);
 
@@ -348,9 +346,8 @@ where
         .await
         .unwrap();
 
-    let now = SystemTime::now();
-    client.boot(now).await.unwrap();
-    server.boot(now).await.unwrap();
+    client.boot().await.unwrap();
+    server.boot().await.unwrap();
 
     let (stop_client, stop_server, client_task, server_task) = start_pair(&client, &server);
 
@@ -399,9 +396,8 @@ where
 
     // Resume the original pair, tell the server to finish and close the HTTP
     // response, and verify the client receives the full body and clean close.
-    let now = SystemTime::now();
-    client.resume(now).await.unwrap();
-    server.resume(now).await.unwrap();
+    client.resume().await.unwrap();
+    server.resume().await.unwrap();
     let (stop_client, stop_server, client_task, server_task) = start_pair(&client, &server);
 
     assert_eq!(
@@ -468,9 +464,8 @@ where
         .await
         .unwrap();
 
-    let now = SystemTime::now();
-    restored_client.resume(now).await.unwrap();
-    restored_server.resume(now).await.unwrap();
+    restored_client.resume().await.unwrap();
+    restored_server.resume().await.unwrap();
     let (stop_client, stop_server, client_task, server_task) =
         start_pair(&restored_client, &restored_server);
 

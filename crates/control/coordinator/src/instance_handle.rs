@@ -1,9 +1,15 @@
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::SystemTime;
 
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use machine::{CapabilityMessage, SessionInstance};
 use tokio::sync::{Mutex, oneshot};
+
+/// Which command the instance completed to reach its barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierKind {
+    Start,
+    PauseAndSave,
+}
 
 /// Event sent from an [`InstanceHandle`] to the coordinator worker. Each
 /// carries the `fence` of the lease its handle was made for, so the worker can
@@ -27,7 +33,7 @@ pub enum InstanceEvent {
         instance: SessionInstance,
         fence: i64,
         barrier: i64,
-        paused_at: Option<SystemTime>,
+        kind: BarrierKind,
     },
     BarrierFailed {
         instance: SessionInstance,
@@ -104,9 +110,8 @@ impl InstanceHandle {
     }
 
     /// Tells the coordinator the instance reached `barrier`, the number its
-    /// `Start` or `PauseAndSave` command carried. `paused_at` is when it
-    /// paused, for a `PauseAndSave`.
-    pub fn barrier_reached(&self, barrier: i64, paused_at: Option<SystemTime>) {
+    /// `Start` or `PauseAndSave` command carried.
+    pub fn barrier_reached(&self, barrier: i64, kind: BarrierKind) {
         self.events
             .lock()
             .unwrap()
@@ -114,7 +119,7 @@ impl InstanceHandle {
                 instance: self.instance,
                 fence: self.fence,
                 barrier,
-                paused_at,
+                kind,
             });
     }
 

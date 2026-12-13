@@ -1,8 +1,6 @@
-use std::time::SystemTime;
-
 use serde::{Deserialize, Serialize};
 
-use domain::{DomainSave, Fault};
+use domain::Fault;
 use file_store::FileStore;
 use firecracker::FirecrackerCheckpointState;
 use instance_config::InstanceConfig;
@@ -45,16 +43,6 @@ impl InstanceState {
 pub(crate) enum MachineCheckpoint {
     Qemu(MachineSave<QemuCheckpointState>),
     Firecracker(MachineSave<FirecrackerCheckpointState>),
-}
-
-impl MachineCheckpoint {
-    /// Returns the timestamp when the saved VM was paused.
-    pub(crate) fn system_time(&self) -> SystemTime {
-        match self {
-            MachineCheckpoint::Qemu(save) => save.system_time(),
-            MachineCheckpoint::Firecracker(save) => save.system_time(),
-        }
-    }
 }
 
 /// Checkpoint payload stored for an [`crate::Instance`] in a [`FileStore`].

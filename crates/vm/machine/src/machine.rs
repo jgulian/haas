@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use std::future::pending;
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::SystemTime;
 
 use rmpv::Value;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -175,10 +174,10 @@ impl<D: Domain> Machine<D> {
 
     /// Boots the VM, as [`Domain::boot`] does, then starts the guest's side of
     /// the channel and each registered capability.
-    pub async fn boot(&self, at: SystemTime) -> Result<(), Fault> {
+    pub async fn boot(&self) -> Result<(), Fault> {
         let capabilities = {
             let mut state = self.state().lock().await;
-            let streams = state.vm.boot(at).await?;
+            let streams = state.vm.boot().await?;
             state.streams = Some(streams);
             let shell = state.vm.shell().await;
             let mut shell = shell.lock().await;
@@ -239,11 +238,8 @@ impl<D: Domain> Machine<D> {
         })
     }
 
-    /// Resumes the VM, as [`Domain::resume`] does, and queues the message that
-    /// sets the guest's clock to `at`, [`channel::clock_message`], ahead of
-    /// anything sent after it. The guest's clock reads the time it paused at
-    /// until [`Machine::run`] delivers it.
-    pub async fn resume(&self, at: SystemTime) -> Result<(), Fault> {
+    /// Resumes the VM after all saved capabilities have been added.
+    pub async fn resume(&self) -> Result<(), Fault> {
         let mut state = self.state().lock().await;
         if let Some(remaining) = state.saved_capabilities.take() {
             assert!(
@@ -252,14 +248,8 @@ impl<D: Domain> Machine<D> {
                 remaining.keys().collect::<Vec<_>>()
             );
         }
-        state.vm.resume().await?;
-        self.state
-            .to_guest
-            .lock()
-            .unwrap()
-            .send(channel::clock_message(at));
 
-        Ok(())
+        state.vm.resume().await
     }
 
     /// Tells each registered capability that `checkpoint` is complete, through

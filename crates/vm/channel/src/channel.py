@@ -17,9 +17,6 @@ Guest scripts then import `Channel` and open their own channel by name:
 `send` is thread-safe, and `receive` is called from one thread. Messages arriving from the host for
 a channel that no script has opened yet are dropped.
 
-The daemon keeps the `CLOCK_CHANNEL` channel for itself: each host message on it is the nanoseconds
-since the epoch, and the daemon sets the guest's clock to it before handing on the next message.
-
 It needs `splitter.py`, `link.py`, and `msgpack`, which live beside it / in the image.
 """
 
@@ -27,14 +24,12 @@ import os
 import socket
 import struct
 import threading
-import time
 
 import msgpack
 from link import Link, log
 from splitter import Joiner, Splitter
 
 SOCKET_PATH = "/tmp/haas-channel.sock"
-CLOCK_CHANNEL = "clock"
 
 
 def _write_frame(sock, payload):
@@ -131,11 +126,7 @@ def _accept_clients(server, splitter, clients, clients_lock):
 
 def _dispatch_from_host(joiner, clients, clients_lock):
     while True:
-        envelope = joiner.get()
-        name, message = envelope
-        if name == CLOCK_CHANNEL:
-            time.clock_settime_ns(time.CLOCK_REALTIME, message)
-            continue
+        name, message = joiner.get()
         with clients_lock:
             client = clients.get(name)
         if client is None:

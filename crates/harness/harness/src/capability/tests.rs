@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use axum::body::Bytes;
 use axum::http::header::AUTHORIZATION;
@@ -60,7 +59,7 @@ impl HarnessTestMachine {
             .add_capability::<HarnessCapability<OpenResponsesTranslator>>(config.into())
             .await
             .unwrap();
-        machine.boot(SystemTime::now()).await.unwrap();
+        machine.boot().await.unwrap();
 
         let (cap_out_tx, _cap_out_rx) = checkpoint_queue::channel();
         let (_cap_in_tx, cap_in_rx) = checkpoint_queue::channel();

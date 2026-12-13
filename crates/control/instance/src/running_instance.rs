@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use coordinator::{InstanceCommand, InstanceHandle};
+use coordinator::{BarrierKind, InstanceCommand, InstanceHandle};
 use file_store::FileStore;
 use instance_config::InstanceConfig;
 use machine::SessionInstance;
@@ -110,17 +110,13 @@ async fn run_instance<F: FileStore>(
             return;
         }
     };
-    handle.barrier_reached(barrier, None);
+    handle.barrier_reached(barrier, BarrierKind::Start);
 
     while let Some((command, stop)) = commands.recv().await {
         match command {
-            InstanceCommand::Run {
-                resume_at,
-                checkpoint,
-                ..
-            } => {
+            InstanceCommand::Run { checkpoint, .. } => {
                 let stop = stop.expect("Run command carries a stop receiver");
-                if let Err(fault) = instance.run(&handle, resume_at, checkpoint, stop).await {
+                if let Err(fault) = instance.run(&handle, checkpoint, stop).await {
                     warn!("Instance {session_instance:?} faulted while running: {fault:?}");
                     handle.request_checkpoint(true, Some(format!("{fault:?}")));
                 }
@@ -134,7 +130,7 @@ async fn run_instance<F: FileStore>(
                     .checkpoint_and_pause(&checkpoint_root, &*file_store)
                     .await
                 {
-                    Ok(time) => handle.barrier_reached(barrier, Some(time)),
+                    Ok(()) => handle.barrier_reached(barrier, BarrierKind::PauseAndSave),
                     Err(fault) => {
                         warn!("Instance {session_instance:?} can't be saved: {fault:?}");
                         handle.barrier_failed(format!("{fault:?}"));

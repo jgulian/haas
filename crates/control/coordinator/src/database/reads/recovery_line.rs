@@ -1,35 +1,33 @@
-use std::time::{Duration, UNIX_EPOCH};
+use sqlx::{FromRow, PgExecutor, query_as};
 
-use sqlx::{PgPool, query_as};
+/// The checkpoint a session starts from and where its instance saves live.
+#[derive(FromRow)]
+pub(crate) struct RecoveryLine {
+    pub(crate) id: i64,
+    pub(crate) file_store_base_location: String,
+}
 
-use super::RecoveryLine;
-
-pub(crate) async fn recovery_line(pool: &PgPool, session: i64) -> Option<RecoveryLine> {
-    let (file_store_base_location, resume_at_micros): (String, i64) = query_as(
-        "SELECT
-             file_store_base_location,
-             (EXTRACT(EPOCH FROM resume_at) * 1000000)::BIGINT
+/// The latest committed checkpoint of `session`, if any.
+pub(crate) async fn recovery_line(
+    executor: impl PgExecutor<'_>,
+    session: i64,
+) -> Option<RecoveryLine> {
+    query_as(
+        "SELECT id, file_store_base_location
          FROM checkpoints
          WHERE session = $1 AND status = 'committed'
          ORDER BY id DESC
          LIMIT 1",
     )
     .bind(session)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
-    .expect("Postgres is reachable")?;
-
-    Some(RecoveryLine {
-        file_store_base_location,
-        resume_at: UNIX_EPOCH + Duration::from_micros(resume_at_micros as u64),
-    })
+    .expect("Postgres is reachable")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
-
-    use sqlx::{PgPool, query, query_scalar};
+    use sqlx::{PgPool, query_scalar};
 
     use testing::TestDatabase;
 
@@ -45,12 +43,12 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        query(
-            "INSERT INTO checkpoints (session, status, resume_at)
-             VALUES ($1, 'committed', to_timestamp(60))",
+        let checkpoint: i64 = query_scalar(
+            "INSERT INTO checkpoints (session, status)
+             VALUES ($1, 'committed') RETURNING id",
         )
         .bind(session)
-        .execute(&pool)
+        .fetch_one(&pool)
         .await
         .unwrap();
 
@@ -58,9 +56,10 @@ mod tests {
         let recovery_line = super::recovery_line(&pool, session).await.unwrap();
 
         // Checks
+        assert_eq!(recovery_line.id, checkpoint);
         assert_eq!(
-            recovery_line.resume_at,
-            UNIX_EPOCH + Duration::from_secs(60)
+            recovery_line.file_store_base_location,
+            format!("{session}/checkpoint/{checkpoint}")
         );
     }
 }

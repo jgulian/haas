@@ -31,8 +31,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
         GENERATED ALWAYS AS (session::TEXT || '/checkpoint/' || id::TEXT) STORED,
     status checkpoint_status NOT NULL DEFAULT 'taking',
     frozen BOOLEAN NOT NULL DEFAULT FALSE,
-    fault TEXT,
-    resume_at TIMESTAMPTZ
+    fault TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS one_checkpoint_at_a_time ON checkpoints (session)

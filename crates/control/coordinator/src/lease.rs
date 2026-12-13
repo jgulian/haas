@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use checkpoint_queue::CheckpointedSender;
 use clap::Args;
@@ -254,18 +254,12 @@ async fn handle_checkpoint_event(
         }
         CheckpointEvent::BarrierRelease {
             frozen: false,
-            resume_at_micros,
             checkpoint,
             ..
         } => {
-            let resume_at = UNIX_EPOCH
-                + Duration::from_micros(
-                    resume_at_micros.expect("Unfrozen barrier release includes resume_at") as u64,
-                );
             for instance in session_instances {
                 let command = InstanceCommand::Run {
                     instance,
-                    resume_at,
                     checkpoint,
                 };
                 if commands.send(command).await.is_err() {
@@ -328,12 +322,12 @@ async fn handle_instance_event(
             instance,
             fence,
             barrier,
-            paused_at,
+            kind,
         } => {
             if !holds_lease(instances, instance, fence) {
                 return true;
             }
-            if !barriers::reach_barrier(pool, instance, fence, barrier, paused_at).await {
+            if !barriers::reach_barrier(pool, instance, fence, barrier, kind).await {
                 leases::end_lease(pool, instance, fence, &EndReason::Lost).await;
                 return relinquish_instance(instance, instances, tunnel_cache, commands).await;
             }
@@ -545,7 +539,6 @@ pub enum InstanceCommand {
     },
     Run {
         instance: SessionInstance,
-        resume_at: SystemTime,
         /// The session's latest committed checkpoint, which the instance runs
         /// on from: the one it just saved into, or the one it was
         /// started from. `None` if the session has none.

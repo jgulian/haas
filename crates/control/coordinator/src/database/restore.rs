@@ -81,8 +81,8 @@ pub(crate) async fn restore(
                 .expect("Postgres is reachable");
 
             let (copy, to_base): (i64, String) = query_as(
-                "INSERT INTO checkpoints (session, status, frozen, resume_at)
-                 SELECT $1, 'committed', frozen, resume_at FROM checkpoints WHERE id = $2
+                "INSERT INTO checkpoints (session, status, frozen)
+                 SELECT $1, 'committed', frozen FROM checkpoints WHERE id = $2
                  RETURNING id, file_store_base_location",
             )
             .bind(session)

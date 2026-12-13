@@ -1,7 +1,6 @@
 use std::any::type_name;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -204,7 +203,7 @@ async fn guest_tools_run_a_command_and_give_its_output<D: Domain>(specification:
         .add_capability::<GuestTools>(GuestToolsConfig.into())
         .await
         .unwrap();
-    machine.boot(SystemTime::now()).await.unwrap();
+    machine.boot().await.unwrap();
 
     let mut client = GuestToolsClient::start(&machine);
     client.start_command(1, &["echo", "hi"]).await;
@@ -233,7 +232,7 @@ async fn guest_tools_run_commands_in_parallel<D: Domain>(specification: D::Speci
         .add_capability::<GuestTools>(GuestToolsConfig.into())
         .await
         .unwrap();
-    machine.boot(SystemTime::now()).await.unwrap();
+    machine.boot().await.unwrap();
 
     let mut client = GuestToolsClient::start(&machine);
     let reads = ["sh", "-c", r#"read line && echo "got $line""#];
@@ -271,7 +270,7 @@ async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore<D: D
         .add_capability::<GuestTools>(GuestToolsConfig.into())
         .await
         .unwrap();
-    machine.boot(SystemTime::now()).await.unwrap();
+    machine.boot().await.unwrap();
 
     let mut client = GuestToolsClient::start(&machine);
     let reads = ["sh", "-c", r#"read line && echo "got $line""#];
@@ -303,7 +302,7 @@ async fn a_command_running_at_a_checkpoint_gives_its_output_after_a_restore<D: D
         .add_capability::<GuestTools>(GuestToolsConfig.into())
         .await
         .unwrap();
-    machine.resume(SystemTime::now()).await.unwrap();
+    machine.resume().await.unwrap();
 
     let mut client = GuestToolsClient::start(&machine);
     let echoed = client.run_to_exit(1, b"hi\n").await;
