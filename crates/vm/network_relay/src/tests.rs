@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::{Match, NetworkRelay, NetworkRelayConfig, Route};
+use crate::{NetworkRelay, NetworkRelayConfig};
 use domain::{Domain, Fault};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
@@ -30,22 +30,15 @@ os.mkfifo(FIFO)
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/stream":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"started\n")
-            self.wfile.flush()
-            with open(FIFO, "rb") as trigger:
-                tail = trigger.read()
-            self.wfile.write(tail)
-            self.wfile.flush()
-            return
-        body = b"hello from server"
         self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(b"started\n")
+        self.wfile.flush()
+        with open(FIFO, "rb") as trigger:
+            tail = trigger.read()
+        self.wfile.write(tail)
+        self.wfile.flush()
 
     def log_message(self, *args):
         pass
@@ -114,11 +107,7 @@ macro_rules! define_vm_tests {
     };
 }
 
-define_vm_tests!(
-    a_guest_talks_to_a_server_on_another_machine,
-    checkpointed,
-    a_connection_to_another_guest_s_address_survives_a_restore,
-);
+define_vm_tests!(a_connection_to_another_guest_s_address_survives_a_restore);
 
 fn qemu_specification() -> QemuSpecification {
     let resources = qemu::Resources {
@@ -185,325 +174,6 @@ async fn run_in_guest<D: Domain>(machine: &Arc<Machine<D>>, argv: &[&str]) -> (i
     let tools = machine.get_capability::<GuestTools>().await.unwrap();
 
     tools.run(argv, b"").await.unwrap()
-}
-
-async fn a_guest_talks_to_a_server_on_another_machine<D: Domain>(specification: D::Specification)
-where
-    D::Specification: Clone,
-{
-    let client_scratch = testing::scratch();
-    let server_scratch = testing::scratch();
-    let client = Arc::new(
-        Machine::<D>::create(
-            SessionInstance {
-                session: 1,
-                id: CLIENT_MACHINE,
-            },
-            specification.clone(),
-            client_scratch.path(),
-        )
-        .await
-        .unwrap(),
-    );
-    let server = Arc::new(
-        Machine::<D>::create(
-            SessionInstance {
-                session: 1,
-                id: SERVER_MACHINE,
-            },
-            specification,
-            server_scratch.path(),
-        )
-        .await
-        .unwrap(),
-    );
-
-    client
-        .add_capability::<GuestTools>(GuestToolsConfig.into())
-        .await
-        .unwrap();
-    client
-        .add_capability::<NetworkRelay>(
-            NetworkRelayConfig {
-                routes: vec![Route {
-                    matches: Match::Path("/".into()),
-                    machine: SERVER_MACHINE,
-                    port: SERVER_PORT,
-                }],
-            }
-            .into(),
-        )
-        .await
-        .unwrap();
-    server
-        .add_capability::<GuestTools>(GuestToolsConfig.into())
-        .await
-        .unwrap();
-    server
-        .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
-        .await
-        .unwrap();
-
-    client.boot().await.unwrap();
-    server.boot().await.unwrap();
-
-    let (stop_client, stop_server, mut client_task, mut server_task) = start_pair(&client, &server);
-
-    let started = run_in_guest(
-        &server,
-        &[
-            "sh",
-            "-c",
-            r#"python3 -c "$0" </dev/null >/dev/null 2>&1"#,
-            GUEST_HTTP_SERVER,
-        ],
-    )
-    .await;
-    assert_eq!(started, (0, Vec::new()));
-
-    let response = tokio::select! {
-        response = run_in_guest(
-            &client,
-            &["wget", "-qO-", "http://127.0.0.1:8080/hello"],
-        ) => response,
-        ended = &mut client_task => {
-            let _ = stop_server.send(());
-            let _ = server_task.await;
-            client.shutdown(true).await.unwrap();
-            server.shutdown(true).await.unwrap();
-            ended.unwrap().unwrap();
-            panic!("client machine stopped before wget finished");
-        }
-        ended = &mut server_task => {
-            let _ = stop_client.send(());
-            let _ = client_task.await;
-            client.shutdown(true).await.unwrap();
-            server.shutdown(true).await.unwrap();
-            ended.unwrap().unwrap();
-            panic!("server machine stopped before wget finished");
-        }
-    };
-
-    let _ = stop_client.send(());
-    let _ = stop_server.send(());
-    client_task.await.unwrap().unwrap();
-    server_task.await.unwrap().unwrap();
-    client.shutdown(true).await.unwrap();
-    server.shutdown(true).await.unwrap();
-
-    assert_eq!(response, (0, b"hello from server".to_vec()));
-}
-
-async fn checkpointed<D: Domain>(specification: D::Specification)
-where
-    D::Specification: Clone,
-{
-    let store_scratch = testing::scratch();
-    let file_store = LocalFileStore::open(store_scratch.path().join("file-store"));
-
-    let client_scratch = testing::scratch();
-    let server_scratch = testing::scratch();
-    let client = Arc::new(
-        Machine::<D>::create(
-            SessionInstance {
-                session: 1,
-                id: CLIENT_MACHINE,
-            },
-            specification.clone(),
-            client_scratch.path(),
-        )
-        .await
-        .unwrap(),
-    );
-    let server = Arc::new(
-        Machine::<D>::create(
-            SessionInstance {
-                session: 1,
-                id: SERVER_MACHINE,
-            },
-            specification.clone(),
-            server_scratch.path(),
-        )
-        .await
-        .unwrap(),
-    );
-
-    client
-        .add_capability::<GuestTools>(GuestToolsConfig.into())
-        .await
-        .unwrap();
-    client
-        .add_capability::<NetworkRelay>(
-            NetworkRelayConfig {
-                routes: vec![Route {
-                    matches: Match::Path("/".into()),
-                    machine: SERVER_MACHINE,
-                    port: SERVER_PORT,
-                }],
-            }
-            .into(),
-        )
-        .await
-        .unwrap();
-    server
-        .add_capability::<GuestTools>(GuestToolsConfig.into())
-        .await
-        .unwrap();
-    server
-        .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
-        .await
-        .unwrap();
-
-    client.boot().await.unwrap();
-    server.boot().await.unwrap();
-
-    let (stop_client, stop_server, client_task, server_task) = start_pair(&client, &server);
-
-    // Start the streaming HTTP server and open a request that stays open after
-    // receiving the first chunk ("started\n").
-    assert_eq!(
-        run_in_guest(
-            &server,
-            &[
-                "sh",
-                "-c",
-                r#"python3 -c "$0" </dev/null >/dev/null 2>&1"#,
-                GUEST_HTTP_SERVER,
-            ],
-        )
-        .await,
-        (0, Vec::new())
-    );
-    assert_eq!(
-        run_in_guest(
-            &client,
-            &[
-                "sh",
-                "-c",
-                r#"python3 -c "$0" "$1" </dev/null >/dev/null 2>&1"#,
-                GUEST_STREAMING_CLIENT,
-                "http://127.0.0.1:8080/stream",
-            ],
-        )
-        .await,
-        (0, Vec::new())
-    );
-
-    // Checkpoint and pause both machines while the HTTP response is still open.
-    let _ = stop_client.send(());
-    let _ = stop_server.send(());
-    client_task.await.unwrap().unwrap();
-    server_task.await.unwrap().unwrap();
-    let client_save = client
-        .checkpoint_and_pause("client", &file_store)
-        .await
-        .unwrap();
-    let server_save = server
-        .checkpoint_and_pause("server", &file_store)
-        .await
-        .unwrap();
-
-    // Resume the original pair, tell the server to finish and close the HTTP
-    // response, and verify the client receives the full body and clean close.
-    client.resume().await.unwrap();
-    server.resume().await.unwrap();
-    let (stop_client, stop_server, client_task, server_task) = start_pair(&client, &server);
-
-    assert_eq!(
-        run_in_guest(&server, &["sh", "-c", "printf 'finished\\n' > /tmp/finish"]).await,
-        (0, Vec::new())
-    );
-    let resumed_body = run_in_guest(&client, &["cat", "/tmp/done"]).await;
-
-    let _ = stop_client.send(());
-    let _ = stop_server.send(());
-    client_task.await.unwrap().unwrap();
-    server_task.await.unwrap().unwrap();
-    client.shutdown(true).await.unwrap();
-    server.shutdown(true).await.unwrap();
-
-    // Restore both machines from the same checkpoint and verify the still-open HTTP
-    // response closes cleanly on the restored pair too.
-    let restored_client_scratch = testing::scratch();
-    let restored_server_scratch = testing::scratch();
-    let restored_client = Arc::new(
-        Machine::<D>::restore(
-            SessionInstance {
-                session: 1,
-                id: CLIENT_MACHINE,
-            },
-            specification.clone(),
-            &client_save,
-            "client",
-            &file_store,
-            restored_client_scratch.path(),
-        )
-        .await
-        .unwrap(),
-    );
-    let restored_server = Arc::new(
-        Machine::<D>::restore(
-            SessionInstance {
-                session: 1,
-                id: SERVER_MACHINE,
-            },
-            specification,
-            &server_save,
-            "server",
-            &file_store,
-            restored_server_scratch.path(),
-        )
-        .await
-        .unwrap(),
-    );
-    restored_client
-        .add_capability::<GuestTools>(GuestToolsConfig.into())
-        .await
-        .unwrap();
-    restored_client
-        .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
-        .await
-        .unwrap();
-    restored_server
-        .add_capability::<GuestTools>(GuestToolsConfig.into())
-        .await
-        .unwrap();
-    restored_server
-        .add_capability::<NetworkRelay>(NetworkRelayConfig::default().into())
-        .await
-        .unwrap();
-
-    restored_client.resume().await.unwrap();
-    restored_server.resume().await.unwrap();
-    let (stop_client, stop_server, client_task, server_task) =
-        start_pair(&restored_client, &restored_server);
-
-    assert_eq!(
-        run_in_guest(
-            &restored_server,
-            &[
-                "sh",
-                "-c",
-                "printf 'finished after restore\\n' > /tmp/finish"
-            ],
-        )
-        .await,
-        (0, Vec::new())
-    );
-    let restored_body = run_in_guest(&restored_client, &["cat", "/tmp/done"]).await;
-
-    let _ = stop_client.send(());
-    let _ = stop_server.send(());
-    client_task.await.unwrap().unwrap();
-    server_task.await.unwrap().unwrap();
-    restored_client.shutdown(true).await.unwrap();
-    restored_server.shutdown(true).await.unwrap();
-
-    assert_eq!(resumed_body, (0, b"started\nfinished\n".to_vec()));
-    assert_eq!(
-        restored_body,
-        (0, b"started\nfinished after restore\n".to_vec())
-    );
 }
 
 async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(

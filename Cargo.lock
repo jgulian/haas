@@ -1614,8 +1614,6 @@ dependencies = [
  "qemu",
  "rmpv",
  "serde",
- "serde_bytes",
- "serde_json",
  "testing",
  "tokio",
 ]

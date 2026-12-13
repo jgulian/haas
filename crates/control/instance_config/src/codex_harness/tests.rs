@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use codex::exec_server::ExecServer;
 use harness::{McpServer, ModelCallFailure, ModelRequestHandler};
 use machine::{Capability, CapabilityAddress};
-use network_relay::{Match, NetworkRelayConfig, Route};
+use network_relay::NetworkRelayConfig;
 
 use crate::{CapabilitiesConfig, CodexHarness};
 
@@ -29,13 +29,7 @@ fn configuring_a_codex_harness_again_changes_nothing() {
         workspace_archive: None,
     };
     let capabilities = CapabilitiesConfig {
-        network_relay: Some(NetworkRelayConfig {
-            routes: vec![Route {
-                matches: Match::Path("/other".to_owned()),
-                machine: 7,
-                port: 80,
-            }],
-        }),
+        network_relay: Some(NetworkRelayConfig::default()),
         ..CapabilitiesConfig::default()
     };
     let workspace = 2;

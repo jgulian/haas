@@ -5,23 +5,17 @@ use async_trait::async_trait;
 use rmpv::Value;
 
 use crate::config::NetworkRelayConfig;
-use crate::packet::Packet;
 use crate::session_network::{self, PREFIX_LENGTH};
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault, PROGRAMS};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
 
-const CHANNEL: &str = "network";
-const SCRIPT: &[u8] = include_bytes!("relay.py");
-const INTERFACE_CHANNEL: &str = "interface";
-const INTERFACE_SCRIPT: &[u8] = include_bytes!("interface.py");
+const CHANNEL: &str = "interface";
+const SCRIPT: &[u8] = include_bytes!("interface.py");
 /// The guest's tun interface, which `interface.py` makes.
 const INTERFACE: &str = "haas0";
 
-/// Host end of the `network` capability, forwarding stream packets between the
-/// guest's `network` channel and peer machines' `NetworkRelay` capabilities.
-///
-/// It also forwards IPv4 packets between the guest's tun interface, over the
+/// Forwards IPv4 packets between the guest's tun interface, over the
 /// `interface` channel, and the relays of the instances whose addresses on the
 /// session's network ([`session_network::address`]) are their destinations.
 /// Between relays a packet is a msgpack binary value. It keeps no state of its
@@ -98,26 +92,22 @@ impl Capability for NetworkRelay {
     }
 
     fn on_prepare(&mut self) -> Result<(), Fault> {
-        let routes = serde_json::to_vec(&self.config.routes)
-            .expect("Network relay routes serialize to JSON");
         let mut drive = self
             .control
             .drive()
             .expect("A machine's drive is offline during prepare");
-        let mut write = || -> Result<(), DriveError> {
-            drive.write(&Path::new(PROGRAMS).join("network.py"), SCRIPT)?;
-            drive.write(&Path::new(PROGRAMS).join("network_routes.json"), &routes)?;
-            drive.write(&Path::new(PROGRAMS).join("interface.py"), INTERFACE_SCRIPT)
-        };
-        write().map_err(|error| match error {
-            DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for network"),
-            error => {
-                panic!("Putting network relay on the drive only fails on a full disk: {error:?}")
-            }
-        })?;
+        drive
+            .write(&Path::new(PROGRAMS).join("interface.py"), SCRIPT)
+            .map_err(|error| match error {
+                DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for network"),
+                error => {
+                    panic!(
+                        "Putting network relay on the drive only fails on a full disk: {error:?}"
+                    )
+                }
+            })?;
         drop(drive);
         self.control.open_channel(CHANNEL);
-        self.control.open_channel(INTERFACE_CHANNEL);
 
         Ok(())
     }
@@ -128,13 +118,6 @@ impl Capability for NetworkRelay {
             .shell()
             .await
             .expect("A machine's shell is available on boot");
-        let start = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"python3 -B "$0/network.py" "$0/network_routes.json" </dev/null >/dev/null 2>&1"#,
-            PROGRAMS,
-        ]);
-        shell.run(&start).await?.succeeded()?;
 
         // The QEMU guest's kernel has tun as a module, and the Firecracker
         // guest's has it built in.
@@ -151,75 +134,27 @@ impl Capability for NetworkRelay {
     }
 
     async fn on_channel_message(&self, channel: &str, message: Value) -> Result<(), Fault> {
-        if channel == INTERFACE_CHANNEL {
-            return self.forward_packet(message);
-        }
-
         assert_eq!(
             channel, CHANNEL,
             "NetworkRelay only receives messages from its own channel"
         );
-        let packet: Packet = rmpv::ext::from_value(message)
-            .map_err(|_| Fault::Guest("network: A packet that isn't the expected one"))?;
-        match &packet {
-            Packet::Open { machine, port, .. } => {
-                if !self.config.allows(*machine, *port) {
-                    return Err(Fault::Guest(
-                        "network: A connection to an unconfigured route",
-                    ));
-                }
-            }
-            Packet::Data {
-                machine,
-                from_opener: true,
-                ..
-            }
-            | Packet::Close {
-                machine,
-                from_opener: true,
-                ..
-            } => {
-                if !self.config.allows_machine(*machine) {
-                    return Err(Fault::Guest("network: A packet to an unconfigured machine"));
-                }
-            }
-            Packet::Data {
-                from_opener: false, ..
-            }
-            | Packet::Close {
-                from_opener: false, ..
-            } => {}
-        }
 
-        self.control.send_message(
-            MessageTarget::Capability(NetworkRelay::address(packet.machine())),
-            packet.to_value(),
-        );
-
-        Ok(())
+        self.forward_packet(message)
     }
 
+    /// Writes `message`, a packet another instance's relay sent, to the
+    /// guest's tun interface.
     async fn on_capability_message(
         &self,
-        from: CapabilityAddress,
+        _from: CapabilityAddress,
         message: Value,
     ) -> Result<(), Fault> {
-        if let Value::Binary(_) = message {
-            self.control.send_message(
-                MessageTarget::Channel(INTERFACE_CHANNEL.to_owned()),
-                message,
-            );
-
-            return Ok(());
-        }
-
-        let mut packet: Packet = rmpv::ext::from_value(message)
-            .expect("A capability message to NetworkRelay is a Packet");
-        packet.set_machine(from.machine);
-        self.control.send_message(
-            MessageTarget::Channel(CHANNEL.to_owned()),
-            packet.to_value(),
+        assert!(
+            matches!(message, Value::Binary(_)),
+            "A capability message to NetworkRelay is a packet"
         );
+        self.control
+            .send_message(MessageTarget::Channel(CHANNEL.to_owned()), message);
 
         Ok(())
     }
