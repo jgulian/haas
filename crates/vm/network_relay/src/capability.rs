@@ -1,11 +1,13 @@
 use std::any::type_name;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use rmpv::Value;
 
 use crate::config::NetworkRelayConfig;
-use crate::session_network::{self, PREFIX_LENGTH};
+use crate::gateway::{self, Gateway};
+use crate::session_network::{self, NextHop, PREFIX_LENGTH};
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault, PROGRAMS};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
@@ -29,6 +31,9 @@ const INTERFACE: &str = "haas0";
 pub struct NetworkRelay {
     config: NetworkRelayConfig,
     control: Control,
+    /// Where packets outside the session's network go with outbound on,
+    /// started on the first.
+    gateway: OnceLock<Gateway>,
 }
 
 impl NetworkRelay {
@@ -42,40 +47,63 @@ impl NetworkRelay {
 
     /// The guest command that brings the tun interface up with this
     /// instance's address on the session's network, which routes the rest of
-    /// the network to it. An instance without an address only brings it up.
+    /// the network to it. With outbound on, everything else is routed to it
+    /// too, and the gateway is the guest's nameserver. An instance without an
+    /// address only brings it up.
     fn configure_interface(&self) -> GuestCommand {
         let mut command = format!("ip link set {INTERFACE} up");
         if let Some(address) = session_network::address(self.control.instance().id) {
             command.push_str(&format!(
                 " && ip address add {address}/{PREFIX_LENGTH} dev {INTERFACE}"
             ));
+            if self.config.outbound {
+                command.push_str(&format!(
+                    " && ip route add default dev {INTERFACE} && echo 'nameserver {}' > /etc/resolv.conf",
+                    gateway::ADDRESS
+                ));
+            }
         }
 
         GuestCommand::new(&["sh", "-c", &command])
     }
 
-    /// Sends `message`, a packet the guest wrote to its tun interface, to the
-    /// relay of the instance [`session_network::next_hop`] gives. A packet
-    /// that goes nowhere is dropped, as a network drops what it can't deliver.
+    /// Sends `message`, a packet the guest wrote to its tun interface, where
+    /// [`session_network::next_hop`] says: to the relay of the instance it
+    /// gives, or with outbound on, outside to the gateway. A packet that goes
+    /// nowhere is dropped, as a network drops what it can't deliver.
     fn forward_packet(&self, message: Value) -> Result<(), Fault> {
         let Value::Binary(packet) = message else {
             return Err(Fault::Guest(
                 "network: An interface message that isn't a packet",
             ));
         };
-        let Some(owner) = session_network::next_hop(self.control.instance().id, &packet) else {
-            return Ok(());
-        };
-        // TODO: Check the config for whether `owner` is an instance this one can
-        // send to. Right now a packet can be sent to an instance that doesn't
-        // exist, which is a bug.
-        self.control.send_message(
-            MessageTarget::Capability(NetworkRelay::address(owner)),
-            Value::Binary(packet),
-        );
+        match session_network::next_hop(self.control.instance().id, &packet) {
+            Some(NextHop::Instance(owner)) => {
+                // TODO: Check the config for whether `owner` is an instance this
+                // one can send to. Right now a packet can be sent to an instance
+                // that doesn't exist, which is a bug.
+                self.control.send_message(
+                    MessageTarget::Capability(NetworkRelay::address(owner)),
+                    Value::Binary(packet),
+                );
+            }
+            Some(NextHop::Outside) if self.config.outbound => self
+                .gateway
+                .get_or_init(|| Gateway::start(&self.control))
+                .receive(packet, &self.control),
+            Some(NextHop::Outside) | None => {}
+        }
 
         Ok(())
     }
+}
+
+/// Writes `packet` to the tun interface of the guest of `control`'s machine.
+pub(crate) fn write_to_guest(control: &Control, packet: Vec<u8>) {
+    control.send_message(
+        MessageTarget::Channel(CHANNEL.to_owned()),
+        Value::Binary(packet),
+    );
 }
 
 #[async_trait]
@@ -84,6 +112,7 @@ impl Capability for NetworkRelay {
         NetworkRelay {
             config: NetworkRelayConfig::from(state),
             control,
+            gateway: OnceLock::new(),
         }
     }
 
@@ -149,12 +178,10 @@ impl Capability for NetworkRelay {
         _from: CapabilityAddress,
         message: Value,
     ) -> Result<(), Fault> {
-        assert!(
-            matches!(message, Value::Binary(_)),
-            "A capability message to NetworkRelay is a packet"
-        );
-        self.control
-            .send_message(MessageTarget::Channel(CHANNEL.to_owned()), message);
+        let Value::Binary(packet) = message else {
+            panic!("A capability message to NetworkRelay is a packet");
+        };
+        write_to_guest(&self.control, packet);
 
         Ok(())
     }

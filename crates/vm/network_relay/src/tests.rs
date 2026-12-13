@@ -107,7 +107,10 @@ macro_rules! define_vm_tests {
     };
 }
 
-define_vm_tests!(a_connection_to_another_guest_s_address_survives_a_restore);
+define_vm_tests!(
+    a_connection_to_another_guest_s_address_survives_a_restore,
+    a_guest_with_outbound_on_fetches_a_page_from_the_internet_by_its_name,
+);
 
 fn qemu_specification() -> QemuSpecification {
     let resources = qemu::Resources {
@@ -330,4 +333,53 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
     restored_server.shutdown(true).await.unwrap();
 
     assert_eq!(body, (0, b"started\nfinished\n".to_vec()));
+}
+
+async fn a_guest_with_outbound_on_fetches_a_page_from_the_internet_by_its_name<D: Domain>(
+    specification: D::Specification,
+) {
+    let scratch = testing::scratch();
+    let machine = Machine::<D>::create(
+        SessionInstance {
+            session: 1,
+            id: CLIENT_MACHINE,
+        },
+        specification,
+        scratch.path(),
+    )
+    .await
+    .unwrap();
+    machine
+        .add_capability::<GuestTools>(GuestToolsConfig.into())
+        .await
+        .unwrap();
+    machine
+        .add_capability::<NetworkRelay>(NetworkRelayConfig { outbound: true }.into())
+        .await
+        .unwrap();
+    let machine = Arc::new(machine);
+    machine.boot().await.unwrap();
+    let (to_peers, _from_machine) = checkpoint_queue::channel();
+    let (_to_machine, from_peers) = checkpoint_queue::channel();
+    let (stop, stopped) = oneshot::channel();
+    let (checkpoint_requests, _) = oneshot::channel();
+    let running = Arc::clone(&machine);
+    let run = tokio::spawn(async move {
+        running
+            .run(stopped, checkpoint_requests, to_peers, from_peers)
+            .await
+    });
+
+    // The guest looks example.com up through the gateway's DNS and fetches its
+    // page over a TCP connection the gateway dials from the worker.
+    let fetch = r#"import urllib.request
+response = urllib.request.urlopen("http://example.com/")
+print(response.status, response.reason)"#;
+    assert_eq!(
+        run_in_guest(&machine, &["python3", "-c", fetch]).await,
+        (0, b"200 OK\n".to_vec())
+    );
+
+    let _ = stop.send(());
+    run.await.unwrap().unwrap();
 }

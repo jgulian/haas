@@ -1,9 +1,13 @@
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
-/// Configuration for [`crate::NetworkRelay`], which has nothing to configure.
+/// Configuration for [`crate::NetworkRelay`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NetworkRelayConfig {}
+pub struct NetworkRelayConfig {
+    /// Whether the guest reaches outside its session's network, through the
+    /// relay's gateway. Off by default.
+    pub outbound: bool,
+}
 
 impl From<NetworkRelayConfig> for Value {
     fn from(config: NetworkRelayConfig) -> Value {

@@ -19,6 +19,8 @@ machine.workspace = true
 async-trait.workspace = true
 rmpv.workspace = true
 serde.workspace = true
+smoltcp.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 checkpoint_queue.workspace = true
@@ -28,4 +30,3 @@ guest_tools.workspace = true
 machine = { workspace = true, features = ["testing"] }
 qemu.workspace = true
 testing.workspace = true
-tokio.workspace = true

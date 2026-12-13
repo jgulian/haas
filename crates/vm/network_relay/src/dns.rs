@@ -1,0 +1,81 @@
+use std::net::{IpAddr, Ipv4Addr};
+
+use smoltcp::wire::{DnsFlags, DnsOpcode, DnsPacket, DnsQueryType, DnsQuestion, DnsRcode};
+
+/// The most addresses an answer gives, so it fits the 512 bytes of a DNS
+/// message over UDP.
+const MOST_ADDRESSES: usize = 8;
+/// How long the guest may keep an answer, which is not at all, since the
+/// worker's resolver doesn't say.
+const TIME_TO_LIVE: u32 = 0;
+const CLASS_IN: u16 = 1;
+/// A pointer to the question's name, which starts right after the header.
+const QUESTION_NAME: [u8; 2] = [0xc0, 0x0c];
+
+/// The answer to `query`, a DNS message a guest sent, which asks one question.
+/// The question for a name's IPv4 addresses is answered with those the worker's
+/// resolver gives for it, or a server failure if the resolver fails, and any
+/// other question with no records. A message that isn't such a query isn't
+/// answered.
+pub(crate) async fn answer(query: &[u8]) -> Option<Vec<u8>> {
+    let packet = DnsPacket::new_checked(query).ok()?;
+    if packet.flags().contains(DnsFlags::RESPONSE)
+        || packet.opcode() != DnsOpcode::Query
+        || packet.question_count() != 1
+    {
+        return None;
+    }
+    let (rest, question) = DnsQuestion::parse(packet.payload()).ok()?;
+    let labels = packet
+        .parse_name(question.name)
+        .map(|label| str::from_utf8(label.ok()?).ok())
+        .collect::<Option<Vec<&str>>>()?;
+
+    let (code, addresses) = if question.type_ == DnsQueryType::A {
+        match resolve(&labels.join(".")).await {
+            Some(addresses) => (DnsRcode::NoError, addresses),
+            None => (DnsRcode::ServFail, Vec::new()),
+        }
+    } else {
+        (DnsRcode::NoError, Vec::new())
+    };
+
+    let mut answer = query[..query.len() - rest.len()].to_vec();
+    let flags = DnsFlags::RESPONSE
+        | DnsFlags::RECURSION_AVAILABLE
+        | (packet.flags() & DnsFlags::RECURSION_DESIRED);
+    let flags = flags.bits() | u16::from(u8::from(code));
+    answer[2..4].copy_from_slice(&flags.to_be_bytes());
+    let mut header = DnsPacket::new_unchecked(&mut answer[..]);
+    header.set_answer_record_count(
+        u16::try_from(addresses.len()).expect("An answer has at most a few addresses"),
+    );
+    header.set_authority_record_count(0);
+    header.set_additional_record_count(0);
+    for address in addresses {
+        answer.extend_from_slice(&QUESTION_NAME);
+        answer.extend_from_slice(&u16::from(DnsQueryType::A).to_be_bytes());
+        answer.extend_from_slice(&CLASS_IN.to_be_bytes());
+        answer.extend_from_slice(&TIME_TO_LIVE.to_be_bytes());
+        answer.extend_from_slice(&4u16.to_be_bytes());
+        answer.extend_from_slice(&address.octets());
+    }
+
+    Some(answer)
+}
+
+/// The IPv4 addresses the worker's resolver gives for `name`, at most
+/// [`MOST_ADDRESSES`], or `None` if the resolver fails.
+async fn resolve(name: &str) -> Option<Vec<Ipv4Addr>> {
+    let mut addresses = Vec::new();
+    for address in tokio::net::lookup_host((name, 0)).await.ok()? {
+        if let IpAddr::V4(address) = address.ip()
+            && !addresses.contains(&address)
+        {
+            addresses.push(address);
+        }
+    }
+    addresses.truncate(MOST_ADDRESSES);
+
+    Some(addresses)
+}
