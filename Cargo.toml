@@ -57,6 +57,7 @@ stream = { path = "crates/primitives/stream" }
 testing = { path = "crates/testing" }
 tunnel = { path = "crates/control/tunnel" }
 
+aws-config = "1"
 aws-sdk-s3 = { version = "1.165", default-features = false, features = ["default-https-client", "rt-tokio"] }
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
 base64 = "0.22"

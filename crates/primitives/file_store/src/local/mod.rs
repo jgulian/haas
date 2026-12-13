@@ -5,10 +5,9 @@ mod tests;
 
 use std::fs::{self, File};
 use std::io::{self, Cursor, ErrorKind, Read};
+use std::panic;
 use std::path::{Path, PathBuf};
-use std::{env, panic};
 
-use clap::Args;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
@@ -18,17 +17,8 @@ use super::{FileStore, StoreFault, check_key, deserialize, publish, serialize};
 
 /// A file store on a directory: `files/` holds each file at its key's path, and
 /// `incoming/` holds a put's copy until it's whole, so `files/` only ever has
-/// whole files. Its field is also a command-line option.
-#[derive(Args)]
+/// whole files.
 pub struct LocalFileStore {
-    /// The directory the file store keeps its files in, which its first put
-    /// makes.
-    #[arg(
-        id = "file_store",
-        long = "file-store",
-        env = "HAAS_FILE_STORE",
-        value_name = "DIRECTORY"
-    )]
     root: PathBuf,
 }
 
@@ -36,13 +26,6 @@ impl LocalFileStore {
     /// The store in `root`, which its first put makes.
     pub fn open(root: PathBuf) -> LocalFileStore {
         LocalFileStore { root }
-    }
-
-    pub fn from_env() -> LocalFileStore {
-        let root =
-            env::var("HAAS_FILE_STORE").expect("HAAS_FILE_STORE names the file store's directory");
-
-        LocalFileStore::open(root.into())
     }
 
     /// Where the file under `key` is.

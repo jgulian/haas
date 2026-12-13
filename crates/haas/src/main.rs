@@ -6,11 +6,16 @@ mod tests;
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 
+use aws_config::BehaviorVersion;
 use clap::{Args, Parser, Subcommand};
 use coordinator::{CoordinatorClient, WorkerConfig};
+use file_store::FileStore;
 use file_store::local::LocalFileStore;
+use file_store::s3::S3FileStore;
 use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
 use tokio::net::TcpListener;
@@ -27,12 +32,41 @@ struct Arguments {
         hide_env_values = true
     )]
     postgres_url: PgConnectOptions,
-    /// Where the services keep the files of checkpoints.
-    #[command(flatten)]
-    file_store: LocalFileStore,
+    /// Directory or `s3://bucket[/prefix]` for checkpoints.
+    #[arg(long, env = "HAAS_FILE_STORE", value_name = "LOCATION")]
+    file_store: StoreLocation,
     /// The services this process runs.
     #[command(subcommand)]
     services: Services,
+}
+
+/// The location shared by the API and workers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StoreLocation {
+    Local(PathBuf),
+    S3 { bucket: String, prefix: String },
+}
+
+impl FromStr for StoreLocation {
+    type Err = &'static str;
+
+    fn from_str(location: &str) -> Result<Self, Self::Err> {
+        let Some(remote) = location.strip_prefix("s3://") else {
+            return Ok(Self::Local(location.into()));
+        };
+        let (bucket, prefix) = remote.split_once('/').unwrap_or((remote, ""));
+        if bucket.is_empty()
+            || prefix.starts_with('/')
+            || prefix.split('/').any(|part| matches!(part, "." | ".."))
+        {
+            return Err("Expected s3://bucket with an optional directory prefix");
+        }
+
+        Ok(Self::S3 {
+            bucket: bucket.to_owned(),
+            prefix: prefix.to_owned(),
+        })
+    }
 }
 
 /// Which of haas's services this process runs.
@@ -56,7 +90,7 @@ enum Services {
 impl Services {
     /// Runs these services on `pool`, keeping files in `file_store`. It never
     /// returns, since neither [`ApiConfig::serve`] nor [`run_worker`] does.
-    async fn run(self, pool: &PgPool, file_store: Arc<LocalFileStore>) {
+    async fn run(self, pool: &PgPool, file_store: Arc<impl FileStore + 'static>) {
         match self {
             Services::Api(api) => api.serve(pool).await,
             Services::Worker(worker) => run_worker(worker, pool, file_store).await,
@@ -103,7 +137,11 @@ impl ApiConfig {
 /// Runs a worker with `config` by [`instance::manage`], on `pool` and with its
 /// instances' files in `file_store`. It never returns: a worker runs until the
 /// process ends, so its end is a panic.
-async fn run_worker(config: WorkerConfig, pool: &PgPool, file_store: Arc<LocalFileStore>) {
+async fn run_worker(
+    config: WorkerConfig,
+    pool: &PgPool,
+    file_store: Arc<impl FileStore + 'static>,
+) {
     let ended = instance::manage(pool, file_store, config).await;
 
     panic!("A worker runs until the process ends, but it ended with {ended:?}");
@@ -122,8 +160,17 @@ async fn main() {
         .await
         .expect("Postgres is reachable");
 
-    arguments
-        .services
-        .run(&pool, Arc::new(arguments.file_store))
-        .await;
+    match arguments.file_store {
+        StoreLocation::Local(root) => {
+            arguments
+                .services
+                .run(&pool, Arc::new(LocalFileStore::open(root)))
+                .await;
+        }
+        StoreLocation::S3 { bucket, prefix } => {
+            let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
+            let store = S3FileStore::open(aws_sdk_s3::Client::new(&config), &bucket, &prefix);
+            arguments.services.run(&pool, Arc::new(store)).await;
+        }
+    }
 }
