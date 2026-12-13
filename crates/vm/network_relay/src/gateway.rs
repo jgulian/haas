@@ -19,7 +19,8 @@ use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::capability::write_to_guest;
-use crate::dns;
+use crate::requested_host::RequestedHost;
+use crate::{NetworkRelayConfig, dns};
 use machine::Control;
 
 /// The gateway's address, outside the session's network, which the guest
@@ -33,13 +34,17 @@ const MTU: usize = 1500;
 const SOCKET_BUFFER: usize = 64 * 1024;
 /// The most bytes read from a dialed connection at a time.
 const READ_BUFFER: usize = 16 * 1024;
+/// The most bytes the guest sends on a connection before they must have
+/// named its host: a whole TLS record.
+const MOST_FIRST_BYTES: usize = 5 + 16 * 1024;
 
 /// Takes the packets a guest sends outside its session's network, and carries
-/// its TCP connections and DNS queries out from the worker. Its own TCP/IP
-/// stack (smoltcp) ends each TCP connection the guest opens, and the worker
-/// dials the connection's destination and copies bytes between the two
-/// ([`Shared::carry`]). It answers DNS queries to [`ADDRESS`] from the worker's
-/// resolver ([`dns::answer`]). Everything else is dropped.
+/// its HTTP and HTTPS connections and DNS queries for the hosts its config
+/// allows out from the worker. Its own TCP/IP stack (smoltcp) ends each TCP
+/// connection the guest opens, and the worker dials the host the connection
+/// asks for and copies bytes between the two ([`Shared::carry`]). It answers
+/// DNS queries to [`ADDRESS`] from the worker's resolver ([`dns::answer`]).
+/// Everything else is dropped.
 ///
 /// Nothing of it is saved, so a connection open at a checkpoint is reset
 /// after a restore. Its tasks stop when it's dropped.
@@ -52,6 +57,7 @@ pub(crate) struct Gateway {
 
 /// What the gateway shares with its tasks.
 struct Shared {
+    config: NetworkRelayConfig,
     stack: Mutex<Stack>,
     /// Notified after each change to `stack`, so the driver polls it.
     changed: Notify,
@@ -92,9 +98,11 @@ impl Drop for Gateway {
 }
 
 impl Gateway {
-    /// Starts a gateway for the guest of `control`'s machine.
-    pub(crate) fn start(control: &Control) -> Gateway {
+    /// Starts a gateway for the guest of `control`'s machine, which `config`
+    /// configures.
+    pub(crate) fn start(control: &Control, config: NetworkRelayConfig) -> Gateway {
         let shared = Arc::new(Shared {
+            config,
             stack: Mutex::new(Stack::new()),
             changed: Notify::new(),
         });
@@ -133,9 +141,9 @@ impl Gateway {
 
     /// Takes `packet`, a TCP segment from `guest` to `destination`, into the
     /// stack. When it's `opening` a connection the stack has no socket for, a
-    /// new socket ends the connection, and [`Shared::carry`] dials
-    /// `destination`. The stack is polled before the socket is carried, so
-    /// the socket has taken the opening segment. A segment no socket takes
+    /// new socket ends the connection, and [`Shared::carry`] carries it to
+    /// `destination`'s port. The stack is polled before the socket is carried,
+    /// so the socket has taken the opening segment. A segment no socket takes
     /// is answered with a reset.
     fn receive_tcp(
         &self,
@@ -146,9 +154,6 @@ impl Gateway {
         control: &Control,
     ) {
         let mut stack = self.shared.stack.lock().unwrap();
-        // TODO: Check `destination` before dialing it. Every destination is
-        // dialed for now, including the worker itself and the network it is
-        // on, which are always to be refused.
         let socket = if opening && !stack.connects(guest, destination) {
             stack.listen(destination)
         } else {
@@ -159,7 +164,7 @@ impl Gateway {
         if let Some(socket) = socket {
             stack
                 .tasks
-                .spawn(Arc::clone(&self.shared).carry(socket, destination));
+                .spawn(Arc::clone(&self.shared).carry(socket, destination.port()));
         }
         drop(stack);
         self.shared.changed.notify_one();
@@ -169,8 +174,9 @@ impl Gateway {
     /// worker's resolver has.
     fn answer_dns(&self, query: Vec<u8>, guest: SocketAddrV4, control: &Control) {
         let control = control.clone();
+        let shared = Arc::clone(&self.shared);
         self.shared.stack.lock().unwrap().tasks.spawn(async move {
-            if let Some(answer) = dns::answer(&query).await {
+            if let Some(answer) = dns::answer(&query, &shared.config).await {
                 let gateway = SocketAddrV4::new(ADDRESS, DNS_PORT);
                 write_to_guest(&control, udp_packet(gateway, guest, &answer));
             }
@@ -202,23 +208,53 @@ impl Shared {
         }
     }
 
-    /// Carries the guest's connection that `socket` ends to `destination`,
-    /// dialed from the worker, until both sides stop sending, then marks
-    /// `socket` ended. A failed dial resets the guest's connection.
-    async fn carry(self: Arc<Self>, socket: SocketHandle, destination: SocketAddrV4) {
-        match TcpStream::connect(destination).await {
-            Ok(outside) => {
+    /// Carries the guest's connection that `socket` ends to `port` on the host
+    /// it asks for ([`Self::dial`]), until both sides stop sending, then marks
+    /// `socket` ended. A connection that isn't dialed is reset.
+    async fn carry(self: Arc<Self>, socket: SocketHandle, port: u16) {
+        match self.dial(socket, port).await {
+            Some(outside) => {
                 let (from_outside, to_outside) = outside.into_split();
                 tokio::join!(
                     self.to_outside(socket, to_outside),
                     self.to_guest(socket, from_outside),
                 );
             }
-            Err(_) => self.change_socket(socket, tcp::Socket::abort),
+            None => self.change_socket(socket, tcp::Socket::abort),
         }
 
         self.stack.lock().unwrap().ended.push(socket);
         self.changed.notify_one();
+    }
+
+    /// Reads what the guest sends first on `socket` until it names a host
+    /// ([`RequestedHost`]), within [`MOST_FIRST_BYTES`], and if the config
+    /// allows the host, dials `port` on it from the worker, resolving its name
+    /// there, and passes it those first bytes. Gives `None` if the guest names
+    /// no host, or one the config doesn't allow, or the dial fails.
+    async fn dial(&self, socket: SocketHandle, port: u16) -> Option<TcpStream> {
+        let mut first_bytes = Vec::new();
+        let host = loop {
+            match RequestedHost::of(&first_bytes) {
+                RequestedHost::Named(host) => break host,
+                RequestedHost::NeedsMore if first_bytes.len() < MOST_FIRST_BYTES => {
+                    let more = poll_fn(|context| self.poll_receive(socket, context)).await?;
+                    first_bytes.extend(more);
+                }
+                RequestedHost::NeedsMore | RequestedHost::Unnamed => return None,
+            }
+        };
+        if !self.config.allows(&host) {
+            return None;
+        }
+
+        // TODO: Refuse the worker itself and the network it is on, whatever
+        // `host` resolves to. For now an allowed host is dialed wherever it
+        // resolves to.
+        let mut outside = TcpStream::connect((host.as_str(), port)).await.ok()?;
+        outside.write_all(&first_bytes).await.ok()?;
+
+        Some(outside)
     }
 
     /// Changes `socket` with `change`.

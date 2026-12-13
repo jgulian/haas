@@ -109,7 +109,7 @@ macro_rules! define_vm_tests {
 
 define_vm_tests!(
     a_connection_to_another_guest_s_address_survives_a_restore,
-    a_guest_with_outbound_on_fetches_a_page_from_the_internet_by_its_name,
+    a_guest_reaches_only_the_hosts_on_its_allow_list,
 );
 
 fn qemu_specification() -> QemuSpecification {
@@ -335,7 +335,7 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
     assert_eq!(body, (0, b"started\nfinished\n".to_vec()));
 }
 
-async fn a_guest_with_outbound_on_fetches_a_page_from_the_internet_by_its_name<D: Domain>(
+async fn a_guest_reaches_only_the_hosts_on_its_allow_list<D: Domain>(
     specification: D::Specification,
 ) {
     let scratch = testing::scratch();
@@ -354,7 +354,12 @@ async fn a_guest_with_outbound_on_fetches_a_page_from_the_internet_by_its_name<D
         .await
         .unwrap();
     machine
-        .add_capability::<NetworkRelay>(NetworkRelayConfig { outbound: true }.into())
+        .add_capability::<NetworkRelay>(
+            NetworkRelayConfig {
+                allowed_hosts: vec!["example.com".to_owned()],
+            }
+            .into(),
+        )
         .await
         .unwrap();
     let machine = Arc::new(machine);
@@ -370,14 +375,25 @@ async fn a_guest_with_outbound_on_fetches_a_page_from_the_internet_by_its_name<D
             .await
     });
 
-    // The guest looks example.com up through the gateway's DNS and fetches its
-    // page over a TCP connection the gateway dials from the worker.
-    let fetch = r#"import urllib.request
-response = urllib.request.urlopen("http://example.com/")
-print(response.status, response.reason)"#;
+    // The guest fetches example.com's page over HTTPS. It can't look
+    // example.org up, nor have a request for example.org carried, even to an
+    // address of example.com.
+    let fetch = r#"import socket, urllib.request
+response = urllib.request.urlopen("https://example.com/")
+print(response.status, response.reason)
+try:
+    socket.gethostbyname("example.org")
+except socket.gaierror:
+    print("lookup refused")
+connection = socket.create_connection((socket.gethostbyname("example.com"), 80))
+connection.sendall(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n")
+try:
+    connection.recv(1)
+except ConnectionResetError:
+    print("request reset")"#;
     assert_eq!(
         run_in_guest(&machine, &["python3", "-c", fetch]).await,
-        (0, b"200 OK\n".to_vec())
+        (0, b"200 OK\nlookup refused\nrequest reset\n".to_vec())
     );
 
     let _ = stop.send(());

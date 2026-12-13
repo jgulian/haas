@@ -56,7 +56,7 @@ impl NetworkRelay {
             command.push_str(&format!(
                 " && ip address add {address}/{PREFIX_LENGTH} dev {INTERFACE}"
             ));
-            if self.config.outbound {
+            if self.config.outbound() {
                 command.push_str(&format!(
                     " && ip route add default dev {INTERFACE} && echo 'nameserver {}' > /etc/resolv.conf",
                     gateway::ADDRESS
@@ -87,9 +87,9 @@ impl NetworkRelay {
                     Value::Binary(packet),
                 );
             }
-            Some(NextHop::Outside) if self.config.outbound => self
+            Some(NextHop::Outside) if self.config.outbound() => self
                 .gateway
-                .get_or_init(|| Gateway::start(&self.control))
+                .get_or_init(|| Gateway::start(&self.control, self.config.clone()))
                 .receive(packet, &self.control),
             Some(NextHop::Outside) | None => {}
         }

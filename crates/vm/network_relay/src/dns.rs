@@ -2,6 +2,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use smoltcp::wire::{DnsFlags, DnsOpcode, DnsPacket, DnsQueryType, DnsQuestion, DnsRcode};
 
+use crate::NetworkRelayConfig;
+
 /// The most addresses an answer gives, so it fits the 512 bytes of a DNS
 /// message over UDP.
 const MOST_ADDRESSES: usize = 8;
@@ -13,11 +15,12 @@ const CLASS_IN: u16 = 1;
 const QUESTION_NAME: [u8; 2] = [0xc0, 0x0c];
 
 /// The answer to `query`, a DNS message a guest sent, which asks one question.
-/// The question for a name's IPv4 addresses is answered with those the worker's
+/// A question about a name `config` doesn't allow is refused. The question for
+/// an allowed name's IPv4 addresses is answered with those the worker's
 /// resolver gives for it, or a server failure if the resolver fails, and any
 /// other question with no records. A message that isn't such a query isn't
 /// answered.
-pub(crate) async fn answer(query: &[u8]) -> Option<Vec<u8>> {
+pub(crate) async fn answer(query: &[u8], config: &NetworkRelayConfig) -> Option<Vec<u8>> {
     let packet = DnsPacket::new_checked(query).ok()?;
     if packet.flags().contains(DnsFlags::RESPONSE)
         || packet.opcode() != DnsOpcode::Query
@@ -31,8 +34,12 @@ pub(crate) async fn answer(query: &[u8]) -> Option<Vec<u8>> {
         .map(|label| str::from_utf8(label.ok()?).ok())
         .collect::<Option<Vec<&str>>>()?;
 
-    let (code, addresses) = if question.type_ == DnsQueryType::A {
-        match resolve(&labels.join(".")).await {
+    let name = labels.join(".");
+
+    let (code, addresses) = if !config.allows(&name) {
+        (DnsRcode::Refused, Vec::new())
+    } else if question.type_ == DnsQueryType::A {
+        match resolve(&name).await {
             Some(addresses) => (DnsRcode::NoError, addresses),
             None => (DnsRcode::ServFail, Vec::new()),
         }
