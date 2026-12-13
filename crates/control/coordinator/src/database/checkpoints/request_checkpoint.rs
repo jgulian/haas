@@ -4,6 +4,12 @@ use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 use crate::database::barriers;
 use crate::database::leases::SessionError;
 
+/// Gives the user a checkpoint of `session`, which is the user's from then on,
+/// so the user never gets an internal one. An unfrozen session's is the
+/// taking checkpoint the request joins or starts, which freezes the session
+/// once it commits if `frozen` is set. A frozen session's is the committed
+/// checkpoint it runs on from, and one with none has no checkpoint to give,
+/// which is [`SessionError::NotUnfrozen`].
 pub(crate) async fn request_checkpoint(
     pool: &PgPool,
     session: i64,
@@ -11,20 +17,29 @@ pub(crate) async fn request_checkpoint(
 ) -> Result<i64, SessionError> {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
-    let session_frozen: Option<bool> =
-        query_scalar("SELECT frozen FROM sessions WHERE id = $1 FOR UPDATE")
+    let state: Option<(bool, Option<i64>)> =
+        query_as("SELECT frozen, checkpoint FROM sessions WHERE id = $1 FOR UPDATE")
             .bind(session)
             .fetch_optional(&mut *transaction)
             .await
             .expect("Postgres is reachable");
 
-    match session_frozen {
+    let checkpoint = match state {
         None => return Err(SessionError::NotFound),
-        Some(true) => return Err(SessionError::NotUnfrozen),
-        Some(false) => {}
-    }
+        Some((true, None)) => return Err(SessionError::NotUnfrozen),
+        Some((true, Some(checkpoint))) => {
+            query("UPDATE checkpoints SET requested_by_user = TRUE WHERE id = $1")
+                .bind(checkpoint)
+                .execute(&mut *transaction)
+                .await
+                .expect("Postgres is reachable");
 
-    let checkpoint = upsert_taking_checkpoint(&mut transaction, session, frozen, None, true).await;
+            checkpoint
+        }
+        Some((false, _)) => {
+            upsert_taking_checkpoint(&mut transaction, session, frozen, None, true).await
+        }
+    };
 
     transaction.commit().await.expect("Postgres is reachable");
 
@@ -143,4 +158,46 @@ async fn upsert_taking_checkpoint(
     .expect("Postgres is reachable");
 
     checkpoint
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{PgPool, query_scalar};
+
+    use crate::database::leases;
+    use crate::database::restore::{self, RestoreError};
+    use testing::TestDatabase;
+
+    #[tokio::test]
+    async fn a_frozen_session_s_internal_checkpoint_restores_only_once_a_request_gives_it_to_the_user()
+     {
+        // Setup
+        let test_database = TestDatabase::create().await;
+        let pool = PgPool::connect_with(test_database.connect_options.clone())
+            .await
+            .unwrap();
+        crate::database::create_tables(&pool).await;
+        let session = leases::add_session(&pool).await;
+        let internal: i64 = query_scalar(
+            "WITH committed AS (
+                 INSERT INTO checkpoints (session, status) VALUES ($1, 'committed') RETURNING id
+             )
+             UPDATE sessions SET checkpoint = (SELECT id FROM committed) WHERE id = $1
+             RETURNING checkpoint",
+        )
+        .bind(session)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        // Execution
+        let refused = restore::restore(&pool, session, internal).await;
+        let given = super::request_checkpoint(&pool, session, false).await;
+        let restored = restore::restore(&pool, session, internal).await;
+
+        // Checks
+        assert_eq!(refused, Err(RestoreError::NoCheckpoint));
+        assert_eq!(given, Ok(internal));
+        assert_eq!(restored, Ok(()));
+    }
 }

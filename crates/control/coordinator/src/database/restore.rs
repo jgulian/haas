@@ -7,17 +7,18 @@ pub enum RestoreError {
     SessionNotFound,
     /// The target session is not frozen.
     SessionUnfrozen,
-    /// There's no committed checkpoint with the ID.
+    /// There's no committed user checkpoint with the ID: an internal
+    /// checkpoint is never the user's to restore.
     NoCheckpoint,
 }
 
-/// Restores the frozen `session` to `checkpoint`, a committed checkpoint of
-/// any session: the session's instances become the ones the checkpoint holds,
-/// with their IDs, and the session runs on from it once it's unfrozen. Its
-/// fault is cleared. No checkpoint changes, so every committed checkpoint can
-/// still be restored after. The instances the session already has keep their
-/// fences, and its next instance ID is raised past the checkpoint's
-/// instances, so none is reused in it.
+/// Restores the frozen `session` to `checkpoint`, a committed user checkpoint
+/// of any session: the session's instances become the ones the checkpoint
+/// holds, with their IDs, and the session runs on from it once it's unfrozen.
+/// Its fault is cleared. No checkpoint changes, so every committed user
+/// checkpoint can still be restored after. The instances the session already
+/// has keep their fences, and its next instance ID is raised past the
+/// checkpoint's instances, so none is reused in it.
 pub(crate) async fn restore(
     pool: &PgPool,
     session: i64,
@@ -38,7 +39,10 @@ pub(crate) async fn restore(
     }
 
     let committed: bool = query_scalar(
-        "SELECT EXISTS (SELECT FROM checkpoints WHERE id = $1 AND status = 'committed')",
+        "SELECT EXISTS (
+             SELECT FROM checkpoints
+             WHERE id = $1 AND status = 'committed' AND requested_by_user
+         )",
     )
     .bind(checkpoint)
     .fetch_one(&mut *transaction)
@@ -100,12 +104,12 @@ mod tests {
     use crate::database::{leases, reads};
     use testing::TestDatabase;
 
-    /// Adds a committed checkpoint of session `$1` holding its instances 1 to
-    /// `$2`, and gives its ID.
+    /// Adds a committed user checkpoint of session `$1` holding its instances 1
+    /// to `$2`, and gives its ID.
     const COMMITTED_CHECKPOINT: &str = "
         WITH checkpoint AS (
-            INSERT INTO checkpoints (session, status)
-            VALUES ($1, 'committed')
+            INSERT INTO checkpoints (session, status, requested_by_user)
+            VALUES ($1, 'committed', TRUE)
             RETURNING id
         ), held_instances AS (
             INSERT INTO checkpoint_instances (checkpoint, id, kind, config)
