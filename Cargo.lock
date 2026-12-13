@@ -98,6 +98,7 @@ dependencies = [
  "axum",
  "clap",
  "coordinator",
+ "file_store",
  "harness",
  "instance_config",
  "network_relay",
@@ -1376,14 +1377,18 @@ version = "0.1.0"
 dependencies = [
  "aws-sdk-s3",
  "axum",
+ "futures-util",
  "percent-encoding",
+ "reqwest",
  "rmp-serde",
  "s3s",
  "s3s-fs",
  "serde",
+ "serde_json",
  "tempfile",
  "testing",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -4278,6 +4283,7 @@ checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
  "getrandom 0.4.3",
  "js-sys",
+ "serde_core",
  "wasm-bindgen",
 ]
 

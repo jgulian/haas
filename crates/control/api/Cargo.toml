@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 clap.workspace = true
 coordinator.workspace = true
+file_store.workspace = true
 harness.workspace = true
 instance_config.workspace = true
 network_relay.workspace = true

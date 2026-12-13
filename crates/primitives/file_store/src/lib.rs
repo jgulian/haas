@@ -3,6 +3,7 @@
 
 pub mod local;
 pub mod s3;
+pub mod uploads;
 
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path};

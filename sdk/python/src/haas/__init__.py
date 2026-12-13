@@ -1,6 +1,7 @@
 """Python client for the HaaS API."""
 
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -11,6 +12,17 @@ class Client:
 
     def __init__(self, base_url: str):
         self._http = httpx.Client(base_url=base_url)
+
+    def upload(self, data: bytes) -> str:
+        """Uploads the raw bytes and returns their opaque upload ID."""
+        response = self._http.post("/uploads", content=data)
+        response.raise_for_status()
+        return response.json()["upload"]
+
+    def delete_upload(self, upload: str) -> None:
+        """Deletes the upload identified by the ID returned from `upload`."""
+        response = self._http.delete(f"/uploads/{quote(upload, safe='')}")
+        response.raise_for_status()
 
     def create_session(self) -> int:
         """Creates a session with no instances. It's frozen, so it runs nothing until it's

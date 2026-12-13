@@ -9,6 +9,8 @@ mod freeze_session;
 mod restore_session;
 mod unfreeze_session;
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
 use axum::{Extension, Router, routing};
 use sqlx::PgPool;
@@ -22,13 +24,20 @@ use configure_network::configure_network;
 use coordinator::{CoordinatorClient, ReconfigureError, SessionError};
 use create_session::create_session;
 use delete_instance::delete_instance;
+use file_store::{FileStore, uploads};
 use freeze_session::freeze_session;
 use restore_session::restore_session;
 use unfreeze_session::unfreeze_session;
 
-/// The API's routes: `coordinator`'s calls under `/coordinator`, and the
-/// harness's routes over `pool` ([`harness::router`]) under `/harness`.
-pub async fn router(coordinator: CoordinatorClient, pool: PgPool, images: VmImages) -> Router {
+/// The API's routes: `coordinator`'s calls under `/coordinator`,
+/// [`uploads::router`] over `file_store` under `/uploads`, and the harness's
+/// routes over `pool` ([`harness::router`]) under `/harness`.
+pub async fn router<F: FileStore + 'static>(
+    coordinator: CoordinatorClient,
+    file_store: Arc<F>,
+    pool: PgPool,
+    images: VmImages,
+) -> Router {
     let coordinator_routes = Router::new()
         .route("/sessions", routing::post(create_session))
         .route("/sessions/{session}/freeze", routing::post(freeze_session))
@@ -68,6 +77,7 @@ pub async fn router(coordinator: CoordinatorClient, pool: PgPool, images: VmImag
 
     Router::new()
         .nest("/coordinator", coordinator_routes)
+        .nest("/uploads", uploads::router(file_store))
         .nest("/harness", harness::router(pool).await)
 }
 
