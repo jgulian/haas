@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use checkpoint_queue::CheckpointedSender;
 use clap::Args;
+use file_store::FileStore;
 use futures_util::stream::FuturesUnordered;
 use futures_util::{Stream, StreamExt};
 use instance_config::InstanceConfig;
@@ -86,8 +87,13 @@ fn key_from_pem_file(path: &str) -> Result<Arc<PrivateKeyDer<'static>>, pem::Err
     PrivateKeyDer::from_pem_file(path).map(Arc::new)
 }
 
-pub async fn register_worker(
+/// Registers a worker that offers `config` and runs it in the task it gives.
+/// The worker sends its instances' commands on the channel it gives, and after
+/// each commit or restore it deletes the checkpoints no one uses again from
+/// `file_store`, where its instances keep their checkpoints.
+pub async fn register_worker<F: FileStore + 'static>(
     pool: &PgPool,
+    file_store: Arc<F>,
     config: WorkerConfig,
 ) -> (mpsc::Receiver<InstanceCommand>, JoinHandle<()>) {
     crate::database::create_tables(pool).await;
@@ -99,6 +105,7 @@ pub async fn register_worker(
     let (commands_sender, commands) = mpsc::channel(1);
     let task = tokio::spawn(run_worker(
         pool.clone(),
+        file_store,
         worker,
         tunnels,
         free_leases,
@@ -124,12 +131,17 @@ struct LeasedInstance {
 
 async fn run_worker(
     pool: PgPool,
+    file_store: Arc<impl FileStore>,
     worker: i64,
     tunnels: TunnelManager,
     mut free_leases: PgListener,
     mut checkpoint_events: impl Stream<Item = CheckpointEvent> + Unpin,
     commands: mpsc::Sender<InstanceCommand>,
 ) {
+    // Unlike the other listeners, it may start after the worker registers: a
+    // notification it misses only leaves its checkpoints to the next commit or
+    // restore.
+    let mut unused_checkpoints = checkpoints::listen_for_unused_checkpoints(&pool).await;
     let (events_sender, mut events) = checkpoint_queue::channel();
     let events_sender = Arc::new(StdMutex::new(events_sender));
     let mut instances = HashMap::new();
@@ -166,6 +178,10 @@ async fn run_worker(
         .await {
                         return;
                     }
+                }
+                unused_checkpoint = unused_checkpoints.recv() => {
+                    unused_checkpoint.expect("Postgres is reachable");
+                    checkpoints::delete_unused_checkpoints(&pool, &*file_store).await;
                 }
                 Some(checkpoint_event) = checkpoint_events.next() => {
                     if !handle_checkpoint_event(

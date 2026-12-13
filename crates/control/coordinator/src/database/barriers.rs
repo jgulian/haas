@@ -2,7 +2,7 @@ use machine::SessionInstance;
 use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
 use crate::BarrierKind;
-use crate::database::{leases, reads};
+use crate::database::{checkpoints, leases, reads};
 
 /// Raises a new barrier on `session` and returns its number, which is one more
 /// than the session's last barrier.
@@ -133,6 +133,11 @@ pub(crate) async fn reach_barrier(
             .execute(&mut *transaction)
             .await
             .expect("Postgres is reachable");
+
+            query(checkpoints::NOTIFY_UNUSED_CHECKPOINT)
+                .execute(&mut *transaction)
+                .await
+                .expect("Postgres is reachable");
         }
 
         match committed {

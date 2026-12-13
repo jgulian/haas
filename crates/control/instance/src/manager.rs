@@ -16,7 +16,7 @@ pub async fn manage<F: FileStore + 'static>(
     file_store: Arc<F>,
     config: WorkerConfig,
 ) -> Result<(), Fault> {
-    let (mut commands, worker_task) = register_worker(pool, config).await;
+    let (mut commands, worker_task) = register_worker(pool, Arc::clone(&file_store), config).await;
     let mut instances: HashMap<SessionInstance, RunningInstance> = HashMap::new();
 
     while let Some(command) = commands.recv().await {

@@ -454,6 +454,7 @@ dependencies = [
  "checkpoint_queue",
  "clap",
  "coordinator",
+ "file_store",
  "firecracker",
  "futures-util",
  "instance_config",

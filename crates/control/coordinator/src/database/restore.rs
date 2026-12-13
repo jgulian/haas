@@ -1,5 +1,7 @@
 use sqlx::{PgPool, query, query_scalar};
 
+use super::checkpoints::NOTIFY_UNUSED_CHECKPOINT;
+
 /// Why a session can't be restored to a checkpoint.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RestoreError {
@@ -91,6 +93,11 @@ pub(crate) async fn restore(
     .execute(&mut *transaction)
     .await
     .expect("Postgres is reachable");
+
+    query(NOTIFY_UNUSED_CHECKPOINT)
+        .execute(&mut *transaction)
+        .await
+        .expect("Postgres is reachable");
 
     transaction.commit().await.expect("Postgres is reachable");
 

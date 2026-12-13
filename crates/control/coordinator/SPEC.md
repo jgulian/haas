@@ -13,7 +13,7 @@
   - `reconfigure_instances(session, instances: [instance; N], reconfigure: FnOnce([CapabilitiesConfig; N]) -> [CapabilitiesConfig; N])`
   - `delete_instance(session, instance)`
 - **Worker lifecycle:**
-  - `register_worker(pool, WorkerConfig)`
+  - `register_worker(pool, file_store, WorkerConfig)`
 - **Instance -> Coordinator (`InstanceHandle` + command replies):**
   - `request_checkpoint(frozen, fault)`
   - `send(CapabilityMessage)`
@@ -86,9 +86,12 @@ stateDiagram-v2
     [*] --> Taking
     Taking --> Committed
     Taking --> Abandoned
+    Committed --> [*]: deleted, once internal and unused
+    Abandoned --> [*]: deleted
 ```
 
 - **User or internal:** a checkpoint is the user's when the user asked for it through `checkpoint_session`, and internal when only the session's instances asked for it through `request_checkpoint`. Requests that join one `Taking` checkpoint make it the user's if any of them was the user's.
+- **Deleted:** each commit and restore tells every worker that a checkpoint may no longer be used, and the workers delete every `Abandoned` checkpoint and every internal `Committed` checkpoint no session runs on from: its files, then its row. A checkpoint whose files can't all be deleted keeps its row, and the next commit or restore deletes it. A user checkpoint is never deleted.
 - **Runs on from:** a session runs on from one `Committed` checkpoint, the last one it committed or was restored to. A `Committed` checkpoint holds the instances its session had when it committed, and its files are its own, so any session can be restored to it.
 
 ## Action Table
@@ -125,6 +128,7 @@ stateDiagram-v2
 - At most one active lease per instance.
 - At most one active barrier per session at a time.
 - No `restore` on an `Unfrozen` session.
+- Deleting a checkpoint never breaks another checkpoint or a running session: each checkpoint holds its own copy of every file it needs, and a running instance reads only the checkpoint its session runs on from, which is never deleted.
 - The user never gets or uses an internal checkpoint: `checkpoint_session` gives only user checkpoints, and `restore_session` takes only them.
 - A `restore` changes no checkpoint, so a `Committed` checkpoint stays restorable.
 - A checkpoint only commits once all live instances have saved and exchanged tunnel marks.

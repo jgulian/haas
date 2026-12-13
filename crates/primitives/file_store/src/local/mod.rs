@@ -154,12 +154,38 @@ impl FileStore for LocalFileStore {
         blocking(move || path.try_exists()).await
     }
 
+    /// Deletes the file under `key`, then each of the key's folders that it
+    /// leaves empty, up to but not including its first, like `checkpoint`,
+    /// which other keys are put under at the same time.
     async fn delete(&self, key: &str) -> Result<(), StoreFault> {
         let path = self.path(key);
+        let first_folder = Path::new(key).iter().next().expect("A key isn't empty");
+        let first = self.root.join("files").join(first_folder);
 
-        blocking(move || match fs::remove_file(path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            removed => removed,
+        blocking(move || {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                removed => removed?,
+            }
+
+            let folders = path.ancestors().skip(1);
+            for folder in
+                folders.take_while(|folder| folder.starts_with(&first) && *folder != first)
+            {
+                match fs::remove_dir(folder) {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::DirectoryNotEmpty | ErrorKind::NotFound
+                        ) =>
+                    {
+                        break;
+                    }
+                    removed => removed?,
+                }
+            }
+
+            Ok(())
         })
         .await
     }

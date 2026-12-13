@@ -1,4 +1,5 @@
 use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::Arc;
 
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use coordinator::{
@@ -84,8 +85,11 @@ async fn an_instance_can_be_created(vm: VmConfig) {
         .await
         .unwrap();
     let (certificate, key) = testing::tunnel_certificate();
+    let scratch = testing::scratch();
+    let file_store = Arc::new(LocalFileStore::open(scratch.path().join("file-store")));
     let (mut commands, worker_task) = register_worker(
         &pool,
+        file_store,
         WorkerConfig {
             firecracker_memory_gb: 1,
             firecracker_cpus: 1,

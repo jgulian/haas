@@ -1,10 +1,19 @@
+mod delete_unused_checkpoints;
 mod listen_for_checkpoint_events;
+mod listen_for_unused_checkpoints;
 mod request_checkpoint;
 
 use serde::Deserialize;
 
+pub(crate) use delete_unused_checkpoints::delete_unused_checkpoints;
 pub(crate) use listen_for_checkpoint_events::listen_for_checkpoint_events;
+pub(crate) use listen_for_unused_checkpoints::listen_for_unused_checkpoints;
 pub(crate) use request_checkpoint::{request_checkpoint, request_checkpoint_for_lease};
+
+/// Tells each worker that a checkpoint may no longer be used, as a commit or a
+/// restore can make the one its session ran on from, so the worker deletes it
+/// ([`delete_unused_checkpoints`]).
+pub(crate) const NOTIFY_UNUSED_CHECKPOINT: &str = "SELECT pg_notify('unused_checkpoint', '')";
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) enum CheckpointEvent {
