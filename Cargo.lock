@@ -963,7 +963,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
  "checkpoint_queue",
  "domain",
  "firecracker",
@@ -2109,6 +2108,7 @@ name = "instance_config"
 version = "0.1.0"
 dependencies = [
  "codex",
+ "file_store",
  "firecracker",
  "harness",
  "instance_config",

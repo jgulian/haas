@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::net::TcpListener;
 
-use super::router;
+use super::{UploadId, router};
 use crate::FileStore;
 use crate::local::LocalFileStore;
 
@@ -27,15 +27,15 @@ async fn an_upload_stores_the_exact_request_body_until_deleted_by_id() {
     assert_eq!(response.status(), StatusCode::CREATED);
     let response: Value = response.json().await.unwrap();
     let id = response["upload"].as_str().unwrap();
-    let key = format!("uploads/{id}");
+    let upload: UploadId = serde_json::from_value(response["upload"].clone()).unwrap();
     let fetched = scratch.path().join("fetched");
-    store.fetch(&key, &fetched).await.unwrap();
+    upload.fetch(&*store, &fetched).await.unwrap();
     assert_eq!(fs::read(fetched).unwrap(), body);
 
     let invalid = client.delete(format!("{url}/bad-id")).send().await.unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     let response = client.delete(format!("{url}/{id}")).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert!(!store.contains(&key).await.unwrap());
+    assert!(!store.contains(&upload.key()).await.unwrap());
     server.abort();
 }

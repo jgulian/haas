@@ -100,7 +100,7 @@ async fn run_instance<F: FileStore>(
         Some(checkpoint_root) => {
             Instance::restore(session_instance, config, &checkpoint_root, &*file_store).await
         }
-        None => Instance::create(session_instance, config).await,
+        None => Instance::create(session_instance, config, &*file_store).await,
     };
     let mut instance = match started {
         Ok(instance) => instance,

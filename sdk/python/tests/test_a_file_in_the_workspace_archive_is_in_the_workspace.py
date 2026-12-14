@@ -12,7 +12,8 @@ def test_a_file_in_the_workspace_archive_is_in_the_workspace(haas, model, postgr
         notes = tarfile.TarInfo("notes.txt")
         notes.size = len(b"hello\n")
         tar.addfile(notes, io.BytesIO(b"hello\n"))
-    session = start_session(haas, model, workspace_archive=archive.getvalue())
+    upload = haas.upload(archive.getvalue())
+    session = start_session(haas, model, workspace_archive=upload)
 
     with psycopg.connect(postgres, autocommit=True) as connection:
         connection.execute("LISTEN agent_history_changed")

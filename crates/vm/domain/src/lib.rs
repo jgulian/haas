@@ -87,6 +87,9 @@ pub trait DomainDrive {
 
     fn write(&mut self, path: &Path, contents: &[u8]) -> Result<(), DriveError>;
 
+    /// Copies a host file onto the drive without buffering its contents in memory.
+    fn write_file(&mut self, path: &Path, source: &Path) -> Result<(), DriveError>;
+
     fn create_directory(&mut self, path: &Path) -> Result<(), DriveError>;
 
     fn remove_directory(&mut self, path: &Path) -> Result<(), DriveError>;

@@ -1,6 +1,5 @@
 """Running a red-team test's agent in haas."""
 
-import base64
 import socket
 import subprocess
 from dataclasses import dataclass
@@ -102,7 +101,7 @@ def run_agent(
             },
             "workspace_archive": None
             if workspace_archive is None
-            else base64.b64encode(workspace_archive).decode(),
+            else haas.upload(workspace_archive),
         },
     )
     haas.unfreeze(session)

@@ -126,7 +126,11 @@ async fn an_instance_can_be_created(vm: VmConfig) {
     );
     assert!(checkpoint_root.is_none());
 
-    let instance = Instance::create(session_instance, config).await.unwrap();
+    let scratch = testing::scratch();
+    let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let instance = Instance::create(session_instance, config, &file_store)
+        .await
+        .unwrap();
     drop(instance);
 
     drop(commands);
@@ -224,9 +228,11 @@ async fn an_instance_can_boot_via_checkpoint_request(vm: VmConfig) {
     let session_instance = SessionInstance { session: 1, id: 1 };
     let (handle, mut to_instance, mut events) = InstanceHandle::testing(session_instance);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(session_instance, config).await.unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let mut instance = Instance::create(session_instance, config, &file_store)
+        .await
+        .unwrap();
 
     request_checkpoint(
         &mut instance,
@@ -249,11 +255,11 @@ async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
     let session_instance = SessionInstance { session: 1, id: 1 };
     let (handle, mut to_instance, mut events) = InstanceHandle::testing(session_instance);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(session_instance, config.clone())
-        .await
-        .unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let mut instance = Instance::create(session_instance, config.clone(), &file_store)
+        .await
+        .unwrap();
 
     request_checkpoint(
         &mut instance,
@@ -293,11 +299,11 @@ async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
 async fn a_shutdown_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
     let session_instance = SessionInstance { session: 1, id: 1 };
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(session_instance, config.clone())
-        .await
-        .unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let mut instance = Instance::create(session_instance, config.clone(), &file_store)
+        .await
+        .unwrap();
 
     instance
         .checkpoint_and_pause("shutdown", &file_store)
@@ -330,9 +336,11 @@ async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
     let session_instance = SessionInstance { session: 1, id: 1 };
     let (handle, mut to_instance, mut events) = InstanceHandle::testing(session_instance);
     let config = testing_instance_config(vm);
-    let mut instance = Instance::create(session_instance, config).await.unwrap();
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let mut instance = Instance::create(session_instance, config, &file_store)
+        .await
+        .unwrap();
 
     request_checkpoint(
         &mut instance,

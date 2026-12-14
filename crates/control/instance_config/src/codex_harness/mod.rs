@@ -5,13 +5,14 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use codex::app_server::AppServerConfig;
-use codex::exec_server::{ExecServer, ExecServerConfig, WorkspaceArchive};
+use codex::exec_server::ExecServer;
+use file_store::uploads::UploadId;
 use harness::{HarnessConfiguration, McpServer, ModelRequestHandler};
 use machine::{Capability, CapabilityAddress};
 use open_responses::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 
-use crate::CapabilitiesConfig;
+use crate::{CapabilitiesConfig, ExecServerConfig};
 
 /// A Codex harness for a session: an agent whose commands run in another
 /// instance, its workspace. It knows which capabilities that takes on each of
@@ -28,11 +29,8 @@ pub struct CodexHarness {
     pub mcp_servers: HashMap<String, McpServer>,
     /// Where the agent's model calls go.
     pub model_request_handler: ModelRequestHandler,
-    /// The archive unpacked into the workspace before the agent's first
-    /// command, if there is one.
-    // TODO: we need a better way to pass big data through than just uploading
-    // it, the api and the config need to work together somehow or something.
-    pub workspace_archive: Option<WorkspaceArchive>,
+    /// The ID of a tar.gz upload to unpack before the first workspace command.
+    pub workspace_archive: Option<UploadId>,
 }
 
 impl CodexHarness {
@@ -77,7 +75,7 @@ impl CodexHarness {
     pub fn workspace_capabilities(&self, capabilities: CapabilitiesConfig) -> CapabilitiesConfig {
         CapabilitiesConfig {
             codex_exec_server: Some(ExecServerConfig {
-                workspace_archive: self.workspace_archive.clone(),
+                workspace_archive: self.workspace_archive,
             }),
             ..capabilities
         }

@@ -16,17 +16,26 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-use super::FileStore;
+use super::{FileStore, StoreFault};
 
 /// The opaque identifier returned by a successful upload.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-struct UploadId(Uuid);
+pub struct UploadId(Uuid);
 
 impl UploadId {
     /// Only server-generated upload keys are addressable through this API.
-    fn key(&self) -> String {
+    fn key(self) -> String {
         format!("uploads/{}", self.0)
+    }
+
+    /// Copies the upload to a new file. A deleted or unknown ID fails the fetch.
+    pub async fn fetch(
+        self,
+        store: &impl FileStore,
+        to: &std::path::Path,
+    ) -> Result<(), StoreFault> {
+        store.fetch(&self.key(), to).await
     }
 }
 

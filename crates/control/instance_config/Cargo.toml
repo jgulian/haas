@@ -13,6 +13,7 @@ testing = ["machine/testing"]
 
 [dependencies]
 codex.workspace = true
+file_store.workspace = true
 firecracker.workspace = true
 harness.workspace = true
 machine.workspace = true

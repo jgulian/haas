@@ -1,6 +1,5 @@
 """Starts the session the integration tests run their agent in."""
 
-import base64
 from collections.abc import Mapping
 
 from haas import Client
@@ -12,11 +11,11 @@ def start_session(
     model: ModelServer,
     *,
     mcp_servers: Mapping[str, dict] | None = None,
-    workspace_archive: bytes | None = None,
+    workspace_archive: str | None = None,
 ) -> int:
-    """Creates a session with a workspace instance, with `workspace_archive` unpacked into its
-    workspace, and an agent instance whose model calls go to `model`, and unfreezes it. Returns the
-    session's ID."""
+    """Creates and unfreezes a session with an agent that calls `model`. If supplied,
+    `workspace_archive` is the ID of an upload to unpack in the workspace on first boot.
+    Returns the session's ID."""
     session = haas.create_session()
     resources = {"cpus": 1, "memory_mib": 1024, "disk_gib": 1}
     workspace = haas.add_instance(session, {"Qemu": {"resources": resources}})
@@ -33,9 +32,7 @@ def start_session(
             "model_request_handler": {
                 "remote": {"url": model.url, "credentials": "test"}
             },
-            "workspace_archive": None
-            if workspace_archive is None
-            else base64.b64encode(workspace_archive).decode(),
+            "workspace_archive": workspace_archive,
         },
     )
     haas.unfreeze(session)

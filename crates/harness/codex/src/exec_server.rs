@@ -3,8 +3,6 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use rmpv::Value;
 
-use super::config::ExecServerConfig;
-use super::workspace_archive::WorkspaceArchive;
 use crate::binary;
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault, PROGRAMS};
@@ -29,27 +27,30 @@ fn workspace_archive_path() -> PathBuf {
 /// WebSocket.
 pub struct ExecServer {
     control: Control,
-    /// The archive [`Capability::on_prepare`] puts on the drive, which it no
-    /// longer holds once it has.
-    workspace_archive: Option<WorkspaceArchive>,
+    /// Worker-local path consumed by [`Capability::on_prepare`].
+    workspace_archive: Option<PathBuf>,
+}
+
+impl ExecServer {
+    /// The staged archive must remain available until the capability is prepared.
+    pub fn initial_state(archive: Option<&Path>) -> Value {
+        rmpv::ext::to_value(archive).expect("The local archive path serializes")
+    }
 }
 
 #[async_trait]
 impl Capability for ExecServer {
     fn load(state: Value, control: Control) -> Self {
-        let ExecServerConfig { workspace_archive } = ExecServerConfig::from(state);
-
         ExecServer {
             control,
-            workspace_archive,
+            workspace_archive: rmpv::ext::from_value(state)
+                .expect("An exec server loads an optional archive path"),
         }
     }
 
-    /// Saves the archive it still holds: none once it's prepared.
+    /// The prepared drive already holds the workspace, so no host path survives a checkpoint.
     fn save(&self) -> Value {
-        Value::from(ExecServerConfig {
-            workspace_archive: self.workspace_archive.clone(),
-        })
+        Value::Nil
     }
 
     /// Puts `codex-exec-server` on the drive, and the workspace archive, if
@@ -61,8 +62,8 @@ impl Capability for ExecServer {
             .drive()
             .expect("A machine's drive is offline during prepare");
         let mut write = || -> Result<(), DriveError> {
-            if let Some(WorkspaceArchive(archive)) = &workspace_archive {
-                drive.write(&workspace_archive_path(), archive)?;
+            if let Some(archive) = &workspace_archive {
+                drive.write_file(&workspace_archive_path(), archive)?;
             }
             binary::install(
                 EXEC_SERVER_BINARY_NAME,

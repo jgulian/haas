@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use codex::app_server::AppServerConfig;
-use codex::exec_server::ExecServerConfig;
+use file_store::uploads::UploadId;
 use harness::HarnessConfiguration;
 #[cfg(feature = "testing")]
 use machine::TestingCapabilityConfig;
@@ -77,4 +77,10 @@ impl CapabilitiesConfig {
 
         Some(())
     }
+}
+
+/// The workspace's optional tar.gz upload, needed only when creating the VM.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecServerConfig {
+    pub workspace_archive: Option<UploadId>,
 }
