@@ -1,6 +1,7 @@
 mod add_instance;
 mod checkpoint_session;
 mod configure_codex_harness;
+mod configure_network;
 mod create_session;
 mod delete_instance;
 mod freeze_session;
@@ -15,6 +16,7 @@ use crate::VmImages;
 use add_instance::add_instance;
 use checkpoint_session::checkpoint_session;
 use configure_codex_harness::configure_codex_harness;
+use configure_network::configure_network;
 use coordinator::{CoordinatorClient, ReconfigureError, SessionError};
 use create_session::create_session;
 use delete_instance::delete_instance;
@@ -41,6 +43,10 @@ pub async fn router(coordinator: CoordinatorClient, pool: PgPool, images: VmImag
             routing::post(restore_session),
         )
         .route(
+            "/sessions/{session}/network",
+            routing::put(configure_network),
+        )
+        .route(
             "/sessions/{session}/instances",
             routing::post(add_instance).layer(Extension(images)),
         )
@@ -60,14 +66,16 @@ pub async fn router(coordinator: CoordinatorClient, pool: PgPool, images: VmImag
 }
 
 /// The status a call failing with `error` answers with: a 404 when its session
-/// or instance isn't there, and a 409 when its session's state doesn't allow
-/// the call.
+/// or instance isn't there, a 400 for an invalid network and a 409 when the
+/// session's state doesn't allow the call.
 fn session_error_status(error: SessionError) -> StatusCode {
     match error {
         SessionError::NotFound => StatusCode::NOT_FOUND,
-        SessionError::NotFrozen | SessionError::NotUnfrozen | SessionError::Faulted => {
-            StatusCode::CONFLICT
-        }
+        SessionError::InvalidNetwork => StatusCode::BAD_REQUEST,
+        SessionError::SavedNetwork
+        | SessionError::NotFrozen
+        | SessionError::NotUnfrozen
+        | SessionError::Faulted => StatusCode::CONFLICT,
     }
 }
 

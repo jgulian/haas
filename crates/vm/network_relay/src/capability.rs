@@ -106,7 +106,7 @@ impl Capability for NetworkRelay {
     fn load(state: Value, control: Control) -> Self {
         let config = NetworkRelayConfig::from(state);
         if let Some(network) = &config.network {
-            network.check();
+            assert!(network.is_valid(), "The session has valid IPv4 assignments");
         }
 
         NetworkRelay {

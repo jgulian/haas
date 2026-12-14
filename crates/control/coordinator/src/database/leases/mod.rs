@@ -39,6 +39,10 @@ pub enum SessionError {
     NotFrozen,
     NotUnfrozen,
     Faulted,
+    /// A remaining agent needs the deleted workspace's address.
+    InvalidNetwork,
+    /// Removing an address would invalidate the saved interfaces.
+    SavedNetwork,
 }
 
 #[derive(Debug, PartialEq)]

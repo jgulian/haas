@@ -11,7 +11,7 @@ use codex::exec_server::ExecServerConfig;
 use harness::HarnessConfiguration;
 #[cfg(feature = "testing")]
 use machine::TestingCapabilityConfig;
-use network_relay::NetworkRelayConfig;
+use network_relay::{NetworkRelayConfig, SessionNetwork};
 
 pub use codex_harness::CodexHarness;
 
@@ -54,4 +54,27 @@ pub struct CapabilitiesConfig {
     pub codex_exec_server: Option<ExecServerConfig>,
     #[cfg(feature = "testing")]
     pub testing: Option<TestingCapabilityConfig>,
+}
+
+impl CapabilitiesConfig {
+    /// The session-wide assignments copied into this instance's relay.
+    pub fn network(&self) -> Option<&SessionNetwork> {
+        self.network_relay.as_ref()?.network.as_ref()
+    }
+
+    /// Copies the assignments without changing this guest's outbound permissions.
+    /// A configured Codex agent needs both its own and its workspace's address.
+    pub fn set_network(&mut self, instance: usize, network: &SessionNetwork) -> Option<()> {
+        if let Some(server) = &mut self.codex_app_server {
+            let harness = self.harness.as_ref().expect("A Codex agent has a harness");
+            let [workspace] = harness.turn_listeners.as_slice() else {
+                panic!("A Codex agent has one workspace");
+            };
+            network.addresses.get(&instance)?;
+            server.exec_server = *network.addresses.get(&workspace.machine)?;
+        }
+        self.network_relay.get_or_insert_default().network = Some(network.clone());
+
+        Some(())
+    }
 }

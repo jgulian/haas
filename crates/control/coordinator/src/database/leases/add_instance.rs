@@ -27,6 +27,26 @@ pub(crate) async fn add_instance(
         Some(true) => {}
     }
 
+    // TODO: Temporary networking workaround until we decide where it belongs.
+    // A new member inherits the shared map without claiming an address.
+    let member: Option<Json<InstanceConfig>> =
+        query_scalar("SELECT config FROM instances WHERE session = $1 LIMIT 1")
+            .bind(session)
+            .fetch_optional(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+    let mut config = config.clone();
+    if let Some(network) = member
+        .as_ref()
+        .and_then(|member| member.capabilities.network())
+    {
+        config
+            .capabilities
+            .network_relay
+            .get_or_insert_default()
+            .network = Some(network.clone());
+    }
+
     let instance = query_scalar(
         "WITH added AS (
              UPDATE sessions
@@ -39,7 +59,7 @@ pub(crate) async fn add_instance(
          RETURNING id",
     )
     .bind(session)
-    .bind(InstanceKind::from_config(config))
+    .bind(InstanceKind::from_config(&config))
     .bind(Json(config))
     .fetch_one(&mut *transaction)
     .await

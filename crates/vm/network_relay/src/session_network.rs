@@ -16,22 +16,25 @@ pub struct SessionNetwork {
 impl SessionNetwork {
     /// All interfaces, including HaaS Control, own distinct unicast host
     /// addresses on the same subnet.
-    pub(super) fn check(&self) {
+    pub fn is_valid(&self) -> bool {
+        if self.prefix_length > 32 {
+            return false;
+        }
         let subnet = Ipv4Cidr::new(self.haas_control, self.prefix_length).network();
         let mut assigned = BTreeSet::new();
-        for address in self.addresses.values().chain([&self.haas_control]) {
-            assert!(assigned.insert(address), "Each interface owns its address");
-            assert!(
-                subnet.contains_addr(address)
+        self.addresses
+            .values()
+            .chain([&self.haas_control])
+            .all(|address| {
+                assigned.insert(address)
+                    && subnet.contains_addr(address)
                     && !address.is_loopback()
                     && !address.is_multicast()
                     && !address.is_unspecified()
                     && !address.is_broadcast()
                     && (self.prefix_length >= 31 || *address != subnet.address())
-                    && Some(*address) != subnet.broadcast(),
-                "A session interface has a usable address on its subnet"
-            );
-        }
+                    && Some(*address) != subnet.broadcast()
+            })
     }
 }
 

@@ -2,6 +2,7 @@
 mod tests;
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 
 use codex::app_server::AppServerConfig;
 use codex::exec_server::{ExecServer, ExecServerConfig, WorkspaceArchive};
@@ -38,19 +39,14 @@ impl CodexHarness {
     /// `capabilities` with this harness's agent on them: the harness, which
     /// tells the exec server in the instance `workspace` when the agent's
     /// turns start and end, and the Codex app server, which reaches that exec
-    /// server at the workspace's address on the session's network
-    /// ([`network_relay::address`]). It's idempotent: the capabilities it
-    /// returns come back unchanged when given to it again.
-    ///
-    /// Panics when the workspace has no address, which callers check first.
+    /// server at `exec_server`. It's idempotent: the capabilities it returns
+    /// come back unchanged when given to it again.
     pub fn agent_capabilities(
         &self,
         capabilities: CapabilitiesConfig,
         workspace: usize,
+        exec_server: Ipv4Addr,
     ) -> CapabilitiesConfig {
-        let exec_server =
-            network_relay::address(workspace).expect("A Codex harness's workspace has an address");
-
         let mut mcp_server_names: Vec<String> = self.mcp_servers.keys().cloned().collect();
         mcp_server_names.sort();
 

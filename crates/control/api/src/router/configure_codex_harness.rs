@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 
 use super::reconfigure_error_status;
-use coordinator::CoordinatorClient;
+use coordinator::{CoordinatorClient, ReconfigureError};
 use instance_config::CodexHarness;
 
 /// A request to give a session a Codex harness.
@@ -20,7 +20,7 @@ pub(super) struct ConfigureCodexHarnessRequest {
 /// `workspace` its workspace, both in one
 /// [`CoordinatorClient::reconfigure_instances`] with the capabilities
 /// [`CodexHarness`] gives. It's a 204, a 400 when the agent or the workspace
-/// has no address on the session's network ([`network_relay::address`]), or
+/// has no address on the session's network, or
 /// the status [`reconfigure_error_status`] gives.
 pub(super) async fn configure_codex_harness(
     State(coordinator): State<CoordinatorClient>,
@@ -28,19 +28,23 @@ pub(super) async fn configure_codex_harness(
     Json(request): Json<ConfigureCodexHarnessRequest>,
 ) -> StatusCode {
     let ConfigureCodexHarnessRequest { workspace, harness } = request;
-    if [agent, workspace]
-        .into_iter()
-        .any(|instance| network_relay::address(instance as usize).is_none())
-    {
-        return StatusCode::BAD_REQUEST;
-    }
-
     let reconfigured = coordinator
         .reconfigure_instances(session, Some(&[agent, workspace]), |_, capabilities, _| {
-            let [agent, workspace_config] = capabilities else {
+            let [agent_config, workspace_config] = capabilities else {
                 unreachable!("The request selects the agent and workspace")
             };
-            *agent = harness.agent_capabilities(agent.clone(), workspace as usize);
+            let address = |id| {
+                match agent_config.network() {
+                    Some(network) => network.addresses.get(&id).copied(),
+                    None => network_relay::address(id),
+                }
+                .ok_or(ReconfigureError::InvalidConfiguration)
+            };
+            address(agent as usize)?;
+            let exec_server = address(workspace as usize)?;
+
+            *agent_config =
+                harness.agent_capabilities(agent_config.clone(), workspace as usize, exec_server);
             *workspace_config = harness.workspace_capabilities(workspace_config.clone());
             Ok(())
         })
