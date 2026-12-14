@@ -3,9 +3,8 @@ use std::num::{NonZeroU16, NonZeroU32};
 
 use tempfile::TempDir;
 
-use super::QemuVm;
 use super::qmp::QueryStatus;
-use super::specification::{QemuSpecification, Resources};
+use super::{QemuSpecification, QemuVm, Resources};
 use ::domain::Domain;
 
 #[tokio::test]

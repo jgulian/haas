@@ -15,6 +15,7 @@ async fn a_booted_vm_says_it_runs_over_its_api() {
     let resources = Resources {
         cpus: NonZeroU16::MIN,
         memory_mib: NonZeroU32::new(1024).unwrap(),
+        disk_gib: NonZeroU32::MIN,
     };
     let specification = FirecrackerSpecification::new(testing::alpine_firecracker(), resources);
     let vm = FirecrackerVm::create(specification, scratch.path())
@@ -47,6 +48,7 @@ async fn a_second_checkpoint_saves_the_memory_as_a_layer_on_the_first() {
     let resources = Resources {
         cpus: NonZeroU16::MIN,
         memory_mib: NonZeroU32::new(1024).unwrap(),
+        disk_gib: NonZeroU32::MIN,
     };
     let specification = FirecrackerSpecification::new(testing::alpine_firecracker(), resources);
     let vm = FirecrackerVm::create(specification, scratch.path())

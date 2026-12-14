@@ -1,5 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,6 +28,24 @@ struct Listed {
 }
 
 impl Drive {
+    /// Copies the base image and grows the new disk and filesystem by
+    /// `extra_gib` GiB before first boot.
+    pub async fn from_image(
+        source: PathBuf,
+        target: PathBuf,
+        extra_gib: NonZeroU32,
+    ) -> Result<Drive, Fault> {
+        tokio::task::spawn_blocking(move || {
+            super::copy_file(&source, &target)?;
+            let drive = Drive::new(target);
+            drive.grow(u64::from(extra_gib.get()) << 30)?;
+
+            Ok(drive)
+        })
+        .await
+        .expect("Filling a disk doesn't panic")
+    }
+
     pub fn new(disk_file: PathBuf) -> Drive {
         Drive {
             debugfs: Debugfs { disk_file },
@@ -42,7 +61,8 @@ impl Drive {
         *self.online.lock().unwrap()
     }
 
-    pub fn grow(&self, extra_bytes: u64) -> Result<(), Fault> {
+    /// Extends the disk file and its ext4 filesystem together.
+    fn grow(&self, extra_bytes: u64) -> Result<(), Fault> {
         let disk_file = &self.debugfs.disk_file;
         let opened = fs::OpenOptions::new().write(true).open(disk_file);
         let grown = opened.and_then(|disk| disk.set_len(disk.metadata()?.len() + extra_bytes));

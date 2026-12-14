@@ -6,7 +6,6 @@ mod image;
 mod unix_socket;
 
 use std::fs::{File, OpenOptions};
-use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -22,6 +21,7 @@ use self::api::{Api, VmState};
 use self::image::Image;
 use self::unix_socket::UnixSocketListener;
 use disk::{Drive, SavedImage};
+pub use domain::Resources;
 use domain::shell::{ConsoleShell, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault};
 use file_store::FileStore;
@@ -103,15 +103,6 @@ impl FirecrackerSpecification {
     }
 }
 
-/// How large a Firecracker VM is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Resources {
-    /// How many virtual CPUs the VM has.
-    pub cpus: NonZeroU16,
-    /// How much memory the VM has, in mebibytes.
-    pub memory_mib: NonZeroU32,
-}
-
 impl FirecrackerState {
     fn running(&mut self) -> &mut RunningFirecracker {
         let FirecrackerState::Running(running) = self else {
@@ -126,17 +117,18 @@ impl Domain for FirecrackerVm {
     type Specification = FirecrackerSpecification;
     type State = FirecrackerCheckpointState;
 
-    /// A copy of the image's disk, not yet booted.
+    /// A fresh disk grown by [`Drive::from_image`], not yet booted.
     async fn create(
         specification: FirecrackerSpecification,
         directory: &Path,
     ) -> Result<FirecrackerVm, Fault> {
         let disk = directory.join(DISK);
-        let drive = Drive::new(disk.clone());
-        let (source, target) = (Image::open(&specification.image).rootfs, disk.clone());
-        tokio::task::spawn_blocking(move || disk::copy_file(&source, &target))
-            .await
-            .expect("Filling a disk doesn't panic")?;
+        let drive = Drive::from_image(
+            Image::open(&specification.image).rootfs,
+            disk.clone(),
+            specification.resources.disk_gib,
+        )
+        .await?;
 
         Ok(FirecrackerVm {
             drive,

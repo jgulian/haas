@@ -31,12 +31,8 @@ CONTEXT_WINDOW = 272_000
 VM_KINDS = ("firecracker", "qemu")
 """The kinds of VM a session's agent and workspace can run in."""
 
-VM_SIZE = {"cpus": 1, "memory_mib": 1024}
+VM_SIZE = {"cpus": 1, "memory_mib": 1024, "disk_gib": 1}
 """How large each session's agent and workspace VMs are, in either kind, so layouts compare."""
-
-QEMU_DISK_GIB = 1
-"""How much a QEMU VM's disk grows its image's by. A Firecracker VM's disk is its image's, as haas
-has no disk size for it."""
 
 
 def main() -> None:
@@ -100,10 +96,7 @@ def main() -> None:
 
 def vm_config(kind: str) -> dict:
     """The instance request for a `kind` VM of `VM_SIZE`."""
-    if kind == "qemu":
-        return {"Qemu": {"resources": {**VM_SIZE, "disk_gib": QEMU_DISK_GIB}}}
-
-    return {"Firecracker": {"resources": VM_SIZE}}
+    return {kind.capitalize(): {"resources": VM_SIZE}}
 
 
 def run(plan: Plan, harness_vm: str, workspace_vm: str) -> None:

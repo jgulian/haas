@@ -72,6 +72,7 @@ async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
     let resources = Resources {
         cpus: NonZeroU16::MIN,
         memory_mib: NonZeroU32::new(1024).unwrap(),
+        disk_gib: NonZeroU32::MIN,
     };
     let specification = FirecrackerSpecification::new(testing::alpine_firecracker(), resources);
     let machine = Arc::new(

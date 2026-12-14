@@ -126,6 +126,7 @@ fn firecracker_specification() -> FirecrackerSpecification {
     let resources = firecracker::Resources {
         cpus: NonZeroU16::MIN,
         memory_mib: NonZeroU32::new(1024).unwrap(),
+        disk_gib: NonZeroU32::MIN,
     };
 
     FirecrackerSpecification::new(testing::alpine_firecracker(), resources)

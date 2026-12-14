@@ -37,6 +37,7 @@ impl HarnessTestMachine {
         let resources = Resources {
             cpus: NonZeroU16::MIN,
             memory_mib: NonZeroU32::new(1024).unwrap(),
+            disk_gib: NonZeroU32::MIN,
         };
         let specification = FirecrackerSpecification::new(testing::alpine_firecracker(), resources);
         let machine = Arc::new(

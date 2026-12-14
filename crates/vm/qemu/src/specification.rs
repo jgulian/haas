@@ -1,9 +1,10 @@
 //! What a VM is given, as values saved with every save.
 
-use std::num::{NonZeroU16, NonZeroU32};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+use domain::Resources;
 
 /// What a VM is given. It's saved with every save.
 ///
@@ -32,16 +33,4 @@ impl QemuSpecification {
     pub(super) fn ram_bytes(&self) -> u64 {
         u64::from(self.resources.memory_mib.get()) * 1024 * 1024
     }
-
-    pub(super) fn disk_bytes(&self) -> u64 {
-        u64::from(self.resources.disk_gib.get()) * 1024 * 1024 * 1024
-    }
-}
-
-/// How large a VM is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Resources {
-    pub cpus: NonZeroU16,
-    pub memory_mib: NonZeroU32,
-    pub disk_gib: NonZeroU32,
 }

@@ -24,9 +24,10 @@ use tokio::sync::{Mutex, mpsc};
 use self::command::{CONSOLE_LOG, QEMU_LOG, QemuCommand};
 use self::qmp::{Cont, Qmp, QueryStatus, Quit, Stop};
 use self::ram::GuestRam;
-pub use self::specification::{QemuSpecification, Resources};
+pub use self::specification::QemuSpecification;
 use self::vsock::VsockListener;
 use ::disk::{Drive, SavedImage};
+pub use domain::Resources;
 use domain::shell::{ConsoleShell, GuestCommand, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault};
 use file_store::FileStore;
@@ -109,17 +110,12 @@ impl Domain for QemuVm {
     /// yet booted.
     async fn create(specification: QemuSpecification, directory: &Path) -> Result<QemuVm, Fault> {
         let disk = directory.join(DISK);
-        let drive = Drive::new(disk.clone());
-        let (source, target) = (specification.image.join(IMAGE_DISK), disk);
-        let extra_bytes = specification.disk_bytes();
-        let drive = tokio::task::spawn_blocking(move || {
-            ::disk::copy_file(&source, &target)?;
-            drive.grow(extra_bytes)?;
-
-            Ok::<Drive, Fault>(drive)
-        })
-        .await
-        .expect("Filling a disk doesn't panic")?;
+        let drive = Drive::from_image(
+            specification.image.join(IMAGE_DISK),
+            disk,
+            specification.resources.disk_gib,
+        )
+        .await?;
 
         Ok(QemuVm {
             drive,

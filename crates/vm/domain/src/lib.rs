@@ -4,16 +4,29 @@
 pub mod shell;
 
 use std::ffi::OsString;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, mpsc};
 
 use self::shell::GuestShell;
 use file_store::FileStore;
 use stream::Stream;
+
+/// How large a VM is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resources {
+    /// How many virtual CPUs the VM has.
+    pub cpus: NonZeroU16,
+    /// How much memory the VM has, in mebibytes.
+    pub memory_mib: NonZeroU32,
+    /// How many gibibytes to add to the base disk on first creation.
+    pub disk_gib: NonZeroU32,
+}
 
 pub trait Domain: Sized + Send + Sync + 'static {
     type Specification;

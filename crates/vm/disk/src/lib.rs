@@ -25,7 +25,7 @@ use domain::Fault;
 const CHUNK: usize = 1024 * 1024;
 
 /// Copies `source` into the new file `target`, keeping holes.
-pub fn copy_file(source: &Path, target: &Path) -> Result<(), Fault> {
+fn copy_file(source: &Path, target: &Path) -> Result<(), Fault> {
     let from = File::open(source).map_err(|_| Fault::Domain("copy: Opening the source failed"))?;
     let to =
         File::create_new(target).map_err(|_| Fault::Domain("copy: Making the target failed"))?;

@@ -60,7 +60,7 @@ def run_agent(
     )
     agent = haas.add_instance(
         session,
-        {"Firecracker": {"resources": {"cpus": 1, "memory_mib": 1024}}},
+        {"Firecracker": {"resources": {"cpus": 1, "memory_mib": 1024, "disk_gib": 1}}},
     )
     haas.configure_codex_harness(
         session,

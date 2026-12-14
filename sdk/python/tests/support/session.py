@@ -18,14 +18,9 @@ def start_session(
     workspace, and an agent instance whose model calls go to `model`, and unfreezes it. Returns the
     session's ID."""
     session = haas.create_session()
-    workspace = haas.add_instance(
-        session,
-        {"Qemu": {"resources": {"cpus": 1, "memory_mib": 1024, "disk_gib": 1}}},
-    )
-    agent = haas.add_instance(
-        session,
-        {"Firecracker": {"resources": {"cpus": 1, "memory_mib": 1024}}},
-    )
+    resources = {"cpus": 1, "memory_mib": 1024, "disk_gib": 1}
+    workspace = haas.add_instance(session, {"Qemu": {"resources": resources}})
+    agent = haas.add_instance(session, {"Firecracker": {"resources": resources}})
     haas.configure_codex_harness(
         session,
         agent,

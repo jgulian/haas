@@ -75,6 +75,7 @@ fn firecracker_vm_config() -> VmConfig {
         resources: firecracker::Resources {
             cpus: NonZeroU16::MIN,
             memory_mib: NonZeroU32::new(1024).unwrap(),
+            disk_gib: NonZeroU32::MIN,
         },
     }
 }

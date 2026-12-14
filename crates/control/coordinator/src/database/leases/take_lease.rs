@@ -89,7 +89,6 @@ mod tests {
     use std::path::PathBuf;
 
     use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
-    use qemu::Resources;
     use sqlx::PgPool;
 
     use crate::database::leases::{self, InstanceKind};
@@ -127,7 +126,7 @@ mod tests {
             &InstanceConfig {
                 vm: VmConfig::Qemu {
                     image: PathBuf::from("/images/alpine-qemu"),
-                    resources: Resources {
+                    resources: qemu::Resources {
                         cpus: NonZeroU16::new(4).unwrap(),
                         memory_mib: NonZeroU32::new(4096).unwrap(),
                         disk_gib: NonZeroU32::MIN,
@@ -185,6 +184,7 @@ mod tests {
                 resources: firecracker::Resources {
                     cpus: NonZeroU16::MIN,
                     memory_mib: NonZeroU32::new(1024).unwrap(),
+                    disk_gib: NonZeroU32::MIN,
                 },
             },
             capabilities: CapabilitiesConfig::default(),
