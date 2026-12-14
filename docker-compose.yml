@@ -16,13 +16,12 @@ services:
       postgres:
         condition: service_healthy
     command:
-      - --api
+      - api-and-worker
       - --api-address=0.0.0.0:8080
-      - --harness
-      - --harness-slots=4
-      - --workspaces
-      - --workspace-memory-gbs=8
-      - --workspace-cpus=4
+      - --firecracker-memory-gb=4
+      - --firecracker-cpus=4
+      - --qemu-memory-gb=8
+      - --qemu-cpus=4
     environment:
       HAAS_POSTGRES_URL: postgres://postgres:haas@postgres/postgres
       HAAS_TUNNEL_CERTIFICATE: /var/lib/haas/tunnel/certificate.pem

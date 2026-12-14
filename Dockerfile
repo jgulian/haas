@@ -26,6 +26,4 @@ RUN curl -sSfL https://github.com/firecracker-microvm/firecracker/releases/downl
 COPY --from=images /images /var/lib/haas/images
 COPY --from=haas /haas/target/release/haas /usr/local/bin/haas
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-ENV HAAS_HARNESS_IMAGE=/var/lib/haas/images/alpine-firecracker \
-    HAAS_WORKSPACE_IMAGE=/var/lib/haas/images/alpine-qemu
 ENTRYPOINT ["docker-entrypoint.sh"]
