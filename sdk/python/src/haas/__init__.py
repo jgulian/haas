@@ -28,6 +28,28 @@ class Client:
         response.raise_for_status()
         return response.json()["instance"]
 
+    def configure_network(
+        self,
+        session: int,
+        *,
+        haas_control: str,
+        prefix_length: int,
+        addresses: dict[int, str],
+    ) -> None:
+        """Sets the frozen session's IPv4 subnet from the HaaS Control address and prefix
+        length. `addresses` maps instance IDs to IPv4 addresses on that subnet. Omitted
+        instances have no address. Add at least one instance before configuring the network.
+        Once the session runs from a checkpoint, only the same settings can be applied."""
+        response = self._http.put(
+            f"/coordinator/sessions/{session}/network",
+            json={
+                "haas_control": haas_control,
+                "prefix_length": prefix_length,
+                "addresses": addresses,
+            },
+        )
+        response.raise_for_status()
+
     def configure_codex_harness(
         self, session: int, agent: int, workspace: int, harness: dict[str, Any]
     ) -> None:
