@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use instance_config::{CapabilitiesConfig, InstanceConfig};
 use sqlx::types::Json;
-use sqlx::{PgExecutor, PgPool, query, query_as};
+use sqlx::{PgExecutor, PgPool, query, query_as, query_scalar};
 
 /// Why instances' capabilities can't be reconfigured.
 #[derive(Debug, PartialEq, Eq)]
@@ -11,33 +11,34 @@ pub enum ReconfigureError {
     InstanceNotFound,
     /// An instance was listed more than once.
     InstanceRepeated,
+    /// The callback rejected the proposed configuration.
+    InvalidConfiguration,
+    /// The requested change is incompatible with a saved VM.
+    SavedConfiguration,
     /// The instances' session was Unfrozen, so its VMs may be on, either when
     /// the capabilities were read or when the new ones were to be stored.
     SessionUnfrozen,
-    /// An instance's configuration changed between the time it was read and the
-    /// time the new capabilities were to be stored.
+    /// The selected configurations, membership or checkpoint changed before storage.
     ConfigurationChanged,
 }
 
-/// Replaces the capabilities of `session`'s `instances` with what
-/// `reconfigure` makes of their current ones, both in the order of
-/// `instances`. The new capabilities are stored together or not at all, and
-/// only if the session is Frozen both before and after `reconfigure` runs and
-/// the configurations `reconfigure` was given are still the stored ones,
-/// so a reconfigure never overwrites another's change. No transaction is open
-/// while `reconfigure` runs.
-///
-/// `reconfigure` must be idempotent: given capabilities it returned, it returns
-/// them unchanged, so a request that is sent again leaves the configurations as
-/// they are.
-pub(crate) async fn reconfigure_instances<const N: usize>(
+/// Replaces capabilities together or not at all. The session must be frozen
+/// at both reads and the selected instances and checkpoint must be unchanged.
+/// `None` selects the entire session, including membership in that check.
+/// The callback must be idempotent and runs outside the transaction.
+pub(crate) async fn reconfigure_instances(
     pool: &PgPool,
     session: i64,
-    instances: [i64; N],
-    reconfigure: impl FnOnce([CapabilitiesConfig; N]) -> [CapabilitiesConfig; N],
+    instances: Option<&[u64]>,
+    reconfigure: impl FnOnce(&[u64], &mut [CapabilitiesConfig], bool) -> Result<(), ReconfigureError>,
 ) -> Result<(), ReconfigureError> {
     let given = frozen_instance_configs(pool, session, instances).await?;
-    let reconfigured = reconfigure(given.clone().map(|config| config.capabilities));
+    let (ids, configs, checkpoint) = &given;
+    let mut reconfigured: Vec<_> = configs
+        .iter()
+        .map(|config| config.capabilities.clone())
+        .collect();
+    reconfigure(ids, &mut reconfigured, checkpoint.is_some())?;
 
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
@@ -46,7 +47,21 @@ pub(crate) async fn reconfigure_instances<const N: usize>(
         return Err(ReconfigureError::ConfigurationChanged);
     }
 
-    for ((instance, config), capabilities) in instances.into_iter().zip(given).zip(reconfigured) {
+    if instances.is_none() {
+        // An add may have committed while the joined read waited for the
+        // session lock. Under that lock, a fresh count sees it.
+        let count: i64 = query_scalar("SELECT count(*) FROM instances WHERE session = $1")
+            .bind(session)
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
+        if count as usize != ids.len() {
+            return Err(ReconfigureError::ConfigurationChanged);
+        }
+    }
+
+    let (ids, configs, _) = given;
+    for ((instance, config), capabilities) in ids.into_iter().zip(configs).zip(reconfigured) {
         let config = InstanceConfig {
             vm: config.vm,
             capabilities,
@@ -54,7 +69,7 @@ pub(crate) async fn reconfigure_instances<const N: usize>(
 
         query("UPDATE instances SET config = $3 WHERE session = $1 AND id = $2")
             .bind(session)
-            .bind(instance)
+            .bind(instance as i64)
             .bind(Json(config))
             .execute(&mut *transaction)
             .await
@@ -66,51 +81,60 @@ pub(crate) async fn reconfigure_instances<const N: usize>(
     Ok(())
 }
 
-/// The stored configurations of `instances`, in their order, which are distinct
-/// instances of the Frozen `session`. The session and the instances stay locked
-/// until `executor`'s transaction ends, so inside one the session stays Frozen
-/// and the configurations stay the stored ones.
-async fn frozen_instance_configs<const N: usize>(
+/// Returns distinct IDs, their configurations and the checkpoint they run
+/// from. In a transaction the session and selected instances stay locked.
+async fn frozen_instance_configs(
     executor: impl PgExecutor<'_>,
     session: i64,
-    instances: [i64; N],
-) -> Result<[InstanceConfig; N], ReconfigureError> {
-    if HashSet::from(instances).len() != N {
+    instances: Option<&[u64]>,
+) -> Result<(Vec<u64>, Vec<InstanceConfig>, Option<i64>), ReconfigureError> {
+    if let Some(ids) = instances
+        && ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
         return Err(ReconfigureError::InstanceRepeated);
     }
 
-    let rows: Vec<(i64, bool, Json<InstanceConfig>)> = query_as(
-        "SELECT instance.id, session.frozen, instance.config
+    let rows: Vec<(i64, bool, Option<i64>, Json<InstanceConfig>)> = query_as(
+        "SELECT instance.id, session.frozen, session.checkpoint, instance.config
          FROM sessions AS session
          JOIN instances AS instance ON instance.session = session.id
-         WHERE session.id = $1 AND instance.id = ANY($2)
+         WHERE session.id = $1 AND ($2::bigint[] IS NULL OR instance.id = ANY($2))
          ORDER BY instance.id
          FOR UPDATE OF session, instance",
     )
     .bind(session)
-    .bind(instances.as_slice())
+    .bind(instances.map(|ids| ids.iter().map(|&id| id as i64).collect::<Vec<_>>()))
     .fetch_all(executor)
     .await
     .expect("Postgres is reachable");
 
-    if rows.len() != N {
+    if rows.is_empty() || instances.is_some_and(|ids| ids.len() != rows.len()) {
         return Err(ReconfigureError::InstanceNotFound);
     }
 
-    if rows.iter().any(|(_, frozen, _)| !frozen) {
+    if rows.iter().any(|(_, frozen, _, _)| !frozen) {
         return Err(ReconfigureError::SessionUnfrozen);
     }
 
-    let mut configs: HashMap<i64, InstanceConfig> = rows
+    let checkpoint = rows[0].2;
+    let ids = match instances {
+        Some(ids) => ids.to_vec(),
+        None => rows.iter().map(|row| row.0 as u64).collect(),
+    };
+    let mut configs: HashMap<u64, InstanceConfig> = rows
         .into_iter()
-        .map(|(instance, _, Json(config))| (instance, config))
+        .map(|(id, _, _, Json(config))| (id as u64, config))
+        .collect();
+    let ordered = ids
+        .iter()
+        .map(|id| {
+            configs
+                .remove(id)
+                .expect("Every distinct listed instance has a row")
+        })
         .collect();
 
-    Ok(instances.map(|instance| {
-        configs
-            .remove(&instance)
-            .expect("Every distinct listed instance has a row")
-    }))
+    Ok((ids, ordered, checkpoint))
 }
 
 #[cfg(test)]
@@ -150,14 +174,16 @@ mod tests {
         let instance = leases::add_instance(&pool, session, &config).await.unwrap();
 
         // Execution
-        let reconfigured =
-            super::reconfigure_instances(&pool, session, [instance], |[capabilities]| {
-                [CapabilitiesConfig {
-                    network_relay: Some(NetworkRelayConfig::default()),
-                    ..capabilities
-                }]
-            })
-            .await;
+        let reconfigured = super::reconfigure_instances(
+            &pool,
+            session,
+            Some(&[instance as u64]),
+            |_, capabilities, _| {
+                capabilities[0].network_relay = Some(NetworkRelayConfig::default());
+                Ok(())
+            },
+        )
+        .await;
 
         // Checks
         assert_eq!(reconfigured, Ok(()));

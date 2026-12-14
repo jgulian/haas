@@ -63,17 +63,20 @@ impl CoordinatorClient {
             .map(|instance| instance as u64)
     }
 
-    /// Replaces the capabilities of `session`'s `instances` with what
-    /// `reconfigure` makes of their current ones, under the guarantees of
-    /// [`leases::reconfigure_instances`].
-    pub async fn reconfigure_instances<const N: usize>(
+    /// Reconfigures the listed instances in request order, or every instance
+    /// in ID order for `None`. The callback gets the IDs, their capabilities
+    /// in the same order, and whether the session runs from a checkpoint.
+    /// See [`leases::reconfigure_instances`] for the atomicity guarantees.
+    pub async fn reconfigure_instances(
         &self,
         session: u64,
-        instances: [u64; N],
-        reconfigure: impl FnOnce([CapabilitiesConfig; N]) -> [CapabilitiesConfig; N],
+        instances: Option<&[u64]>,
+        reconfigure: impl FnOnce(
+            &[u64],
+            &mut [CapabilitiesConfig],
+            bool,
+        ) -> Result<(), ReconfigureError>,
     ) -> Result<(), ReconfigureError> {
-        let instances = instances.map(|instance| instance as i64);
-
         leases::reconfigure_instances(&self.pool, session as i64, instances, reconfigure).await
     }
 

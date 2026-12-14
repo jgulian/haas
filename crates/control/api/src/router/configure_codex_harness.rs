@@ -3,7 +3,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 
-use coordinator::{CoordinatorClient, ReconfigureError};
+use super::reconfigure_error_status;
+use coordinator::CoordinatorClient;
 use instance_config::CodexHarness;
 
 /// A request to give a session a Codex harness.
@@ -35,33 +36,18 @@ pub(super) async fn configure_codex_harness(
     }
 
     let reconfigured = coordinator
-        .reconfigure_instances(
-            session,
-            [agent, workspace],
-            |[agent_capabilities, workspace_capabilities]| {
-                [
-                    harness.agent_capabilities(agent_capabilities, workspace as usize),
-                    harness.workspace_capabilities(workspace_capabilities),
-                ]
-            },
-        )
+        .reconfigure_instances(session, Some(&[agent, workspace]), |_, capabilities, _| {
+            let [agent, workspace_config] = capabilities else {
+                unreachable!("The request selects the agent and workspace")
+            };
+            *agent = harness.agent_capabilities(agent.clone(), workspace as usize);
+            *workspace_config = harness.workspace_capabilities(workspace_config.clone());
+            Ok(())
+        })
         .await;
 
     match reconfigured {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(error) => reconfigure_error_status(error),
-    }
-}
-
-/// The status a reconfigure failing with `error` answers with: a 404 when an
-/// instance isn't there, a 400 when the instances are one instance, and a 409
-/// when their session is Unfrozen or a configuration changed underneath it.
-fn reconfigure_error_status(error: ReconfigureError) -> StatusCode {
-    match error {
-        ReconfigureError::InstanceNotFound => StatusCode::NOT_FOUND,
-        ReconfigureError::InstanceRepeated => StatusCode::BAD_REQUEST,
-        ReconfigureError::SessionUnfrozen | ReconfigureError::ConfigurationChanged => {
-            StatusCode::CONFLICT
-        }
     }
 }

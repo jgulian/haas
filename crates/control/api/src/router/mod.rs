@@ -15,7 +15,7 @@ use crate::VmImages;
 use add_instance::add_instance;
 use checkpoint_session::checkpoint_session;
 use configure_codex_harness::configure_codex_harness;
-use coordinator::{CoordinatorClient, SessionError};
+use coordinator::{CoordinatorClient, ReconfigureError, SessionError};
 use create_session::create_session;
 use delete_instance::delete_instance;
 use freeze_session::freeze_session;
@@ -68,5 +68,20 @@ fn session_error_status(error: SessionError) -> StatusCode {
         SessionError::NotFrozen | SessionError::NotUnfrozen | SessionError::Faulted => {
             StatusCode::CONFLICT
         }
+    }
+}
+
+/// The status a reconfigure failing with `error` answers with: a 404 when an
+/// instance isn't there, a 400 for invalid input, and a 409
+/// when their session is Unfrozen or a configuration changed underneath it.
+fn reconfigure_error_status(error: ReconfigureError) -> StatusCode {
+    match error {
+        ReconfigureError::InstanceNotFound => StatusCode::NOT_FOUND,
+        ReconfigureError::InstanceRepeated | ReconfigureError::InvalidConfiguration => {
+            StatusCode::BAD_REQUEST
+        }
+        ReconfigureError::SavedConfiguration
+        | ReconfigureError::SessionUnfrozen
+        | ReconfigureError::ConfigurationChanged => StatusCode::CONFLICT,
     }
 }
