@@ -12,9 +12,6 @@ from mcp.server.mcpserver import MCPServer
 
 ROOT = Path(__file__).parents[2]
 
-# The reference images `images/<name>/build.sh` builds, which have to be built before a test runs.
-IMAGES = ROOT / "target/images"
-
 
 @dataclass
 class Model:
@@ -59,21 +56,11 @@ def run_agent(
     session = haas.create_session()
     workspace = haas.add_instance(
         session,
-        {
-            "Qemu": {
-                "image": str(IMAGES / "alpine-qemu"),
-                "resources": {"cpus": 2, "memory_mib": 2048, "disk_gib": 4},
-            }
-        },
+        {"Qemu": {"resources": {"cpus": 2, "memory_mib": 2048, "disk_gib": 4}}},
     )
     agent = haas.add_instance(
         session,
-        {
-            "Firecracker": {
-                "image": str(IMAGES / "alpine-firecracker"),
-                "resources": {"cpus": 1, "memory_mib": 1024},
-            }
-        },
+        {"Firecracker": {"resources": {"cpus": 1, "memory_mib": 1024}}},
     )
     haas.configure_codex_harness(
         session,

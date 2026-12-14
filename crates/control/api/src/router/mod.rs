@@ -8,9 +8,10 @@ mod restore_session;
 mod unfreeze_session;
 
 use axum::http::StatusCode;
-use axum::{Router, routing};
+use axum::{Extension, Router, routing};
 use sqlx::PgPool;
 
+use crate::VmImages;
 use add_instance::add_instance;
 use checkpoint_session::checkpoint_session;
 use configure_codex_harness::configure_codex_harness;
@@ -23,7 +24,7 @@ use unfreeze_session::unfreeze_session;
 
 /// The API's routes: `coordinator`'s calls under `/coordinator`, and the
 /// harness's routes over `pool` ([`harness::router`]) under `/harness`.
-pub async fn router(coordinator: CoordinatorClient, pool: PgPool) -> Router {
+pub async fn router(coordinator: CoordinatorClient, pool: PgPool, images: VmImages) -> Router {
     let coordinator_routes = Router::new()
         .route("/sessions", routing::post(create_session))
         .route("/sessions/{session}/freeze", routing::post(freeze_session))
@@ -39,7 +40,10 @@ pub async fn router(coordinator: CoordinatorClient, pool: PgPool) -> Router {
             "/sessions/{session}/restore",
             routing::post(restore_session),
         )
-        .route("/sessions/{session}/instances", routing::post(add_instance))
+        .route(
+            "/sessions/{session}/instances",
+            routing::post(add_instance).layer(Extension(images)),
+        )
         .route(
             "/sessions/{session}/instances/{instance}",
             routing::delete(delete_instance),

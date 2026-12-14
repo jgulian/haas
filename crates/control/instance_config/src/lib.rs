@@ -1,4 +1,6 @@
 mod codex_harness;
+#[cfg(test)]
+mod tests;
 
 use std::path::PathBuf;
 
@@ -18,6 +20,14 @@ pub use codex_harness::CodexHarness;
 pub struct InstanceConfig {
     pub vm: VmConfig,
     pub capabilities: CapabilitiesConfig,
+}
+
+/// The backend and resources a client requests for a new instance.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum VmRequest {
+    Qemu { resources: qemu::Resources },
+    Firecracker { resources: firecracker::Resources },
 }
 
 /// Which VM backend an instance runs and the arguments needed to construct its

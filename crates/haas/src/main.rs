@@ -73,6 +73,9 @@ struct ApiConfig {
     /// The address the API listens on. With port 0, it listens on a free port.
     #[arg(id = "api_address", long = "api-address", value_name = "ADDRESS")]
     address: SocketAddr,
+    /// The images assigned to new instances.
+    #[command(flatten)]
+    images: api::VmImages,
 }
 
 impl ApiConfig {
@@ -82,7 +85,7 @@ impl ApiConfig {
     /// returns, which [`axum::serve`] guarantees.
     async fn serve(&self, pool: &PgPool) {
         let coordinator = CoordinatorClient::new(pool.clone()).await;
-        let router = api::router(coordinator, pool.clone()).await;
+        let router = api::router(coordinator, pool.clone(), self.images.clone()).await;
         let listener = TcpListener::bind(self.address)
             .await
             .expect("The API's address is free");

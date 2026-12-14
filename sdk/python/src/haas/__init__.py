@@ -20,7 +20,7 @@ class Client:
         return response.json()["session"]
 
     def add_instance(self, session: int, vm: dict[str, Any]) -> int:
-        """Adds an instance running `vm`, the API's `VmConfig` JSON, to the frozen `session`.
+        """Adds an instance to the frozen `session`. `vm` specifies its backend and resources.
         Returns the instance's ID, which is unique only within `session`."""
         response = self._http.post(
             f"/coordinator/sessions/{session}/instances", json=vm

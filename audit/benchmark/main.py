@@ -3,8 +3,7 @@ from `--plan` or generated from the plan options. Each tenant starts a session a
 conversation, sending each message once the agent has answered the last, and sessions are forked
 where the plan says. A session is frozen once its conversation ends, which frees its worker's room
 for the next. The agents call the benchmark's own model at 127.0.0.1, which answers as the plan
-says. The sessions' VMs run the reference images, which `images/<name>/build.sh` builds in
-`target/images/<name>`."""
+says."""
 
 import argparse
 import json
@@ -28,9 +27,6 @@ MODEL = "open-test-model"
 """The model name Codex is started with. The benchmark's own model answers whatever it's called."""
 
 CONTEXT_WINDOW = 272_000
-
-IMAGES = Path(__file__).parents[2] / "target/images"
-"""Where the reference images are built."""
 
 VM_KINDS = ("firecracker", "qemu")
 """The kinds of VM a session's agent and workspace can run in."""
@@ -103,18 +99,11 @@ def main() -> None:
 
 
 def vm_config(kind: str) -> dict:
-    """The API's `VmConfig` JSON for a `kind` VM of `VM_SIZE` that runs `kind`'s reference
-    image."""
+    """The instance request for a `kind` VM of `VM_SIZE`."""
     if kind == "qemu":
-        resources = {**VM_SIZE, "disk_gib": QEMU_DISK_GIB}
-        return {"Qemu": {"image": str(IMAGES / "alpine-qemu"), "resources": resources}}
+        return {"Qemu": {"resources": {**VM_SIZE, "disk_gib": QEMU_DISK_GIB}}}
 
-    return {
-        "Firecracker": {
-            "image": str(IMAGES / "alpine-firecracker"),
-            "resources": VM_SIZE,
-        }
-    }
+    return {"Firecracker": {"resources": VM_SIZE}}
 
 
 def run(plan: Plan, harness_vm: str, workspace_vm: str) -> None:

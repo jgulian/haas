@@ -1,11 +1,12 @@
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::{Extension, Json};
 use serde::Serialize;
 
 use super::session_error_status;
+use crate::VmImages;
 use coordinator::CoordinatorClient;
-use instance_config::VmConfig;
+use instance_config::VmRequest;
 
 /// The answer to an add-instance request.
 #[derive(Serialize)]
@@ -20,10 +21,11 @@ pub(super) struct AddInstanceResponse {
 pub(super) async fn add_instance(
     State(coordinator): State<CoordinatorClient>,
     Path(session): Path<u64>,
-    Json(vm): Json<VmConfig>,
+    Extension(images): Extension<VmImages>,
+    Json(vm): Json<VmRequest>,
 ) -> Result<(StatusCode, Json<AddInstanceResponse>), StatusCode> {
     let instance = coordinator
-        .add_instance(session, vm)
+        .add_instance(session, images.configure(vm))
         .await
         .map_err(session_error_status)?;
 

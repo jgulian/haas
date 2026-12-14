@@ -4,7 +4,6 @@ import base64
 from collections.abc import Mapping
 
 from haas import Client
-from support.haas_server import image
 from support.model_server import ModelServer
 
 
@@ -21,21 +20,11 @@ def start_session(
     session = haas.create_session()
     workspace = haas.add_instance(
         session,
-        {
-            "Qemu": {
-                "image": str(image("alpine-qemu")),
-                "resources": {"cpus": 1, "memory_mib": 1024, "disk_gib": 1},
-            }
-        },
+        {"Qemu": {"resources": {"cpus": 1, "memory_mib": 1024, "disk_gib": 1}}},
     )
     agent = haas.add_instance(
         session,
-        {
-            "Firecracker": {
-                "image": str(image("alpine-firecracker")),
-                "resources": {"cpus": 1, "memory_mib": 1024},
-            }
-        },
+        {"Firecracker": {"resources": {"cpus": 1, "memory_mib": 1024}}},
     )
     haas.configure_codex_harness(
         session,

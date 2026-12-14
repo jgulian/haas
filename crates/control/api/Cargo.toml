@@ -8,6 +8,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+clap.workspace = true
 coordinator.workspace = true
 harness.workspace = true
 instance_config.workspace = true
