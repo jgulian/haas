@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::future::poll_fn;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -244,14 +244,19 @@ impl Shared {
                 RequestedHost::NeedsMore | RequestedHost::Unnamed => return None,
             }
         };
-        if !self.config.allows(&host) {
+        if !matches!(port, 80 | 443) || !self.config.allows(&host) {
             return None;
         }
 
-        // TODO: Refuse the worker itself and the network it is on, whatever
-        // `host` resolves to. For now an allowed host is dialed wherever it
-        // resolves to.
-        let mut outside = TcpStream::connect((host.as_str(), port)).await.ok()?;
+        // TODO: Also exclude public IPs belonging to the worker or its LAN.
+        // Dial the checked addresses directly. Resolving the name a second
+        // time could otherwise give us a private address.
+        let addresses: Vec<_> = dns::resolve(&host)
+            .await?
+            .into_iter()
+            .map(|ip| SocketAddr::from((ip, port)))
+            .collect();
+        let mut outside = TcpStream::connect(addresses.as_slice()).await.ok()?;
         outside.write_all(&first_bytes).await.ok()?;
 
         Some(outside)

@@ -71,12 +71,13 @@ pub(crate) async fn answer(query: &[u8], config: &NetworkRelayConfig) -> Option<
     Some(answer)
 }
 
-/// The IPv4 addresses the worker's resolver gives for `name`, at most
+/// The public IPv4 addresses the worker's resolver gives for `name`, at most
 /// [`MOST_ADDRESSES`], or `None` if the resolver fails.
-async fn resolve(name: &str) -> Option<Vec<Ipv4Addr>> {
+pub(crate) async fn resolve(name: &str) -> Option<Vec<Ipv4Addr>> {
     let mut addresses = Vec::new();
     for address in tokio::net::lookup_host((name, 0)).await.ok()? {
         if let IpAddr::V4(address) = address.ip()
+            && public(address)
             && !addresses.contains(&address)
         {
             addresses.push(address);
@@ -85,4 +86,44 @@ async fn resolve(name: &str) -> Option<Vec<Ipv4Addr>> {
     addresses.truncate(MOST_ADDRESSES);
 
     Some(addresses)
+}
+
+/// Excludes multicast, reserved and non-public special-purpose destinations.
+/// See <https://www.iana.org/assignments/iana-ipv4-special-registry/>.
+fn public(address: Ipv4Addr) -> bool {
+    !address.is_private()
+        && !address.is_loopback()
+        && !address.is_link_local()
+        && !address.is_documentation()
+        && !matches!(
+            address.octets(),
+            [0 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [192, 0, 0, _]
+                | [192, 88, 99, _]
+                | [198, 18..=19, ..]
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_public_unicast_addresses_can_be_dialed() {
+        for address in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(!super::public(address.parse().unwrap()), "{address}");
+        }
+        assert!(super::public([1, 1, 1, 1].into()));
+    }
 }

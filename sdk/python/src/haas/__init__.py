@@ -50,6 +50,18 @@ class Client:
         )
         response.raise_for_status()
 
+    def configure_allowed_hosts(
+        self, session: int, instance: int, hosts: list[str]
+    ) -> None:
+        """Replaces the exact public hostnames `instance` may reach over HTTP, HTTPS and
+        DNS. An empty list disables outbound access, the default. Configure this while
+        the session is frozen and before it runs from a checkpoint."""
+        response = self._http.put(
+            f"/coordinator/sessions/{session}/instances/{instance}/allowed_hosts",
+            json=hosts,
+        )
+        response.raise_for_status()
+
     def configure_codex_harness(
         self, session: int, agent: int, workspace: int, harness: dict[str, Any]
     ) -> None:

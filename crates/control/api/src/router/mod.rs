@@ -1,5 +1,6 @@
 mod add_instance;
 mod checkpoint_session;
+mod configure_allowed_hosts;
 mod configure_codex_harness;
 mod configure_network;
 mod create_session;
@@ -15,6 +16,7 @@ use sqlx::PgPool;
 use crate::VmImages;
 use add_instance::add_instance;
 use checkpoint_session::checkpoint_session;
+use configure_allowed_hosts::configure_allowed_hosts;
 use configure_codex_harness::configure_codex_harness;
 use configure_network::configure_network;
 use coordinator::{CoordinatorClient, ReconfigureError, SessionError};
@@ -53,6 +55,10 @@ pub async fn router(coordinator: CoordinatorClient, pool: PgPool, images: VmImag
         .route(
             "/sessions/{session}/instances/{instance}",
             routing::delete(delete_instance),
+        )
+        .route(
+            "/sessions/{session}/instances/{instance}/allowed_hosts",
+            routing::put(configure_allowed_hosts),
         )
         .route(
             "/sessions/{session}/instances/{instance}/codex_harness",
