@@ -358,6 +358,7 @@ async fn a_guest_reaches_only_the_hosts_on_its_allow_list<D: Domain>(
         .add_capability::<NetworkRelay>(
             NetworkRelayConfig {
                 allowed_hosts: vec!["example.com".to_owned()],
+                ..NetworkRelayConfig::default()
             }
             .into(),
         )

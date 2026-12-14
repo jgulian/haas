@@ -23,8 +23,7 @@ use crate::requested_host::RequestedHost;
 use crate::{NetworkRelayConfig, dns};
 use machine::Control;
 
-/// The gateway's address, outside the session's network, which the guest
-/// sends DNS queries to.
+/// The default gateway address for sessions without explicit assignments.
 pub(crate) const ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
 const DNS_PORT: u16 = 53;
 /// The MTU of the guest's tun interface, Linux's default, which
@@ -43,7 +42,7 @@ const MOST_FIRST_BYTES: usize = 5 + 16 * 1024;
 /// allows out from the worker. Its own TCP/IP stack (smoltcp) ends each TCP
 /// connection the guest opens, and the worker dials the host the connection
 /// asks for and copies bytes between the two ([`Shared::carry`]). It answers
-/// DNS queries to [`ADDRESS`] from the worker's resolver ([`dns::answer`]).
+/// DNS queries to HaaS Control from the worker's resolver ([`dns::answer`]).
 /// Everything else is dropped.
 ///
 /// Nothing of it is saved, so a connection open at a checkpoint is reset
@@ -102,8 +101,8 @@ impl Gateway {
     /// configures.
     pub(crate) fn start(control: &Control, config: NetworkRelayConfig) -> Gateway {
         let shared = Arc::new(Shared {
+            stack: Mutex::new(Stack::new(config.haas_control())),
             config,
-            stack: Mutex::new(Stack::new()),
             changed: Notify::new(),
         });
         let driver = tokio::spawn(Arc::clone(&shared).drive(control.clone()));
@@ -130,7 +129,8 @@ impl Gateway {
                 let Ok(udp) = UdpPacket::new_checked(ip.payload()) else {
                     return;
                 };
-                if ip.dst_addr() == ADDRESS && udp.dst_port() == DNS_PORT {
+                if ip.dst_addr() == self.shared.config.haas_control() && udp.dst_port() == DNS_PORT
+                {
                     let guest = SocketAddrV4::new(ip.src_addr(), udp.src_port());
                     self.answer_dns(udp.payload().to_vec(), guest, control);
                 }
@@ -170,14 +170,14 @@ impl Gateway {
         self.shared.changed.notify_one();
     }
 
-    /// Answers `query`, a DNS query `guest` sent to [`ADDRESS`], once the
+    /// Answers `query`, a DNS query `guest` sent to HaaS Control, once the
     /// worker's resolver has.
     fn answer_dns(&self, query: Vec<u8>, guest: SocketAddrV4, control: &Control) {
         let control = control.clone();
         let shared = Arc::clone(&self.shared);
         self.shared.stack.lock().unwrap().tasks.spawn(async move {
             if let Some(answer) = dns::answer(&query, &shared.config).await {
-                let gateway = SocketAddrV4::new(ADDRESS, DNS_PORT);
+                let gateway = SocketAddrV4::new(shared.config.haas_control(), DNS_PORT);
                 write_to_guest(&control, udp_packet(gateway, guest, &answer));
             }
         });
@@ -385,7 +385,7 @@ impl Shared {
 
 impl Stack {
     /// A stack with no sockets, which takes every packet the guest sends it.
-    fn new() -> Stack {
+    fn new(address: Ipv4Addr) -> Stack {
         let mut device = Queues::default();
         let mut interface = Interface::new(
             Config::new(HardwareAddress::Ip),
@@ -394,14 +394,14 @@ impl Stack {
         );
         interface.update_ip_addrs(|addresses| {
             addresses
-                .push(IpCidr::new(IpAddress::Ipv4(ADDRESS), 32))
+                .push(IpCidr::new(IpAddress::Ipv4(address), 32))
                 .expect("A new interface has room for an address");
         });
         // With a route to everything and any address its own, it takes every
         // packet and answers the guest from each packet's destination.
         interface
             .routes_mut()
-            .add_default_ipv4_route(ADDRESS)
+            .add_default_ipv4_route(address)
             .expect("A new interface has room for a route");
         interface.set_any_ip(true);
 

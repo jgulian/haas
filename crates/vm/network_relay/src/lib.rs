@@ -14,4 +14,4 @@ mod session_network;
 
 pub use self::capability::NetworkRelay;
 pub use self::config::NetworkRelayConfig;
-pub use self::session_network::address;
+pub use self::session_network::{SessionNetwork, address};

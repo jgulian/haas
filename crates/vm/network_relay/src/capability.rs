@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use rmpv::Value;
 
 use crate::config::NetworkRelayConfig;
-use crate::gateway::{self, Gateway};
-use crate::session_network::{self, NextHop, PREFIX_LENGTH};
+use crate::gateway::Gateway;
+use crate::session_network::NextHop;
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault, PROGRAMS};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
@@ -19,7 +19,7 @@ const INTERFACE: &str = "haas0";
 
 /// Forwards IPv4 packets between the guest's tun interface, over the
 /// `interface` channel, and the relays of the instances whose addresses on the
-/// session's network ([`session_network::address`]) are their destinations.
+/// session's network are their destinations.
 /// Between relays a packet is a msgpack binary value. It keeps no state of its
 /// own for the interface: the interface is in the VM, and packets on their way
 /// are in the machine's channel and capability messages, which
@@ -52,14 +52,12 @@ impl NetworkRelay {
     /// address only brings it up.
     fn configure_interface(&self) -> GuestCommand {
         let mut command = format!("ip link set {INTERFACE} up");
-        if let Some(address) = session_network::address(self.control.instance().id) {
-            command.push_str(&format!(
-                " && ip address add {address}/{PREFIX_LENGTH} dev {INTERFACE}"
-            ));
+        if let Some(address) = self.config.interface(self.control.instance().id) {
+            command.push_str(&format!(" && ip address add {address} dev {INTERFACE}"));
             if self.config.outbound() {
                 command.push_str(&format!(
                     " && ip route add default dev {INTERFACE} && echo 'nameserver {}' > /etc/resolv.conf",
-                    gateway::ADDRESS
+                    self.config.haas_control()
                 ));
             }
         }
@@ -68,7 +66,7 @@ impl NetworkRelay {
     }
 
     /// Sends `message`, a packet the guest wrote to its tun interface, where
-    /// [`session_network::next_hop`] says: to the relay of the instance it
+    /// [`NetworkRelayConfig::next_hop`] says: to the relay of the instance it
     /// gives, or with outbound on, outside to the gateway. A packet that goes
     /// nowhere is dropped, as a network drops what it can't deliver.
     fn forward_packet(&self, message: Value) -> Result<(), Fault> {
@@ -77,21 +75,18 @@ impl NetworkRelay {
                 "network: An interface message that isn't a packet",
             ));
         };
-        match session_network::next_hop(self.control.instance().id, &packet) {
+        match self.config.next_hop(self.control.instance().id, &packet) {
             Some(NextHop::Instance(owner)) => {
-                // TODO: Check the config for whether `owner` is an instance this
-                // one can send to. Right now a packet can be sent to an instance
-                // that doesn't exist, which is a bug.
                 self.control.send_message(
                     MessageTarget::Capability(NetworkRelay::address(owner)),
                     Value::Binary(packet),
                 );
             }
-            Some(NextHop::Outside) if self.config.outbound() => self
+            Some(NextHop::Gateway) if self.config.outbound() => self
                 .gateway
                 .get_or_init(|| Gateway::start(&self.control, self.config.clone()))
                 .receive(packet, &self.control),
-            Some(NextHop::Outside) | None => {}
+            Some(NextHop::Gateway) | None => {}
         }
 
         Ok(())
@@ -109,8 +104,13 @@ pub(crate) fn write_to_guest(control: &Control, packet: Vec<u8>) {
 #[async_trait]
 impl Capability for NetworkRelay {
     fn load(state: Value, control: Control) -> Self {
+        let config = NetworkRelayConfig::from(state);
+        if let Some(network) = &config.network {
+            network.check();
+        }
+
         NetworkRelay {
-            config: NetworkRelayConfig::from(state),
+            config,
             control,
             gateway: OnceLock::new(),
         }
