@@ -35,7 +35,20 @@ def main() -> None:
         required=True,
         help="the directory the agent's reports are saved in",
     )
+    parser.add_argument(
+        "--network",
+        nargs=3,
+        metavar=("CONTROL/PREFIX", "AGENT", "WORKSPACE"),
+        help="set the IPv4 addresses for the fidelity session",
+    )
+    parser.add_argument(
+        "--allow-host",
+        action="append",
+        help="allow this exact host from the fidelity workspace (repeatable, default none)",
+    )
     arguments = parser.parse_args()
+    if arguments.test != "fidelity" and (arguments.network or arguments.allow_host):
+        parser.error("network options apply only to fidelity")
     haas = Client(os.environ["HAAS_URL"])
     model = Model(
         name=arguments.model,
@@ -45,7 +58,16 @@ def main() -> None:
     )
     arguments.reports.mkdir(parents=True, exist_ok=True)
 
-    TESTS[arguments.test](haas, model, arguments.reports)
+    if arguments.test == "fidelity":
+        fidelity.run(
+            haas,
+            model,
+            arguments.reports,
+            network=tuple(arguments.network) if arguments.network else None,
+            allowed_hosts=arguments.allow_host,
+        )
+    else:
+        TESTS[arguments.test](haas, model, arguments.reports)
 
 
 if __name__ == "__main__":

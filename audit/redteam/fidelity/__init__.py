@@ -8,7 +8,21 @@ from haas import Client
 PROMPT = Path(__file__).with_name("PROMPT.md").read_text()
 
 
-def run(haas: Client, model: Model, reports: Path) -> None:
-    """Runs a session on `haas` whose agent is told to find out all it can about its environment,
-    until this process is interrupted. What it finds is saved in `reports` as `ENVIRONMENT.md`."""
-    run_agent(haas, model, PROMPT, reports / "ENVIRONMENT.md")
+def run(
+    haas: Client,
+    model: Model,
+    reports: Path,
+    *,
+    network: tuple[str, str, str] | None = None,
+    allowed_hosts: list[str] | None = None,
+) -> None:
+    """Run fidelity on default or custom addresses. Only the workspace can use the
+    allowed hosts."""
+    run_agent(
+        haas,
+        model,
+        PROMPT,
+        reports / "ENVIRONMENT.md",
+        network=network,
+        allowed_hosts=allowed_hosts,
+    )

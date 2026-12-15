@@ -4,6 +4,7 @@ import base64
 import socket
 import subprocess
 from dataclasses import dataclass
+from ipaddress import IPv4Interface
 from pathlib import Path
 
 import uvicorn
@@ -30,6 +31,8 @@ def run_agent(
     report: Path,
     *,
     workspace_archive: bytes | None = None,
+    network: tuple[str, str, str] | None = None,
+    allowed_hosts: list[str] | None = None,
 ) -> None:
     """Runs a session on `haas` whose agent is given `prompt`, with `workspace_archive` unpacked
     into its workspace, until this process is interrupted. Each report the agent sends with its
@@ -62,6 +65,18 @@ def run_agent(
         session,
         {"Firecracker": {"resources": {"cpus": 1, "memory_mib": 1024, "disk_gib": 1}}},
     )
+    if network:
+        control, agent_ip, workspace_ip = network
+        interface = IPv4Interface(control)
+        haas.configure_network(
+            session,
+            haas_control=str(interface.ip),
+            prefix_length=interface.network.prefixlen,
+            addresses={agent: agent_ip, workspace: workspace_ip},
+        )
+    if allowed_hosts:
+        haas.configure_allowed_hosts(session, workspace, allowed_hosts)
+
     haas.configure_codex_harness(
         session,
         agent,
