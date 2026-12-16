@@ -133,6 +133,18 @@ impl<D: Domain> Machine<D> {
         })
     }
 
+    /// Copies the host file `source` to `path` on the drive of this created VM,
+    /// which hasn't booted yet, as [`DomainDrive::write_file`] does.
+    pub async fn write_file(&self, path: &Path, source: &Path) -> Result<(), DriveError> {
+        self.state()
+            .lock()
+            .await
+            .vm
+            .drive()
+            .expect("A created VM's drive is offline")
+            .write_file(path, source)
+    }
+
     /// Registers capability `C` on this machine, loading it from `state` and
     /// preparing it on a created VM or loading its saved state on a
     /// restored VM. Each capability name may be added once.

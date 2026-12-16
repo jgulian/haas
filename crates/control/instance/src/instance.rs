@@ -1,7 +1,7 @@
-use std::path::Path;
 #[cfg(feature = "testing")]
 use std::sync::Arc;
 
+use rmpv::Value;
 use tempfile::{TempDir, TempPath};
 use tokio::sync::oneshot;
 
@@ -37,7 +37,10 @@ pub struct Instance {
 
 impl Instance {
     /// Creates `instance` for `config` with all configured capabilities
-    /// prepared, starting in [`LifecycleState::Shutdown`].
+    /// prepared, starting in [`LifecycleState::Shutdown`]. The workspace
+    /// archive of its exec server, if it has one, is fetched from `file_store`
+    /// and staged by [`ExecServer::stage_workspace_archive`]; an upload that
+    /// isn't there any more is a fault.
     pub async fn create(
         instance: SessionInstance,
         config: InstanceConfig,
@@ -65,7 +68,10 @@ impl Instance {
                 let specification = QemuSpecification::new(image.clone(), *resources);
                 let machine =
                     Machine::<QemuVm>::create(instance, specification, directory.path()).await?;
-                add_capabilities(&machine, &config.capabilities, archive.as_deref()).await?;
+                if let Some(archive) = &archive {
+                    ExecServer::stage_workspace_archive(&machine, archive).await?;
+                }
+                add_capabilities(&machine, &config.capabilities).await?;
 
                 InstanceMachine::Qemu(machine)
             }
@@ -74,7 +80,10 @@ impl Instance {
                 let machine =
                     Machine::<FirecrackerVm>::create(instance, specification, directory.path())
                         .await?;
-                add_capabilities(&machine, &config.capabilities, archive.as_deref()).await?;
+                if let Some(archive) = &archive {
+                    ExecServer::stage_workspace_archive(&machine, archive).await?;
+                }
+                add_capabilities(&machine, &config.capabilities).await?;
 
                 InstanceMachine::Firecracker(machine)
             }
@@ -113,7 +122,7 @@ impl Instance {
                     directory.path(),
                 )
                 .await?;
-                add_capabilities(&machine, &config.capabilities, None).await?;
+                add_capabilities(&machine, &config.capabilities).await?;
 
                 InstanceMachine::Qemu(machine)
             }
@@ -131,7 +140,7 @@ impl Instance {
                     directory.path(),
                 )
                 .await?;
-                add_capabilities(&machine, &config.capabilities, None).await?;
+                add_capabilities(&machine, &config.capabilities).await?;
 
                 InstanceMachine::Firecracker(machine)
             }
@@ -334,7 +343,6 @@ async fn run_machine<D: Domain>(
 async fn add_capabilities<D: Domain>(
     machine: &Machine<D>,
     capabilities: &CapabilitiesConfig,
-    archive: Option<&Path>,
 ) -> Result<(), Fault> {
     machine
         .add_capability::<GuestTools>(GuestToolsConfig.into())
@@ -358,9 +366,7 @@ async fn add_capabilities<D: Domain>(
             .await?;
     }
     if capabilities.codex_exec_server.is_some() {
-        machine
-            .add_capability::<ExecServer>(ExecServer::initial_state(archive))
-            .await?;
+        machine.add_capability::<ExecServer>(Value::Nil).await?;
     }
     #[cfg(feature = "testing")]
     if let Some(config) = &capabilities.testing {
