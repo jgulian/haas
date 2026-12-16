@@ -18,6 +18,9 @@ use uuid::Uuid;
 
 use super::{FileStore, StoreFault};
 
+/// The most bytes one upload holds, 1 GiB.
+const UPLOAD_LIMIT: u64 = 1024 * 1024 * 1024;
+
 /// The opaque identifier returned by a successful upload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -55,6 +58,8 @@ struct UploadResponse {
 
 /// Streams the raw body to a temporary file, publishing it only once the
 /// whole request has arrived. Dropping the temporary path always removes it.
+/// A body past [`UPLOAD_LIMIT`] is a 413 as soon as it goes past it, and
+/// nothing of it is published.
 async fn upload<F: FileStore>(
     State(store): State<Arc<F>>,
     body: Body,
@@ -64,8 +69,14 @@ async fn upload<F: FileStore>(
         .into_parts();
     let mut file = File::from_std(file);
     let mut chunks = body.into_data_stream();
+    let mut received = 0;
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
+        received += chunk.len() as u64;
+        if received > UPLOAD_LIMIT {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
         file.write_all(&chunk)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
