@@ -40,6 +40,11 @@ impl UploadId {
     ) -> Result<(), StoreFault> {
         store.fetch(&self.key(), to).await
     }
+
+    /// Whether `store` holds this upload: false for a deleted or unknown ID.
+    pub async fn exists(self, store: &impl FileStore) -> Result<bool, StoreFault> {
+        store.contains(&self.key()).await
+    }
 }
 
 /// Routes for creating and deleting uploads in `store`.

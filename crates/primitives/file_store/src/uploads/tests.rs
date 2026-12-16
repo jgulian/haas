@@ -39,3 +39,13 @@ async fn an_upload_stores_the_exact_request_body_until_deleted_by_id() {
     assert!(!store.contains(&upload.key()).await.unwrap());
     server.abort();
 }
+
+#[tokio::test]
+async fn an_upload_nobody_made_does_not_exist() {
+    let scratch = testing::scratch();
+    let store = LocalFileStore::open(scratch.path().join("store"));
+    let upload: UploadId =
+        serde_json::from_str(r#""6955c45d-b19d-4b7c-93a7-f4f044cf60c5""#).unwrap();
+
+    assert!(!upload.exists(&store).await.unwrap());
+}
