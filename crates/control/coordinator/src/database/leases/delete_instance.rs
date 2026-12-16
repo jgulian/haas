@@ -5,14 +5,16 @@ use sqlx::{PgPool, query, query_as, query_scalar};
 
 use super::SessionError;
 
+/// Deletes `instance` from its Frozen session. A session with a fault keeps
+/// its instances.
 pub(crate) async fn delete_instance(
     pool: &PgPool,
     instance: SessionInstance,
 ) -> Result<(), SessionError> {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
-    let state: Option<(bool, bool)> = query_as(
-        "SELECT session.frozen, session.checkpoint IS NOT NULL
+    let state: Option<(bool, bool, bool)> = query_as(
+        "SELECT session.frozen, session.checkpoint IS NOT NULL, session.fault IS NOT NULL
          FROM sessions AS session
          JOIN instances AS instance ON instance.session = session.id
          WHERE session.id = $1 AND instance.id = $2
@@ -24,9 +26,12 @@ pub(crate) async fn delete_instance(
     .await
     .expect("Postgres is reachable");
 
-    let (frozen, saved) = state.ok_or(SessionError::NotFound)?;
+    let (frozen, saved, faulted) = state.ok_or(SessionError::NotFound)?;
     if !frozen {
         return Err(SessionError::NotFrozen);
+    }
+    if faulted {
+        return Err(SessionError::Faulted);
     }
 
     let deleted: Option<Json<InstanceConfig>> =

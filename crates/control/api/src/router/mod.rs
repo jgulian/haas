@@ -97,7 +97,8 @@ fn session_error_status(error: SessionError) -> StatusCode {
 
 /// The status a reconfigure failing with `error` answers with: a 404 when an
 /// instance isn't there, a 400 for invalid input, and a 409
-/// when their session is Unfrozen or a configuration changed underneath it.
+/// when their session is Unfrozen or has a fault, or a configuration changed
+/// underneath it.
 fn reconfigure_error_status(error: ReconfigureError) -> StatusCode {
     match error {
         ReconfigureError::InstanceNotFound => StatusCode::NOT_FOUND,
@@ -106,6 +107,7 @@ fn reconfigure_error_status(error: ReconfigureError) -> StatusCode {
         }
         ReconfigureError::SavedConfiguration
         | ReconfigureError::SessionUnfrozen
+        | ReconfigureError::SessionFaulted
         | ReconfigureError::ConfigurationChanged => StatusCode::CONFLICT,
     }
 }

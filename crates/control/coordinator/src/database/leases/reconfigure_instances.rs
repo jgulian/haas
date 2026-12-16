@@ -18,14 +18,17 @@ pub enum ReconfigureError {
     /// The instances' session was Unfrozen, so its VMs may be on, either when
     /// the capabilities were read or when the new ones were to be stored.
     SessionUnfrozen,
+    /// The instances' session has a fault.
+    SessionFaulted,
     /// The selected configurations, membership or checkpoint changed before storage.
     ConfigurationChanged,
 }
 
 /// Replaces capabilities together or not at all. The session must be frozen
-/// at both reads and the selected instances and checkpoint must be unchanged.
-/// `None` selects the entire session, including membership in that check.
-/// The callback must be idempotent and runs outside the transaction.
+/// without a fault at both reads and the selected instances and checkpoint
+/// must be unchanged. `None` selects the entire session, including membership
+/// in that check. The callback must be idempotent and runs outside the
+/// transaction.
 pub(crate) async fn reconfigure_instances(
     pool: &PgPool,
     session: i64,
@@ -81,8 +84,13 @@ pub(crate) async fn reconfigure_instances(
     Ok(())
 }
 
+/// A selected instance's ID, whether its session is Frozen and has a fault,
+/// the checkpoint the session runs on from, and the instance's configuration.
+type InstanceRow = (i64, bool, bool, Option<i64>, Json<InstanceConfig>);
+
 /// Returns distinct IDs, their configurations and the checkpoint they run
-/// from. In a transaction the session and selected instances stay locked.
+/// from, of the Frozen `session`, which has no fault. In a transaction the
+/// session and selected instances stay locked.
 async fn frozen_instance_configs(
     executor: impl PgExecutor<'_>,
     session: i64,
@@ -94,8 +102,9 @@ async fn frozen_instance_configs(
         return Err(ReconfigureError::InstanceRepeated);
     }
 
-    let rows: Vec<(i64, bool, Option<i64>, Json<InstanceConfig>)> = query_as(
-        "SELECT instance.id, session.frozen, session.checkpoint, instance.config
+    let rows: Vec<InstanceRow> = query_as(
+        "SELECT instance.id, session.frozen, session.fault IS NOT NULL, session.checkpoint,
+             instance.config
          FROM sessions AS session
          JOIN instances AS instance ON instance.session = session.id
          WHERE session.id = $1 AND ($2::bigint[] IS NULL OR instance.id = ANY($2))
@@ -112,18 +121,22 @@ async fn frozen_instance_configs(
         return Err(ReconfigureError::InstanceNotFound);
     }
 
-    if rows.iter().any(|(_, frozen, _, _)| !frozen) {
+    if rows.iter().any(|(_, frozen, _, _, _)| !frozen) {
         return Err(ReconfigureError::SessionUnfrozen);
     }
 
-    let checkpoint = rows[0].2;
+    if rows.iter().any(|(_, _, faulted, _, _)| *faulted) {
+        return Err(ReconfigureError::SessionFaulted);
+    }
+
+    let checkpoint = rows[0].3;
     let ids = match instances {
         Some(ids) => ids.to_vec(),
         None => rows.iter().map(|row| row.0 as u64).collect(),
     };
     let mut configs: HashMap<u64, InstanceConfig> = rows
         .into_iter()
-        .map(|(id, _, _, Json(config))| (id as u64, config))
+        .map(|(id, _, _, _, Json(config))| (id as u64, config))
         .collect();
     let ordered = ids
         .iter()

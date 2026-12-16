@@ -1,11 +1,12 @@
 use instance_config::InstanceConfig;
 use sqlx::types::Json;
-use sqlx::{PgPool, query_scalar};
+use sqlx::{PgPool, query_as, query_scalar};
 
 use super::{InstanceKind, SessionError};
 
 /// Adds an instance with `config` to the Frozen `session`, and gives its ID,
-/// the session's next ([`machine::SessionInstance`]). The session's row is
+/// the session's next ([`machine::SessionInstance`]). A session with a fault
+/// takes no instance. The session's row is
 /// locked until the instance is added, so concurrent adds to it take turns,
 /// and each takes its own ID.
 pub(crate) async fn add_instance(
@@ -15,16 +16,18 @@ pub(crate) async fn add_instance(
 ) -> Result<i64, SessionError> {
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
-    let frozen: Option<bool> = query_scalar("SELECT frozen FROM sessions WHERE id = $1 FOR UPDATE")
-        .bind(session)
-        .fetch_optional(&mut *transaction)
-        .await
-        .expect("Postgres is reachable");
+    let state: Option<(bool, bool)> =
+        query_as("SELECT frozen, fault IS NOT NULL FROM sessions WHERE id = $1 FOR UPDATE")
+            .bind(session)
+            .fetch_optional(&mut *transaction)
+            .await
+            .expect("Postgres is reachable");
 
-    match frozen {
+    match state {
         None => return Err(SessionError::NotFound),
-        Some(false) => return Err(SessionError::NotFrozen),
-        Some(true) => {}
+        Some((false, _)) => return Err(SessionError::NotFrozen),
+        Some((true, true)) => return Err(SessionError::Faulted),
+        Some((true, false)) => {}
     }
 
     // TODO: Temporary networking workaround until we decide where it belongs.
@@ -78,9 +81,9 @@ mod tests {
     use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
     use qemu::Resources;
     use sqlx::types::Json;
-    use sqlx::{PgPool, query_as};
+    use sqlx::{PgPool, query, query_as};
 
-    use crate::database::leases::{self, InstanceKind};
+    use crate::database::leases::{self, InstanceKind, SessionError};
     use testing::TestDatabase;
 
     #[tokio::test]
@@ -117,5 +120,38 @@ mod tests {
                 .unwrap();
         assert_eq!((instance, kind), (1, InstanceKind::Qemu));
         assert_eq!(stored_config.capabilities, config.capabilities);
+    }
+
+    #[tokio::test]
+    async fn a_faulted_session_takes_no_instance() {
+        // Setup
+        let test_database = TestDatabase::create().await;
+        let pool = PgPool::connect_with(test_database.connect_options.clone())
+            .await
+            .unwrap();
+        crate::database::create_tables(&pool).await;
+        let session = leases::add_session(&pool).await;
+        query("UPDATE sessions SET fault = 'broken' WHERE id = $1")
+            .bind(session)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let config = InstanceConfig {
+            vm: VmConfig::Qemu {
+                image: PathBuf::from("/images/alpine-qemu"),
+                resources: Resources {
+                    cpus: NonZeroU16::MIN,
+                    memory_mib: NonZeroU32::MIN,
+                    disk_gib: NonZeroU32::MIN,
+                },
+            },
+            capabilities: CapabilitiesConfig::default(),
+        };
+
+        // Execution
+        let added = super::add_instance(&pool, session, &config).await;
+
+        // Checks
+        assert_eq!(added, Err(SessionError::Faulted));
     }
 }
