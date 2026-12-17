@@ -18,12 +18,8 @@ def run_haas(postgres: str) -> Iterator[Client]:
     """Runs haas's API and a worker in one process on the database at `postgres`, and gives a
     client for its API. On exit, it kills the process and the VMs it started."""
     subprocess.run(["cargo", "build"], cwd=ROOT, check=True)
-    images = ROOT / "target/images"
-    # The Firecracker build also builds the QEMU image.
-    subprocess.run(
-        [ROOT / "images/alpine-firecracker/build.sh", images / "alpine-firecracker"],
-        check=True,
-    )
+    image = ROOT / "target/images/alpine"
+    subprocess.run([ROOT / "images/alpine/build.sh", image], check=True)
     scratch_root = ROOT / "target/tmp"
     scratch_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch_root) as scratch:
@@ -46,8 +42,8 @@ def run_haas(postgres: str) -> Iterator[Client]:
             env={
                 **os.environ,
                 "HAAS_POSTGRES_URL": postgres,
-                "HAAS_QEMU_IMAGE": str(images / "alpine-qemu"),
-                "HAAS_FIRECRACKER_IMAGE": str(images / "alpine-firecracker"),
+                "HAAS_QEMU_IMAGE": str(image),
+                "HAAS_FIRECRACKER_IMAGE": str(image),
                 "HAAS_TUNNEL_CERTIFICATE": str(certificate),
                 "HAAS_TUNNEL_KEY": str(key),
                 "HAAS_FILE_STORE": str(Path(scratch) / "file-store"),

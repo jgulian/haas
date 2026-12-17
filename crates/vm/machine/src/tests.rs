@@ -91,7 +91,7 @@ fn qemu_specification() -> QemuSpecification {
         disk_gib: NonZeroU32::MIN,
     };
 
-    QemuSpecification::new(testing::alpine_qemu(), resources)
+    QemuSpecification::new(testing::alpine(), resources)
 }
 
 fn firecracker_specification() -> FirecrackerSpecification {
@@ -101,7 +101,7 @@ fn firecracker_specification() -> FirecrackerSpecification {
         disk_gib: NonZeroU32::MIN,
     };
 
-    FirecrackerSpecification::new(testing::alpine_firecracker(), resources)
+    FirecrackerSpecification::new(testing::alpine(), resources)
 }
 
 async fn run_shell<D: Domain>(vm: &D, argv: &[&str]) -> CommandOutput {

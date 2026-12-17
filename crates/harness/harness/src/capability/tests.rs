@@ -39,7 +39,7 @@ impl HarnessTestMachine {
             memory_mib: NonZeroU32::new(1024).unwrap(),
             disk_gib: NonZeroU32::MIN,
         };
-        let specification = FirecrackerSpecification::new(testing::alpine_firecracker(), resources);
+        let specification = FirecrackerSpecification::new(testing::alpine(), resources);
         let machine = Arc::new(
             Machine::<FirecrackerVm>::create(
                 SessionInstance {

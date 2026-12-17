@@ -173,7 +173,7 @@ mod tests {
         crate::database::create_tables(&pool).await;
         let session = leases::add_session(&pool).await;
         let vm = VmConfig::Firecracker {
-            image: PathBuf::from("/images/alpine-firecracker"),
+            image: PathBuf::from("/images/alpine"),
             resources: firecracker::Resources {
                 cpus: NonZeroU16::MIN,
                 memory_mib: NonZeroU32::new(1024).unwrap(),

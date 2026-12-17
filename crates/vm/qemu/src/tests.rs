@@ -36,7 +36,7 @@ fn qemu_specification() -> QemuSpecification {
         disk_gib: NonZeroU32::MIN,
     };
 
-    QemuSpecification::new(testing::alpine_qemu(), resources)
+    QemuSpecification::new(testing::alpine(), resources)
 }
 
 /// A scratch directory holding an empty VM directory, and a small specification

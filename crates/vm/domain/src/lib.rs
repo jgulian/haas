@@ -157,6 +157,14 @@ pub enum Fault {
 
 pub const PROGRAMS: &str = "/opt/haas";
 
+/// The kernel in an image's directory, which every kind of VM boots directly.
+/// Another layer builds and caches images.
+pub const IMAGE_KERNEL: &str = "vmlinux";
+
+/// The ext4 root disk in an image's directory, which a created VM's disk
+/// starts as a copy of.
+pub const IMAGE_ROOTFS: &str = "rootfs.ext4";
+
 /// Our end of a socket pair, and the VM process's as an fd for it to inherit.
 pub fn socket_pair() -> (UnixStream, OwnedFd) {
     let (ours, theirs) = UnixStream::pair().expect("A socket pair can be made");

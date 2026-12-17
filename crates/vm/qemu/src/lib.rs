@@ -29,12 +29,9 @@ use self::vsock::VsockListener;
 use ::disk::{Drive, SavedImage};
 pub use domain::Resources;
 use domain::shell::{ConsoleShell, GuestCommand, GuestShell};
-use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault};
+use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault, IMAGE_ROOTFS};
 use file_store::FileStore;
 use stream::Stream;
-
-/// The OS disk in an image's directory. Another layer builds and caches images.
-const IMAGE_DISK: &str = "base.raw";
 
 /// The live disk file in the VM's directory, and the name of the disk's image
 /// in a save ([`SavedImage`]).
@@ -111,7 +108,7 @@ impl Domain for QemuVm {
     async fn create(specification: QemuSpecification, directory: &Path) -> Result<QemuVm, Fault> {
         let disk = directory.join(DISK);
         let drive = Drive::from_image(
-            specification.image.join(IMAGE_DISK),
+            specification.image.join(IMAGE_ROOTFS),
             disk,
             specification.resources.disk_gib,
         )

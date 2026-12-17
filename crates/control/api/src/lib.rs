@@ -16,14 +16,14 @@ pub struct VmImages {
     #[arg(
         long,
         env = "HAAS_QEMU_IMAGE",
-        default_value = "/var/lib/haas/images/alpine-qemu"
+        default_value = "/var/lib/haas/images/alpine"
     )]
     qemu_image: PathBuf,
     /// The image to use for new Firecracker instances.
     #[arg(
         long,
         env = "HAAS_FIRECRACKER_IMAGE",
-        default_value = "/var/lib/haas/images/alpine-firecracker"
+        default_value = "/var/lib/haas/images/alpine"
     )]
     firecracker_image: PathBuf,
 }

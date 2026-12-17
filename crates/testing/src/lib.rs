@@ -1,5 +1,5 @@
 //! What tests share: scratch directories in the worktree's `target/tmp` instead
-//! of `/tmp`, the reference Alpine image `images/alpine-qemu/build.sh` builds,
+//! of `/tmp`, the reference Alpine image `images/alpine/build.sh` builds,
 //! and Postgres databases.
 
 use std::path::{Path, PathBuf};
@@ -80,27 +80,17 @@ pub fn scratch() -> TempDir {
     tempfile::tempdir_in(tmp).unwrap()
 }
 
-/// The reference Alpine image's directory, `target/images/alpine-qemu`, built
-/// the first time a test asks.
+/// The reference Alpine image's directory, `target/images/alpine`, which QEMU
+/// and Firecracker both boot, built the first time a test asks.
 ///
 /// TODO: Move building the image to the script that runs the tests, so a test
 /// doesn't have to call this to get it built.
-pub fn alpine_qemu() -> PathBuf {
-    image("alpine-qemu")
-}
-
-/// TODO: Move building the image to the script that runs the tests, so a test
-/// doesn't have to call this to get it built.
-pub fn alpine_firecracker() -> PathBuf {
-    image("alpine-firecracker")
-}
-
-fn image(name: &str) -> PathBuf {
-    let image = Path::new(ROOT).join("target/images").join(name);
-    let built = Command::new(Path::new(ROOT).join("images").join(name).join("build.sh"))
+pub fn alpine() -> PathBuf {
+    let image = Path::new(ROOT).join("target/images/alpine");
+    let built = Command::new(Path::new(ROOT).join("images/alpine/build.sh"))
         .arg(&image)
         .status();
-    assert!(built.unwrap().success(), "The {name} image builds");
+    assert!(built.unwrap().success(), "The Alpine image builds");
 
     image
 }

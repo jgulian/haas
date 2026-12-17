@@ -11,7 +11,7 @@ use tokio::process::{Child, Command};
 
 use super::ram::GuestRam;
 use super::specification::QemuSpecification;
-use domain::Fault;
+use domain::{Fault, IMAGE_KERNEL};
 
 const NODE: &str = "disk";
 
@@ -24,6 +24,12 @@ pub(super) const QEMU_LOG: &str = "qemu.log";
 /// kernel and init write.
 pub(super) const CONSOLE_LOG: &str = "console.log";
 
+/// What the image's kernel is told: its messages go to the serial port, which
+/// is [`CONSOLE_LOG`], and to the virtio console, which being the last is also
+/// `/dev/console`, where the image's init starts the shell, and its root is
+/// the disk.
+const BOOT_ARGS: &str = "console=ttyS0 console=hvc0 root=/dev/vda rw";
+
 /// The QEMU command line, and the fds the child inherits.
 ///
 /// Note: It adds `-no-shutdown`, so a guest power-off is an event, not an exit.
@@ -34,6 +40,8 @@ pub(super) struct QemuCommand {
 }
 
 impl QemuCommand {
+    /// Boots the kernel of the specification's image with [`BOOT_ARGS`], on
+    /// `disk` as its root.
     pub(super) fn boot(
         spec: &QemuSpecification,
         disk: &Path,
@@ -60,6 +68,16 @@ impl QemuCommand {
         .map(String::from)
         .into();
         args.extend(ram.backend(&mut fds));
+        args.extend([
+            "-kernel".into(),
+            spec.image
+                .join(IMAGE_KERNEL)
+                .to_str()
+                .expect("VM and image paths are UTF-8")
+                .to_owned(),
+            "-append".into(),
+            BOOT_ARGS.into(),
+        ]);
         args.push("-drive".into());
         args.push(format!(
             "file={},format={FORMAT},if=virtio,id={NODE}",

@@ -60,7 +60,7 @@ define_vm_tests!(
 
 fn qemu_vm_config() -> VmConfig {
     VmConfig::Qemu {
-        image: testing::alpine_qemu(),
+        image: testing::alpine(),
         resources: qemu::Resources {
             cpus: NonZeroU16::MIN,
             memory_mib: NonZeroU32::new(256).unwrap(),
@@ -71,7 +71,7 @@ fn qemu_vm_config() -> VmConfig {
 
 fn firecracker_vm_config() -> VmConfig {
     VmConfig::Firecracker {
-        image: testing::alpine_firecracker(),
+        image: testing::alpine(),
         resources: firecracker::Resources {
             cpus: NonZeroU16::MIN,
             memory_mib: NonZeroU32::new(1024).unwrap(),

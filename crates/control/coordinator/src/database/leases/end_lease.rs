@@ -98,7 +98,7 @@ mod tests {
             session,
             &InstanceConfig {
                 vm: VmConfig::Qemu {
-                    image: PathBuf::from("/images/alpine-qemu"),
+                    image: PathBuf::from("/images/alpine"),
                     resources: Resources {
                         cpus: NonZeroU16::new(4).unwrap(),
                         memory_mib: NonZeroU32::new(4096).unwrap(),

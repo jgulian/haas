@@ -125,7 +125,7 @@ mod tests {
             session,
             &InstanceConfig {
                 vm: VmConfig::Qemu {
-                    image: PathBuf::from("/images/alpine-qemu"),
+                    image: PathBuf::from("/images/alpine"),
                     resources: qemu::Resources {
                         cpus: NonZeroU16::new(4).unwrap(),
                         memory_mib: NonZeroU32::new(4096).unwrap(),
@@ -180,7 +180,7 @@ mod tests {
         let session = leases::add_session(&pool).await;
         let config = InstanceConfig {
             vm: VmConfig::Firecracker {
-                image: PathBuf::from("/images/alpine-firecracker"),
+                image: PathBuf::from("/images/alpine"),
                 resources: firecracker::Resources {
                     cpus: NonZeroU16::MIN,
                     memory_mib: NonZeroU32::new(1024).unwrap(),

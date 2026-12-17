@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use domain::{IMAGE_KERNEL, IMAGE_ROOTFS};
 use serde_json::{Value, json};
 
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1";
@@ -12,8 +13,8 @@ pub(super) struct Image {
 impl Image {
     pub(super) fn open(directory: &Path) -> Image {
         Image {
-            kernel: directory.join("vmlinux"),
-            rootfs: directory.join("rootfs.ext4"),
+            kernel: directory.join(IMAGE_KERNEL),
+            rootfs: directory.join(IMAGE_ROOTFS),
         }
     }
 
