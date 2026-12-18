@@ -12,8 +12,8 @@ WORKDIR /haas
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY images images
-RUN images/alpine-firecracker/build.sh /images/alpine-firecracker \
-    && rm -r /images/alpine-qemu/cloud.qcow2 /images/guest-programs
+RUN images/alpine/build.sh /images/alpine \
+    && rm -r /images/alpine/cloud.qcow2 /images/guest-programs
 
 FROM ubuntu:26.04
 RUN apt-get update \
