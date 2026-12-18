@@ -1,0 +1,731 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>HaaS Chat</title>
+    <style>
+      :root {
+        --bg: #0f1115;
+        --panel: #161920;
+        --panel-hover: #1f242e;
+        --border: #272c38;
+        --text: #e6e9ef;
+        --muted: #939bb0;
+        --accent: #4c8bf5;
+        --accent-hover: #3b7ae6;
+        --danger: #d9534f;
+        --user-bg: #1e2a42;
+        --assistant-bg: #181c24;
+        --tool-bg: #12151b;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        height: 100vh;
+        display: grid;
+        grid-template-columns: 260px 1fr;
+      }
+
+      aside {
+        background: var(--panel);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+      }
+
+      .sidebar-header {
+        padding: 14px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .new-chat-row {
+        display: flex;
+        gap: 8px;
+      }
+
+      .new-chat-row button {
+        flex: 1;
+      }
+
+      select {
+        font: inherit;
+        color: var(--text);
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 8px;
+      }
+
+      .brand {
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        color: var(--muted);
+      }
+
+      button {
+        font: inherit;
+        color: var(--text);
+        background: var(--panel-hover);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 8px 12px;
+        cursor: pointer;
+      }
+
+      button:hover:not(:disabled) {
+        background: #282f3c;
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+
+      button.primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+
+      button.danger {
+        border-color: var(--danger);
+        color: #f3a19e;
+      }
+
+      .chat-list {
+        flex: 1;
+        overflow-y: auto;
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .chat-item {
+        text-align: left;
+        background: transparent;
+        border-color: transparent;
+        padding: 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .chat-item:hover {
+        background: var(--panel-hover);
+      }
+
+      .chat-item.active {
+        background: var(--panel-hover);
+        border-color: var(--border);
+      }
+
+      .chat-item-title {
+        font-size: 14px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .chat-item-meta {
+        font-size: 11px;
+        color: var(--muted);
+      }
+
+      main {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+      }
+
+      .chat-header {
+        padding: 12px 20px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        min-height: 54px;
+      }
+
+      .chat-header-info {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      .chat-header-title {
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .badge {
+        font-size: 12px;
+        color: var(--muted);
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        padding: 2px 8px;
+        white-space: nowrap;
+      }
+
+      .header-actions {
+        display: flex;
+        gap: 8px;
+      }
+
+      .error-banner {
+        display: none;
+        padding: 10px 20px;
+        background: #3a1a1a;
+        border-bottom: 1px solid var(--danger);
+        color: #f8c7c5;
+        font-size: 13px;
+      }
+
+      .error-banner.visible {
+        display: block;
+      }
+
+      .messages {
+        flex: 1;
+        overflow-y: auto;
+        padding: 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .empty-state {
+        margin: auto;
+        color: var(--muted);
+        text-align: center;
+        max-width: 420px;
+        line-height: 1.5;
+      }
+
+      .turn {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        max-width: 820px;
+        width: 100%;
+        margin: 0 auto;
+      }
+
+      .message {
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        white-space: pre-wrap;
+        word-break: break-word;
+        line-height: 1.5;
+      }
+
+      .message.user {
+        background: var(--user-bg);
+        align-self: flex-end;
+        max-width: 80%;
+      }
+
+      .message.assistant {
+        background: var(--assistant-bg);
+        align-self: flex-start;
+        width: 100%;
+      }
+
+      .message-role {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+        margin-bottom: 4px;
+      }
+
+      .tool-card {
+        background: var(--tool-bg);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 12px;
+        font-size: 13px;
+      }
+
+      .tool-card summary {
+        cursor: pointer;
+        color: var(--muted);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        list-style: none;
+      }
+
+      .tool-card summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .tool-card pre {
+        margin: 8px 0 0;
+        padding: 10px;
+        background: #0b0d10;
+        border-radius: 6px;
+        overflow-x: auto;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .pending-note {
+        max-width: 820px;
+        width: 100%;
+        margin: 0 auto;
+        font-size: 13px;
+        color: var(--muted);
+        padding: 10px 12px;
+        border: 1px dashed var(--border);
+        border-radius: 8px;
+      }
+
+      .composer {
+        border-top: 1px solid var(--border);
+        padding: 14px 20px;
+        background: var(--panel);
+      }
+
+      .composer-inner {
+        max-width: 820px;
+        margin: 0 auto;
+        display: flex;
+        gap: 10px;
+        align-items: flex-end;
+      }
+
+      textarea {
+        flex: 1;
+        resize: vertical;
+        min-height: 44px;
+        max-height: 200px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        font: inherit;
+        line-height: 1.4;
+      }
+
+      textarea:focus {
+        outline: 1px solid var(--accent);
+        border-color: var(--accent);
+      }
+    </style>
+  </head>
+  <body>
+    <aside>
+      <div class="sidebar-header">
+        <div class="brand">HaaS Chat</div>
+        <div class="new-chat-row">
+          <button id="new-chat-btn" class="primary">+ New chat</button>
+          <select id="image-select" title="The image a new chat's workspace boots from">
+            <option value="">default</option>
+          </select>
+        </div>
+      </div>
+      <div id="chat-list" class="chat-list"></div>
+    </aside>
+
+    <main>
+      <header class="chat-header">
+        <div class="chat-header-info">
+          <span id="chat-title" class="chat-header-title">No chat selected</span>
+          <span id="session-badge" class="badge" hidden></span>
+        </div>
+        <div class="header-actions">
+          <button id="refresh-btn" disabled>Refresh</button>
+          <button id="stop-btn" class="danger" disabled>Stop</button>
+        </div>
+      </header>
+
+      <div id="error-banner" class="error-banner"></div>
+
+      <section id="messages" class="messages">
+        <div class="empty-state">
+          Start a new chat or type a message below to create a HaaS session.
+        </div>
+      </section>
+
+      <form id="composer" class="composer">
+        <div class="composer-inner">
+          <textarea
+            id="message-input"
+            rows="2"
+            placeholder="Send a message (Enter to send, Shift+Enter for newline)"
+          ></textarea>
+          <button id="send-btn" type="submit" class="primary">Send</button>
+        </div>
+      </form>
+    </main>
+
+    <script>
+      const state = {
+        chats: [],
+        activeSession: null,
+        history: [],
+        pendingMessages: [],
+        busy: false,
+      };
+
+      const chatListEl = document.getElementById("chat-list");
+      const chatTitleEl = document.getElementById("chat-title");
+      const sessionBadgeEl = document.getElementById("session-badge");
+      const messagesEl = document.getElementById("messages");
+      const errorBannerEl = document.getElementById("error-banner");
+      const newChatBtn = document.getElementById("new-chat-btn");
+      const imageSelectEl = document.getElementById("image-select");
+      const refreshBtn = document.getElementById("refresh-btn");
+      const stopBtn = document.getElementById("stop-btn");
+      const sendBtn = document.getElementById("send-btn");
+      const composerEl = document.getElementById("composer");
+      const messageInputEl = document.getElementById("message-input");
+
+      function showError(message) {
+        if (!message) {
+          errorBannerEl.textContent = "";
+          errorBannerEl.classList.remove("visible");
+          return;
+        }
+        errorBannerEl.textContent = message;
+        errorBannerEl.classList.add("visible");
+      }
+
+      async function apiFetch(url, options = {}) {
+        const response = await fetch(url, {
+          headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+          ...options,
+        });
+        if (response.status === 204) {
+          return null;
+        }
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(data.error || `Request failed with status ${response.status}`);
+        }
+        return data;
+      }
+
+      function setBusy(busy) {
+        state.busy = busy;
+        const hasSession = state.activeSession !== null;
+        newChatBtn.disabled = busy;
+        imageSelectEl.disabled = busy;
+        sendBtn.disabled = busy;
+        refreshBtn.disabled = busy || !hasSession;
+        stopBtn.disabled = busy || !hasSession;
+      }
+
+      function renderSidebar() {
+        chatListEl.replaceChildren();
+        for (const chat of state.chats) {
+          const item = document.createElement("button");
+          item.className = "chat-item" + (chat.session === state.activeSession ? " active" : "");
+          item.addEventListener("click", () => selectChat(chat.session));
+
+          const title = document.createElement("div");
+          title.className = "chat-item-title";
+          title.textContent = chat.title;
+
+          const meta = document.createElement("div");
+          meta.className = "chat-item-meta";
+          meta.textContent = `Session #${chat.session} · ${imageName(chat)}`;
+
+          item.append(title, meta);
+          chatListEl.append(item);
+        }
+      }
+
+      function renderHeader() {
+        const active = state.chats.find((chat) => chat.session === state.activeSession);
+        if (!active) {
+          chatTitleEl.textContent = "No chat selected";
+          sessionBadgeEl.hidden = true;
+          return;
+        }
+        chatTitleEl.textContent = active.title;
+        sessionBadgeEl.textContent = `Session #${active.session} · image ${imageName(active)}`;
+        sessionBadgeEl.hidden = false;
+      }
+
+      function imageName(chat) {
+        return chat.image ?? "default";
+      }
+
+      function extractText(item) {
+        if (typeof item.text === "string") {
+          return item.text;
+        }
+        if (Array.isArray(item.content)) {
+          return item.content
+            .map((part) => (typeof part?.text === "string" ? part.text : JSON.stringify(part)))
+            .join("\n");
+        }
+        return JSON.stringify(item, null, 2);
+      }
+
+      function renderItem(item) {
+        if (item.type === "message" && (item.role === "user" || item.role === "assistant")) {
+          const bubble = document.createElement("div");
+          bubble.className = item.role === "user" ? "message user" : "message assistant";
+          const role = document.createElement("div");
+          role.className = "message-role";
+          role.textContent = item.role === "user" ? "You" : "Assistant";
+          const body = document.createElement("div");
+          body.textContent = extractText(item);
+          bubble.append(role, body);
+          return bubble;
+        }
+
+        if (item.type === "function_call" || item.type === "function_call_output") {
+          const details = document.createElement("details");
+          details.className = "tool-card";
+          const summary = document.createElement("summary");
+          const label = document.createElement("strong");
+          label.textContent = item.type === "function_call" ? "Call" : "Output";
+          const name = document.createElement("code");
+          name.textContent = item.name || item.call_id || "";
+          summary.append(label, name);
+          const pre = document.createElement("pre");
+          pre.textContent =
+            item.type === "function_call" ? item.arguments : item.output || "(no output)";
+          details.append(summary, pre);
+          return details;
+        }
+
+        const details = document.createElement("details");
+        details.className = "tool-card";
+        const summary = document.createElement("summary");
+        summary.textContent = item.type || "event";
+        const pre = document.createElement("pre");
+        pre.textContent = JSON.stringify(item, null, 2);
+        details.append(summary, pre);
+        return details;
+      }
+
+      function renderMessages() {
+        messagesEl.replaceChildren();
+        if (state.activeSession === null) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "Start a new chat or type a message below to create a HaaS session.";
+          messagesEl.append(empty);
+          return;
+        }
+
+        if (state.history.length === 0 && state.pendingMessages.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = "No messages yet. Say something to start the agent's first turn.";
+          messagesEl.append(empty);
+          return;
+        }
+
+        const historyEl = document.createElement("div");
+        historyEl.className = "turn";
+        for (const entry of state.history) {
+          historyEl.append(renderItem(entry.item));
+        }
+        messagesEl.append(historyEl);
+
+        if (state.pendingMessages.length > 0) {
+          const turnEl = document.createElement("div");
+          turnEl.className = "turn";
+          for (const text of state.pendingMessages) {
+            turnEl.append(renderItem({ type: "message", role: "user", text }));
+          }
+          messagesEl.append(turnEl);
+
+          const note = document.createElement("div");
+          note.className = "pending-note";
+          note.textContent =
+            "Message sent to HaaS. Click Refresh to load the agent's response once its turn finishes.";
+          messagesEl.append(note);
+        }
+
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+
+      function renderAll() {
+        renderSidebar();
+        renderHeader();
+        renderMessages();
+        setBusy(state.busy);
+      }
+
+      async function loadImages() {
+        try {
+          const data = await apiFetch("/api/images");
+          for (const name of data.images) {
+            const option = document.createElement("option");
+            option.value = name;
+            option.textContent = name;
+            imageSelectEl.append(option);
+          }
+        } catch (error) {
+          showError(error.message);
+        }
+      }
+
+      async function loadChats() {
+        showError("");
+        try {
+          const data = await apiFetch("/api/chats");
+          state.chats = data.chats || [];
+          renderAll();
+          if (state.chats.length > 0 && state.activeSession === null) {
+            await selectChat(state.chats[0].session);
+          }
+        } catch (error) {
+          showError(error.message);
+        }
+      }
+
+      async function createChat() {
+        showError("");
+        setBusy(true);
+        try {
+          const chat = await apiFetch("/api/chats", {
+            method: "POST",
+            body: JSON.stringify({ image: imageSelectEl.value || null }),
+          });
+          state.chats.unshift(chat);
+          state.activeSession = chat.session;
+          state.history = [];
+          state.pendingMessages = [];
+          renderAll();
+          messageInputEl.focus();
+          return chat;
+        } catch (error) {
+          showError(error.message);
+          return null;
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      async function selectChat(session) {
+        showError("");
+        setBusy(true);
+        try {
+          const data = await apiFetch(`/api/chats/${session}`);
+          state.activeSession = session;
+          state.history = data.history || [];
+          state.pendingMessages = [];
+          const existing = state.chats.find((chat) => chat.session === session);
+          if (existing && data.chat) {
+            existing.title = data.chat.title;
+          }
+          renderAll();
+        } catch (error) {
+          showError(error.message);
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      async function refreshActiveChat() {
+        if (state.activeSession === null) {
+          return;
+        }
+        await selectChat(state.activeSession);
+      }
+
+      async function sendMessage(text) {
+        const trimmed = text.trim();
+        if (!trimmed) {
+          return;
+        }
+        showError("");
+        if (state.activeSession === null) {
+          const created = await createChat();
+          if (!created) {
+            return;
+          }
+        }
+        const session = state.activeSession;
+        setBusy(true);
+        try {
+          const data = await apiFetch(`/api/chats/${session}/messages`, {
+            method: "POST",
+            body: JSON.stringify({ text: trimmed }),
+          });
+          const existing = state.chats.find((chat) => chat.session === session);
+          if (existing && data.chat) {
+            existing.title = data.chat.title;
+          }
+          state.pendingMessages.push(trimmed);
+          messageInputEl.value = "";
+          renderAll();
+        } catch (error) {
+          showError(error.message);
+        } finally {
+          setBusy(false);
+          messageInputEl.focus();
+        }
+      }
+
+      async function interruptActiveChat() {
+        if (state.activeSession === null) {
+          return;
+        }
+        showError("");
+        setBusy(true);
+        try {
+          await apiFetch(`/api/chats/${state.activeSession}/interrupt`, { method: "POST" });
+        } catch (error) {
+          showError(error.message);
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      newChatBtn.addEventListener("click", createChat);
+      refreshBtn.addEventListener("click", refreshActiveChat);
+      stopBtn.addEventListener("click", interruptActiveChat);
+
+      composerEl.addEventListener("submit", (event) => {
+        event.preventDefault();
+        sendMessage(messageInputEl.value);
+      });
+
+      messageInputEl.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          sendMessage(messageInputEl.value);
+        }
+      });
+
+      loadImages();
+      loadChats();
+    </script>
+  </body>
+</html>

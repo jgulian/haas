@@ -1,0 +1,16 @@
+[project]
+name = "chat"
+version = "0.1.0"
+description = "A minimal chat web app backed by haas"
+requires-python = ">=3.11"
+dependencies = [
+    "openhaas",
+    "starlette>=1,<2",
+    "uvicorn>=0.54,<1",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+openhaas = { workspace = true }
