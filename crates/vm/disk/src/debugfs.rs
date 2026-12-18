@@ -16,6 +16,10 @@ pub(super) enum Request<'a> {
     Mkdir(&'a Path),
     Rmdir(&'a Path),
     Remove(&'a Path),
+    Symlink {
+        path: &'a Path,
+        target: &'a Path,
+    },
     Write {
         source: &'a Path,
         destination: &'a Path,
@@ -106,6 +110,9 @@ impl Request<'_> {
             Request::Mkdir(path) => [b"mkdir ".as_slice(), &quote(path)].concat(),
             Request::Rmdir(path) => [b"rmdir ".as_slice(), &quote(path)].concat(),
             Request::Remove(path) => [b"rm ".as_slice(), &quote(path)].concat(),
+            Request::Symlink { path, target } => {
+                [b"symlink ".as_slice(), &quote(path), b" ", &quote(target)].concat()
+            }
             Request::Write {
                 source,
                 destination,

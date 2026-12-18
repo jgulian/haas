@@ -10,8 +10,10 @@ workspace = true
 [dependencies]
 domain.workspace = true
 file_store.workspace = true
+flate2.workspace = true
 rustix.workspace = true
 sha2.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
