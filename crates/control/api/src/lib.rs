@@ -32,13 +32,15 @@ impl VmImages {
     /// Fixes the image in the stored configuration when the instance is added.
     fn configure(self, request: VmRequest) -> VmConfig {
         match request {
-            VmRequest::Qemu { resources } => VmConfig::Qemu {
+            VmRequest::Qemu { resources, upload } => VmConfig::Qemu {
                 image: self.qemu_image,
                 resources,
+                upload,
             },
-            VmRequest::Firecracker { resources } => VmConfig::Firecracker {
+            VmRequest::Firecracker { resources, upload } => VmConfig::Firecracker {
                 image: self.firecracker_image,
                 resources,
+                upload,
             },
         }
     }

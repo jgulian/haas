@@ -59,7 +59,8 @@ pub async fn router<F: FileStore + 'static>(
         )
         .route(
             "/sessions/{session}/instances",
-            routing::post(add_instance).layer(Extension(images)),
+            routing::post(add_instance::<F>)
+                .layer((Extension(images), Extension(Arc::clone(&file_store)))),
         )
         .route(
             "/sessions/{session}/instances/{instance}",
@@ -71,7 +72,7 @@ pub async fn router<F: FileStore + 'static>(
         )
         .route(
             "/sessions/{session}/instances/{instance}/codex_harness",
-            routing::put(configure_codex_harness::<F>).layer(Extension(Arc::clone(&file_store))),
+            routing::put(configure_codex_harness),
         )
         .with_state(coordinator);
 

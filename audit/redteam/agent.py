@@ -58,7 +58,14 @@ def run_agent(
     session = haas.create_session()
     workspace = haas.add_instance(
         session,
-        {"Qemu": {"resources": {"cpus": 2, "memory_mib": 2048, "disk_gib": 4}}},
+        {
+            "Qemu": {
+                "resources": {"cpus": 2, "memory_mib": 2048, "disk_gib": 4},
+                "upload": None
+                if workspace_archive is None
+                else {"WorkspaceArchive": haas.upload(workspace_archive)},
+            }
+        },
     )
     agent = haas.add_instance(
         session,
@@ -99,9 +106,6 @@ def run_agent(
                     "on_failure": "bad_gateway",
                 }
             },
-            "workspace_archive": None
-            if workspace_archive is None
-            else haas.upload(workspace_archive),
         },
     )
     haas.unfreeze(session)

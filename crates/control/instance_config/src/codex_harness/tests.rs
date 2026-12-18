@@ -26,9 +26,6 @@ fn configuring_a_codex_harness_again_changes_nothing() {
             credentials: "secret".to_owned(),
             on_failure: ModelCallFailure::Fault,
         },
-        workspace_archive: Some(
-            serde_json::from_str(r#""6955c45d-b19d-4b7c-93a7-f4f044cf60c5""#).unwrap(),
-        ),
     };
     let capabilities = CapabilitiesConfig {
         network_relay: Some(NetworkRelayConfig::default()),
@@ -44,14 +41,6 @@ fn configuring_a_codex_harness_again_changes_nothing() {
     let workspace_again = harness.workspace_capabilities(workspace_capabilities.clone());
 
     // Checks
-    assert_eq!(
-        workspace_capabilities
-            .codex_exec_server
-            .as_ref()
-            .unwrap()
-            .workspace_archive,
-        harness.workspace_archive
-    );
     assert_eq!(
         (agent_again, workspace_again),
         (agent, workspace_capabilities)
@@ -71,7 +60,6 @@ fn a_codex_agent_s_harness_tells_the_workspace_s_exec_server_about_its_turns() {
             credentials: "secret".to_owned(),
             on_failure: ModelCallFailure::Fault,
         },
-        workspace_archive: None,
     };
     let workspace = 2;
     let address = network_relay::address(workspace).unwrap();

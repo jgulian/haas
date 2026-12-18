@@ -75,6 +75,7 @@ mod tests {
                         memory_mib: NonZeroU32::new(4096).unwrap(),
                         disk_gib: NonZeroU32::MIN,
                     },
+                    upload: None,
                 },
                 capabilities: CapabilitiesConfig::default(),
             },

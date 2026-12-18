@@ -2110,6 +2110,7 @@ dependencies = [
  "checkpoint_queue",
  "codex",
  "coordinator",
+ "disk",
  "domain",
  "file_store",
  "firecracker",

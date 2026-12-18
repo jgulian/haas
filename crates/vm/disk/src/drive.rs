@@ -361,16 +361,6 @@ impl DomainDrive for Drive {
     }
 
     fn write(&mut self, path: &Path, contents: &[u8]) -> Result<(), DriveError> {
-        let mut source = tempfile::NamedTempFile::new_in(self.debugfs.directory())
-            .expect("A source can be made in the VM's directory");
-        source
-            .write_all(contents)
-            .expect("A source in the VM's directory can be written");
-
-        self.write_file(path, source.path())
-    }
-
-    fn write_file(&mut self, path: &Path, source: &Path) -> Result<(), DriveError> {
         let earlier = match self.listed(path) {
             Ok(listed) if listed.kind() == DriveEntryKind::Directory => {
                 return Err(DriveError::IsADirectory);
@@ -379,12 +369,18 @@ impl DomainDrive for Drive {
             Err(DriveError::NotFound) => None,
             Err(error) => return Err(error),
         };
+        let mut source = tempfile::NamedTempFile::new_in(self.debugfs.directory())
+            .expect("A source can be made in the VM's directory");
+        source
+            .write_all(contents)
+            .expect("A source in the VM's directory can be written");
+
         let mut requests = Vec::new();
         if earlier.is_some() {
             requests.push(Request::Remove(path));
         }
         requests.push(Request::Write {
-            source,
+            source: source.path(),
             destination: path,
         });
         if let Some(earlier) = earlier {

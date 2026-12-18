@@ -179,6 +179,7 @@ mod tests {
                 memory_mib: NonZeroU32::new(1024).unwrap(),
                 disk_gib: NonZeroU32::MIN,
             },
+            upload: None,
         };
         let config = InstanceConfig {
             vm: vm.clone(),

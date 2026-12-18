@@ -1,3 +1,6 @@
+use std::fs;
+use std::os::unix;
+use std::path::{self, Path, PathBuf};
 #[cfg(feature = "testing")]
 use std::sync::Arc;
 
@@ -10,12 +13,13 @@ use crate::{InstanceState, LifecycleState};
 use codex::app_server::{AppServer, CodexModelTranslator};
 use codex::exec_server::ExecServer;
 use coordinator::InstanceHandle;
-use domain::{Domain, Fault};
+use disk::Drive;
+use domain::{Domain, Fault, IMAGE_GUEST_FILES, IMAGE_KERNEL, IMAGE_ROOTFS};
 use file_store::FileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use guest_tools::{GuestTools, GuestToolsConfig};
-use harness::{HarnessCapability, OpenResponsesTranslator};
-use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
+use harness::{HarnessCapability, OpenResponsesTranslator, WORKSPACE};
+use instance_config::{CapabilitiesConfig, DiskUpload, InstanceConfig, VmConfig};
 #[cfg(feature = "testing")]
 use machine::{Capability, Control, TestingCapability};
 use machine::{Machine, SessionInstance, VmStateChange};
@@ -37,57 +41,38 @@ pub struct Instance {
 
 impl Instance {
     /// Creates `instance` for `config` with all configured capabilities
-    /// prepared, starting in [`LifecycleState::Shutdown`]. The workspace
-    /// archive of its exec server, if it has one, is fetched from `file_store`
-    /// and staged by [`ExecServer::stage_workspace_archive`]; an upload that
-    /// isn't there any more is a fault.
+    /// prepared, starting in [`LifecycleState::Shutdown`], its disk made with
+    /// its VM's upload, if it has one, by [`image_directory`].
     pub async fn create(
         instance: SessionInstance,
         config: InstanceConfig,
         file_store: &impl FileStore,
     ) -> Result<Instance, Fault> {
         let directory = tempfile::tempdir().expect("A temporary directory can be made");
-        let upload = config
-            .capabilities
-            .codex_exec_server
-            .as_ref()
-            .and_then(|server| server.workspace_archive);
-        let archive = if let Some(upload) = upload {
-            let path = TempPath::try_from_path(directory.path().join("workspace.tar.gz"))
-                .expect("The archive is in the instance directory");
-            upload.fetch(file_store, &path).await.map_err(|_| {
-                Fault::Domain("File store: Workspace upload missing or unavailable")
-            })?;
-            Some(path)
-        } else {
-            None
-        };
+        let (VmConfig::Qemu { image, upload, .. } | VmConfig::Firecracker { image, upload, .. }) =
+            &config.vm;
+        let (image, rootfs) = image_directory(image, *upload, file_store, directory.path()).await?;
 
         let machine = match &config.vm {
-            VmConfig::Qemu { image, resources } => {
-                let specification = QemuSpecification::new(image.clone(), *resources);
+            VmConfig::Qemu { resources, .. } => {
+                let specification = QemuSpecification::new(image, *resources);
                 let machine =
                     Machine::<QemuVm>::create(instance, specification, directory.path()).await?;
-                if let Some(archive) = &archive {
-                    ExecServer::stage_workspace_archive(&machine, archive).await?;
-                }
                 add_capabilities(&machine, &config.capabilities).await?;
 
                 InstanceMachine::Qemu(machine)
             }
-            VmConfig::Firecracker { image, resources } => {
-                let specification = FirecrackerSpecification::new(image.clone(), *resources);
+            VmConfig::Firecracker { resources, .. } => {
+                let specification = FirecrackerSpecification::new(image, *resources);
                 let machine =
                     Machine::<FirecrackerVm>::create(instance, specification, directory.path())
                         .await?;
-                if let Some(archive) = &archive {
-                    ExecServer::stage_workspace_archive(&machine, archive).await?;
-                }
                 add_capabilities(&machine, &config.capabilities).await?;
 
                 InstanceMachine::Firecracker(machine)
             }
         };
+        drop(rootfs);
 
         Ok(Instance {
             machine,
@@ -111,7 +96,12 @@ impl Instance {
         );
         let directory = tempfile::tempdir().expect("A temporary directory can be made");
         let machine = match (&config.vm, &saved.machine) {
-            (VmConfig::Qemu { image, resources }, MachineCheckpoint::Qemu(machine_save)) => {
+            (
+                VmConfig::Qemu {
+                    image, resources, ..
+                },
+                MachineCheckpoint::Qemu(machine_save),
+            ) => {
                 let specification = QemuSpecification::new(image.clone(), *resources);
                 let machine = Machine::<QemuVm>::restore(
                     instance,
@@ -127,7 +117,9 @@ impl Instance {
                 InstanceMachine::Qemu(machine)
             }
             (
-                VmConfig::Firecracker { image, resources },
+                VmConfig::Firecracker {
+                    image, resources, ..
+                },
                 MachineCheckpoint::Firecracker(machine_save),
             ) => {
                 let specification = FirecrackerSpecification::new(image.clone(), *resources);
@@ -242,6 +234,55 @@ impl Instance {
             InstanceMachine::Firecracker(machine) => machine.control::<C>(),
         }
     }
+}
+
+/// The image directory a VM is created from: `image`, or with an `upload`,
+/// the new `directory/image` holding `image`'s kernel and a root disk made with
+/// the upload, which is fetched from `file_store` into `directory`: the files
+/// of a workspace archive in [`WORKSPACE`] on a copy of `image`'s root disk
+/// ([`Drive::unpack_archive`]), or an OCI image's root
+/// ([`disk::build_oci_root`]). The root disk is only for creating the VM, and
+/// is removed when the path given with the directory is dropped. An upload
+/// that isn't in `file_store` any more is a fault.
+async fn image_directory(
+    image: &Path,
+    upload: Option<DiskUpload>,
+    file_store: &impl FileStore,
+    directory: &Path,
+) -> Result<(PathBuf, Option<TempPath>), Fault> {
+    let Some(upload) = upload else {
+        return Ok((image.to_owned(), None));
+    };
+    let fetched = TempPath::try_from_path(directory.join("upload"))
+        .expect("The upload is in the instance directory");
+    upload
+        .id()
+        .fetch(file_store, &fetched)
+        .await
+        .map_err(|_| Fault::Domain("File store: Upload missing or unavailable"))?;
+    let built = directory.join("image");
+    fs::create_dir(&built).expect("The built image's directory can be made");
+    let kernel =
+        path::absolute(image.join(IMAGE_KERNEL)).expect("The kernel's path can be made absolute");
+    unix::fs::symlink(kernel, built.join(IMAGE_KERNEL)).expect("The kernel can be linked");
+    let rootfs = TempPath::try_from_path(built.join(IMAGE_ROOTFS))
+        .expect("The root disk is in the instance directory");
+
+    let image = image.to_owned();
+    let rootfs_path = rootfs.to_path_buf();
+    tokio::task::spawn_blocking(move || match upload {
+        DiskUpload::WorkspaceArchive(_) => {
+            disk::copy_file(&image.join(IMAGE_ROOTFS), &rootfs_path)?;
+            Drive::new(rootfs_path).unpack_archive(&fetched, Path::new(WORKSPACE))
+        }
+        DiskUpload::OciImage(_) => {
+            disk::build_oci_root(&fetched, &image.join(IMAGE_GUEST_FILES), &rootfs_path)
+        }
+    })
+    .await
+    .expect("Making a root disk doesn't panic")?;
+
+    Ok((built, Some(rootfs)))
 }
 
 /// Applies `change` to `machine` and updates `lifecycle` accordingly.
@@ -365,7 +406,7 @@ async fn add_capabilities<D: Domain>(
             .add_capability::<AppServer>(config.clone().into())
             .await?;
     }
-    if capabilities.codex_exec_server.is_some() {
+    if capabilities.codex_exec_server {
         machine.add_capability::<ExecServer>(Value::Nil).await?;
     }
     #[cfg(feature = "testing")]

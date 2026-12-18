@@ -33,7 +33,22 @@ class Client:
 
     def add_instance(self, session: int, vm: dict[str, Any]) -> int:
         """Adds an instance to the frozen `session`. `vm` specifies its backend and resources.
-        Returns the instance's ID, which is unique only within `session`."""
+        Returns the instance's ID, which is unique only within `session`.
+
+        The VM's disk can be made with an upload, which the worker reads only when it creates the
+        VM, before its first boot, by naming it as the VM's `upload`, one of:
+
+        - `{"WorkspaceArchive": upload}`: a tar.gz whose files go in `/workspace` on the image's
+          root, keeping their owners and permissions.
+        - `{"OciImage": upload}`: a single-image OCI layout tar, like `docker save --platform
+          linux/amd64` writes, whose root replaces the image's. The image has to be linux/amd64
+          Alpine with Alpine's Python at `/usr/bin/python3` and msgpack for it (`apk add python3
+          py3-msgpack`), and set no entrypoint and expose no ports. The rest of its config is
+          ignored, and only the image's kernel is used.
+
+        For example, `{"Qemu": {"resources": ..., "upload": {"OciImage": upload}}}`. An upload
+        that isn't there is an error here; anything wrong inside one faults the session when it
+        starts."""
         response = self._http.post(
             f"/coordinator/sessions/{session}/instances", json=vm
         )

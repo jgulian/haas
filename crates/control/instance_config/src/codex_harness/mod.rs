@@ -6,13 +6,12 @@ use std::net::Ipv4Addr;
 
 use codex::app_server::AppServerConfig;
 use codex::exec_server::ExecServer;
-use file_store::uploads::UploadId;
 use harness::{HarnessConfiguration, McpServer, ModelRequestHandler};
 use machine::{Capability, CapabilityAddress};
 use open_responses::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 
-use crate::{CapabilitiesConfig, ExecServerConfig};
+use crate::CapabilitiesConfig;
 
 /// A Codex harness for a session: an agent whose commands run in another
 /// instance, its workspace. It knows which capabilities that takes on each of
@@ -29,8 +28,6 @@ pub struct CodexHarness {
     pub mcp_servers: HashMap<String, McpServer>,
     /// Where the agent's model calls go.
     pub model_request_handler: ModelRequestHandler,
-    /// The ID of a tar.gz upload to unpack before the first workspace command.
-    pub workspace_archive: Option<UploadId>,
 }
 
 impl CodexHarness {
@@ -69,14 +66,11 @@ impl CodexHarness {
     }
 
     /// `capabilities` with this harness's workspace on them: the exec server
-    /// the agent's commands run through, with the workspace archive. It's
-    /// idempotent: the capabilities it returns come back unchanged when given
-    /// to it again.
+    /// the agent's commands run through. It's idempotent: the capabilities it
+    /// returns come back unchanged when given to it again.
     pub fn workspace_capabilities(&self, capabilities: CapabilitiesConfig) -> CapabilitiesConfig {
         CapabilitiesConfig {
-            codex_exec_server: Some(ExecServerConfig {
-                workspace_archive: self.workspace_archive,
-            }),
+            codex_exec_server: true,
             ..capabilities
         }
     }

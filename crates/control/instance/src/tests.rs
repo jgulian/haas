@@ -66,6 +66,7 @@ fn qemu_vm_config() -> VmConfig {
             memory_mib: NonZeroU32::new(256).unwrap(),
             disk_gib: NonZeroU32::MIN,
         },
+        upload: None,
     }
 }
 
@@ -77,6 +78,7 @@ fn firecracker_vm_config() -> VmConfig {
             memory_mib: NonZeroU32::new(1024).unwrap(),
             disk_gib: NonZeroU32::MIN,
         },
+        upload: None,
     }
 }
 

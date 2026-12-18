@@ -19,6 +19,7 @@ testing = ["coordinator/testing", "instance_config/testing", "machine/testing"]
 checkpoint_queue.workspace = true
 codex.workspace = true
 coordinator.workspace = true
+disk.workspace = true
 domain.workspace = true
 file_store.workspace = true
 firecracker.workspace = true

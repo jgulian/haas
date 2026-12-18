@@ -14,11 +14,16 @@ def start_session(
     workspace_archive: str | None = None,
 ) -> int:
     """Creates and unfreezes a session with an agent that calls `model`. If supplied,
-    `workspace_archive` is the ID of an upload to unpack in the workspace on first boot.
+    `workspace_archive` is the ID of an upload to unpack in the workspace when it's created.
     Returns the session's ID."""
     session = haas.create_session()
     resources = {"cpus": 1, "memory_mib": 1024, "disk_gib": 1}
-    workspace = haas.add_instance(session, {"Qemu": {"resources": resources}})
+    upload = (
+        None if workspace_archive is None else {"WorkspaceArchive": workspace_archive}
+    )
+    workspace = haas.add_instance(
+        session, {"Qemu": {"resources": resources, "upload": upload}}
+    )
     agent = haas.add_instance(session, {"Firecracker": {"resources": resources}})
     haas.configure_codex_harness(
         session,
@@ -32,7 +37,6 @@ def start_session(
             "model_request_handler": {
                 "remote": {"url": model.url, "credentials": "test"}
             },
-            "workspace_archive": workspace_archive,
         },
     )
     haas.unfreeze(session)
