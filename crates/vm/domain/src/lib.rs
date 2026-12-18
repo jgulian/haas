@@ -165,6 +165,12 @@ pub const IMAGE_KERNEL: &str = "vmlinux";
 /// starts as a copy of.
 pub const IMAGE_ROOTFS: &str = "rootfs.ext4";
 
+/// The tar in an image's directory of what haas needs in a VM's root beyond
+/// Alpine and its Python with msgpack: its inittab, its guest programs and the
+/// directories a kernel mounts on. It goes on top of a root made from an OCI
+/// image.
+pub const IMAGE_GUEST_FILES: &str = "guest-files.tar";
+
 /// Our end of a socket pair, and the VM process's as an fd for it to inherit.
 pub fn socket_pair() -> (UnixStream, OwnedFd) {
     let (ours, theirs) = UnixStream::pair().expect("A socket pair can be made");

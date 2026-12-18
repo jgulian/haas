@@ -16,8 +16,10 @@ RUN images/alpine/build.sh /images/alpine \
     && rm -r /images/alpine/cloud.qcow2 /images/guest-programs
 
 FROM ubuntu:26.04
+# mke2fs makes a root disk from an OCI image's tar through libarchive.
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates curl e2fsprogs openssl qemu-system-x86 \
+    && apt-get install --yes --no-install-recommends ca-certificates curl e2fsprogs libarchive13t64 \
+        openssl qemu-system-x86 \
     && rm -rf /var/lib/apt/lists/*
 RUN curl -sSfL https://github.com/firecracker-microvm/firecracker/releases/download/v1.17.0/firecracker-v1.17.0-x86_64.tgz \
         | tar -xzOf - release-v1.17.0-x86_64/firecracker-v1.17.0-x86_64 > /usr/local/bin/firecracker \

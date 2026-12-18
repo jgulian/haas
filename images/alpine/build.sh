@@ -3,6 +3,8 @@
 # Firecracker alike: Firecracker's pinned kernel as vmlinux, and the root of Alpine's pinned cloud
 # image, kept as cloud.qcow2, as the ext4 rootfs.ext4, with the inittab and stop_processes.py
 # beside this script, msgpack for the guest's Python and haas's guest programs in /usr/local/bin.
+# It also writes guest-files.tar, the inittab, stop_processes.py and guest programs with the
+# directories a kernel mounts on, for a worker to put on top of a root made from an OCI image.
 # The guest programs are built beside the directory, in guest-programs/. What's already built and
 # current is kept, and builds running at once take turns.
 set -eu
@@ -17,7 +19,6 @@ msgpack_sha256=3b60763c1373dd60f398488069bcdc703cd08a711477b5d480eecc9f9626f47e
 site_packages=/usr/lib/python3.14/site-packages
 here=$(dirname "$(readlink -f "$0")")
 image=$1
-# The OCI image's build uses them too.
 programs=$(dirname "$image")/guest-programs
 
 "$here/../guest-programs/build.sh" "$programs"
@@ -35,7 +36,6 @@ if [ "$(cat "$image/cloud.sha256" 2>/dev/null)" != "$sha256" ]; then
     echo "$sha256" > "$image/cloud.sha256"
 fi
 
-# The OCI image's build uses the kernel too.
 if [ "$(cat "$image/vmlinux.sha256" 2>/dev/null)" != "$kernel_sha256" ]; then
     curl -sSfL -o "$image/vmlinux.part" "$kernel_url"
     echo "$kernel_sha256  $image/vmlinux.part" | sha256sum --check --quiet
@@ -48,7 +48,7 @@ install() {
 }
 
 # msgpack's Python files, which work without its compiled part, and msgpack.debugfs, the debugfs
-# commands that put them in an image. The OCI image's build uses both too.
+# commands that put them in an image.
 if [ "$(cat "$image/msgpack.sha256" 2>/dev/null)" != "$msgpack_sha256" ] \
     || [ "$0" -nt "$image/msgpack.debugfs" ]; then
     curl -sSfL -o "$image/msgpack.tar.gz" "$msgpack_url"
@@ -93,4 +93,23 @@ if [ "$image/cloud.qcow2" -nt "$image/rootfs.ext4" ] || [ "$here/inittab" -nt "$
             | cmp -s - "$program"
     done
     mv "$image/rootfs.ext4.part" "$image/rootfs.ext4"
+fi
+
+if [ "$here/inittab" -nt "$image/guest-files.tar" ] \
+    || [ "$here/stop_processes.py" -nt "$image/guest-files.tar" ] \
+    || [ "$programs/bin" -nt "$image/guest-files.tar" ] || [ "$0" -nt "$image/guest-files.tar" ]; then
+    files=$image/guest-files
+    rm -rf "$files"
+    mkdir -p "$files/dev" "$files/proc" "$files/sys" "$files/tmp" "$files/etc" "$files/usr/local/bin"
+    cp "$here/inittab" "$files/etc/"
+    cp "$here/stop_processes.py" "$programs"/bin/* "$files/usr/local/bin/"
+    chmod 0755 "$files/dev" "$files/proc" "$files/sys" "$files"/usr/local/bin/*
+    chmod 0644 "$files/etc/inittab" "$files/usr/local/bin/stop_processes.py"
+    chmod 1777 "$files/tmp"
+    # Only these directories and the files: the directories the files are in stay the root's own.
+    (cd "$files" && printf '%s\n' dev proc sys tmp && find etc usr -type f) \
+        | tar -cf "$image/guest-files.tar.part" -C "$files" --owner=0 --group=0 --numeric-owner \
+            --no-recursion -T -
+    rm -r "$files"
+    mv "$image/guest-files.tar.part" "$image/guest-files.tar"
 fi

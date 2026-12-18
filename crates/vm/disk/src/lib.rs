@@ -1,5 +1,6 @@
 mod debugfs;
 mod drive;
+mod oci_image;
 mod saved_image;
 
 use std::ffi::OsStr;
@@ -14,6 +15,7 @@ use rustix::fs::{SeekFrom, ioctl_ficlone, seek};
 use rustix::io::Errno;
 
 pub use self::drive::Drive;
+pub use self::oci_image::build_oci_root;
 pub use self::saved_image::SavedImage;
 use domain::Fault;
 
