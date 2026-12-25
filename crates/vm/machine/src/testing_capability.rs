@@ -2,7 +2,9 @@ use async_trait::async_trait;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::{Capability, CapabilityAddress, Control, MessageTarget, VmStateChange};
+use crate::{
+    Capability, CapabilityAddress, CapabilityEvent, Control, MessageTarget, VmStateChange,
+};
 use domain::Fault;
 use domain::shell::GuestCommand;
 
@@ -145,6 +147,10 @@ impl Capability for TestingCapability {
     }
 
     async fn on_boot(&self) -> Result<(), Fault> {
+        Ok(())
+    }
+
+    async fn on_event(&self, _event: CapabilityEvent) -> Result<(), Fault> {
         Ok(())
     }
 

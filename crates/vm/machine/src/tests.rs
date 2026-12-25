@@ -9,8 +9,8 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::{
-    Capability, CapabilityAddress, CapabilityMessage, Control, Machine, MessageTarget,
-    SessionInstance,
+    Capability, CapabilityAddress, CapabilityEvent, CapabilityMessage, Control, Machine,
+    MessageTarget, SessionInstance,
 };
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::shell::{CommandOutput, GuestCommand};
@@ -174,6 +174,10 @@ impl Capability for Echo {
         ]);
         shell.run(&start).await?.succeeded()?;
 
+        Ok(())
+    }
+
+    async fn on_event(&self, _event: CapabilityEvent) -> Result<(), Fault> {
         Ok(())
     }
 

@@ -6,7 +6,7 @@ use domain::shell::GuestCommand;
 use domain::{DriveError, Fault};
 use haas_guest_tools::PATH as GUEST_TOOLS_PATH;
 use harness::{TurnEvent, WORKSPACE};
-use machine::{Capability, CapabilityAddress, Control, VmStateChange};
+use machine::{Capability, CapabilityAddress, CapabilityEvent, Control, VmStateChange};
 
 /// TCP port `codex-exec-server` listens on, on each of the guest's addresses.
 pub const PORT: u16 = 4501;
@@ -80,6 +80,10 @@ impl Capability for ExecServer {
         ]);
         shell.run(&launch).await?.succeeded()?;
 
+        Ok(())
+    }
+
+    async fn on_event(&self, _event: CapabilityEvent) -> Result<(), Fault> {
         Ok(())
     }
 

@@ -10,7 +10,7 @@ use crate::save::NetworkRelaySave;
 use crate::session_network::NextHop;
 use domain::Fault;
 use domain::shell::GuestCommand;
-use machine::{Capability, CapabilityAddress, Control, MessageTarget};
+use machine::{Capability, CapabilityAddress, CapabilityEvent, Control, MessageTarget};
 
 /// The guest's network card ([`domain::network`]).
 const INTERFACE: &str = "eth0";
@@ -100,10 +100,6 @@ impl Capability for NetworkRelay {
         })
     }
 
-    async fn checkpoint_complete(&self, _checkpoint: i64) {
-        self.gateway.checkpoint_complete();
-    }
-
     /// Opens the guest's network card when the instance has an address on the
     /// session's network.
     fn on_prepare(&mut self) -> Result<(), Fault> {
@@ -127,6 +123,16 @@ impl Capability for NetworkRelay {
             .run(&self.configure_interface(address))
             .await?
             .succeeded()?;
+
+        Ok(())
+    }
+
+    async fn on_event(&self, event: CapabilityEvent) -> Result<(), Fault> {
+        match event {
+            CapabilityEvent::CheckpointPreStateChange => {}
+            CapabilityEvent::CheckpointPostStateChange => self.gateway.checkpoint_taken(),
+            CapabilityEvent::CheckpointComplete(_) => self.gateway.checkpoint_complete(),
+        }
 
         Ok(())
     }

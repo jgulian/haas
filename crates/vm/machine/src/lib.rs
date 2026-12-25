@@ -11,7 +11,7 @@ mod machine_save;
 #[cfg(feature = "testing")]
 mod testing_capability;
 
-pub use self::capability::Capability;
+pub use self::capability::{Capability, CapabilityEvent};
 pub use self::control::{
     CapabilityAddress, CapabilityMessage, CheckpointRequest, Control, DriveGuard, MessageTarget,
     SessionInstance, VmStateChange,

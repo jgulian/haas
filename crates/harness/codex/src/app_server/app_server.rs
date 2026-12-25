@@ -14,7 +14,7 @@ use domain::shell::GuestCommand;
 use domain::{DriveError, Fault};
 use haas_guest_tools::PATH as GUEST_TOOLS_PATH;
 use harness::UserMessage;
-use machine::{Capability, CapabilityAddress, Control};
+use machine::{Capability, CapabilityAddress, CapabilityEvent, Control};
 
 const HOME: &str = "/opt/haas/codex";
 
@@ -151,6 +151,10 @@ impl Capability for AppServer {
         shell.run(&launch).await?.succeeded()?;
         self.session.lock().unwrap().on_boot(&self.control);
 
+        Ok(())
+    }
+
+    async fn on_event(&self, _event: CapabilityEvent) -> Result<(), Fault> {
         Ok(())
     }
 

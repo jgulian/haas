@@ -1,4 +1,5 @@
 use std::fs;
+use std::mem;
 use std::os::unix;
 use std::path::{self, Path, PathBuf};
 #[cfg(feature = "testing")]
@@ -21,7 +22,7 @@ use harness::{HarnessCapability, OpenResponsesTranslator, WORKSPACE};
 use instance_config::{CapabilitiesConfig, DiskUpload, InstanceConfig, VmConfig};
 #[cfg(feature = "testing")]
 use machine::{Capability, Control, TestingCapability};
-use machine::{Machine, SessionInstance, VmStateChange};
+use machine::{CapabilityEvent, Machine, MachineSave, SessionInstance, VmStateChange};
 use network_relay::NetworkRelay;
 use qemu::{QemuSpecification, QemuVm};
 
@@ -182,31 +183,22 @@ impl Instance {
     }
 
     /// Applies any pending [`InstanceState::requested_lifecycle`] transition,
-    /// checkpoints and pauses the machine, then saves [`InstanceSave`] to
-    /// `file_store`.
+    /// checkpoints and pauses the machine ([`checkpoint_machine`]), then saves
+    /// [`InstanceSave`] to `file_store`.
     pub async fn checkpoint_and_pause(
         &mut self,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
     ) -> Result<(), Fault> {
-        let requested = std::mem::replace(&mut self.state.requested_lifecycle, VmStateChange::None);
         let machine = match &self.machine {
-            InstanceMachine::Qemu(machine) => {
-                apply_state_change(machine, &mut self.state.lifecycle, requested).await?;
-                MachineCheckpoint::Qemu(
-                    machine
-                        .checkpoint_and_pause(remote_checkpoint_root, file_store)
-                        .await?,
-                )
-            }
-            InstanceMachine::Firecracker(machine) => {
-                apply_state_change(machine, &mut self.state.lifecycle, requested).await?;
-                MachineCheckpoint::Firecracker(
-                    machine
-                        .checkpoint_and_pause(remote_checkpoint_root, file_store)
-                        .await?,
-                )
-            }
+            InstanceMachine::Qemu(machine) => MachineCheckpoint::Qemu(
+                checkpoint_machine(machine, &mut self.state, remote_checkpoint_root, file_store)
+                    .await?,
+            ),
+            InstanceMachine::Firecracker(machine) => MachineCheckpoint::Firecracker(
+                checkpoint_machine(machine, &mut self.state, remote_checkpoint_root, file_store)
+                    .await?,
+            ),
         };
         let save = InstanceSave {
             state: self.state.clone(),
@@ -284,6 +276,30 @@ async fn image_directory(
     Ok((built, Some(rootfs)))
 }
 
+/// Makes the state change `state` has requested to `machine`, telling its
+/// capabilities before and after it, then checkpoints and pauses `machine`
+/// ([`Machine::checkpoint_and_pause`]).
+async fn checkpoint_machine<D: Domain>(
+    machine: &Machine<D>,
+    state: &mut InstanceState,
+    remote_checkpoint_root: &str,
+    file_store: &impl FileStore,
+) -> Result<MachineSave<D::State>, Fault> {
+    machine
+        .on_event(CapabilityEvent::CheckpointPreStateChange)
+        .await?;
+
+    let requested = mem::replace(&mut state.requested_lifecycle, VmStateChange::None);
+    apply_state_change(machine, &mut state.lifecycle, requested).await?;
+    machine
+        .on_event(CapabilityEvent::CheckpointPostStateChange)
+        .await?;
+
+    machine
+        .checkpoint_and_pause(remote_checkpoint_root, file_store)
+        .await
+}
+
 /// Applies `change` to `machine` and updates `lifecycle` accordingly.
 async fn apply_state_change<D: Domain>(
     machine: &Machine<D>,
@@ -309,8 +325,8 @@ async fn apply_state_change<D: Domain>(
     Ok(())
 }
 
-/// Tells `machine`'s capabilities that `checkpoint` is complete, as
-/// [`Machine::checkpoint_complete`] does, when the run follows one. Then
+/// Tells `machine`'s capabilities that `checkpoint` is complete
+/// ([`CapabilityEvent::CheckpointComplete`]), when the run follows one. Then
 /// resumes `machine` when `lifecycle` is [`LifecycleState::Booted`] and bridges
 /// [`Machine::run`] with `handle` until `stop` fires.
 async fn run_machine<D: Domain>(
@@ -322,7 +338,9 @@ async fn run_machine<D: Domain>(
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), Fault> {
     if let Some(checkpoint) = checkpoint {
-        machine.checkpoint_complete(checkpoint).await;
+        machine
+            .on_event(CapabilityEvent::CheckpointComplete(checkpoint))
+            .await?;
     }
 
     if lifecycle == LifecycleState::Booted {

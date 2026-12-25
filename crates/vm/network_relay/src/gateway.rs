@@ -152,8 +152,13 @@ impl Gateway {
         self.shared.exchanges.save()
     }
 
-    /// Takes it that a checkpoint holding the last [`Gateway::save`], or the one
-    /// the gateway was started from, committed ([`Exchanges::commit`]).
+    /// Notes what the checkpoint being taken holds ([`Exchanges::mark_saved`]).
+    pub(crate) fn checkpoint_taken(&self) {
+        self.shared.exchanges.mark_saved();
+    }
+
+    /// Takes it that the last checkpoint taken, or the one the gateway was
+    /// started from, committed ([`Exchanges::commit`]).
     pub(crate) fn checkpoint_complete(&self) {
         self.shared.exchanges.commit();
     }

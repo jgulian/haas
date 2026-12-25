@@ -9,7 +9,8 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::control::MachineStateHandle;
 use crate::{
-    Capability, CapabilityMessage, CheckpointRequest, Control, MachineSave, SessionInstance,
+    Capability, CapabilityEvent, CapabilityMessage, CheckpointRequest, Control, MachineSave,
+    SessionInstance,
 };
 use channel::Channel;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
@@ -267,13 +268,30 @@ impl<D: Domain> Machine<D> {
         state.vm.resume().await
     }
 
-    /// Tells each registered capability that `checkpoint` is complete, through
-    /// [`Capability::checkpoint_complete`].
-    pub async fn checkpoint_complete(&self, checkpoint: i64) {
-        let capabilities = self.state().lock().await.capabilities.clone();
+    /// Tells each capability about `event`, through [`Capability::on_event`], one
+    /// after the other. A [`CapabilityEvent::CheckpointPreStateChange`] is only
+    /// for a running VM, so they aren't told while it's off.
+    pub async fn on_event(&self, event: CapabilityEvent) -> Result<(), Fault> {
+        let (capabilities, vm_on) = {
+            let state = self.state().lock().await;
+            (state.capabilities.clone(), state.streams.is_some())
+        };
+        let hooks = async {
+            for (_, capability) in capabilities {
+                capability.on_event(event).await?;
+            }
 
-        for (_, capability) in capabilities {
-            capability.checkpoint_complete(checkpoint).await;
+            Ok(())
+        };
+
+        match event {
+            CapabilityEvent::CheckpointPreStateChange if vm_on => {
+                self.drive_channel_during(hooks).await
+            }
+            CapabilityEvent::CheckpointPreStateChange => Ok(()),
+            CapabilityEvent::CheckpointPostStateChange | CapabilityEvent::CheckpointComplete(_) => {
+                hooks.await
+            }
         }
     }
 
@@ -405,6 +423,60 @@ impl<D: Domain> Machine<D> {
         state.from_guest = Some(from_guest);
         state.checkpoint_requests_receiver = Some(checkpoint_requests_receiver);
         state.outgoing_capability_messages_receiver = Some(outgoing_capability_messages_receiver);
+
+        result
+    }
+
+    /// Drives the running VM's guest channel until `hooks` are done. What else
+    /// [`Machine::run`] takes, like capability messages and checkpoint
+    /// requests, waits for the next run.
+    async fn drive_channel_during(
+        &self,
+        hooks: impl Future<Output = Result<(), Fault>>,
+    ) -> Result<(), Fault> {
+        let (mut channel, mut streams, mut from_guest) = {
+            let mut state = self.state().lock().await;
+            (
+                state.channel.take().expect("Machine isn't running"),
+                state.streams.take().expect("The VM is on"),
+                state.from_guest.take().expect("Machine isn't running"),
+            )
+        };
+
+        let result = {
+            let (stop_channel, channel_stop) = oneshot::channel();
+            let channel_running = channel.run(&mut streams, channel_stop);
+            tokio::pin!(hooks, channel_running);
+            let mut channel_active = true;
+
+            let done = loop {
+                tokio::select! {
+                    result = &mut hooks => break result,
+                    result = &mut channel_running, if channel_active => {
+                        channel_active = false;
+                        if let Err(fault) = result {
+                            break Err(fault);
+                        }
+                    }
+                    Some((channel_name, message)) = from_guest.receive() => {
+                        if let Err(fault) = self.dispatch_channel_message(&channel_name, message).await {
+                            break Err(fault);
+                        }
+                    }
+                }
+            };
+            if done.is_ok() && channel_active {
+                let _ = stop_channel.send(());
+                channel_running.await
+            } else {
+                done
+            }
+        };
+
+        let mut state = self.state().lock().await;
+        state.channel = Some(channel);
+        state.streams = Some(streams);
+        state.from_guest = Some(from_guest);
 
         result
     }

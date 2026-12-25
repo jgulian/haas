@@ -56,7 +56,7 @@ pub(crate) enum Held {
 /// An [`Exchange`] the gateway keeps.
 struct Kept {
     exchange: Exchange,
-    /// What the last save held.
+    /// What the last checkpoint taken holds.
     saved: Held,
     /// What a committed checkpoint holds.
     committed: Held,
@@ -106,22 +106,30 @@ impl Exchanges {
         }
     }
 
-    /// The exchanges to save, noting what of each the save holds, for
-    /// [`Exchanges::commit`].
+    /// The exchanges to save.
     pub(crate) fn save(&self) -> Vec<Exchange> {
-        let mut saved = Vec::new();
+        self.table
+            .borrow()
+            .kept
+            .values()
+            .map(|kept| kept.exchange.clone())
+            .collect()
+    }
+
+    /// Notes what of each exchange the checkpoint being taken holds, for
+    /// [`Exchanges::commit`]. What arrives between this and the
+    /// [`Exchanges::save`] that follows is saved, but counts as not in the
+    /// checkpoint.
+    pub(crate) fn mark_saved(&self) {
         self.table.send_modify(|table| {
             for kept in table.kept.values_mut() {
                 kept.saved = kept.exchange.held();
-                saved.push(kept.exchange.clone());
             }
         });
-
-        saved
     }
 
-    /// Takes it that a checkpoint holding the last save committed. What
-    /// arrived after that save isn't in it, so it stays uncommitted.
+    /// Takes it that the checkpoint of the last [`Exchanges::mark_saved`]
+    /// committed. What arrived after stays uncommitted.
     pub(crate) fn commit(&self) {
         self.table.send_modify(|table| {
             for kept in table.kept.values_mut() {

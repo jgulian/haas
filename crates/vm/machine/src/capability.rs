@@ -8,6 +8,27 @@ use rmpv::Value;
 use crate::{CapabilityAddress, Control};
 use domain::Fault;
 
+/// What a capability is told about its machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapabilityEvent {
+    /// A checkpoint is about to be taken of the running VM, before the VM is
+    /// booted or shut down for it. The checkpoint waits for the capability,
+    /// which is given the messages its guest channels bring meanwhile. The
+    /// checkpoint may still not commit.
+    CheckpointPreStateChange,
+    /// The VM is as the checkpoint is going to hold it, booted or shut down if
+    /// the checkpoint asked for that. It comes before the VM is paused and the
+    /// capability is saved, at every checkpoint. The checkpoint may still not
+    /// commit.
+    CheckpointPostStateChange,
+    /// The checkpoint with this ID, which holds the capability's save, is
+    /// committed: every instance of its session saved into it, so it can't be
+    /// abandoned any more. It comes before the machine runs on from that
+    /// checkpoint, both to the capability that saved and to one restored from
+    /// the save, so the same checkpoint can come more than once.
+    CheckpointComplete(i64),
+}
+
 #[async_trait]
 pub trait Capability: Any + Send + Sync {
     /// Identifies this capability in saves and enforces that each capability is
@@ -50,11 +71,6 @@ pub trait Capability: Any + Send + Sync {
         panic!("Only the capability that opened the network is given packets");
     }
 
-    /// Learns the ID of a committed checkpoint that holds the capability's
-    /// save: every instance of its session saved into it, so it can't be
-    /// abandoned any more. It's called before the machine runs on from that
-    /// checkpoint, both on the capability that saved and on one restored
-    /// from the save, so the same checkpoint can be told more than once. Does
-    /// nothing by default.
-    async fn checkpoint_complete(&self, _checkpoint: i64) {}
+    /// Does what the capability has to about `event`.
+    async fn on_event(&self, event: CapabilityEvent) -> Result<(), Fault>;
 }

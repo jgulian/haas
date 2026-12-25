@@ -17,7 +17,7 @@ use super::turn_state::{HarnessEffect, HarnessEvent, TurnState};
 use crate::ModelTranslator;
 use crate::database::{self, HistoryEntry, SendMessageListener, SendMessageRequest};
 use domain::Fault;
-use machine::{Capability, CapabilityAddress, Control, MessageTarget};
+use machine::{Capability, CapabilityAddress, CapabilityEvent, Control, MessageTarget};
 
 /// Shared harness capability. It runs the session's turns, as the state machine
 /// [`TurnState`]: it boots the VM for a user message and hands it to the agent,
@@ -200,17 +200,25 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         Ok(())
     }
 
-    /// Takes `checkpoint` as an event ([`Self::handle`]), with whether it holds
-    /// the VM shut down. It's called before the machine runs on from
-    /// `checkpoint`, so the VM is as `checkpoint` holds it, and its drive
-    /// is offline exactly while it's shut down ([`domain::Domain::drive`]).
-    async fn checkpoint_complete(&self, checkpoint: i64) {
-        let vm_shut_down = self.control.drive().is_some();
-        self.handle(HarnessEvent::CheckpointComplete {
-            checkpoint,
-            vm_shut_down,
-        })
-        .await;
+    /// Takes a complete checkpoint as an event ([`Self::handle`]), with whether
+    /// it holds the VM shut down. It comes before the machine runs on from the
+    /// checkpoint, so the VM is as the checkpoint holds it, and its drive is
+    /// offline exactly while it's shut down ([`domain::Domain::drive`]).
+    async fn on_event(&self, event: CapabilityEvent) -> Result<(), Fault> {
+        match event {
+            CapabilityEvent::CheckpointPreStateChange
+            | CapabilityEvent::CheckpointPostStateChange => {}
+            CapabilityEvent::CheckpointComplete(checkpoint) => {
+                let vm_shut_down = self.control.drive().is_some();
+                self.handle(HarnessEvent::CheckpointComplete {
+                    checkpoint,
+                    vm_shut_down,
+                })
+                .await;
+            }
+        }
+
+        Ok(())
     }
 }
 
