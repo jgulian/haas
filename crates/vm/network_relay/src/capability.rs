@@ -1,5 +1,4 @@
 use std::any::type_name;
-use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use rmpv::Value;
@@ -26,9 +25,8 @@ const INTERFACE: &str = "eth0";
 pub struct NetworkRelay {
     config: NetworkRelayConfig,
     control: Control,
-    /// Where packets outside the session's network go with outbound on,
-    /// started on the first.
-    gateway: OnceLock<Gateway>,
+    /// Where packets to HaaS Control or outside the session's network go.
+    gateway: Gateway,
 }
 
 impl NetworkRelay {
@@ -42,15 +40,18 @@ impl NetworkRelay {
 
     /// The guest command that brings the guest's card up with `address`, this
     /// instance's on the session's network, which routes the rest of the
-    /// network to it. With outbound on, everything else is routed to it too,
-    /// and the gateway is the guest's nameserver.
+    /// network and HaaS Control to it. With outbound on, everything else is
+    /// routed to it too, and the gateway is the guest's nameserver.
     fn configure_interface(&self, address: Ipv4Cidr) -> GuestCommand {
-        let mut command =
-            format!("ip link set {INTERFACE} up && ip address add {address} dev {INTERFACE}");
+        let haas_control = self.config.haas_control();
+        let mut command = format!(
+            "ip link set {INTERFACE} up && ip address add {address} dev {INTERFACE} \
+             && ip route add {haas_control} dev {INTERFACE}"
+        );
         if self.config.outbound() {
             command.push_str(&format!(
-                " && ip route add default dev {INTERFACE} && echo 'nameserver {}' > /etc/resolv.conf",
-                self.config.haas_control()
+                " && ip route add default dev {INTERFACE} \
+                 && echo 'nameserver {haas_control}' > /etc/resolv.conf"
             ));
         }
 
@@ -59,8 +60,8 @@ impl NetworkRelay {
 
     /// Sends `packet`, which the guest sent on its card, where
     /// [`NetworkRelayConfig::next_hop`] says: to the relay of the instance it
-    /// gives, or with outbound on, outside to the gateway. A packet that goes
-    /// nowhere is dropped, as a network drops what it can't deliver.
+    /// gives, or to the gateway. A packet that goes nowhere is dropped, as a
+    /// network drops what it can't deliver.
     fn forward_packet(&self, packet: Vec<u8>) {
         match self.config.next_hop(self.control.instance().id, &packet) {
             Some(NextHop::Instance(owner)) => {
@@ -69,11 +70,8 @@ impl NetworkRelay {
                     Value::Binary(packet),
                 );
             }
-            Some(NextHop::Gateway) if self.config.outbound() => self
-                .gateway
-                .get_or_init(|| Gateway::start(&self.control, self.config.clone()))
-                .receive(packet, &self.control),
-            Some(NextHop::Gateway) | None => {}
+            Some(NextHop::Gateway) => self.gateway.receive(packet, &self.control),
+            None => {}
         }
     }
 }
@@ -87,9 +85,9 @@ impl Capability for NetworkRelay {
         }
 
         NetworkRelay {
+            gateway: Gateway::start(&control, config.clone()),
             config,
             control,
-            gateway: OnceLock::new(),
         }
     }
 

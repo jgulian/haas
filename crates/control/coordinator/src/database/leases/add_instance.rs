@@ -43,11 +43,7 @@ pub(crate) async fn add_instance(
         .as_ref()
         .and_then(|member| member.capabilities.network())
     {
-        config
-            .capabilities
-            .network_relay
-            .get_or_insert_default()
-            .network = Some(network.clone());
+        config.capabilities.network_relay.network = Some(network.clone());
     }
 
     let instance = query_scalar(

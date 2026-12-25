@@ -110,6 +110,7 @@ macro_rules! define_vm_tests {
 define_vm_tests!(
     a_connection_to_another_guest_s_address_survives_a_restore,
     a_guest_reaches_only_the_hosts_on_its_allow_list,
+    a_guest_without_allowed_hosts_reaches_only_the_gateway,
 );
 
 fn qemu_specification() -> QemuSpecification {
@@ -336,9 +337,13 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
     assert_eq!(body, (0, b"started\nfinished\n".to_vec()));
 }
 
-async fn a_guest_reaches_only_the_hosts_on_its_allow_list<D: Domain>(
+/// Runs `script` with Python in a guest on its own whose relay has `config`,
+/// and gives its exit code and output.
+async fn run_python_alone<D: Domain>(
     specification: D::Specification,
-) {
+    config: NetworkRelayConfig,
+    script: &str,
+) -> (i32, Vec<u8>) {
     let scratch = testing::scratch();
     let machine = Machine::<D>::create(
         SessionInstance {
@@ -355,13 +360,7 @@ async fn a_guest_reaches_only_the_hosts_on_its_allow_list<D: Domain>(
         .await
         .unwrap();
     machine
-        .add_capability::<NetworkRelay>(
-            NetworkRelayConfig {
-                allowed_hosts: vec!["example.com".to_owned()],
-                ..NetworkRelayConfig::default()
-            }
-            .into(),
-        )
+        .add_capability::<NetworkRelay>(config.into())
         .await
         .unwrap();
     let machine = Arc::new(machine);
@@ -376,6 +375,22 @@ async fn a_guest_reaches_only_the_hosts_on_its_allow_list<D: Domain>(
             .run(stopped, checkpoint_requests, to_peers, from_peers)
             .await
     });
+
+    let output = run_in_guest(&machine, &["python3", "-c", script]).await;
+
+    let _ = stop.send(());
+    run.await.unwrap().unwrap();
+
+    output
+}
+
+async fn a_guest_reaches_only_the_hosts_on_its_allow_list<D: Domain>(
+    specification: D::Specification,
+) {
+    let config = NetworkRelayConfig {
+        allowed_hosts: vec!["example.com".to_owned()],
+        ..NetworkRelayConfig::default()
+    };
 
     // The guest fetches example.com's page over HTTPS. It can't look
     // example.org up, nor have a request for example.org carried, even to an
@@ -394,10 +409,23 @@ try:
 except ConnectionResetError:
     print("request reset")"#;
     assert_eq!(
-        run_in_guest(&machine, &["python3", "-c", fetch]).await,
+        run_python_alone::<D>(specification, config, fetch).await,
         (0, b"200 OK\nlookup refused\nrequest reset\n".to_vec())
     );
+}
 
-    let _ = stop.send(());
-    run.await.unwrap().unwrap();
+async fn a_guest_without_allowed_hosts_reaches_only_the_gateway<D: Domain>(
+    specification: D::Specification,
+) {
+    let connect = r#"import errno, socket
+socket.create_connection(("10.0.1.1", 80), timeout=5)
+print("gateway connected")
+try:
+    socket.create_connection(("1.1.1.1", 80), timeout=5)
+except OSError as error:
+    print(errno.errorcode[error.errno])"#;
+    assert_eq!(
+        run_python_alone::<D>(specification, NetworkRelayConfig::default(), connect).await,
+        (0, b"gateway connected\nENETUNREACH\n".to_vec())
+    );
 }

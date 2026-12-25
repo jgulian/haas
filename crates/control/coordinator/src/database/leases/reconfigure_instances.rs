@@ -186,6 +186,10 @@ mod tests {
             capabilities: CapabilitiesConfig::default(),
         };
         let instance = leases::add_instance(&pool, session, &config).await.unwrap();
+        let network_relay = NetworkRelayConfig {
+            allowed_hosts: vec!["example.com".to_owned()],
+            ..NetworkRelayConfig::default()
+        };
 
         // Execution
         let reconfigured = super::reconfigure_instances(
@@ -193,7 +197,7 @@ mod tests {
             session,
             Some(&[instance as u64]),
             |_, capabilities, _| {
-                capabilities[0].network_relay = Some(NetworkRelayConfig::default());
+                capabilities[0].network_relay = network_relay.clone();
                 Ok(())
             },
         )
@@ -213,7 +217,7 @@ mod tests {
             InstanceConfig {
                 vm,
                 capabilities: CapabilitiesConfig {
-                    network_relay: Some(NetworkRelayConfig::default()),
+                    network_relay,
                     ..CapabilitiesConfig::default()
                 },
             }

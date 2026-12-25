@@ -45,8 +45,7 @@ pub(crate) async fn delete_instance(
     // TODO: Temporary networking workaround until we decide where it belongs.
     // Only deleting an assigned member changes the remaining relays.
     if let Some(Json(config)) = deleted
-        && let Some(relay) = config.capabilities.network_relay
-        && let Some(mut network) = relay.network
+        && let Some(mut network) = config.capabilities.network_relay.network
         && network.addresses.remove(&instance.id).is_some()
     {
         if saved {

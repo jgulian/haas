@@ -75,11 +75,12 @@ impl DiskUpload {
     }
 }
 
-/// Optional configuration for each capability that may be installed on an
-/// instance. Guest tools aren't here because every instance has them.
+/// Configuration for the network relay, which every instance has, and for each
+/// capability that may be installed on an instance. Guest tools aren't here
+/// because every instance has them and there's nothing to configure.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CapabilitiesConfig {
-    pub network_relay: Option<NetworkRelayConfig>,
+    pub network_relay: NetworkRelayConfig,
     pub harness: Option<HarnessConfiguration>,
     pub codex_app_server: Option<AppServerConfig>,
     /// Whether the instance runs a Codex exec server, its agent's workspace.
@@ -91,7 +92,7 @@ pub struct CapabilitiesConfig {
 impl CapabilitiesConfig {
     /// The session-wide assignments copied into this instance's relay.
     pub fn network(&self) -> Option<&SessionNetwork> {
-        self.network_relay.as_ref()?.network.as_ref()
+        self.network_relay.network.as_ref()
     }
 
     /// Copies the assignments without changing this guest's outbound permissions.
@@ -105,7 +106,7 @@ impl CapabilitiesConfig {
             network.addresses.get(&instance)?;
             server.exec_server = *network.addresses.get(&workspace.machine)?;
         }
-        self.network_relay.get_or_insert_default().network = Some(network.clone());
+        self.network_relay.network = Some(network.clone());
 
         Some(())
     }

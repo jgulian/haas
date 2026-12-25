@@ -35,13 +35,13 @@ const READ_BUFFER: usize = 16 * 1024;
 /// named its host: a whole TLS record.
 const MOST_FIRST_BYTES: usize = 5 + 16 * 1024;
 
-/// Takes the packets a guest sends outside its session's network, and carries
-/// its HTTP and HTTPS connections and DNS queries for the hosts its config
-/// allows out from the worker. Its own TCP/IP stack (smoltcp) ends each TCP
-/// connection the guest opens, and the worker dials the host the connection
-/// asks for and copies bytes between the two ([`Shared::carry`]). It answers
-/// DNS queries to HaaS Control from the worker's resolver ([`dns::answer`]).
-/// Everything else is dropped.
+/// Takes the packets a guest sends to HaaS Control or outside its session's
+/// network, and carries its HTTP and HTTPS connections and DNS queries for the
+/// hosts its config allows out from the worker. Its own TCP/IP stack (smoltcp)
+/// ends each TCP connection the guest opens, and the worker dials the host the
+/// connection asks for and copies bytes between the two ([`Shared::carry`]).
+/// It answers DNS queries to HaaS Control from the worker's resolver
+/// ([`dns::answer`]). Everything else is dropped.
 ///
 /// Nothing of it is saved, so a connection open at a checkpoint is reset
 /// after a restore. Its tasks stop when it's dropped.
@@ -108,7 +108,8 @@ impl Gateway {
         Gateway { shared, driver }
     }
 
-    /// Takes `packet`, which the guest sent outside its session's network.
+    /// Takes `packet`, which the guest sent to HaaS Control or outside its
+    /// session's network.
     pub(crate) fn receive(&self, packet: Vec<u8>, control: &Control) {
         let Ok(ip) = Ipv4Packet::new_checked(&packet[..]) else {
             return;

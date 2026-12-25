@@ -15,16 +15,13 @@ pub(super) async fn configure_allowed_hosts(
     let result = coordinator
         .reconfigure_instances(session, Some(&[instance]), |_, configs, saved| {
             let relay = &mut configs[0].network_relay;
-            let current = relay
-                .as_ref()
-                .map_or(&[][..], |config| config.allowed_hosts.as_slice());
-            if current == hosts {
+            if relay.allowed_hosts == hosts {
                 return Ok(());
             }
             if saved {
                 return Err(ReconfigureError::SavedConfiguration);
             }
-            relay.get_or_insert_default().allowed_hosts = hosts;
+            relay.allowed_hosts = hosts;
             Ok(())
         })
         .await;

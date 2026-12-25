@@ -28,7 +28,10 @@ fn configuring_a_codex_harness_again_changes_nothing() {
         },
     };
     let capabilities = CapabilitiesConfig {
-        network_relay: Some(NetworkRelayConfig::default()),
+        network_relay: NetworkRelayConfig {
+            allowed_hosts: vec!["example.com".to_owned()],
+            ..NetworkRelayConfig::default()
+        },
         ..CapabilitiesConfig::default()
     };
     let workspace = 2;

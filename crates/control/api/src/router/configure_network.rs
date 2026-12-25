@@ -72,17 +72,17 @@ mod tests {
             addresses: [(1, [192, 168, 1, 40].into())].into(),
         };
         let mut configs = ["a.test", "b.test"].map(|host| CapabilitiesConfig {
-            network_relay: Some(NetworkRelayConfig {
+            network_relay: NetworkRelayConfig {
                 allowed_hosts: vec![host.into()],
                 network: None,
-            }),
+            },
             ..CapabilitiesConfig::default()
         });
 
         super::apply_network(&network, &[1, 2], &mut configs, false).unwrap();
 
         for (config, host) in configs.into_iter().zip(["a.test", "b.test"]) {
-            let relay = config.network_relay.unwrap();
+            let relay = config.network_relay;
             assert_eq!(relay.network.as_ref(), Some(&network));
             assert_eq!(relay.allowed_hosts, [host]);
         }

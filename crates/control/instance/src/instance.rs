@@ -388,8 +388,9 @@ async fn add_capabilities<D: Domain>(
     machine
         .add_capability::<GuestTools>(GuestToolsConfig.into())
         .await?;
-    let relay = capabilities.network_relay.clone().unwrap_or_default();
-    machine.add_capability::<NetworkRelay>(relay.into()).await?;
+    machine
+        .add_capability::<NetworkRelay>(capabilities.network_relay.clone().into())
+        .await?;
     if let Some(config) = &capabilities.harness {
         if capabilities.codex_app_server.is_some() {
             machine
