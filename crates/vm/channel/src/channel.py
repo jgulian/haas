@@ -10,7 +10,7 @@ Guest scripts then import `Channel` and open their own channel by name:
 
     from channel import Channel
 
-    channel = Channel("guest_tools")
+    channel = Channel("testing")
     channel.send({"id": 1})
     message = channel.receive()
 

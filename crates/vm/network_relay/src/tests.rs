@@ -1,5 +1,6 @@
 use std::net::Ipv4Addr;
 use std::num::{NonZeroU16, NonZeroU32};
+use std::path::Path;
 use std::sync::Arc;
 
 use tokio::sync::oneshot;
@@ -9,8 +10,7 @@ use crate::{NetworkRelay, NetworkRelayConfig};
 use domain::{Domain, Fault};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use guest_tools::{GuestTools, GuestToolsConfig};
-use machine::{Machine, SessionInstance};
+use machine::{Machine, SessionInstance, TestingCapability, TestingCapabilityConfig};
 use qemu::{QemuSpecification, QemuVm};
 
 const CLIENT_MACHINE: usize = 1;
@@ -175,10 +175,18 @@ fn start_pair<D: Domain>(
     (stop_client, stop_server, client_task, server_task)
 }
 
-async fn run_in_guest<D: Domain>(machine: &Arc<Machine<D>>, argv: &[&str]) -> (i32, Vec<u8>) {
-    let tools = machine.get_capability::<GuestTools>().await.unwrap();
+/// Writes `script` to `path` on the drive of a machine that's off, since the
+/// console's command lines can't hold one.
+fn write_script<D: Domain>(machine: &Machine<D>, path: &str, script: &str) {
+    let mut drive = machine.control::<TestingCapability>().drive().unwrap();
 
-    tools.run(argv, b"").await.unwrap()
+    drive.write(Path::new(path), script.as_bytes()).unwrap();
+}
+
+async fn run_in_guest<D: Domain>(machine: &Arc<Machine<D>>, argv: &[&str]) -> (i32, String) {
+    let testing = machine.get_capability::<TestingCapability>().await.unwrap();
+
+    testing.run_in_guest(argv).await
 }
 
 async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
@@ -213,7 +221,7 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
     .unwrap();
     for machine in [&client, &server] {
         machine
-            .add_capability::<GuestTools>(GuestToolsConfig.into())
+            .add_capability::<TestingCapability>(TestingCapabilityConfig.into())
             .await
             .unwrap();
         machine
@@ -221,6 +229,9 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
             .await
             .unwrap();
     }
+
+    write_script(&server, "/root/server.py", GUEST_HTTP_SERVER);
+    write_script(&client, "/root/client.py", GUEST_STREAMING_CLIENT);
 
     let (client, server) = (Arc::new(client), Arc::new(server));
     client.boot().await.unwrap();
@@ -234,12 +245,11 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
             &[
                 "sh",
                 "-c",
-                r#"python3 -c "$0" </dev/null >/dev/null 2>&1"#,
-                GUEST_HTTP_SERVER,
+                "python3 /root/server.py </dev/null >/dev/null 2>&1"
             ],
         )
         .await,
-        (0, Vec::new())
+        (0, String::new())
     );
     assert_eq!(
         run_in_guest(
@@ -247,13 +257,12 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
             &[
                 "sh",
                 "-c",
-                r#"python3 -c "$0" "$1" </dev/null >/dev/null 2>&1"#,
-                GUEST_STREAMING_CLIENT,
+                r#"python3 /root/client.py "$0" </dev/null >/dev/null 2>&1"#,
                 &format!("http://{SERVER_ADDRESS}:{SERVER_PORT}/stream"),
             ],
         )
         .await,
-        (0, Vec::new())
+        (0, String::new())
     );
 
     let _ = stop_client.send(());
@@ -303,7 +312,7 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
     .unwrap();
     for machine in [&restored_client, &restored_server] {
         machine
-            .add_capability::<GuestTools>(GuestToolsConfig.into())
+            .add_capability::<TestingCapability>(TestingCapabilityConfig.into())
             .await
             .unwrap();
         machine
@@ -323,7 +332,7 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
             &["sh", "-c", "printf 'finished\\n' > /tmp/finish"],
         )
         .await,
-        (0, Vec::new())
+        (0, String::new())
     );
     let body = run_in_guest(&restored_client, &["cat", "/tmp/done"]).await;
 
@@ -334,7 +343,7 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
     restored_client.shutdown(true).await.unwrap();
     restored_server.shutdown(true).await.unwrap();
 
-    assert_eq!(body, (0, b"started\nfinished\n".to_vec()));
+    assert_eq!(body, (0, "started\nfinished\n".to_owned()));
 }
 
 /// Runs `script` with Python in a guest on its own whose relay has `config`,
@@ -343,7 +352,7 @@ async fn run_python_alone<D: Domain>(
     specification: D::Specification,
     config: NetworkRelayConfig,
     script: &str,
-) -> (i32, Vec<u8>) {
+) -> (i32, String) {
     let scratch = testing::scratch();
     let machine = Machine::<D>::create(
         SessionInstance {
@@ -356,13 +365,14 @@ async fn run_python_alone<D: Domain>(
     .await
     .unwrap();
     machine
-        .add_capability::<GuestTools>(GuestToolsConfig.into())
+        .add_capability::<TestingCapability>(TestingCapabilityConfig.into())
         .await
         .unwrap();
     machine
         .add_capability::<NetworkRelay>(config.into())
         .await
         .unwrap();
+    write_script(&machine, "/root/script.py", script);
     let machine = Arc::new(machine);
     machine.boot().await.unwrap();
     let (to_peers, _from_machine) = checkpoint_queue::channel();
@@ -376,7 +386,7 @@ async fn run_python_alone<D: Domain>(
             .await
     });
 
-    let output = run_in_guest(&machine, &["python3", "-c", script]).await;
+    let output = run_in_guest(&machine, &["python3", "/root/script.py"]).await;
 
     let _ = stop.send(());
     run.await.unwrap().unwrap();
@@ -410,7 +420,7 @@ except ConnectionResetError:
     print("request reset")"#;
     assert_eq!(
         run_python_alone::<D>(specification, config, fetch).await,
-        (0, b"200 OK\nlookup refused\nrequest reset\n".to_vec())
+        (0, "200 OK\nlookup refused\nrequest reset\n".to_owned())
     );
 }
 
@@ -426,6 +436,6 @@ except OSError as error:
     print(errno.errorcode[error.errno])"#;
     assert_eq!(
         run_python_alone::<D>(specification, NetworkRelayConfig::default(), connect).await,
-        (0, b"gateway connected\nENETUNREACH\n".to_vec())
+        (0, "gateway connected\nENETUNREACH\n".to_owned())
     );
 }

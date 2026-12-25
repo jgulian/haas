@@ -1,5 +1,4 @@
-//! What a guest offers the host. Guest tools is in every VM, and it's the one
-//! capability that uses the guest's shell.
+//! What a guest offers the host.
 
 use std::any::{Any, type_name};
 

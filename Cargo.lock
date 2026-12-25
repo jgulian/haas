@@ -1635,24 +1635,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 
 [[package]]
-name = "guest_tools"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "checkpoint_queue",
- "domain",
- "file_store",
- "firecracker",
- "haas_guest_tools",
- "machine",
- "qemu",
- "rmpv",
- "serde",
- "testing",
- "tokio",
-]
-
-[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1702,8 +1684,6 @@ version = "0.1.0"
 dependencies = [
  "haas_channel",
  "rustix",
- "serde",
- "serde_bytes",
 ]
 
 [[package]]
@@ -1726,7 +1706,6 @@ dependencies = [
  "checkpoint_queue",
  "domain",
  "firecracker",
- "guest_tools",
  "haas_guest_tools",
  "haas_harness_proxy",
  "machine",
@@ -2117,7 +2096,6 @@ dependencies = [
  "domain",
  "file_store",
  "firecracker",
- "guest_tools",
  "harness",
  "instance",
  "instance_config",
@@ -2488,7 +2466,6 @@ dependencies = [
  "domain",
  "file_store",
  "firecracker",
- "guest_tools",
  "machine",
  "qemu",
  "rmpv",

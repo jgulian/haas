@@ -26,7 +26,6 @@ tokio.workspace = true
 checkpoint_queue.workspace = true
 file_store.workspace = true
 firecracker.workspace = true
-guest_tools.workspace = true
 machine = { workspace = true, features = ["testing"] }
 qemu.workspace = true
 testing.workspace = true

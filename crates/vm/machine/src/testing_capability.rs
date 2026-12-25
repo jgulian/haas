@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Capability, CapabilityAddress, Control, MessageTarget, VmStateChange};
 use domain::Fault;
+use domain::shell::GuestCommand;
 
 /// Configuration for [`TestingCapability`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +79,8 @@ impl From<TestingAction> for Value {
 
 /// Test-only [`Capability`] enabled by the `testing` feature that decodes
 /// [`TestingAction`] messages from its guest channel or incoming capability
-/// messages and runs them on [`Control`].
+/// messages and runs them on [`Control`]. Tests also run commands in its guest
+/// through it ([`Self::run_in_guest`]).
 pub struct TestingCapability {
     control: Control,
 }
@@ -93,6 +95,30 @@ impl TestingCapability {
             machine,
             name: Self::NAME.to_owned(),
         }
+    }
+
+    /// Runs `argv` on the guest's shell ([`Control::shell`]) while the machine
+    /// is on, and gives its exit status and what it printed, its errors
+    /// included. The kernel's messages go to the same console, so it stops the
+    /// kernel printing them there first.
+    pub async fn run_in_guest(&self, argv: &[&str]) -> (i32, String) {
+        let mut shell = self
+            .control
+            .shell()
+            .await
+            .expect("A running machine has a shell");
+        shell
+            .run(&GuestCommand::new(&["dmesg", "-n", "1"]))
+            .await
+            .expect("The guest's shell answers")
+            .succeeded()
+            .expect("The kernel's console log level can be set");
+        let ran = shell
+            .run(&GuestCommand::new(argv))
+            .await
+            .expect("The guest's shell answers");
+
+        (ran.exit_code, ran.output)
     }
 }
 

@@ -17,7 +17,6 @@ use disk::Drive;
 use domain::{Domain, Fault, IMAGE_GUEST_FILES, IMAGE_KERNEL, IMAGE_ROOTFS};
 use file_store::FileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use guest_tools::{GuestTools, GuestToolsConfig};
 use harness::{HarnessCapability, OpenResponsesTranslator, WORKSPACE};
 use instance_config::{CapabilitiesConfig, DiskUpload, InstanceConfig, VmConfig};
 #[cfg(feature = "testing")]
@@ -378,16 +377,13 @@ async fn run_machine<D: Domain>(
     }
 }
 
-/// Loads and registers guest tools and the network relay, which every instance
-/// has, so every instance is on its session's network, and every capability
-/// enabled in `capabilities` on `machine`.
+/// Loads and registers the network relay, which every instance has, so every
+/// instance is on its session's network, and every capability enabled in
+/// `capabilities` on `machine`.
 async fn add_capabilities<D: Domain>(
     machine: &Machine<D>,
     capabilities: &CapabilitiesConfig,
 ) -> Result<(), Fault> {
-    machine
-        .add_capability::<GuestTools>(GuestToolsConfig.into())
-        .await?;
     machine
         .add_capability::<NetworkRelay>(capabilities.network_relay.clone().into())
         .await?;

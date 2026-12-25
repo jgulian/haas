@@ -29,7 +29,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 firecracker.workspace = true
-guest_tools.workspace = true
 machine = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 testing.workspace = true

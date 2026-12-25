@@ -41,7 +41,6 @@ disk = { path = "crates/vm/disk" }
 domain = { path = "crates/vm/domain" }
 file_store = { path = "crates/primitives/file_store" }
 firecracker = { path = "crates/vm/firecracker" }
-guest_tools = { path = "crates/vm/guest_tools" }
 haas_channel = { path = "crates/guest/channel" }
 haas_guest_tools = { path = "crates/guest/guest_tools" }
 haas_harness_proxy = { path = "crates/guest/harness_proxy" }

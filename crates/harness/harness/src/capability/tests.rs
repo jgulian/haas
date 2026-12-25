@@ -18,12 +18,11 @@ use crate::{
 };
 use domain::Fault;
 use firecracker::{FirecrackerSpecification, FirecrackerVm, Resources};
-use guest_tools::{GuestTools, GuestToolsConfig};
-use machine::{Machine, SessionInstance};
+use machine::{Machine, SessionInstance, TestingCapability, TestingCapabilityConfig};
 
 const MACHINE_ID: usize = 1;
 
-/// Runs a Firecracker [`Machine`] with `GuestTools` and `HarnessCapability`.
+/// Runs a Firecracker [`Machine`] with `TestingCapability` and `HarnessCapability`.
 struct HarnessTestMachine {
     machine: Arc<Machine<FirecrackerVm>>,
     stop: oneshot::Sender<()>,
@@ -53,7 +52,7 @@ impl HarnessTestMachine {
             .unwrap(),
         );
         machine
-            .add_capability::<GuestTools>(GuestToolsConfig.into())
+            .add_capability::<TestingCapability>(TestingCapabilityConfig.into())
             .await
             .unwrap();
         machine
@@ -81,10 +80,11 @@ impl HarnessTestMachine {
         }
     }
 
-    async fn run_in_guest(&self, argv: &[&str]) -> (i32, Vec<u8>) {
-        let guest_tools = self.machine.get_capability::<GuestTools>().await.unwrap();
-
-        guest_tools.run(argv, b"").await.unwrap()
+    async fn testing(&self) -> Arc<TestingCapability> {
+        self.machine
+            .get_capability::<TestingCapability>()
+            .await
+            .unwrap()
     }
 
     async fn shutdown(self) {
@@ -142,6 +142,8 @@ async fn a_guest_s_mcp_request_is_forwarded_to_the_configured_server() {
     let vm = HarnessTestMachine::start(config).await;
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
     let response = vm
+        .testing()
+        .await
         .run_in_guest(&[
             "wget",
             "-qO-",
@@ -154,7 +156,7 @@ async fn a_guest_s_mcp_request_is_forwarded_to_the_configured_server() {
     vm.shutdown().await;
     server.abort();
 
-    assert_eq!(response, (0, br#"{"ok":true}"#.to_vec()));
+    assert_eq!(response, (0, r#"{"ok":true}"#.to_owned()));
     assert_eq!(
         received,
         (Some("Bearer mcp-secret".into()), body.as_bytes().to_vec())
@@ -206,6 +208,8 @@ async fn a_guest_s_model_request_is_forwarded_to_the_model_handler() {
     let vm = HarnessTestMachine::start(config).await;
     let body = r#"{"model":"test-model","input":"hello"}"#;
     let (exit, stdout) = vm
+        .testing()
+        .await
         .run_in_guest(&[
             "wget",
             "-qO-",
@@ -219,7 +223,7 @@ async fn a_guest_s_model_request_is_forwarded_to_the_model_handler() {
     server.abort();
 
     assert_eq!(exit, 0);
-    let answer: open_responses::Response = serde_json::from_slice(&stdout).unwrap();
+    let answer: open_responses::Response = serde_json::from_str(&stdout).unwrap();
     assert_eq!(answer.id, "resp_1");
     assert_eq!(auth, Some("Bearer model-secret".into()));
     assert_eq!(request.model.as_deref(), Some("test-model"));
@@ -252,21 +256,18 @@ async fn a_failed_model_call_faults_the_machine_with_why_it_failed_by_default() 
         turn_listeners: Vec::new(),
     };
     let mut vm = HarnessTestMachine::start(config).await;
-    let guest_tools = vm.machine.get_capability::<GuestTools>().await.unwrap();
+    let testing = vm.testing().await;
 
     let body = r#"{"model":"test-model","input":"hello"}"#;
     let mut calling = tokio::spawn(async move {
-        guest_tools
-            .run(
-                &[
-                    "wget",
-                    "-qO-",
-                    "--header=Content-Type: application/json",
-                    &format!("--post-data={body}"),
-                    &format!("http://127.0.0.1:{PORT}/v1/responses"),
-                ],
-                b"",
-            )
+        testing
+            .run_in_guest(&[
+                "wget",
+                "-qO-",
+                "--header=Content-Type: application/json",
+                &format!("--post-data={body}"),
+                &format!("http://127.0.0.1:{PORT}/v1/responses"),
+            ])
             .await
     });
     let fault = tokio::select! {
@@ -322,24 +323,20 @@ async fn a_machine_stops_and_runs_again_while_its_guest_s_model_call_waits_for_t
         turn_listeners: Vec::new(),
     };
     let vm = HarnessTestMachine::start(config).await;
-    let guest_tools = vm.machine.get_capability::<GuestTools>().await.unwrap();
+    let testing = vm.testing().await;
 
     // Thing: the guest calls the model, which holds its answer.
     let body = r#"{"model":"test-model","input":"hello"}"#;
     let calling = tokio::spawn(async move {
-        guest_tools
-            .run(
-                &[
-                    "wget",
-                    "-qO-",
-                    "--header=Content-Type: application/json",
-                    &format!("--post-data={body}"),
-                    &format!("http://127.0.0.1:{PORT}/v1/responses"),
-                ],
-                b"",
-            )
+        testing
+            .run_in_guest(&[
+                "wget",
+                "-qO-",
+                "--header=Content-Type: application/json",
+                &format!("--post-data={body}"),
+                &format!("http://127.0.0.1:{PORT}/v1/responses"),
+            ])
             .await
-            .unwrap()
     });
     asked_rx.recv().await.unwrap();
 
@@ -366,7 +363,7 @@ async fn a_machine_stops_and_runs_again_while_its_guest_s_model_call_waits_for_t
     server.abort();
 
     assert_eq!(exit, 0);
-    let answer: open_responses::Response = serde_json::from_slice(&stdout).unwrap();
+    let answer: open_responses::Response = serde_json::from_str(&stdout).unwrap();
     assert_eq!(answer.id, "resp_1");
     assert!(asked_rx.try_recv().is_err(), "The model is asked once");
 }

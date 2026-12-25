@@ -7,7 +7,6 @@ use coordinator::{
     register_worker,
 };
 use file_store::local::LocalFileStore;
-use guest_tools::GuestTools;
 use machine::{
     CapabilityAddress, CapabilityMessage, SessionInstance, TestingAction, TestingCapability,
     TestingCapabilityConfig, VmStateChange,
@@ -206,15 +205,15 @@ async fn run_command(
     instance: &mut Instance,
     handle: &InstanceHandle,
     command: &[&str],
-) -> (i32, Vec<u8>) {
-    let tools = instance
-        .get_capability::<GuestTools>()
+) -> (i32, String) {
+    let testing = instance
+        .get_capability::<TestingCapability>()
         .await
-        .expect("GuestTools is registered on the instance");
+        .expect("The config enables the testing capability");
     let (stop_tx, stop_rx) = oneshot::channel();
     let (result, run_result) = tokio::join!(
         async {
-            let result = tools.run(command, b"").await;
+            let result = testing.run_in_guest(command).await;
             let _ = stop_tx.send(());
 
             result
@@ -223,7 +222,7 @@ async fn run_command(
     );
     run_result.unwrap();
 
-    result.unwrap()
+    result
 }
 
 async fn an_instance_can_boot_via_checkpoint_request(vm: VmConfig) {
@@ -250,7 +249,7 @@ async fn an_instance_can_boot_via_checkpoint_request(vm: VmConfig) {
 
     let (exit, output) = run_command(&mut instance, &handle, &["echo", "hello"]).await;
 
-    assert_eq!((exit, output.as_slice()), (0, &b"hello\n"[..]));
+    assert_eq!((exit, output.as_str()), (0, "hello\n"));
 }
 
 async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
@@ -295,7 +294,7 @@ async fn a_running_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
         .unwrap();
     let (exit, output) = run_command(&mut restored, &handle, &["cat", "/root/note.txt"]).await;
 
-    assert_eq!((exit, output.as_slice()), (0, &b"persisted\n"[..]));
+    assert_eq!((exit, output.as_str()), (0, "persisted\n"));
 }
 
 async fn a_shutdown_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
@@ -331,7 +330,7 @@ async fn a_shutdown_instance_can_be_checkpointed_and_restored(vm: VmConfig) {
 
     let (exit, output) = run_command(&mut restored, &handle, &["echo", "hello"]).await;
 
-    assert_eq!((exit, output.as_slice()), (0, &b"hello\n"[..]));
+    assert_eq!((exit, output.as_str()), (0, "hello\n"));
 }
 
 async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
@@ -387,7 +386,7 @@ async fn an_instance_can_boot_and_shutdown_repeatedly(vm: VmConfig) {
     )
     .await;
     let (exit, output) = run_command(&mut instance, &handle, &["cat", "/root/cycle.txt"]).await;
-    assert_eq!((exit, output.as_slice()), (0, &b"first\n"[..]));
+    assert_eq!((exit, output.as_str()), (0, "first\n"));
 
     request_checkpoint(
         &mut instance,

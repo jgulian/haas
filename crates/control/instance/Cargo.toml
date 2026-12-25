@@ -23,7 +23,6 @@ disk.workspace = true
 domain.workspace = true
 file_store.workspace = true
 firecracker.workspace = true
-guest_tools.workspace = true
 harness.workspace = true
 instance_config.workspace = true
 machine.workspace = true

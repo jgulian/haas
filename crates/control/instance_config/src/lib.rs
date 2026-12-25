@@ -76,8 +76,7 @@ impl DiskUpload {
 }
 
 /// Configuration for the network relay, which every instance has, and for each
-/// capability that may be installed on an instance. Guest tools aren't here
-/// because every instance has them and there's nothing to configure.
+/// capability that may be installed on an instance.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CapabilitiesConfig {
     pub network_relay: NetworkRelayConfig,
