@@ -44,6 +44,13 @@ pub trait Capability: Any + Send + Sync {
         _message: Value,
     ) -> Result<(), Fault>;
 
+    /// Takes `packet`, an IPv4 packet the guest sent on its network card. Only
+    /// the capability that opened the network ([`Control::open_network`]) is
+    /// given packets.
+    async fn on_packet(&self, _packet: Vec<u8>) {
+        panic!("Only the capability that opened the network is given packets");
+    }
+
     /// Learns the ID of a committed checkpoint that holds the capability's
     /// save: every instance of its session saved into it, so it can't be
     /// abandoned any more. It's called before the machine runs on from that

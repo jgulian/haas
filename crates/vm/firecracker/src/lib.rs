@@ -22,6 +22,7 @@ use self::image::Image;
 use self::unix_socket::UnixSocketListener;
 use disk::{Drive, SavedImage};
 pub use domain::Resources;
+use domain::network::{GUEST_MAC, GuestNetwork, TAP};
 use domain::shell::{ConsoleShell, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault};
 use file_store::FileStore;
@@ -69,6 +70,7 @@ struct RunningFirecracker {
     saved_memory: Option<SavedImage>,
     shell: Arc<Mutex<ConsoleShell<Join<Receiver, Sender>>>>,
     guest_connections: UnixSocketListener,
+    network: Arc<GuestNetwork>,
 }
 
 /// Whether a [`FirecrackerCheckpointState`] captured a running VM or a
@@ -198,7 +200,8 @@ impl Domain for FirecrackerVm {
 
         let (guest_connections, streams) =
             UnixSocketListener::listen(&directory.join(format!("{VSOCK}_{GUEST_CID}")))?;
-        let (child, console) = start_firecracker(directory, None)?;
+        let network = Arc::new(GuestNetwork::create().await);
+        let (child, console) = start_firecracker(directory, None, &network)?;
         api::wait_until_started(&directory.join(FIRECRACKER_LOG)).await;
         let api = Api::new(&directory.join(API_SOCKET));
         api.load_snapshot(&snapshot, &memory).await?;
@@ -220,6 +223,7 @@ impl Domain for FirecrackerVm {
                 saved_memory: Some(saved_memory),
                 shell: Arc::new(Mutex::new(ConsoleShell::attach(console))),
                 guest_connections,
+                network,
             }))),
         };
 
@@ -245,11 +249,17 @@ impl Domain for FirecrackerVm {
             "vcpu_count": resources.cpus,
             "mem_size_mib": resources.memory_mib,
         });
+        json["network-interfaces"] = json!([{
+            "iface_id": "eth0",
+            "host_dev_name": TAP,
+            "guest_mac": GUEST_MAC,
+        }]);
         let json = serde_json::to_vec(&json).expect("A config is JSON");
         tokio::fs::write(&config, json)
             .await
             .map_err(|_| Fault::Domain("firecracker: Writing the config failed"))?;
-        let (child, console) = start_firecracker(directory, Some(&config))?;
+        let network = Arc::new(GuestNetwork::create().await);
+        let (child, console) = start_firecracker(directory, Some(&config), &network)?;
         let shell = ConsoleShell::start(console).await?;
 
         *state = FirecrackerState::Running(Box::new(RunningFirecracker {
@@ -258,6 +268,7 @@ impl Domain for FirecrackerVm {
             saved_memory: None,
             shell: Arc::new(Mutex::new(shell)),
             guest_connections,
+            network,
         }));
 
         Ok(streams)
@@ -401,6 +412,12 @@ impl Domain for FirecrackerVm {
         state.running().shell.clone()
     }
 
+    async fn network(&self) -> Arc<GuestNetwork> {
+        let mut state = self.state.lock().await;
+
+        state.running().network.clone()
+    }
+
     fn drive(&mut self) -> Option<&mut (dyn DomainDrive + 'static)> {
         if self.drive.is_online() {
             return None;
@@ -429,9 +446,12 @@ async fn remove_sockets(directory: &Path) -> Result<(), Fault> {
     Ok(())
 }
 
+/// Starts Firecracker in `directory`, inside `network`'s namespace, where it
+/// opens the TAP on boot and again when it loads a snapshot.
 fn start_firecracker(
     directory: &Path,
     config: Option<&Path>,
+    network: &GuestNetwork,
 ) -> Result<(Child, Join<Receiver, Sender>), Fault> {
     let log = directory.join(FIRECRACKER_LOG);
     let stderr = OpenOptions::new()
@@ -457,6 +477,7 @@ fn start_firecracker(
     if let Some(config) = config {
         firecracker.arg("--config-file").arg(config);
     }
+    network.start_inside(&mut firecracker);
     let child = firecracker
         .stdin(Stdio::from(firecrackers_input))
         .stdout(Stdio::from(firecrackers_output))

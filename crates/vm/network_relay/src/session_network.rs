@@ -61,7 +61,7 @@ pub(super) fn owner(address: Ipv4Addr) -> Option<usize> {
     (1..=254).contains(&host).then_some(usize::from(host))
 }
 
-/// Where a packet a guest wrote to its tun interface goes.
+/// Where a packet a guest sent on its network card goes.
 pub(crate) enum NextHop {
     /// The instance that owns the packet's destination address.
     Instance(usize),

@@ -1,6 +1,6 @@
-//! Relays IPv4 packets between guests' tun interfaces over the `interface`
-//! channel, and carries guests' HTTP and HTTPS connections and DNS queries
-//! for the hosts they're allowed out from the worker.
+//! Relays IPv4 packets between guests' network cards, and carries guests' HTTP
+//! and HTTPS connections and DNS queries for the hosts they're allowed out
+//! from the worker.
 
 #[cfg(test)]
 mod tests;

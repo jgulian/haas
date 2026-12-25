@@ -15,6 +15,8 @@ pub struct MachineSave<S> {
     pub(crate) domain: S,
     pub(crate) capabilities: BTreeMap<String, Value>,
     pub(crate) channel_owners: BTreeMap<String, String>,
+    /// The capability that opened the guest's network.
+    pub(crate) network_owner: Option<String>,
     pub(crate) channels: ChannelState,
     pub(crate) outgoing_capability_messages: (
         CheckpointState<CapabilityMessage>,

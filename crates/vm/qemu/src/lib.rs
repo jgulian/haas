@@ -28,6 +28,7 @@ pub use self::specification::QemuSpecification;
 use self::vsock::VsockListener;
 use ::disk::{Drive, SavedImage};
 pub use domain::Resources;
+use domain::network::GuestNetwork;
 use domain::shell::{ConsoleShell, GuestCommand, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault, IMAGE_ROOTFS};
 use file_store::FileStore;
@@ -69,6 +70,7 @@ struct RunningQemu {
     saved_ram: Option<SavedImage>,
     qmp: Qmp,
     shell: Arc<Mutex<ConsoleShell<UnixStream>>>,
+    network: Arc<GuestNetwork>,
 }
 
 /// Whether a [`QemuCheckpointState`] captured a running VM or a shut-down disk.
@@ -179,6 +181,7 @@ impl Domain for QemuVm {
         let (vsock, streams) = VsockListener::listen()?;
         let (qmp, qemus_qmp) = domain::socket_pair();
         let (console, qemus_console) = domain::socket_pair();
+        let network = Arc::new(GuestNetwork::create().await);
         let child = QemuCommand::restore(
             &specification,
             &disk,
@@ -188,7 +191,7 @@ impl Domain for QemuVm {
             qemus_console,
             directory,
         )
-        .spawn()?;
+        .spawn(&network)?;
         let qmp = Qmp::start(qmp).await?;
         migration::load_devices(&qmp, &devices).await?;
         fs::remove_file(&devices)
@@ -206,6 +209,7 @@ impl Domain for QemuVm {
                 saved_ram: Some(saved_ram),
                 qmp,
                 shell: Arc::new(Mutex::new(ConsoleShell::attach(console))),
+                network,
             }))),
         };
 
@@ -223,6 +227,7 @@ impl Domain for QemuVm {
         let (vsock, streams) = VsockListener::listen()?;
         let (qmp, qemus_qmp) = domain::socket_pair();
         let (console, qemus_console) = domain::socket_pair();
+        let network = Arc::new(GuestNetwork::create().await);
         let child = QemuCommand::boot(
             &self.spec,
             &self.directory.join(DISK),
@@ -232,7 +237,7 @@ impl Domain for QemuVm {
             qemus_console,
             &self.directory,
         )
-        .spawn()?;
+        .spawn(&network)?;
         let qmp = Qmp::start(qmp).await?;
         let shell = ConsoleShell::start(console).await?;
 
@@ -242,6 +247,7 @@ impl Domain for QemuVm {
             saved_ram: None,
             qmp,
             shell: Arc::new(Mutex::new(shell)),
+            network,
         }));
 
         Ok(streams)
@@ -386,6 +392,12 @@ impl Domain for QemuVm {
         let mut state = self.state.lock().await;
 
         state.running().shell.clone()
+    }
+
+    async fn network(&self) -> Arc<GuestNetwork> {
+        let mut state = self.state.lock().await;
+
+        state.running().network.clone()
     }
 
     fn drive(&mut self) -> Option<&mut (dyn DomainDrive + 'static)> {

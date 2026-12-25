@@ -11,6 +11,7 @@ use tokio::process::{Child, Command};
 
 use super::ram::GuestRam;
 use super::specification::QemuSpecification;
+use domain::network::{GUEST_MAC, GuestNetwork, TAP};
 use domain::{Fault, IMAGE_KERNEL};
 
 const NODE: &str = "disk";
@@ -108,10 +109,13 @@ impl QemuCommand {
                 "none",
                 "-monitor",
                 "none",
-                // Otherwise QEMU adds a NIC on its user-mode network, which reaches the internet
-                // and the host's loopback.
-                "-nic",
-                "none",
+                // Naming a card also keeps QEMU from adding its own on its user-mode network,
+                // which reaches the internet and the host's loopback.
+                "-netdev",
+                &format!("tap,id=network,ifname={TAP},script=no,downscript=no"),
+                // With no ROM, the guest doesn't boot from the card.
+                "-device",
+                &format!("virtio-net-pci,netdev=network,mac={GUEST_MAC},romfile="),
                 "-no-shutdown",
             ]
             .map(String::from),
@@ -142,7 +146,8 @@ impl QemuCommand {
         command
     }
 
-    pub(super) fn spawn(self) -> Result<Child, Fault> {
+    /// Starts QEMU inside `network`'s namespace, where it opens the TAP.
+    pub(super) fn spawn(self, network: &GuestNetwork) -> Result<Child, Fault> {
         let stderr = File::create(&self.qemu_log)
             .map_err(|_| Fault::Domain("qemu-system-x86_64: Making the log failed"))?;
         let mut command = Command::new("qemu-system-x86_64");
@@ -159,6 +164,7 @@ impl QemuCommand {
         unsafe {
             command.pre_exec(move || fds.inherit());
         }
+        network.start_inside(&mut command);
 
         command
             .spawn()

@@ -30,6 +30,12 @@ services:
     devices:
       - /dev/kvm
       - /dev/vhost-vsock
+      # For each VM's network card (domain::network).
+      - /dev/net/tun
+    cap_add:
+      # For a network namespace per VM, its TAP, and starting the VM inside it.
+      - NET_ADMIN
+      - SYS_ADMIN
     security_opt:
       - seccomp=unconfined
     ports:

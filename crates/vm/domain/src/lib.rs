@@ -1,6 +1,7 @@
 //! How a VM is run, checkpointed and restored: QEMU's for workspaces, and
 //! Firecracker's for harnesses.
 
+pub mod network;
 pub mod shell;
 
 use std::ffi::OsString;
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, mpsc};
 
+use self::network::GuestNetwork;
 use self::shell::GuestShell;
 use file_store::FileStore;
 use stream::Stream;
@@ -64,6 +66,10 @@ pub trait Domain: Sized + Send + Sync + 'static {
 
     /// The guest's shell, while it runs.
     fn shell(&self) -> impl Future<Output = Arc<Mutex<dyn GuestShell>>> + Send;
+
+    /// The worker's end of the guest's network card ([`GuestNetwork`]), while
+    /// it runs.
+    fn network(&self) -> impl Future<Output = Arc<GuestNetwork>> + Send;
 
     /// `None` while the domain is online, and `Some` while it's created or shut
     /// down.

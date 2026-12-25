@@ -1,33 +1,28 @@
 use std::any::type_name;
-use std::path::Path;
 use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use rmpv::Value;
+use smoltcp::wire::Ipv4Cidr;
 
 use crate::config::NetworkRelayConfig;
 use crate::gateway::Gateway;
 use crate::session_network::NextHop;
+use domain::Fault;
 use domain::shell::GuestCommand;
-use domain::{DriveError, Fault, PROGRAMS};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
 
-const CHANNEL: &str = "interface";
-const SCRIPT: &[u8] = include_bytes!("interface.py");
-/// The guest's tun interface, which `interface.py` makes.
-const INTERFACE: &str = "haas0";
+/// The guest's network card ([`domain::network`]).
+const INTERFACE: &str = "eth0";
 
-/// Forwards IPv4 packets between the guest's tun interface, over the
-/// `interface` channel, and the relays of the instances whose addresses on the
-/// session's network are their destinations.
-/// Between relays a packet is a msgpack binary value. It keeps no state of its
-/// own for the interface: the interface is in the VM, and packets on their way
-/// are in the machine's channel and capability messages, which
-/// [`machine::Machine::checkpoint_and_pause`] saves.
-///
-/// Eventually it will probably make sense to use `smoltcp` (or similar) to
-/// build the network stack by hand if that is better for performance; that
-/// would mainly add the needed guest/VM network setup in `on_prepare`.
+/// Forwards IPv4 packets between the guest's network card and the relays of the
+/// instances whose addresses on the session's network are their destinations.
+/// Between relays a packet is a msgpack binary value. An instance without an
+/// address leaves the card unopened and down. It keeps no state of its own for
+/// the card: packets on their way between relays are in the machine's
+/// capability messages, which
+/// [`machine::Machine::checkpoint_and_pause`] saves, and those at the card are
+/// dropped ([`domain::network::GuestNetwork`]).
 pub struct NetworkRelay {
     config: NetworkRelayConfig,
     control: Control,
@@ -45,36 +40,28 @@ impl NetworkRelay {
         }
     }
 
-    /// The guest command that brings the tun interface up with this
-    /// instance's address on the session's network, which routes the rest of
-    /// the network to it. With outbound on, everything else is routed to it
-    /// too, and the gateway is the guest's nameserver. An instance without an
-    /// address only brings it up.
-    fn configure_interface(&self) -> GuestCommand {
-        let mut command = format!("ip link set {INTERFACE} up");
-        if let Some(address) = self.config.interface(self.control.instance().id) {
-            command.push_str(&format!(" && ip address add {address} dev {INTERFACE}"));
-            if self.config.outbound() {
-                command.push_str(&format!(
-                    " && ip route add default dev {INTERFACE} && echo 'nameserver {}' > /etc/resolv.conf",
-                    self.config.haas_control()
-                ));
-            }
+    /// The guest command that brings the guest's card up with `address`, this
+    /// instance's on the session's network, which routes the rest of the
+    /// network to it. With outbound on, everything else is routed to it too,
+    /// and the gateway is the guest's nameserver.
+    fn configure_interface(&self, address: Ipv4Cidr) -> GuestCommand {
+        let mut command =
+            format!("ip link set {INTERFACE} up && ip address add {address} dev {INTERFACE}");
+        if self.config.outbound() {
+            command.push_str(&format!(
+                " && ip route add default dev {INTERFACE} && echo 'nameserver {}' > /etc/resolv.conf",
+                self.config.haas_control()
+            ));
         }
 
         GuestCommand::new(&["sh", "-c", &command])
     }
 
-    /// Sends `message`, a packet the guest wrote to its tun interface, where
+    /// Sends `packet`, which the guest sent on its card, where
     /// [`NetworkRelayConfig::next_hop`] says: to the relay of the instance it
     /// gives, or with outbound on, outside to the gateway. A packet that goes
     /// nowhere is dropped, as a network drops what it can't deliver.
-    fn forward_packet(&self, message: Value) -> Result<(), Fault> {
-        let Value::Binary(packet) = message else {
-            return Err(Fault::Guest(
-                "network: An interface message that isn't a packet",
-            ));
-        };
+    fn forward_packet(&self, packet: Vec<u8>) {
         match self.config.next_hop(self.control.instance().id, &packet) {
             Some(NextHop::Instance(owner)) => {
                 self.control.send_message(
@@ -88,17 +75,7 @@ impl NetworkRelay {
                 .receive(packet, &self.control),
             Some(NextHop::Gateway) | None => {}
         }
-
-        Ok(())
     }
-}
-
-/// Writes `packet` to the tun interface of the guest of `control`'s machine.
-pub(crate) fn write_to_guest(control: &Control, packet: Vec<u8>) {
-    control.send_message(
-        MessageTarget::Channel(CHANNEL.to_owned()),
-        Value::Binary(packet),
-    );
 }
 
 #[async_trait]
@@ -120,59 +97,43 @@ impl Capability for NetworkRelay {
         Value::from(self.config.clone())
     }
 
+    /// Opens the guest's network card when the instance has an address on the
+    /// session's network.
     fn on_prepare(&mut self) -> Result<(), Fault> {
-        let mut drive = self
-            .control
-            .drive()
-            .expect("A machine's drive is offline during prepare");
-        drive
-            .write(&Path::new(PROGRAMS).join("interface.py"), SCRIPT)
-            .map_err(|error| match error {
-                DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for network"),
-                error => {
-                    panic!(
-                        "Putting network relay on the drive only fails on a full disk: {error:?}"
-                    )
-                }
-            })?;
-        drop(drive);
-        self.control.open_channel(CHANNEL);
+        if self.config.interface(self.control.instance().id).is_some() {
+            self.control.open_network();
+        }
 
         Ok(())
     }
 
     async fn on_boot(&self) -> Result<(), Fault> {
+        let Some(address) = self.config.interface(self.control.instance().id) else {
+            return Ok(());
+        };
         let mut shell = self
             .control
             .shell()
             .await
             .expect("A machine's shell is available on boot");
-
-        // The QEMU guest's kernel has tun as a module, and the Firecracker
-        // guest's has it built in.
-        let start_interface = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#"{ [ -e /dev/net/tun ] || modprobe tun; } && python3 -B "$0/interface.py" </dev/null >/dev/null 2>&1"#,
-            PROGRAMS,
-        ]);
-        shell.run(&start_interface).await?.succeeded()?;
-        shell.run(&self.configure_interface()).await?.succeeded()?;
+        shell
+            .run(&self.configure_interface(address))
+            .await?
+            .succeeded()?;
 
         Ok(())
     }
 
-    async fn on_channel_message(&self, channel: &str, message: Value) -> Result<(), Fault> {
-        assert_eq!(
-            channel, CHANNEL,
-            "NetworkRelay only receives messages from its own channel"
-        );
-
-        self.forward_packet(message)
+    async fn on_channel_message(&self, _channel: &str, _message: Value) -> Result<(), Fault> {
+        panic!("NetworkRelay doesn't open guest channels");
     }
 
-    /// Writes `message`, a packet another instance's relay sent, to the
-    /// guest's tun interface.
+    async fn on_packet(&self, packet: Vec<u8>) {
+        self.forward_packet(packet);
+    }
+
+    /// Sends `message`, a packet another instance's relay sent, to the guest's
+    /// card.
     async fn on_capability_message(
         &self,
         _from: CapabilityAddress,
@@ -181,7 +142,7 @@ impl Capability for NetworkRelay {
         let Value::Binary(packet) = message else {
             panic!("A capability message to NetworkRelay is a packet");
         };
-        write_to_guest(&self.control, packet);
+        self.control.send_packet(&packet);
 
         Ok(())
     }

@@ -13,6 +13,7 @@ use crate::{
 };
 use channel::Channel;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
+use domain::network::GuestNetwork;
 use domain::{Domain, DomainDrive, DriveError, Fault, PROGRAMS};
 use file_store::FileStore;
 use stream::Stream;
@@ -28,6 +29,8 @@ pub(crate) struct MachineState<D: Domain> {
     pub(crate) streams: Option<mpsc::Receiver<Stream>>,
     pub(crate) from_guest: Option<CheckpointedReceiver<(String, Value)>>,
     pub(crate) channel_owners: BTreeMap<String, String>,
+    /// The capability that opened the guest's network.
+    pub(crate) network_owner: Option<String>,
     pub(crate) checkpoint_requests_receiver: Option<mpsc::UnboundedReceiver<CheckpointRequest>>,
     pub(crate) outgoing_capability_messages_receiver:
         Option<CheckpointedReceiver<CapabilityMessage>>,
@@ -66,6 +69,7 @@ impl<D: Domain> Machine<D> {
             streams: None,
             from_guest: Some(from_guest),
             channel_owners: BTreeMap::new(),
+            network_owner: None,
             checkpoint_requests_receiver: Some(checkpoint_requests_receiver),
             outgoing_capability_messages_receiver: Some(outgoing_capability_messages_receiver),
         };
@@ -76,6 +80,7 @@ impl<D: Domain> Machine<D> {
                 state: Arc::new(Mutex::new(state)),
                 checkpoint_requests_sender,
                 to_guest: StdMutex::new(to_guest),
+                network: StdMutex::new(None),
                 outgoing_capability_messages_sender: StdMutex::new(
                     outgoing_capability_messages_sender,
                 ),
@@ -101,6 +106,12 @@ impl<D: Domain> Machine<D> {
             directory,
         )
         .await?;
+        // Only a VM restored running, which connects streams, has a card to
+        // connect to.
+        let network = match streams {
+            Some(_) => Some(vm.network().await),
+            None => None,
+        };
         let (channel, to_guest, from_guest) = Channel::new(Some(save.channels.clone()));
         let (checkpoint_requests_sender, checkpoint_requests_receiver) = mpsc::unbounded_channel();
         let (outgoing_capability_messages_sender, outgoing_capability_messages_receiver) =
@@ -116,6 +127,7 @@ impl<D: Domain> Machine<D> {
             streams,
             from_guest: Some(from_guest),
             channel_owners: save.channel_owners.clone(),
+            network_owner: save.network_owner.clone(),
             checkpoint_requests_receiver: Some(checkpoint_requests_receiver),
             outgoing_capability_messages_receiver: Some(outgoing_capability_messages_receiver),
         };
@@ -126,6 +138,7 @@ impl<D: Domain> Machine<D> {
                 state: Arc::new(Mutex::new(state)),
                 checkpoint_requests_sender,
                 to_guest: StdMutex::new(to_guest),
+                network: StdMutex::new(network),
                 outgoing_capability_messages_sender: StdMutex::new(
                     outgoing_capability_messages_sender,
                 ),
@@ -179,6 +192,7 @@ impl<D: Domain> Machine<D> {
             let mut state = self.state().lock().await;
             let streams = state.vm.boot().await?;
             state.streams = Some(streams);
+            *self.state.network.lock().unwrap() = Some(state.vm.network().await);
             let shell = state.vm.shell().await;
             let mut shell = shell.lock().await;
             channel::on_boot(&mut *shell).await?;
@@ -233,6 +247,7 @@ impl<D: Domain> Machine<D> {
             domain,
             capabilities,
             channel_owners,
+            network_owner: state.network_owner.clone(),
             channels,
             outgoing_capability_messages,
         })
@@ -294,6 +309,7 @@ impl<D: Domain> Machine<D> {
             mut from_guest,
             mut checkpoint_requests_receiver,
             mut outgoing_capability_messages_receiver,
+            network,
         ) = {
             let mut state = self.state().lock().await;
             (
@@ -311,6 +327,11 @@ impl<D: Domain> Machine<D> {
                     .outgoing_capability_messages_receiver
                     .take()
                     .expect("Machine isn't already running"),
+                // A card no capability opened is never read.
+                state
+                    .network_owner
+                    .as_ref()
+                    .and_then(|_| self.state.network.lock().unwrap().clone()),
             )
         };
 
@@ -348,6 +369,11 @@ impl<D: Domain> Machine<D> {
                     Some((channel_name, message)) = from_guest.receive() => {
                         if let Err(fault) = self.dispatch_channel_message(&channel_name, message).await {
                             break Err(fault);
+                        }
+                    }
+                    packets = next_packets(network.as_deref()) => {
+                        for packet in packets {
+                            self.dispatch_packet(packet).await;
                         }
                     }
                     Some(request) = checkpoint_requests_receiver.recv() => {
@@ -407,6 +433,26 @@ impl<D: Domain> Machine<D> {
         capability.on_channel_message(channel_name, message).await
     }
 
+    /// Gives `packet` to the capability that opened the network.
+    async fn dispatch_packet(&self, packet: Vec<u8>) {
+        let capability = {
+            let state = self.state().lock().await;
+            let owner = state
+                .network_owner
+                .as_ref()
+                .expect("Only a card a capability opened is read");
+            state
+                .capabilities
+                .iter()
+                .find(|(name, _)| *name == owner)
+                .expect("The network's owner is a registered capability")
+                .1
+                .clone()
+        };
+
+        capability.on_packet(packet).await;
+    }
+
     async fn dispatch_capability_message(&self, message: CapabilityMessage) -> Result<(), Fault> {
         let capability = {
             let state = self.state().lock().await;
@@ -432,9 +478,18 @@ impl<D: Domain> Machine<D> {
         state.channel = Some(channel);
         state.streams = None;
         *self.state.to_guest.lock().unwrap() = to_guest;
+        *self.state.network.lock().unwrap() = None;
         state.from_guest = Some(from_guest);
 
         Ok(())
+    }
+}
+
+/// The next packets the guest sends on `network`, or never without one.
+async fn next_packets(network: Option<&GuestNetwork>) -> Vec<Vec<u8>> {
+    match network {
+        Some(network) => network.read().await,
+        None => pending().await,
     }
 }
 

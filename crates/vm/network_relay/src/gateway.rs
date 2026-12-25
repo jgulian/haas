@@ -18,7 +18,6 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::capability::write_to_guest;
 use crate::requested_host::RequestedHost;
 use crate::{NetworkRelayConfig, dns};
 use machine::Control;
@@ -26,8 +25,7 @@ use machine::Control;
 /// The default gateway address for sessions without explicit assignments.
 pub(crate) const ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
 const DNS_PORT: u16 = 53;
-/// The MTU of the guest's tun interface, Linux's default, which
-/// `interface.py` keeps.
+/// The MTU of the guest's network card ([`domain::network`]), Linux's default.
 const MTU: usize = 1500;
 /// The bytes the stack holds for each direction of a connection.
 const SOCKET_BUFFER: usize = 64 * 1024;
@@ -178,7 +176,7 @@ impl Gateway {
         self.shared.stack.lock().unwrap().tasks.spawn(async move {
             if let Some(answer) = dns::answer(&query, &shared.config).await {
                 let gateway = SocketAddrV4::new(shared.config.haas_control(), DNS_PORT);
-                write_to_guest(&control, udp_packet(gateway, guest, &answer));
+                control.send_packet(&udp_packet(gateway, guest, &answer));
             }
         });
     }
@@ -455,7 +453,7 @@ impl Stack {
         self.interface
             .poll(Instant::now(), &mut self.device, &mut self.sockets);
         for packet in self.device.sent.drain(..) {
-            write_to_guest(control, packet);
+            control.send_packet(&packet);
         }
 
         let sockets = &mut self.sockets;

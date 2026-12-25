@@ -8,6 +8,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 
 use crate::machine::MachineState;
 use checkpoint_queue::CheckpointedSender;
+use domain::network::GuestNetwork;
 use domain::shell::GuestShell;
 use domain::{Domain, DomainDrive};
 
@@ -40,6 +41,10 @@ pub(crate) trait MachineControl: Send + Sync {
 
     fn open_channel(&self, capability: &'static str, name: &str);
 
+    fn open_network(&self, capability: &'static str);
+
+    fn send_packet(&self, packet: &[u8]);
+
     async fn shell(&self) -> Option<OwnedMutexGuard<dyn GuestShell>>;
 
     fn drive(&self) -> Option<DriveGuard>;
@@ -54,6 +59,8 @@ pub(crate) struct MachineStateHandle<D: Domain> {
     pub(crate) state: Arc<Mutex<MachineState<D>>>,
     pub(crate) checkpoint_requests_sender: mpsc::UnboundedSender<CheckpointRequest>,
     pub(crate) to_guest: StdMutex<CheckpointedSender<(String, Value)>>,
+    /// The worker's end of the guest's network card, while the VM runs.
+    pub(crate) network: StdMutex<Option<Arc<GuestNetwork>>>,
     pub(crate) outgoing_capability_messages_sender: StdMutex<CheckpointedSender<CapabilityMessage>>,
 }
 
@@ -100,6 +107,24 @@ impl<D: Domain> MachineControl for MachineStateHandle<D> {
             previous.is_none(),
             "Channel {name:?} is opened by one capability"
         );
+    }
+
+    fn open_network(&self, capability: &'static str) {
+        let mut state = self
+            .state
+            .try_lock()
+            .expect("MachineState is unlocked when opening the network");
+        let previous = state.network_owner.replace(capability.to_owned());
+        assert!(
+            previous.is_none(),
+            "The network is opened by one capability"
+        );
+    }
+
+    fn send_packet(&self, packet: &[u8]) {
+        if let Some(network) = &*self.network.lock().unwrap() {
+            network.write(packet);
+        }
     }
 
     async fn shell(&self) -> Option<OwnedMutexGuard<dyn GuestShell>> {
@@ -165,6 +190,21 @@ impl Control {
     /// Registers this capability to receive guest messages arriving on `name`.
     pub fn open_channel(&self, name: &str) {
         self.state().open_channel(self.capability, name);
+    }
+
+    /// Connects the guest's network card to this capability, which is given
+    /// the packets the guest sends on it ([`crate::Capability::on_packet`]).
+    /// Until a capability opens it, the card is connected to nothing: nothing
+    /// reads it, so the guest is answered nothing and what it sends is lost.
+    pub fn open_network(&self) {
+        self.state().open_network(self.capability);
+    }
+
+    /// Sends `packet`, an IPv4 packet no larger than the card's MTU, to the
+    /// guest's network card. It's dropped while the guest is off, as a network
+    /// drops it.
+    pub fn send_packet(&self, packet: &[u8]) {
+        self.state().send_packet(packet);
     }
 
     /// Gives a locked handle to the guest's shell when the machine is on.
