@@ -1,11 +1,9 @@
 use std::any::type_name;
-use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::Mutex as StdMutex;
 use std::{env, mem};
 
 use async_trait::async_trait;
-use reqwest::Client;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -13,30 +11,20 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use super::config::HarnessConfiguration;
-use super::guest_request;
 use super::save::HarnessSave;
 use super::turn_event::TurnEvent;
 use super::turn_state::{HarnessEffect, HarnessEvent, TurnState};
 use crate::ModelTranslator;
 use crate::database::{self, HistoryEntry, SendMessageListener, SendMessageRequest};
 use domain::Fault;
-use domain::shell::GuestCommand;
-use haas_harness_proxy::{GuestAnswer, GuestRequest};
 use machine::{Capability, CapabilityAddress, Control, MessageTarget};
 
-const CHANNEL_NAME: &str = "harness";
-
-/// Shared harness capability serving the host-side model (`/v1/`) and MCP
-/// (`/mcp/`) proxies over the `harness` guest channel. Each of the guest's
-/// requests is answered in a task of its own ([`Self::start_answering`]), so
-/// the machine runs and saves while one waits for its answer.
-///
-/// It also runs the session's turns, as the state machine [`TurnState`]: it
-/// boots the VM for a user message and hands it to the agent, and when the
-/// agent's turn ends it records the agent's history and shuts the VM down.
+/// Shared harness capability. It runs the session's turns, as the state machine
+/// [`TurnState`]: it boots the VM for a user message and hands it to the agent,
+/// and when the agent's turn ends it records the agent's history and shuts the
+/// VM down.
 pub struct HarnessCapability<T: ModelTranslator> {
     config: HarnessConfiguration,
-    client: Client,
     control: Control,
     translator: PhantomData<fn() -> T>,
     /// Where the agent's turns are. Each event holds it from its state change
@@ -49,21 +37,10 @@ pub struct HarnessCapability<T: ModelTranslator> {
     /// The task reading the session's requests ([`read_requests`]), which is
     /// stopped when the capability is dropped.
     reader: JoinHandle<()>,
-    /// The guest's requests the guest hasn't been given an answer to, by the ID
-    /// `haas-harness-proxy` waits for each under.
-    unanswered: StdMutex<BTreeMap<u64, Answering>>,
     /// The last entry of the agent's history in the database, or `None` before
     /// the first. Only [`HarnessCapability::make`] changes it, so it changes
     /// under `turn`.
     history_end: StdMutex<Option<i64>>,
-}
-
-/// A request of the guest's being answered, and the task answering it
-/// ([`HarnessCapability::start_answering`]), which is stopped when this is
-/// dropped.
-struct Answering {
-    request: GuestRequest,
-    task: JoinHandle<()>,
 }
 
 /// What a harness sends itself, so it takes it in a hook, which a save never
@@ -73,23 +50,11 @@ struct Answering {
 enum OwnMessage {
     /// The request reader read this request.
     Request(SendMessageRequest),
-    /// The guest's request `id` was answered with `answer`, or the model call
-    /// it made failed for the reason it gives ([`guest_request::answer`]).
-    Answer {
-        id: u64,
-        answer: Result<GuestAnswer, String>,
-    },
 }
 
 impl<T: ModelTranslator> Drop for HarnessCapability<T> {
     fn drop(&mut self) {
         self.reader.abort();
-    }
-}
-
-impl Drop for Answering {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -154,47 +119,6 @@ impl<T: ModelTranslator> HarnessCapability<T> {
             }
         }
     }
-
-    /// Starts answering the guest's request `id`, as [`guest_request::answer`]
-    /// does, in a task that passes the answer on to this harness as
-    /// [`OwnMessage::Answer`].
-    fn start_answering(&self, id: u64, request: GuestRequest) -> Result<Answering, Fault> {
-        let answer = guest_request::answer::<T>(&request, &self.client, &self.config)?;
-        let control = self.control.clone();
-        let harness = Self::address(&control);
-        let task = tokio::spawn(async move {
-            let answer = answer.await;
-            let message = rmpv::ext::to_value(OwnMessage::Answer { id, answer })
-                .expect("An answer serializes to msgpack");
-            control.send_message(MessageTarget::Capability(harness), message);
-        });
-
-        Ok(Answering { request, task })
-    }
-
-    /// Gives the guest `answer` to its request `id` if the guest still waits
-    /// for it: the request is unanswered, and the VM is on, so it's still
-    /// on the boot that made the request, whose
-    /// requests [`Capability::on_boot`] forgets. A restored harness can be
-    /// passed two answers to one request, the one its save's messages held
-    /// and the one it made again, and gives the first. When the answer is why
-    /// the request's model call failed, it faults with [`Fault::Model`]
-    /// instead, and the request stays unanswered, so a restore from the
-    /// checkpoint the fault takes makes the call again.
-    fn give_answer(&self, id: u64, answer: Result<GuestAnswer, String>) -> Result<(), Fault> {
-        let vm_on = self.control.drive().is_none();
-        let mut unanswered = self.unanswered.lock().unwrap();
-        if !vm_on || !unanswered.contains_key(&id) {
-            return Ok(());
-        }
-        let answer = answer.map_err(Fault::Model)?;
-        unanswered.remove(&id);
-        let answer = rmpv::ext::to_value((id, answer)).expect("An answer serializes to msgpack");
-        self.control
-            .send_message(MessageTarget::Channel(CHANNEL_NAME.to_owned()), answer);
-
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -203,11 +127,6 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
         type_name::<HarnessCapability<T>>()
     }
 
-    /// Loads the harness, which starts answering again each request its save
-    /// holds unanswered: the guest restored with the save still waits for
-    /// them, and the answers made before the save left with the machine
-    /// that made them, unless its saved messages hold one
-    /// ([`Self::give_answer`]).
     fn load(state: Value, control: Control) -> Self {
         let save = HarnessSave::from(state);
         let (reading_after, reader_waits_on) = watch::channel(save.turn.reading_after());
@@ -216,112 +135,49 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
             Self::address(&control),
             reader_waits_on,
         ));
-        let harness = HarnessCapability {
+
+        HarnessCapability {
             config: save.configuration,
-            client: Client::new(),
             control,
             translator: PhantomData,
             turn: Mutex::new(save.turn),
             reading_after,
             reader,
-            unanswered: StdMutex::new(BTreeMap::new()),
             history_end: StdMutex::new(save.history_end),
-        };
-
-        let unanswered = save
-            .unanswered
-            .into_iter()
-            .map(|(id, request)| {
-                let answering = harness
-                    .start_answering(id, request)
-                    .expect("A saved request was read when the guest sent it");
-                (id, answering)
-            })
-            .collect();
-        *harness.unanswered.lock().unwrap() = unanswered;
-
-        harness
+        }
     }
 
     /// Saves the configuration, the turn state and the history end, which no
     /// event holds, since the machine saves its capabilities only between
-    /// hooks, and the requests the guest waits for answers to.
+    /// hooks.
     fn save(&self) -> Value {
         let turn = self
             .turn
             .try_lock()
             .expect("A harness is saved between events");
-        let unanswered = self
-            .unanswered
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(id, answering)| (*id, answering.request.clone()))
-            .collect();
 
         Value::from(HarnessSave {
             configuration: self.config.clone(),
             turn: turn.clone(),
-            unanswered,
             history_end: *self.history_end.lock().unwrap(),
         })
     }
 
     fn on_prepare(&mut self) -> Result<(), Fault> {
-        self.control.open_channel(CHANNEL_NAME);
-
         Ok(())
     }
 
-    /// Starts `haas-harness-proxy`, after forgetting the requests of the
-    /// guest's last boot, which no one waits for an answer to any more.
     async fn on_boot(&self) -> Result<(), Fault> {
-        self.unanswered.lock().unwrap().clear();
-        let mut shell = self
-            .control
-            .shell()
-            .await
-            .expect("A machine's shell is available on boot");
-        let start = GuestCommand::new(&[
-            "sh",
-            "-c",
-            r#""$0" "$@" </dev/null >/dev/null 2>&1"#,
-            haas_guest_tools::PATH,
-            "start",
-            "--ready-line",
-            "http://",
-            haas_harness_proxy::PATH,
-        ]);
-        shell.run(&start).await?.succeeded()?;
-
         Ok(())
     }
 
-    /// Starts answering the guest's request ([`Self::start_answering`]), which
-    /// waits for its answer until it's given.
-    async fn on_channel_message(&self, channel: &str, message: Value) -> Result<(), Fault> {
-        assert_eq!(
-            channel, CHANNEL_NAME,
-            "HarnessCapability only receives messages from its own channel"
-        );
-        let (id, request): (u64, GuestRequest) = rmpv::ext::from_value(message)
-            .map_err(|_| Fault::Guest("harness: A message that isn't an HTTP request"))?;
-        let mut unanswered = self.unanswered.lock().unwrap();
-        if unanswered.contains_key(&id) {
-            return Err(Fault::Guest(
-                "harness: A request under the ID of one that isn't answered",
-            ));
-        }
-        let answering = self.start_answering(id, request)?;
-        unanswered.insert(id, answering);
-
-        Ok(())
+    async fn on_channel_message(&self, _channel: &str, _message: Value) -> Result<(), Fault> {
+        panic!("HarnessCapability doesn't open guest channels");
     }
 
-    /// Takes an [`OwnMessage`]: a request its reader passed on, as an event
-    /// ([`Self::handle`]), or an answer, which it gives the guest
-    /// ([`Self::give_answer`]). Or takes a [`super::AgentEvent`] from the
-    /// agent's capability on this machine, as an event.
+    /// Takes an [`OwnMessage`], a request its reader passed on, as an event
+    /// ([`Self::handle`]). Or takes a [`super::AgentEvent`] from the agent's
+    /// capability on this machine, as an event.
     async fn on_capability_message(
         &self,
         sender: CapabilityAddress,
@@ -339,7 +195,6 @@ impl<T: ModelTranslator> Capability for HarnessCapability<T> {
 
         match rmpv::ext::from_value(message).expect("A harness sends itself OwnMessages") {
             OwnMessage::Request(request) => self.handle(HarnessEvent::Request(request)).await,
-            OwnMessage::Answer { id, answer } => self.give_answer(id, answer)?,
         }
 
         Ok(())

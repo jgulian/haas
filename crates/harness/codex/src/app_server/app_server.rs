@@ -13,10 +13,14 @@ use crate::exec_server::PORT as EXEC_SERVER_PORT;
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault};
 use haas_guest_tools::PATH as GUEST_TOOLS_PATH;
-use harness::{MCP_PATH, PORT as HARNESS_PORT, UserMessage};
+use harness::UserMessage;
 use machine::{Capability, CapabilityAddress, Control};
 
 const HOME: &str = "/opt/haas/codex";
+
+/// Where Codex is told its model and its MCP servers are. Nothing listens there
+/// yet.
+const MODEL_AND_MCP_URL: &str = "http://127.0.0.1:8081";
 
 const APP_SERVER_BINARY_NAME: &str = "codex-app-server";
 const APP_SERVER_BINARY_SHA256: &str =
@@ -29,8 +33,7 @@ pub struct AppServer {
     /// session.
     config: AppServerConfig,
     model_catalog: Value,
-    /// A `-c` override that gives Codex each MCP server at its address on the
-    /// relay.
+    /// A `-c` override that gives Codex each MCP server's address.
     mcp_servers: String,
     control: Control,
     /// The agent's session, which each hook hands its event to in one go, so a
@@ -57,7 +60,7 @@ impl Capability for AppServer {
             .mcp_servers
             .iter()
             .map(|name| {
-                let url = format!("http://127.0.0.1:{HARNESS_PORT}{MCP_PATH}{name}");
+                let url = format!("{MODEL_AND_MCP_URL}/mcp/{name}");
                 format!(r#"{} = {{ url = {} }}"#, json!(name), json!(url))
             })
             .collect();
@@ -142,7 +145,7 @@ impl Capability for AppServer {
             r#"model_provider="haas""#,
             "-c",
             &format!(
-                r#"model_providers.haas={{ name = "haas", base_url = "http://127.0.0.1:{HARNESS_PORT}/v1", wire_api = "responses" }}"#
+                r#"model_providers.haas={{ name = "haas", base_url = "{MODEL_AND_MCP_URL}/v1", wire_api = "responses" }}"#
             ),
         ]);
         shell.run(&launch).await?.succeeded()?;

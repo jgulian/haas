@@ -17,12 +17,21 @@ firecracker = []
 domain.workspace = true
 machine.workspace = true
 async-trait.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+reqwest.workspace = true
 rmpv.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 smoltcp.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 checkpoint_queue.workspace = true
 file_store.workspace = true
 firecracker.workspace = true

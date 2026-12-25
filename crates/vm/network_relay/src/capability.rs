@@ -6,6 +6,7 @@ use smoltcp::wire::Ipv4Cidr;
 
 use crate::config::NetworkRelayConfig;
 use crate::gateway::Gateway;
+use crate::save::NetworkRelaySave;
 use crate::session_network::NextHop;
 use domain::Fault;
 use domain::shell::GuestCommand;
@@ -79,20 +80,28 @@ impl NetworkRelay {
 #[async_trait]
 impl Capability for NetworkRelay {
     fn load(state: Value, control: Control) -> Self {
-        let config = NetworkRelayConfig::from(state);
+        let NetworkRelaySave { config, exchanges } = NetworkRelaySave::from(state);
         if let Some(network) = &config.network {
             assert!(network.is_valid(), "The session has valid IPv4 assignments");
         }
 
         NetworkRelay {
-            gateway: Gateway::start(&control, config.clone()),
+            gateway: Gateway::start(&control, config.clone(), exchanges),
             config,
             control,
         }
     }
 
+    /// Saves the config, and the routed requests the gateway keeps.
     fn save(&self) -> Value {
-        Value::from(self.config.clone())
+        Value::from(NetworkRelaySave {
+            config: self.config.clone(),
+            exchanges: self.gateway.save(),
+        })
+    }
+
+    async fn checkpoint_complete(&self, _checkpoint: i64) {
+        self.gateway.checkpoint_complete();
     }
 
     /// Opens the guest's network card when the instance has an address on the

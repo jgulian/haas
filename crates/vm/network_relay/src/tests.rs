@@ -3,10 +3,14 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::sync::oneshot;
+use axum::Router;
+use axum::http::HeaderMap;
+use axum::routing::get;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::{NetworkRelay, NetworkRelayConfig};
+use crate::{NetworkRelay, NetworkRelayConfig, Route, RouteCheckpoint};
 use domain::{Domain, Fault};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
@@ -75,6 +79,27 @@ with open(DONE, "wb") as out:
     out.write(first + rest)
 "#;
 
+/// Sends one request to the gateway and writes what comes of it, on the
+/// connection it sent it on, to `/tmp/done`.
+const GUEST_GATEWAY_CLIENT: &str = r#"import http.client, os
+
+DONE = "/tmp/done"
+os.mkfifo(DONE)
+if os.fork():
+    os._exit(0)
+os.setsid()
+
+connection = http.client.HTTPConnection("10.0.1.1", timeout=10)
+connection.request("GET", "/model")
+try:
+    response = connection.getresponse()
+    outcome = f"{response.status} {response.read().decode()}"
+except OSError as error:
+    outcome = f"{type(error).__name__}: {error}"
+with open(DONE, "w") as out:
+    out.write(outcome)
+"#;
+
 macro_rules! define_vm_tests {
     ($($test:ident),* $(,)?) => {
         mod qemu_vm {
@@ -109,6 +134,7 @@ macro_rules! define_vm_tests {
 
 define_vm_tests!(
     a_connection_to_another_guest_s_address_survives_a_restore,
+    a_guest_s_connection_to_the_gateway_survives_a_restore,
     a_guest_reaches_only_the_hosts_on_its_allow_list,
     a_guest_without_allowed_hosts_reaches_only_the_gateway,
 );
@@ -346,6 +372,137 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
     assert_eq!(body, (0, "started\nfinished\n".to_owned()));
 }
 
+/// Runs `machine`, which has no peers, until the sender it gives is used.
+fn start_alone<D: Domain>(
+    machine: &Arc<Machine<D>>,
+) -> (oneshot::Sender<()>, JoinHandle<Result<(), Fault>>) {
+    let (to_peers, _from_machine) = checkpoint_queue::channel();
+    let (_to_machine, from_peers) = checkpoint_queue::channel();
+    let (stop, stopped) = oneshot::channel();
+    let (checkpoint_requests, _) = oneshot::channel();
+    let running = Arc::clone(machine);
+    let run = tokio::spawn(async move {
+        running
+            .run(stopped, checkpoint_requests, to_peers, from_peers)
+            .await
+    });
+
+    (stop, run)
+}
+
+async fn a_guest_s_connection_to_the_gateway_survives_a_restore<D: Domain>(
+    specification: D::Specification,
+) where
+    D::Specification: Clone,
+{
+    // The server says when it gets a request, and answers once it's told to.
+    let (received, mut requests) = mpsc::unbounded_channel();
+    let (answer, answering) = watch::channel(false);
+    let app = Router::new().route(
+        "/model",
+        get(move |headers: HeaderMap| {
+            let _ = received.send(headers["idempotency-key"].clone());
+            let mut answering = answering.clone();
+            async move {
+                let _ = answering.wait_for(|answer| *answer).await;
+                "answered"
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = NetworkRelayConfig {
+        routes: vec![Route {
+            path_prefix: "/model".to_owned(),
+            url: format!("http://{address}/model"),
+            credentials: None,
+            checkpoint: RouteCheckpoint::Never,
+        }],
+        ..NetworkRelayConfig::default()
+    };
+
+    let store_scratch = testing::scratch();
+    let file_store = LocalFileStore::open(store_scratch.path().join("file-store"));
+    let scratch = testing::scratch();
+    let instance = SessionInstance {
+        session: 1,
+        id: CLIENT_MACHINE,
+    };
+    let machine = Machine::<D>::create(instance, specification.clone(), scratch.path())
+        .await
+        .unwrap();
+    machine
+        .add_capability::<TestingCapability>(TestingCapabilityConfig.into())
+        .await
+        .unwrap();
+    machine
+        .add_capability::<NetworkRelay>(config.clone().into())
+        .await
+        .unwrap();
+    write_script(&machine, "/root/client.py", GUEST_GATEWAY_CLIENT);
+    let machine = Arc::new(machine);
+    machine.boot().await.unwrap();
+    let (stop, run) = start_alone(&machine);
+    assert_eq!(
+        run_in_guest(
+            &machine,
+            &[
+                "sh",
+                "-c",
+                "python3 /root/client.py </dev/null >/dev/null 2>&1"
+            ],
+        )
+        .await,
+        (0, String::new())
+    );
+    let sent = requests.recv().await.unwrap();
+
+    // The guest waits for its reply while the machine is saved and restored.
+    let _ = stop.send(());
+    run.await.unwrap().unwrap();
+    let save = machine
+        .checkpoint_and_pause("machine", &file_store)
+        .await
+        .unwrap();
+    machine.shutdown(true).await.unwrap();
+    drop(machine);
+    let restored_scratch = testing::scratch();
+    let restored = Machine::<D>::restore(
+        instance,
+        specification,
+        &save,
+        "machine",
+        &file_store,
+        restored_scratch.path(),
+    )
+    .await
+    .unwrap();
+    restored
+        .add_capability::<TestingCapability>(TestingCapabilityConfig.into())
+        .await
+        .unwrap();
+    restored
+        .add_capability::<NetworkRelay>(config.into())
+        .await
+        .unwrap();
+    let restored = Arc::new(restored);
+    restored.resume().await.unwrap();
+    let (stop, run) = start_alone(&restored);
+
+    let sent_again = requests.recv().await.unwrap();
+    answer.send(true).unwrap();
+    let outcome = run_in_guest(&restored, &["cat", "/tmp/done"]).await;
+
+    let _ = stop.send(());
+    run.await.unwrap().unwrap();
+    restored.shutdown(true).await.unwrap();
+    server.abort();
+
+    assert_eq!(sent_again, sent);
+    assert_eq!(outcome, (0, "200 answered".to_owned()));
+}
+
 /// Runs `script` with Python in a guest on its own whose relay has `config`,
 /// and gives its exit code and output.
 async fn run_python_alone<D: Domain>(
@@ -375,16 +532,7 @@ async fn run_python_alone<D: Domain>(
     write_script(&machine, "/root/script.py", script);
     let machine = Arc::new(machine);
     machine.boot().await.unwrap();
-    let (to_peers, _from_machine) = checkpoint_queue::channel();
-    let (_to_machine, from_peers) = checkpoint_queue::channel();
-    let (stop, stopped) = oneshot::channel();
-    let (checkpoint_requests, _) = oneshot::channel();
-    let running = Arc::clone(&machine);
-    let run = tokio::spawn(async move {
-        running
-            .run(stopped, checkpoint_requests, to_peers, from_peers)
-            .await
-    });
+    let (stop, run) = start_alone(&machine);
 
     let output = run_in_guest(&machine, &["python3", "/root/script.py"]).await;
 

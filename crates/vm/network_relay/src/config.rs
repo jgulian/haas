@@ -1,10 +1,10 @@
 use std::net::Ipv4Addr;
 
-use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use smoltcp::wire::{Ipv4Cidr, Ipv4Packet};
 
 use crate::gateway;
+use crate::route::Route;
 use crate::session_network::{self, NextHop, PREFIX_LENGTH, SessionNetwork};
 
 /// Configuration for [`crate::NetworkRelay`].
@@ -16,6 +16,9 @@ pub struct NetworkRelayConfig {
     /// relay's gateway, by their names, over HTTP and HTTPS. Empty by default,
     /// which keeps the guest inside.
     pub allowed_hosts: Vec<String>,
+    /// Where the gateway forwards the HTTP requests the guest sends to port 80
+    /// of HaaS Control. Empty by default.
+    pub routes: Vec<Route>,
 }
 
 impl NetworkRelayConfig {
@@ -60,6 +63,14 @@ impl NetworkRelayConfig {
         (owner != instance).then_some(NextHop::Instance(owner))
     }
 
+    /// The route with the longest prefix that takes `path`.
+    pub(crate) fn route(&self, path: &str) -> Option<&Route> {
+        self.routes
+            .iter()
+            .filter(|route| route.rest_of(path).is_some())
+            .max_by_key(|route| route.path_prefix.trim_end_matches('/').len())
+    }
+
     /// Whether the guest reaches outside its session's network at all.
     pub(crate) fn outbound(&self) -> bool {
         !self.allowed_hosts.is_empty()
@@ -73,18 +84,6 @@ impl NetworkRelayConfig {
         self.allowed_hosts
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(host))
-    }
-}
-
-impl From<NetworkRelayConfig> for Value {
-    fn from(config: NetworkRelayConfig) -> Value {
-        rmpv::ext::to_value(config).expect("A NetworkRelayConfig serializes to msgpack")
-    }
-}
-
-impl From<Value> for NetworkRelayConfig {
-    fn from(value: Value) -> NetworkRelayConfig {
-        rmpv::ext::from_value(value).expect("A capability's state is a NetworkRelayConfig")
     }
 }
 

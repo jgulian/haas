@@ -75,6 +75,7 @@ mod tests {
             network_relay: NetworkRelayConfig {
                 allowed_hosts: vec![host.into()],
                 network: None,
+                routes: Vec::new(),
             },
             ..CapabilitiesConfig::default()
         });

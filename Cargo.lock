@@ -1687,17 +1687,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "haas_harness_proxy"
-version = "0.1.0"
-dependencies = [
- "axum",
- "haas_channel",
- "serde",
- "serde_bytes",
- "tokio",
-]
-
-[[package]]
 name = "harness"
 version = "0.1.0"
 dependencies = [
@@ -1705,20 +1694,14 @@ dependencies = [
  "axum",
  "checkpoint_queue",
  "domain",
- "firecracker",
- "haas_guest_tools",
- "haas_harness_proxy",
  "machine",
  "open_responses",
- "reqwest",
  "rmpv",
  "serde",
  "serde_json",
  "sqlx",
- "tempfile",
  "testing",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -2462,17 +2445,26 @@ name = "network_relay"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "bytes",
  "checkpoint_queue",
  "domain",
  "file_store",
  "firecracker",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "machine",
  "qemu",
+ "reqwest",
  "rmpv",
  "serde",
+ "serde_bytes",
  "smoltcp",
  "testing",
  "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

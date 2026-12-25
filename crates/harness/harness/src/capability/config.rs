@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
@@ -64,7 +64,6 @@ impl From<HarnessConfiguration> for Value {
         Value::from(HarnessSave {
             configuration,
             turn: TurnState::default(),
-            unanswered: BTreeMap::new(),
             history_end: None,
         })
     }

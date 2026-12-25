@@ -43,7 +43,6 @@ file_store = { path = "crates/primitives/file_store" }
 firecracker = { path = "crates/vm/firecracker" }
 haas_channel = { path = "crates/guest/channel" }
 haas_guest_tools = { path = "crates/guest/guest_tools" }
-haas_harness_proxy = { path = "crates/guest/harness_proxy" }
 harness = { path = "crates/harness/harness" }
 instance = { path = "crates/control/instance" }
 instance_config = { path = "crates/control/instance_config" }
@@ -62,6 +61,9 @@ axum = { version = "0.8.9", features = ["multipart", "ws"] }
 async-trait = "0.1.92"
 bytes = { version = "1", features = ["serde"] }
 futures-util = "0.3.34"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 inotify = "0.11.5"
 libc = "0.2"
 percent-encoding = "2"
