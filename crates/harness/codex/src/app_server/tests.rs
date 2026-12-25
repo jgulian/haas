@@ -1,72 +1,82 @@
-use std::collections::HashMap;
-use std::future::pending;
 use std::net::Ipv4Addr;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::Router;
 use axum::http::HeaderMap;
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::routing::post;
-use axum::{Json, Router};
-use serde_json::json;
+use serde_json::{Value, json};
+use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 use super::messages::ThreadReadResponse;
-use super::{AppServer, AppServerConfig, CodexModelTranslator};
+use super::{AppServer, AppServerConfig};
 use firecracker::{FirecrackerSpecification, FirecrackerVm, Resources};
-use harness::{
-    HarnessCapability, HarnessConfiguration, ModelCallFailure, ModelRequestHandler, UserMessage,
-};
-use machine::{Capability, CapabilityAddress, CapabilityMessage, Machine, SessionInstance};
+use harness::UserMessage;
+use machine::{CapabilityEvent, Machine, SessionInstance, VmStateChange};
+use network_relay::{NetworkRelay, NetworkRelayConfig, Route, RouteCheckpoint};
 
 const MACHINE_ID: usize = 1;
+
+/// The model's answer to every call, as the events Codex reads.
+const MODEL_ANSWER: &str = r#"event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello!","annotations":[]}]}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}
+
+"#;
 
 #[tokio::test]
 #[cfg_attr(
     not(feature = "firecracker"),
     ignore = "needs Firecracker, run with --features firecracker"
 )]
-async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
+async fn a_checkpoint_writes_the_history_of_a_turn_whose_model_call_goes_through_the_gateway() {
+    // Setup
     let (model_call_tx, mut model_call_rx) = mpsc::unbounded_channel();
-    // The model never answers, so the turn doesn't end: an ended turn's history
-    // goes to the harness's database.
     let app = Router::new().route(
         "/v1/responses",
-        post(
-            move |headers: HeaderMap, Json(request): Json<open_responses::Request>| {
-                let model_call_tx = model_call_tx.clone();
-                async move {
-                    let auth = headers
-                        .get(AUTHORIZATION)
-                        .and_then(|value| value.to_str().ok())
-                        .map(str::to_owned);
-                    let _ = model_call_tx.send((auth, request));
-                    pending::<Json<open_responses::Response>>().await
-                }
-            },
-        ),
+        post(move |headers: HeaderMap| async move {
+            let _ = model_call_tx.send(headers.get(AUTHORIZATION).cloned());
+
+            ([(CONTENT_TYPE, "text/event-stream")], MODEL_ANSWER)
+        }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let model_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let harness_config = HarnessConfiguration {
-        mcp_servers: HashMap::new(),
-        model_request_handler: ModelRequestHandler::Remote {
+    let network_relay_config = NetworkRelayConfig {
+        routes: vec![Route {
+            path_prefix: AppServerConfig::MODEL_PATH.into(),
             url: format!("http://{address}/v1/responses"),
-            credentials: "model-secret".into(),
-            on_failure: ModelCallFailure::Fault,
-        },
-        turn_listeners: Vec::new(),
+            credentials: Some("model-secret".into()),
+            checkpoint: RouteCheckpoint::Never,
+        }],
+        ..NetworkRelayConfig::default()
     };
     let app_server_config = AppServerConfig {
         model: "test-model".into(),
         reasoning_effort: None,
         context_window: 100_000,
         mcp_servers: Vec::new(),
+        gateway: network_relay_config.haas_control(),
+        workspace: 2,
         exec_server: Ipv4Addr::LOCALHOST,
     };
+
+    // A session no other run of the test had, since they share a database.
+    let session = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let database = harness::connect();
+    let _routes = harness::router(database.clone()).await;
+    send_message(&database, session, "Say hello").await;
 
     let scratch = testing::scratch();
     let resources = Resources {
@@ -74,80 +84,107 @@ async fn a_steer_starts_a_turn_whose_model_call_is_translated() {
         memory_mib: NonZeroU32::new(1024).unwrap(),
         disk_gib: NonZeroU32::MIN,
     };
-    let specification = FirecrackerSpecification::new(testing::alpine(), resources);
     let machine = Arc::new(
         Machine::<FirecrackerVm>::create(
             SessionInstance {
-                session: 1,
+                session,
                 id: MACHINE_ID,
             },
-            specification,
+            FirecrackerSpecification::new(testing::alpine(), resources),
             scratch.path(),
         )
         .await
         .unwrap(),
     );
     machine
-        .add_capability::<HarnessCapability<CodexModelTranslator>>(harness_config.into())
+        .add_capability::<NetworkRelay>(network_relay_config.into())
         .await
         .unwrap();
     machine
         .add_capability::<AppServer>(app_server_config.into())
         .await
         .unwrap();
+
+    // Execution
+    let requested_first = run_until_checkpoint(&machine).await;
     machine.boot().await.unwrap();
-
-    let (cap_out_tx, _cap_out_rx) = checkpoint_queue::channel();
-    let (mut cap_in_tx, cap_in_rx) = checkpoint_queue::channel();
-    let (_stop_tx, stop_rx) = oneshot::channel();
-    let (checkpoint_tx, _checkpoint_rx) = oneshot::channel();
-    let running = machine.clone();
-    let mut run_task = tokio::spawn(async move {
-        running
-            .run(stop_rx, checkpoint_tx, cap_out_tx, cap_in_rx)
-            .await
-    });
-
-    let steer = UserMessage::Steer {
-        text: "Say hi".into(),
-    };
-    cap_in_tx.send(CapabilityMessage {
-        from: CapabilityAddress {
-            machine: MACHINE_ID,
-            name: HarnessCapability::<CodexModelTranslator>::name().to_owned(),
-        },
-        to: CapabilityAddress {
-            machine: MACHINE_ID,
-            name: AppServer::name().to_owned(),
-        },
-        value: rmpv::ext::to_value(steer).unwrap(),
-    });
-    let (auth, model_request) = tokio::select! {
-        model_call = model_call_rx.recv() => model_call.unwrap(),
-        ran = &mut run_task => panic!("The machine stopped before the model was called: {ran:?}"),
-    };
-
-    // Aborted, not stopped: the machine takes a stop only between hooks, and the
-    // harness's hook is waiting for the model's answer.
-    run_task.abort();
-    model_server.abort();
+    machine
+        .on_event(CapabilityEvent::CheckpointComplete(1))
+        .await
+        .unwrap();
+    let requested_second = run_until_checkpoint(&machine).await;
+    machine
+        .on_event(CapabilityEvent::CheckpointPreStateChange)
+        .await
+        .unwrap();
     machine.shutdown(true).await.unwrap();
+    model_server.abort();
 
-    assert_eq!(auth, Some("Bearer model-secret".into()));
-    assert_eq!(model_request.model.as_deref(), Some("test-model"));
-    let Some(open_responses::Input::Items(input)) = model_request.input else {
-        panic!("Codex calls the model with items");
-    };
-    let Some(open_responses::Item::Message(steered)) = input.last() else {
-        panic!("Codex's last input item is the steer's message: {input:?}");
-    };
-    assert_eq!(steered.role, open_responses::Role::User);
+    // Checks
     assert_eq!(
-        steered.content,
-        open_responses::Content::Parts(vec![open_responses::ContentPart::InputText {
-            text: "Say hi".into()
-        }])
+        (requested_first, requested_second),
+        (VmStateChange::Boot, VmStateChange::Shutdown)
     );
+    assert_eq!(
+        model_call_rx.recv().await.unwrap().unwrap(),
+        "Bearer model-secret"
+    );
+    let texts: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT entry -> 'item' ->> 'role', entry -> 'item' -> 'content' -> 0 ->> 'text',
+                (entry -> 'committed')::BOOLEAN
+         FROM history_entries
+         WHERE id = (SELECT entry FROM history_ends WHERE session = $1)
+            OR id = (SELECT parent FROM history_entries
+                     JOIN history_ends ON history_ends.entry = history_entries.id
+                     WHERE session = $1)
+         ORDER BY id",
+    )
+    .bind(session)
+    .fetch_all(&database)
+    .await
+    .unwrap();
+    assert_eq!(
+        texts,
+        [
+            ("user".to_owned(), "Say hello".to_owned(), false),
+            ("assistant".to_owned(), "Hello!".to_owned(), false),
+        ]
+    );
+}
+
+/// Records a steer with `text` for `session`'s agent, as the API does.
+async fn send_message(database: &PgPool, session: i64, text: &str) {
+    let steer: Value = serde_json::to_value(UserMessage::Steer { text: text.into() }).unwrap();
+    sqlx::query("INSERT INTO send_message_requests (session, request_data) VALUES ($1, $2)")
+        .bind(session)
+        .bind(steer)
+        .execute(database)
+        .await
+        .unwrap();
+}
+
+/// Runs `machine` until a capability requests a checkpoint, and gives the
+/// change to the VM it's to make.
+async fn run_until_checkpoint(machine: &Machine<FirecrackerVm>) -> VmStateChange {
+    let (messages_out, _messages_out_receiver) = checkpoint_queue::channel();
+    let (_messages_in_sender, messages_in) = checkpoint_queue::channel();
+    let (stop, stopped) = oneshot::channel();
+    let (checkpoint_requests, checkpoint_request) = oneshot::channel();
+
+    let (ran, state_change) = tokio::join!(
+        machine.run(stopped, checkpoint_requests, messages_out, messages_in),
+        async {
+            let request = checkpoint_request
+                .await
+                .expect("The machine runs until a checkpoint is requested");
+            stop.send(()).unwrap();
+
+            request.state_change
+        },
+    );
+    ran.unwrap();
+
+    state_change
 }
 
 #[test]

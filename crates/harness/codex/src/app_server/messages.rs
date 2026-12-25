@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::thread_item::ThreadItem;
+use super::thread_item::{Status, ThreadItem};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,17 +75,31 @@ struct ThreadTurns {
 /// One turn of a thread, as `thread/read` gives it.
 #[derive(Deserialize)]
 struct ThreadTurn {
+    status: Status,
     items: Vec<ThreadItem>,
 }
 
+impl ThreadTurn {
+    /// The turn's items, up to the first that isn't finished while the turn is
+    /// running.
+    fn settled_items(self) -> impl Iterator<Item = ThreadItem> {
+        let running = self.status == Status::InProgress;
+
+        self.items
+            .into_iter()
+            .take_while(move |item| !running || item.is_finished())
+    }
+}
+
 impl ThreadReadResponse {
-    /// The thread's items as Open Responses items, oldest first, each
-    /// translated by [`ThreadItem::into_open_responses`].
+    /// The thread's settled items ([`ThreadTurn::settled_items`]), oldest first,
+    /// each translated to Open Responses items by
+    /// [`ThreadItem::into_open_responses`].
     pub(super) fn into_history(self) -> Vec<open_responses::Item> {
         self.thread
             .turns
             .into_iter()
-            .flat_map(|turn| turn.items)
+            .flat_map(ThreadTurn::settled_items)
             .flat_map(ThreadItem::into_open_responses)
             .collect()
     }

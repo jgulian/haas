@@ -4,8 +4,6 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::translation::open_responses_name;
-
 /// The tool a [`ThreadItem::CommandExecution`] becomes a call to: the one Codex
 /// runs commands with under the `unified_exec` shell type `model_defaults.json`
 /// sets.
@@ -14,6 +12,10 @@ const COMMAND_TOOL: &str = "exec_command";
 /// What Codex puts before an MCP server's name to make the namespace of the
 /// server's tools.
 const MCP_NAMESPACE_PREFIX: &str = "mcp__";
+
+/// What goes between a tool's namespace and its name in its Open Responses
+/// name.
+const NAMESPACE_SEPARATOR: &str = "__";
 
 /// One item of a Codex turn. Items of the types haas doesn't translate are
 /// [`ThreadItem::Untranslated`].
@@ -47,6 +49,7 @@ pub(super) enum ThreadItem {
         id: String,
         command: String,
         aggregated_output: Option<String>,
+        status: Status,
     },
     /// A call to MCP server `server`'s `tool`, with its `result` or its
     /// `error`. `id` is the call's ID.
@@ -57,11 +60,22 @@ pub(super) enum ThreadItem {
         arguments: Value,
         result: Option<McpToolResult>,
         error: Option<Value>,
+        status: Status,
     },
     /// An item haas doesn't translate, like a context compaction or a web
     /// search.
     #[serde(other)]
     Untranslated,
+}
+
+/// Where a turn, a command or an MCP tool call is.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Status {
+    InProgress,
+    /// It ended, however it did.
+    #[serde(other)]
+    Ended,
 }
 
 /// One part of a [`ThreadItem::UserMessage`].
@@ -94,12 +108,24 @@ enum McpContent {
 }
 
 impl ThreadItem {
+    /// Whether the item isn't a command or an MCP tool call that's still running,
+    /// which has no output yet.
+    pub(super) fn is_finished(&self) -> bool {
+        match self {
+            ThreadItem::CommandExecution { status, .. }
+            | ThreadItem::McpToolCall { status, .. } => *status == Status::Ended,
+            ThreadItem::UserMessage { .. }
+            | ThreadItem::AgentMessage { .. }
+            | ThreadItem::Reasoning { .. }
+            | ThreadItem::Untranslated => true,
+        }
+    }
+
     /// The Open Responses items this item becomes, which are the same each
     /// time, so a history of them only grows by appending. A message or
     /// reasoning becomes one of its own. A command or an MCP tool call
-    /// becomes a function call and its output, with the tool named as
-    /// [`super::translation`] names it for the model. An untranslated item
-    /// becomes none.
+    /// becomes a function call and its output, with an MCP tool named
+    /// `mcp__{server}__{tool}`. An untranslated item becomes none.
     ///
     /// It loses what Codex's thread doesn't keep: reasoning's encrypted
     /// content, and the arguments the model ran a command with, so the call
@@ -169,6 +195,7 @@ impl ThreadItem {
                 id,
                 command,
                 aggregated_output,
+                ..
             } => function_call_and_output(
                 id,
                 COMMAND_TOOL.to_owned(),
@@ -182,20 +209,16 @@ impl ThreadItem {
                 arguments,
                 result,
                 error,
+                ..
             } => {
-                let namespace = format!("{MCP_NAMESPACE_PREFIX}{server}");
+                let name = format!("{MCP_NAMESPACE_PREFIX}{server}{NAMESPACE_SEPARATOR}{tool}");
                 let output = match (result, error) {
                     (_, Some(error)) => open_responses::Content::Text(error.to_string()),
                     (Some(result), None) => result.into_content(),
                     (None, None) => open_responses::Content::Text(String::new()),
                 };
 
-                function_call_and_output(
-                    id,
-                    open_responses_name(Some(&namespace), &tool),
-                    &arguments,
-                    output,
-                )
+                function_call_and_output(id, name, &arguments, output)
             }
             ThreadItem::Untranslated => Vec::new(),
         }

@@ -8,12 +8,11 @@ use serde::{Deserialize, Serialize};
 
 use codex::app_server::AppServerConfig;
 use file_store::uploads::UploadId;
-use harness::HarnessConfiguration;
 #[cfg(feature = "testing")]
 use machine::TestingCapabilityConfig;
 use network_relay::{NetworkRelayConfig, SessionNetwork};
 
-pub use codex_harness::CodexHarness;
+pub use codex_harness::{CodexHarness, McpServer, ModelRequestHandler};
 
 /// Full configuration for an instance: its VM backend and enabled capabilities.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,7 +79,6 @@ impl DiskUpload {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CapabilitiesConfig {
     pub network_relay: NetworkRelayConfig,
-    pub harness: Option<HarnessConfiguration>,
     pub codex_app_server: Option<AppServerConfig>,
     /// Whether the instance runs a Codex exec server, its agent's workspace.
     pub codex_exec_server: bool,
@@ -98,12 +96,9 @@ impl CapabilitiesConfig {
     /// A configured Codex agent needs both its own and its workspace's address.
     pub fn set_network(&mut self, instance: usize, network: &SessionNetwork) -> Option<()> {
         if let Some(server) = &mut self.codex_app_server {
-            let harness = self.harness.as_ref().expect("A Codex agent has a harness");
-            let [workspace] = harness.turn_listeners.as_slice() else {
-                panic!("A Codex agent has one workspace");
-            };
             network.addresses.get(&instance)?;
-            server.exec_server = *network.addresses.get(&workspace.machine)?;
+            server.exec_server = *network.addresses.get(&server.workspace)?;
+            server.gateway = network.haas_control;
         }
         self.network_relay.network = Some(network.clone());
 

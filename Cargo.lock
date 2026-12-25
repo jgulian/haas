@@ -965,15 +965,18 @@ dependencies = [
  "axum",
  "checkpoint_queue",
  "domain",
+ "file_store",
  "firecracker",
  "haas_guest_tools",
  "harness",
  "machine",
+ "network_relay",
  "open_responses",
  "rmpv",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "testing",
  "tokio",
 ]
@@ -1690,10 +1693,7 @@ dependencies = [
 name = "harness"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "axum",
- "checkpoint_queue",
- "domain",
  "machine",
  "open_responses",
  "rmpv",
@@ -2101,7 +2101,6 @@ dependencies = [
  "codex",
  "file_store",
  "firecracker",
- "harness",
  "instance_config",
  "machine",
  "network_relay",

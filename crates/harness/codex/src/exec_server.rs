@@ -91,7 +91,7 @@ impl Capability for ExecServer {
         panic!("ExecServer doesn't open guest channels");
     }
 
-    /// Takes a [`TurnEvent`] from the agent's harness and keeps the VM on only
+    /// Takes a [`TurnEvent`] from the agent's capability and keeps the VM on only
     /// during the agent's turn: it requests a checkpoint that boots the VM
     /// when the turn starts, and one that shuts it down when the turn ends.
     async fn on_capability_message(
@@ -100,7 +100,7 @@ impl Capability for ExecServer {
         message: Value,
     ) -> Result<(), Fault> {
         let event: TurnEvent =
-            rmpv::ext::from_value(message).expect("A harness sends the exec server turn events");
+            rmpv::ext::from_value(message).expect("An agent sends its exec server turn events");
         let state_change = match event {
             TurnEvent::Started => VmStateChange::Boot,
             TurnEvent::Ended => VmStateChange::Shutdown,

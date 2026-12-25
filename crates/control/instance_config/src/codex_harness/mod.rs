@@ -2,12 +2,11 @@
 mod tests;
 
 use std::collections::HashMap;
+use std::iter;
 use std::net::Ipv4Addr;
 
 use codex::app_server::AppServerConfig;
-use codex::exec_server::ExecServer;
-use harness::{HarnessConfiguration, McpServer, ModelRequestHandler};
-use machine::{Capability, CapabilityAddress};
+use network_relay::{NetworkRelayConfig, Route, RouteCheckpoint};
 use open_responses::ReasoningEffort;
 use serde::{Deserialize, Serialize};
 
@@ -30,12 +29,29 @@ pub struct CodexHarness {
     pub model_request_handler: ModelRequestHandler,
 }
 
+/// Where the agent's model calls go, and the credentials they're sent with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRequestHandler {
+    /// A server with OpenAI's Responses API, whose endpoint is `url`. It's sent
+    /// Codex's calls as Codex makes them, and `credentials` as a bearer token.
+    Remote { url: String, credentials: String },
+}
+
+/// A remote MCP server. `credentials`, for a server that takes them, are sent
+/// as a bearer token.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub url: String,
+    pub credentials: Option<String>,
+}
+
 impl CodexHarness {
-    /// `capabilities` with this harness's agent on them: the harness, which
-    /// tells the exec server in the instance `workspace` when the agent's
-    /// turns start and end, and the Codex app server, which reaches that exec
-    /// server at `exec_server`. It's idempotent: the capabilities it returns
-    /// come back unchanged when given to it again.
+    /// `capabilities` with this harness's agent on them: the Codex app server,
+    /// which reaches the exec server in the instance `workspace` at
+    /// `exec_server`, and the gateway's routes to its model and MCP servers,
+    /// in place of any other. It's idempotent: the capabilities it returns come
+    /// back unchanged when given to it again.
     pub fn agent_capabilities(
         &self,
         capabilities: CapabilitiesConfig,
@@ -46,23 +62,45 @@ impl CodexHarness {
         mcp_server_names.sort();
 
         CapabilitiesConfig {
-            harness: Some(HarnessConfiguration {
-                mcp_servers: self.mcp_servers.clone(),
-                model_request_handler: self.model_request_handler.clone(),
-                turn_listeners: vec![CapabilityAddress {
-                    machine: workspace,
-                    name: ExecServer::name().to_owned(),
-                }],
-            }),
             codex_app_server: Some(AppServerConfig {
                 model: self.model.clone(),
                 reasoning_effort: self.reasoning_effort.clone(),
                 context_window: self.context_window,
-                mcp_servers: mcp_server_names,
+                gateway: capabilities.network_relay.haas_control(),
+                workspace,
                 exec_server,
+                mcp_servers: mcp_server_names.clone(),
             }),
+            network_relay: NetworkRelayConfig {
+                routes: self.routes(&mcp_server_names),
+                ..capabilities.network_relay
+            },
             ..capabilities
         }
+    }
+
+    /// The gateway's routes to the model and to each of the MCP servers
+    /// `mcp_server_names` names, where the app server tells Codex they are.
+    fn routes(&self, mcp_server_names: &[String]) -> Vec<Route> {
+        let ModelRequestHandler::Remote { url, credentials } = &self.model_request_handler;
+        let model = Route {
+            path_prefix: AppServerConfig::MODEL_PATH.to_owned(),
+            url: url.clone(),
+            credentials: Some(credentials.clone()),
+            checkpoint: RouteCheckpoint::Never,
+        };
+        let mcp_servers = mcp_server_names.iter().map(|name| {
+            let server = &self.mcp_servers[name];
+
+            Route {
+                path_prefix: AppServerConfig::mcp_path(name),
+                url: server.url.clone(),
+                credentials: server.credentials.clone(),
+                checkpoint: RouteCheckpoint::Never,
+            }
+        });
+
+        iter::once(model).chain(mcp_servers).collect()
     }
 
     /// `capabilities` with this harness's workspace on them: the exec server

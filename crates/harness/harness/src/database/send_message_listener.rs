@@ -7,10 +7,10 @@ use crate::UserMessage;
 
 /// A message the API recorded for a session's agent, with its request's ID.
 #[derive(FromRow, Serialize, Deserialize)]
-pub(crate) struct SendMessageRequest {
-    pub(crate) id: i64,
+pub struct SendMessageRequest {
+    pub id: i64,
     #[sqlx(rename = "request_data", json)]
-    pub(crate) message: UserMessage,
+    pub message: UserMessage,
 }
 
 /// A session's requests, as the API adds them.

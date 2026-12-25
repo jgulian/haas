@@ -1,16 +1,19 @@
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
+use super::agent::Agent;
 use super::config::AppServerConfig;
-use super::session::Session;
+use harness::History;
 
 /// What an [`super::AppServer`] keeps across a checkpoint.
 #[derive(Serialize, Deserialize)]
 pub(super) struct AppServerSave {
     /// What the app server was configured with.
     pub(super) config: AppServerConfig,
-    /// The agent's Codex session.
-    pub(super) session: Session,
+    /// The agent the app server runs.
+    pub(super) agent: Agent,
+    /// How much of the agent's history is in the database.
+    pub(super) history: History,
 }
 
 impl From<AppServerSave> for Value {

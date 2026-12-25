@@ -15,7 +15,6 @@ testing = ["machine/testing"]
 codex.workspace = true
 file_store.workspace = true
 firecracker.workspace = true
-harness.workspace = true
 machine.workspace = true
 network_relay.workspace = true
 open_responses.workspace = true

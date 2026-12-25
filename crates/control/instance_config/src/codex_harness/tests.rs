@@ -1,11 +1,8 @@
 use std::collections::HashMap;
 
-use codex::exec_server::ExecServer;
-use harness::{McpServer, ModelCallFailure, ModelRequestHandler};
-use machine::{Capability, CapabilityAddress};
 use network_relay::NetworkRelayConfig;
 
-use crate::{CapabilitiesConfig, CodexHarness};
+use crate::{CapabilitiesConfig, CodexHarness, McpServer, ModelRequestHandler};
 
 #[test]
 fn configuring_a_codex_harness_again_changes_nothing() {
@@ -24,7 +21,6 @@ fn configuring_a_codex_harness_again_changes_nothing() {
         model_request_handler: ModelRequestHandler::Remote {
             url: "http://model.test".to_owned(),
             credentials: "secret".to_owned(),
-            on_failure: ModelCallFailure::Fault,
         },
     };
     let capabilities = CapabilitiesConfig {
@@ -47,35 +43,5 @@ fn configuring_a_codex_harness_again_changes_nothing() {
     assert_eq!(
         (agent_again, workspace_again),
         (agent, workspace_capabilities)
-    );
-}
-
-#[test]
-fn a_codex_agent_s_harness_tells_the_workspace_s_exec_server_about_its_turns() {
-    // Setup
-    let harness = CodexHarness {
-        model: "test-model".to_owned(),
-        reasoning_effort: None,
-        context_window: 272_000,
-        mcp_servers: HashMap::new(),
-        model_request_handler: ModelRequestHandler::Remote {
-            url: "http://model.test".to_owned(),
-            credentials: "secret".to_owned(),
-            on_failure: ModelCallFailure::Fault,
-        },
-    };
-    let workspace = 2;
-    let address = network_relay::address(workspace).unwrap();
-
-    // Execution
-    let agent = harness.agent_capabilities(CapabilitiesConfig::default(), workspace, address);
-
-    // Checks
-    assert_eq!(
-        agent.harness.unwrap().turn_listeners,
-        vec![CapabilityAddress {
-            machine: workspace,
-            name: ExecServer::name().to_owned(),
-        }]
     );
 }

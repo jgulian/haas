@@ -6,10 +6,10 @@ use serde_json::Value;
 
 use super::client::{Client, Incoming, Request, read_result};
 use super::messages::{ServerMessage, ThreadReadResponse, ThreadStarted};
-use super::translation::CodexModelTranslator;
 use domain::Fault;
-use harness::{AgentEvent, HarnessCapability, UserMessage};
-use machine::{Capability, CapabilityAddress, Control, MessageTarget};
+use harness::UserMessage;
+use machine::Control;
+use open_responses::Item;
 
 /// The host's side of the agent's Codex session: its thread, the [`Client`] of
 /// the app server in the guest, and the turn running there. It's driven by
@@ -21,6 +21,9 @@ use machine::{Capability, CapabilityAddress, Control, MessageTarget};
 pub(super) struct Session {
     /// The Codex thread the agent works in, which the first boot starts.
     thread: Option<String>,
+    /// Whether a turn has started on the thread. Codex can't read a thread's
+    /// turns before.
+    had_turn: bool,
     /// The client of the app server the last boot launched.
     client: Client,
     /// Where the agent is in its turns.
@@ -50,8 +53,18 @@ enum Phase {
     Stopping { turn: String },
     /// The turn ended, and a steer sent to it is unanswered.
     Ending,
-    /// The turn ended, and the thread's turns are being read.
-    Reading,
+}
+
+/// What a message from the app server meant for the agent.
+pub(super) enum SessionEvent {
+    /// The agent can be given user messages. It's once after each boot.
+    Ready,
+    /// The agent has no turn running any more, and no message waiting to start
+    /// one.
+    TurnEnded,
+    /// The answer to [`Session::read_history`]: the agent's finished items so
+    /// far, oldest first, or `None` when Codex refused.
+    HistoryRead(Option<Vec<Item>>),
 }
 
 impl Session {
@@ -64,7 +77,28 @@ impl Session {
         self.client.initialize(control);
     }
 
-    /// Takes a user message from the harness. It's handed to the turn now if
+    /// Asks the app server for the agent's history, which a later
+    /// [`SessionEvent::HistoryRead`] gives. Gives whether it did: there's no
+    /// history to ask for before the first turn, or while the thread is opening
+    /// after a boot, before which the app server has no thread.
+    pub(super) fn read_history(&mut self, control: &Control) -> bool {
+        let Some(thread) = &self.thread else {
+            return false;
+        };
+        if !self.had_turn || matches!(self.phase, Phase::Opening) {
+            return false;
+        }
+        self.client.read_turns(control, thread);
+
+        true
+    }
+
+    /// Whether a turn is running, or starting or ending.
+    pub(super) fn in_turn(&self) -> bool {
+        !matches!(self.phase, Phase::Opening | Phase::Idle)
+    }
+
+    /// Takes a user message for the agent. It's handed to the turn now if
     /// the turn takes messages, and after the messages that came before it.
     pub(super) fn on_user_message(&mut self, control: &Control, message: UserMessage) {
         self.waiting.push_back(message);
@@ -78,30 +112,22 @@ impl Session {
         control: &Control,
         model: &str,
         message: Value,
-    ) -> Result<(), Fault> {
+    ) -> Result<Option<SessionEvent>, Fault> {
         match self.client.on_message(control, message)? {
             Incoming::Answer { request, result } => self.on_answer(control, model, request, result),
-            Incoming::Notification(notification) => {
-                self.on_notification(control, notification);
-
-                Ok(())
-            }
+            Incoming::Notification(notification) => Ok(self.on_notification(control, notification)),
         }
     }
 
     /// Moves on when the app server answers `request`. An opened thread makes
-    /// the agent ready, and a steer the turn refused waits for the next
-    /// turn. Once the ended turn's steers are answered and the thread's
-    /// turns are read, the waiting messages are handed over; if none starts
-    /// a turn, the agent tells the harness its turn ended, with all its
-    /// history.
+    /// the agent ready, and a steer the turn refused waits for the next turn.
     fn on_answer(
         &mut self,
         control: &Control,
         model: &str,
         request: Request,
         result: Result<Value, Fault>,
-    ) -> Result<(), Fault> {
+    ) -> Result<Option<SessionEvent>, Fault> {
         match request {
             Request::Initialize => {
                 result?;
@@ -109,18 +135,24 @@ impl Session {
                     Some(thread) => self.client.resume_thread(control, thread),
                     None => self.client.start_thread(control, model),
                 }
+
+                Ok(None)
             }
             Request::StartThread => {
                 let started: ThreadStarted = read_result(result?)?;
                 self.thread = Some(started.thread.id);
-                self.become_ready(control);
+
+                Ok(Some(self.become_ready(control)))
             }
             Request::ResumeThread => {
                 result?;
-                self.become_ready(control);
+
+                Ok(Some(self.become_ready(control)))
             }
             Request::StartTurn => {
                 result?;
+
+                Ok(None)
             }
             Request::SteerTurn { text } => {
                 if result.is_err() {
@@ -130,37 +162,39 @@ impl Session {
                         phase => phase,
                     };
                 }
-                self.read_turns_once_steers_answered(control);
+
+                Ok(self.end_turn_once_steers_answered(control))
             }
-            Request::InterruptTurn => {}
+            Request::InterruptTurn => Ok(None),
             Request::ReadTurns => {
-                let response: ThreadReadResponse = read_result(result?)?;
-                self.phase = Phase::Idle;
-                for text in self.refused.drain(..).rev() {
-                    self.waiting.push_front(UserMessage::Steer { text });
-                }
-                self.hand_over_waiting(control);
-                if matches!(self.phase, Phase::Idle) {
-                    let history = response.into_history();
-                    tell_harness(control, AgentEvent::TurnEnded { history });
-                }
+                let history = match result {
+                    Ok(answer) => Some(read_result::<ThreadReadResponse>(answer)?.into_history()),
+                    Err(_) => None,
+                };
+
+                Ok(Some(SessionEvent::HistoryRead(history)))
             }
         }
-
-        Ok(())
     }
 
     /// Follows the turn the agent started: it runs from `turn/started`, and
     /// ends at `turn/completed`, whether it finished or was interrupted.
-    fn on_notification(&mut self, control: &Control, notification: ServerMessage) {
+    fn on_notification(
+        &mut self,
+        control: &Control,
+        notification: ServerMessage,
+    ) -> Option<SessionEvent> {
         match notification {
             ServerMessage::TurnStarted { params } => {
                 if matches!(self.phase, Phase::Starting) {
                     self.phase = Phase::Running {
                         turn: params.turn.id,
                     };
+                    self.had_turn = true;
                     self.hand_over_waiting(control);
                 }
+
+                None
             }
             ServerMessage::TurnCompleted => {
                 if matches!(
@@ -168,19 +202,21 @@ impl Session {
                     Phase::Starting | Phase::Running { .. } | Phase::Stopping { .. }
                 ) {
                     self.phase = Phase::Ending;
-                    self.read_turns_once_steers_answered(control);
                 }
+
+                self.end_turn_once_steers_answered(control)
             }
-            ServerMessage::Unhandled => {}
+            ServerMessage::Unhandled => None,
         }
     }
 
-    /// Makes the agent, whose thread is open, ready: the harness is told, and
-    /// the messages that waited for the thread are handed over.
-    fn become_ready(&mut self, control: &Control) {
+    /// Makes the agent, whose thread is open, ready, and hands over the messages
+    /// that waited for the thread.
+    fn become_ready(&mut self, control: &Control) -> SessionEvent {
         self.phase = Phase::Idle;
-        tell_harness(control, AgentEvent::Ready);
         self.hand_over_waiting(control);
+
+        SessionEvent::Ready
     }
 
     /// Hands the waiting messages, oldest first, to the turn for as long as it
@@ -214,28 +250,21 @@ impl Session {
         }
     }
 
-    /// Reads the thread's turns once the ended turn's steers are all answered,
-    /// since a steer the turn refused has to start the next turn before the
-    /// agent can report its turn ended.
-    fn read_turns_once_steers_answered(&mut self, control: &Control) {
-        if matches!(self.phase, Phase::Ending) && !self.client.steering() {
-            let thread = self
-                .thread
-                .as_deref()
-                .expect("An agent whose turn ended has a thread");
-            self.client.read_turns(control, thread);
-            self.phase = Phase::Reading;
+    /// Ends the turn once Codex ended it and its steers are all answered, since
+    /// a steer the turn refused has to start the next turn. The refused steers
+    /// and the waiting messages are handed over, and the agent's turn ended if
+    /// none starts a turn.
+    fn end_turn_once_steers_answered(&mut self, control: &Control) -> Option<SessionEvent> {
+        if !matches!(self.phase, Phase::Ending) || self.client.steering() {
+            return None;
         }
+
+        self.phase = Phase::Idle;
+        for text in self.refused.drain(..).rev() {
+            self.waiting.push_front(UserMessage::Steer { text });
+        }
+        self.hand_over_waiting(control);
+
+        matches!(self.phase, Phase::Idle).then_some(SessionEvent::TurnEnded)
     }
-}
-
-/// Sends `event` to the harness capability on `control`'s machine.
-fn tell_harness(control: &Control, event: AgentEvent) {
-    let harness = CapabilityAddress {
-        machine: control.instance().id,
-        name: <HarnessCapability<CodexModelTranslator> as Capability>::name().to_owned(),
-    };
-    let message = rmpv::Value::from(event);
-
-    control.send_message(MessageTarget::Capability(harness), message);
 }

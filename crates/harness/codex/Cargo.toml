@@ -22,11 +22,14 @@ rmpv.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 checkpoint_queue.workspace = true
 firecracker.workspace = true
+file_store.workspace = true
 machine = { workspace = true, features = ["testing"] }
+network_relay.workspace = true
 testing.workspace = true
 axum.workspace = true

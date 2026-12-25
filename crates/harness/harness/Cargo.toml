@@ -8,11 +8,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-checkpoint_queue.workspace = true
-domain.workspace = true
 machine.workspace = true
 open_responses.workspace = true
-async-trait.workspace = true
 axum.workspace = true
 rmpv.workspace = true
 serde.workspace = true

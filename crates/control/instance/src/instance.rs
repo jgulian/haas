@@ -11,14 +11,14 @@ use tokio::sync::oneshot;
 
 use crate::state::{InstanceSave, MachineCheckpoint};
 use crate::{InstanceState, LifecycleState};
-use codex::app_server::{AppServer, CodexModelTranslator};
+use codex::app_server::AppServer;
 use codex::exec_server::ExecServer;
 use coordinator::InstanceHandle;
 use disk::Drive;
 use domain::{Domain, Fault, IMAGE_GUEST_FILES, IMAGE_KERNEL, IMAGE_ROOTFS};
 use file_store::FileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use harness::{HarnessCapability, OpenResponsesTranslator, WORKSPACE};
+use harness::WORKSPACE;
 use instance_config::{CapabilitiesConfig, DiskUpload, InstanceConfig, VmConfig};
 #[cfg(feature = "testing")]
 use machine::{Capability, Control, TestingCapability};
@@ -405,17 +405,6 @@ async fn add_capabilities<D: Domain>(
     machine
         .add_capability::<NetworkRelay>(capabilities.network_relay.clone().into())
         .await?;
-    if let Some(config) = &capabilities.harness {
-        if capabilities.codex_app_server.is_some() {
-            machine
-                .add_capability::<HarnessCapability<CodexModelTranslator>>(config.clone().into())
-                .await?;
-        } else {
-            machine
-                .add_capability::<HarnessCapability<OpenResponsesTranslator>>(config.clone().into())
-                .await?;
-        }
-    }
     if let Some(config) = &capabilities.codex_app_server {
         machine
             .add_capability::<AppServer>(config.clone().into())

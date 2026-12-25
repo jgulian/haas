@@ -33,8 +33,9 @@ impl NetworkRelayConfig {
         })
     }
 
-    /// The HaaS Control address offering DNS to guests with outbound access.
-    pub(super) fn haas_control(&self) -> Ipv4Addr {
+    /// The HaaS Control address, where the gateway serves its routes, and DNS to
+    /// guests with outbound access.
+    pub fn haas_control(&self) -> Ipv4Addr {
         self.network
             .as_ref()
             .map_or(gateway::ADDRESS, |network| network.haas_control)
