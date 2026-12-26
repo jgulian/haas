@@ -19,6 +19,7 @@ machine.workspace = true
 async-trait.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
+fastrand.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 reqwest.workspace = true

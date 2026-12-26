@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::http::HeaderMap;
 use axum::routing::get;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -100,6 +101,20 @@ with open(DONE, "w") as out:
     out.write(outcome)
 "#;
 
+/// Greets whoever connects to it by the name they send, once. It's listening
+/// when the command that starts it is done.
+const GUEST_GREETER: &str = r#"import os, socket
+
+server = socket.create_server(("0.0.0.0", 4500))
+if os.fork():
+    os._exit(0)
+os.setsid()
+
+connection, _ = server.accept()
+name = connection.makefile().readline().strip()
+connection.sendall(f"hello {name}\n".encode())
+"#;
+
 macro_rules! define_vm_tests {
     ($($test:ident),* $(,)?) => {
         mod qemu_vm {
@@ -137,6 +152,7 @@ define_vm_tests!(
     a_guest_s_connection_to_the_gateway_survives_a_restore,
     a_guest_reaches_only_the_hosts_on_its_allow_list,
     a_guest_without_allowed_hosts_reaches_only_the_gateway,
+    the_host_connects_to_a_service_in_the_guest,
 );
 
 fn qemu_specification() -> QemuSpecification {
@@ -503,21 +519,21 @@ async fn a_guest_s_connection_to_the_gateway_survives_a_restore<D: Domain>(
     assert_eq!(outcome, (0, "200 answered".to_owned()));
 }
 
-/// Runs `script` with Python in a guest on its own whose relay has `config`,
-/// and gives its exit code and output.
-async fn run_python_alone<D: Domain>(
+/// Boots a guest on its own in `directory`, whose relay has `config`, with
+/// `script` at `/root/script.py`.
+async fn boot_alone<D: Domain>(
     specification: D::Specification,
     config: NetworkRelayConfig,
     script: &str,
-) -> (i32, String) {
-    let scratch = testing::scratch();
+    directory: &Path,
+) -> Arc<Machine<D>> {
     let machine = Machine::<D>::create(
         SessionInstance {
             session: 1,
             id: CLIENT_MACHINE,
         },
         specification,
-        scratch.path(),
+        directory,
     )
     .await
     .unwrap();
@@ -530,8 +546,20 @@ async fn run_python_alone<D: Domain>(
         .await
         .unwrap();
     write_script(&machine, "/root/script.py", script);
-    let machine = Arc::new(machine);
     machine.boot().await.unwrap();
+
+    Arc::new(machine)
+}
+
+/// Runs `script` with Python in a guest on its own whose relay has `config`,
+/// and gives its exit code and output.
+async fn run_python_alone<D: Domain>(
+    specification: D::Specification,
+    config: NetworkRelayConfig,
+    script: &str,
+) -> (i32, String) {
+    let scratch = testing::scratch();
+    let machine = boot_alone::<D>(specification, config, script, scratch.path()).await;
     let (stop, run) = start_alone(&machine);
 
     let output = run_in_guest(&machine, &["python3", "/root/script.py"]).await;
@@ -586,4 +614,39 @@ except OSError as error:
         run_python_alone::<D>(specification, NetworkRelayConfig::default(), connect).await,
         (0, "gateway connected\nENETUNREACH\n".to_owned())
     );
+}
+
+async fn the_host_connects_to_a_service_in_the_guest<D: Domain>(specification: D::Specification) {
+    let scratch = testing::scratch();
+    let machine = boot_alone::<D>(
+        specification,
+        NetworkRelayConfig::default(),
+        GUEST_GREETER,
+        scratch.path(),
+    )
+    .await;
+    let (stop, run) = start_alone(&machine);
+    assert_eq!(
+        run_in_guest(
+            &machine,
+            &[
+                "sh",
+                "-c",
+                "python3 /root/script.py </dev/null >/dev/null 2>&1"
+            ],
+        )
+        .await,
+        (0, String::new())
+    );
+
+    let relay = machine.get_capability::<NetworkRelay>().await.unwrap();
+    let mut connection = relay.connect(SERVER_PORT).await.unwrap();
+    connection.write_all(b"haas\n").await.unwrap();
+    let mut greeting = String::new();
+    connection.read_to_string(&mut greeting).await.unwrap();
+
+    let _ = stop.send(());
+    run.await.unwrap().unwrap();
+
+    assert_eq!(greeting, "hello haas\n");
 }

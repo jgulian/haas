@@ -2448,6 +2448,7 @@ dependencies = [
  "bytes",
  "checkpoint_queue",
  "domain",
+ "fastrand",
  "file_store",
  "firecracker",
  "http-body-util",

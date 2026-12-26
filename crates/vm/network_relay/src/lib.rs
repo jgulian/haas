@@ -18,5 +18,6 @@ mod session_network;
 
 pub use self::capability::NetworkRelay;
 pub use self::config::NetworkRelayConfig;
+pub use self::guest_stream::GuestStream;
 pub use self::route::{Route, RouteCheckpoint};
 pub use self::session_network::{SessionNetwork, address};

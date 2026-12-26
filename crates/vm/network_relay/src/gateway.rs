@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::poll_fn;
+use std::iter;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -46,6 +47,9 @@ const MOST_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 const MTU: usize = 1500;
 /// The bytes the stack holds for each direction of a connection.
 const SOCKET_BUFFER: usize = 64 * 1024;
+/// The lowest port the gateway opens a connection to the guest from, the first
+/// of the ports IANA leaves for this.
+const LOWEST_OWN_PORT: u16 = 49152;
 /// The most bytes read from a dialed connection at a time.
 const READ_BUFFER: usize = 16 * 1024;
 /// The most bytes the guest sends on a connection before they must have
@@ -163,6 +167,28 @@ impl Gateway {
         self.shared.exchanges.commit();
     }
 
+    /// Opens a connection from HaaS Control to `guest`, an address and port of
+    /// the guest's, and gives it once the guest accepts it, or `None` if the
+    /// guest refuses it.
+    pub(crate) async fn connect(&self, guest: SocketAddrV4) -> Option<GuestStream> {
+        let socket = self
+            .shared
+            .stack
+            .lock()
+            .unwrap()
+            .connect(self.shared.config.haas_control(), guest);
+        self.shared.changed.notify_one();
+        let stream = GuestStream {
+            shared: Arc::clone(&self.shared),
+            socket,
+            delivering: Arc::default(),
+        };
+
+        poll_fn(|context| self.shared.poll_accepted(socket, context))
+            .await
+            .then_some(stream)
+    }
+
     /// Takes `packet`, which the guest sent to HaaS Control or outside its
     /// session's network.
     pub(crate) fn receive(&self, packet: Vec<u8>, control: &Control) {
@@ -268,7 +294,7 @@ impl Shared {
     }
 
     /// Serves HTTP/1.1 on the guest's connection that `socket` ends, answering
-    /// each request as [`Self::answer`] does, then marks `socket` ended.
+    /// each request as [`Self::answer`] does.
     async fn serve(self: Arc<Self>, socket: SocketHandle, control: Control) {
         let delivering = Arc::new(Mutex::new(Vec::new()));
         let stream = GuestStream {
@@ -287,9 +313,6 @@ impl Shared {
         let _ = http1::Builder::new()
             .serve_connection(TokioIo::new(stream), service)
             .await;
-
-        self.change_socket(socket, tcp::Socket::close);
-        self.end(socket);
     }
 
     /// Answers `request`, which the guest sent: 404 without a route for it
@@ -454,7 +477,7 @@ impl Shared {
     }
 
     /// Marks `socket`, whose connection nothing uses any more, ended.
-    fn end(&self, socket: SocketHandle) {
+    pub(crate) fn end(&self, socket: SocketHandle) {
         self.stack.lock().unwrap().ended.push(socket);
         self.changed.notify_one();
     }
@@ -509,6 +532,22 @@ impl Shared {
                 .get_mut::<tcp::Socket>(socket),
         );
         self.changed.notify_one();
+    }
+
+    /// Is ready with whether the guest accepted the connection `socket` opens
+    /// once it has answered.
+    fn poll_accepted(&self, socket: SocketHandle, context: &mut Context) -> Poll<bool> {
+        let mut stack = self.stack.lock().unwrap();
+        let socket = stack.sockets.get_mut::<tcp::Socket>(socket);
+        match socket.state() {
+            tcp::State::SynSent | tcp::State::SynReceived => {
+                socket.register_send_waker(context.waker());
+
+                Poll::Pending
+            }
+            tcp::State::Closed => Poll::Ready(false),
+            _ => Poll::Ready(true),
+        }
     }
 
     /// Takes up to `most` of the bytes the guest has sent on `socket`, or gives
@@ -705,15 +744,28 @@ impl Stack {
         if destination.port() == 0 {
             return None;
         }
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER]),
-            tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER]),
-        );
+        let mut socket = new_socket();
         socket
             .listen(destination)
             .expect("A new socket listens on a port that isn't 0");
 
         Some(self.sockets.add(socket))
+    }
+
+    /// Adds a socket that opens a connection from `address` to `guest`, whose
+    /// port isn't 0. Its own port is a random one, since a restored guest may
+    /// still hold connections to ports the gateway used before the restore.
+    fn connect(&mut self, address: Ipv4Addr, guest: SocketAddrV4) -> SocketHandle {
+        let own = iter::repeat_with(|| fastrand::u16(LOWEST_OWN_PORT..))
+            .map(|port| SocketAddrV4::new(address, port))
+            .find(|own| !self.connects(guest, *own))
+            .expect("The search only ends at an unused port");
+        let mut socket = new_socket();
+        socket
+            .connect(self.interface.context(), guest, own)
+            .expect("A new socket connects to a port that isn't 0");
+
+        self.sockets.add(socket)
     }
 
     /// Polls the interface, writes the packets it makes to the guest of
@@ -789,6 +841,14 @@ impl Device for Queues {
 
         capabilities
     }
+}
+
+/// A socket with no connection.
+fn new_socket() -> tcp::Socket<'static> {
+    tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER]),
+        tcp::SocketBuffer::new(vec![0; SOCKET_BUFFER]),
+    )
 }
 
 /// A response with `status` and nothing else.

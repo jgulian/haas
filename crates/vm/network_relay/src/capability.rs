@@ -1,4 +1,5 @@
 use std::any::type_name;
+use std::net::SocketAddrV4;
 
 use async_trait::async_trait;
 use rmpv::Value;
@@ -6,6 +7,7 @@ use smoltcp::wire::Ipv4Cidr;
 
 use crate::config::NetworkRelayConfig;
 use crate::gateway::Gateway;
+use crate::guest_stream::GuestStream;
 use crate::save::NetworkRelaySave;
 use crate::session_network::NextHop;
 use domain::Fault;
@@ -37,6 +39,22 @@ impl NetworkRelay {
             machine,
             name: type_name::<NetworkRelay>().to_owned(),
         }
+    }
+
+    /// Opens a TCP connection from HaaS Control to what listens on `port` in
+    /// the guest, which has an address on the session's network. Gives `None`
+    /// if the guest refuses it, as it does when nothing listens there. The
+    /// guest is only reached while the machine runs
+    /// ([`machine::Machine::run`]), so a hook can't wait for this.
+    pub async fn connect(&self, port: u16) -> Option<GuestStream> {
+        let guest = self
+            .config
+            .interface(self.control.instance().id)
+            .expect("A guest that's connected to has an address");
+
+        self.gateway
+            .connect(SocketAddrV4::new(guest.address(), port))
+            .await
     }
 
     /// The guest command that brings the guest's card up with `address`, this

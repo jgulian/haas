@@ -10,15 +10,23 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::gateway::Shared;
 
-/// The guest's connection that a socket of the gateway's ends, as a byte stream.
-/// A flush is done once the guest has acknowledged every byte written, so the
-/// exchanges whose replies were written before it are then forgotten.
-pub(crate) struct GuestStream {
+/// A connection between the guest and a socket of the gateway's, as a byte
+/// stream. Dropping it closes the connection, once the guest has been sent what
+/// was written. When exchanges' replies were written, a flush is done once the
+/// guest has acknowledged every byte, and those exchanges are then forgotten.
+pub struct GuestStream {
     pub(crate) shared: Arc<Shared>,
     pub(crate) socket: SocketHandle,
     /// The IDs of the exchanges whose replies are being written, which whoever
     /// writes a reply adds before writing it.
     pub(crate) delivering: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Drop for GuestStream {
+    fn drop(&mut self) {
+        self.shared.change_socket(self.socket, tcp::Socket::close);
+        self.shared.end(self.socket);
+    }
 }
 
 impl AsyncRead for GuestStream {
