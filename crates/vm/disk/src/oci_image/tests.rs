@@ -15,7 +15,6 @@ fn a_root_made_from_an_oci_image_has_its_layers_files_with_whiteouts_applied_and
     let lower = tar(&[
         ("etc/alpine-release", b"3.25.0\n"),
         ("usr/bin/python3", b""),
-        ("usr/lib/python3.14/site-packages/msgpack/__init__.py", b""),
         ("etc/inittab", b"Alpine's\n"),
         ("etc/motd", b"Welcome\n"),
     ]);

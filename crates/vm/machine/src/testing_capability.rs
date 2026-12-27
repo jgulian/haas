@@ -2,9 +2,7 @@ use async_trait::async_trait;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Capability, CapabilityAddress, CapabilityEvent, Control, MessageTarget, VmStateChange,
-};
+use crate::{Capability, CapabilityAddress, CapabilityEvent, Control, VmStateChange};
 use domain::Fault;
 use domain::shell::GuestCommand;
 
@@ -26,13 +24,10 @@ impl From<Value> for TestingCapabilityConfig {
     }
 }
 
-/// Action executed by [`TestingCapability`] when decoded from a guest channel
-/// or capability message.
+/// Action executed by [`TestingCapability`] when decoded from a capability
+/// message.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
 pub enum TestingAction {
-    /// Forwards `value` to a guest channel via [`Control::send_message`].
-    SendToChannel { channel: String, value: Value },
     /// Forwards `value` to a capability via [`Control::send_message`].
     SendToCapability {
         machine: usize,
@@ -43,7 +38,6 @@ pub enum TestingAction {
     /// [`Control::request_checkpoint`].
     RequestCheckpoint {
         frozen: bool,
-        #[serde(with = "vm_state_change")]
         state_change: VmStateChange,
     },
 }
@@ -52,18 +46,12 @@ impl TestingAction {
     /// Applies this action to `control`.
     fn execute(self, control: &Control) {
         match self {
-            TestingAction::SendToChannel { channel, value } => {
-                control.send_message(MessageTarget::Channel(channel), value);
-            }
             TestingAction::SendToCapability {
                 machine,
                 name,
                 value,
             } => {
-                control.send_message(
-                    MessageTarget::Capability(CapabilityAddress { machine, name }),
-                    value,
-                );
+                control.send_message(CapabilityAddress { machine, name }, value);
             }
             TestingAction::RequestCheckpoint {
                 frozen,
@@ -80,15 +68,15 @@ impl From<TestingAction> for Value {
 }
 
 /// Test-only [`Capability`] enabled by the `testing` feature that decodes
-/// [`TestingAction`] messages from its guest channel or incoming capability
-/// messages and runs them on [`Control`]. Tests also run commands in its guest
-/// through it ([`Self::run_in_guest`]).
+/// [`TestingAction`]s from incoming capability messages and runs them on
+/// [`Control`]. Tests also run commands in its guest through it
+/// ([`Self::run_in_guest`]).
 pub struct TestingCapability {
     control: Control,
 }
 
 impl TestingCapability {
-    /// Capability name and guest channel name owned by [`TestingCapability`].
+    /// Capability name of [`TestingCapability`].
     pub const NAME: &str = "testing";
 
     /// Address targeting [`TestingCapability`] on `machine`.
@@ -141,8 +129,6 @@ impl Capability for TestingCapability {
     }
 
     fn on_prepare(&mut self) -> Result<(), Fault> {
-        self.control.open_channel(Self::NAME);
-
         Ok(())
     }
 
@@ -151,19 +137,6 @@ impl Capability for TestingCapability {
     }
 
     async fn on_event(&self, _event: CapabilityEvent) -> Result<(), Fault> {
-        Ok(())
-    }
-
-    async fn on_channel_message(&self, channel: &str, message: Value) -> Result<(), Fault> {
-        assert_eq!(
-            channel,
-            Self::NAME,
-            "TestingCapability only receives messages from its own channel"
-        );
-        let action: TestingAction = rmpv::ext::from_value(message)
-            .map_err(|_| Fault::Guest("testing: A message that isn't a TestingAction"))?;
-        action.execute(&self.control);
-
         Ok(())
     }
 
@@ -177,46 +150,5 @@ impl Capability for TestingCapability {
         action.execute(&self.control);
 
         Ok(())
-    }
-}
-
-/// Encodes [`VmStateChange`] as a snake-case string so msgpack maps from Rust
-/// and the guest match.
-mod vm_state_change {
-    use serde::{Deserialize, Deserializer, Serializer, de};
-
-    use crate::VmStateChange;
-
-    /// Serializes `value` as a snake-case variant name.
-    pub(super) fn serialize<S: Serializer>(
-        value: &VmStateChange,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let name = match value {
-            VmStateChange::None => "none",
-            VmStateChange::Boot => "boot",
-            VmStateChange::Shutdown => "shutdown",
-            VmStateChange::ForceShutdown => "force_shutdown",
-        };
-
-        serializer.serialize_str(name)
-    }
-
-    /// Deserializes a snake-case variant name into a [`VmStateChange`].
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<VmStateChange, D::Error> {
-        let name = String::deserialize(deserializer)?;
-
-        match name.as_str() {
-            "none" => Ok(VmStateChange::None),
-            "boot" => Ok(VmStateChange::Boot),
-            "shutdown" => Ok(VmStateChange::Shutdown),
-            "force_shutdown" => Ok(VmStateChange::ForceShutdown),
-            _ => Err(de::Error::unknown_variant(
-                &name,
-                &["none", "boot", "shutdown", "force_shutdown"],
-            )),
-        }
     }
 }

@@ -12,5 +12,4 @@ name = "haas-guest-tools"
 path = "src/main.rs"
 
 [dependencies]
-haas_channel.workspace = true
 rustix = { workspace = true, features = ["process"] }

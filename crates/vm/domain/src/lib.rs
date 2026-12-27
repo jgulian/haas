@@ -12,12 +12,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 
 use self::network::GuestNetwork;
 use self::shell::GuestShell;
 use file_store::FileStore;
-use stream::Stream;
 
 /// How large a VM is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,19 +35,16 @@ pub trait Domain: Sized + Send + Sync + 'static {
 
     async fn create(specification: Self::Specification, directory: &Path) -> Result<Self, Fault>;
 
-    /// Also returns each stream the guest connects on when restored into a
-    /// running state, which it does once it resumes.
     async fn restore(
         specification: Self::Specification,
         state: &Self::State,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
         directory: &Path,
-    ) -> Result<(Self, Option<mpsc::Receiver<Stream>>), Fault>;
+    ) -> Result<Self, Fault>;
 
-    /// Returns once the guest's shell answers, with each stream the
-    /// guest connects on.
-    async fn boot(&self) -> Result<mpsc::Receiver<Stream>, Fault>;
+    /// Returns once the guest's shell answers.
+    async fn boot(&self) -> Result<(), Fault>;
 
     async fn shutdown(&self, forceful: bool) -> Result<(), Fault>;
 
@@ -67,9 +63,9 @@ pub trait Domain: Sized + Send + Sync + 'static {
     /// The guest's shell, while it runs.
     fn shell(&self) -> impl Future<Output = Arc<Mutex<dyn GuestShell>>> + Send;
 
-    /// The worker's end of the guest's network card ([`GuestNetwork`]), while
-    /// it runs.
-    fn network(&self) -> impl Future<Output = Arc<GuestNetwork>> + Send;
+    /// The worker's end of the guest's network card ([`GuestNetwork`]), or
+    /// `None` while the domain is off.
+    fn network(&self) -> impl Future<Output = Option<Arc<GuestNetwork>>> + Send;
 
     /// `None` while the domain is online, and `Some` while it's created or shut
     /// down.
@@ -169,9 +165,8 @@ pub const IMAGE_KERNEL: &str = "vmlinux";
 pub const IMAGE_ROOTFS: &str = "rootfs.ext4";
 
 /// The tar in an image's directory of what haas needs in a VM's root beyond
-/// Alpine and its Python with msgpack: its inittab, its guest programs and the
-/// directories a kernel mounts on. It goes on top of a root made from an OCI
-/// image.
+/// Alpine and its Python: its inittab, its guest programs and the directories a
+/// kernel mounts on. It goes on top of a root made from an OCI image.
 pub const IMAGE_GUEST_FILES: &str = "guest-files.tar";
 
 /// Our end of a socket pair, and the VM process's as an fd for it to inherit.

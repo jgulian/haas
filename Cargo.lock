@@ -870,19 +870,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "channel"
-version = "0.1.0"
-dependencies = [
- "checkpoint_queue",
- "domain",
- "link",
- "rmpv",
- "serde",
- "stream",
- "tokio",
-]
-
-[[package]]
 name = "checkpoint_queue"
 version = "0.1.0"
 dependencies = [
@@ -1302,7 +1289,6 @@ dependencies = [
  "rustix",
  "serde",
  "smoltcp",
- "stream",
  "tokio",
 ]
 
@@ -1432,8 +1418,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "socket2",
- "stream",
  "testing",
  "tokio",
 ]
@@ -1677,18 +1661,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "haas_channel"
-version = "0.1.0"
-dependencies = [
- "rmpv",
- "serde",
-]
-
-[[package]]
 name = "haas_guest_tools"
 version = "0.1.0"
 dependencies = [
- "haas_channel",
  "rustix",
 ]
 
@@ -2276,19 +2251,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "link"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-util",
- "rmp-serde",
- "serde",
- "serde_bytes",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2335,7 +2297,6 @@ name = "machine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "channel",
  "checkpoint_queue",
  "domain",
  "file_store",
@@ -2344,7 +2305,6 @@ dependencies = [
  "qemu",
  "rmpv",
  "serde",
- "stream",
  "testing",
  "tokio",
 ]
@@ -2723,17 +2683,13 @@ version = "0.1.0"
 dependencies = [
  "disk",
  "domain",
- "fastrand",
  "file_store",
  "rustix",
  "serde",
  "serde_json",
- "socket2",
- "stream",
  "tempfile",
  "testing",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -3785,14 +3741,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "stream"
-version = "0.1.0"
-dependencies = [
- "socket2",
- "tokio",
-]
-
-[[package]]
 name = "stringprep"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4207,16 +4155,18 @@ dependencies = [
 name = "tunnel"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "checkpoint_queue",
  "futures-util",
- "link",
  "quinn",
  "rmp-serde",
  "rmpv",
  "serde",
+ "serde_bytes",
  "sqlx",
  "testing",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

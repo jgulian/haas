@@ -88,7 +88,7 @@ Once the fork starts, `pp(client.history(fork))` shows the same turn under a new
 
 ### Self-host Haas
 
-Use an x86-64 Linux host with Docker Engine, Docker Compose, access to `/dev/kvm`, `/dev/vhost-vsock` and `/dev/net/tun`, and internet access for the build and first Codex download.
+Use an x86-64 Linux host with Docker Engine, Docker Compose, access to `/dev/kvm` and `/dev/net/tun`, and internet access for the build and first Codex download.
 
 ```sh
 docker compose up --build -d

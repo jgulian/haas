@@ -3,7 +3,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::database::{self, SendMessageListener};
-use machine::{CapabilityAddress, Control, MessageTarget};
+use machine::{CapabilityAddress, Control};
 
 /// The task that reads a session's user messages from the database for the
 /// capability that runs its agent. It passes each on to that capability as a
@@ -80,7 +80,7 @@ async fn read_user_messages(
             .expect("The task waited for a request to read after");
         let request = requests.next_after(after).await;
         let message = rmpv::ext::to_value(request).expect("A request serializes to msgpack");
-        control.send_message(MessageTarget::Capability(capability.clone()), message);
+        control.send_message(capability.clone(), message);
         reading_after
             .changed()
             .await

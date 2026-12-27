@@ -29,7 +29,6 @@ services:
       HAAS_FILE_STORE: /var/lib/haas/file-store
     devices:
       - /dev/kvm
-      - /dev/vhost-vsock
       # For each VM's network card (domain::network).
       - /dev/net/tun
     cap_add:

@@ -9,14 +9,16 @@ workspace = true
 
 [dependencies]
 checkpoint_queue.workspace = true
-link.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
 quinn.workspace = true
 rmp-serde.workspace = true
 rmpv.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 testing.workspace = true

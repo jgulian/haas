@@ -13,8 +13,8 @@ use domain::Fault;
 pub enum CapabilityEvent {
     /// A checkpoint is about to be taken of the running VM, before the VM is
     /// booted or shut down for it. The checkpoint waits for the capability,
-    /// which is given the messages its guest channels bring meanwhile. The
-    /// checkpoint may still not commit.
+    /// and the guest's packets still reach the capability that opened the
+    /// network meanwhile. The checkpoint may still not commit.
     CheckpointPreStateChange,
     /// The VM is as the checkpoint is going to hold it, booted or shut down if
     /// the checkpoint asked for that. It comes before the VM is paused and the
@@ -55,8 +55,6 @@ pub trait Capability: Any + Send + Sync {
 
     /// Starts the guest side of the capability after the VM boots.
     async fn on_boot(&self) -> Result<(), Fault>;
-
-    async fn on_channel_message(&self, channel: &str, _message: Value) -> Result<(), Fault>;
 
     async fn on_capability_message(
         &self,

@@ -15,14 +15,10 @@ qemu = []
 disk.workspace = true
 domain.workspace = true
 file_store.workspace = true
-stream.workspace = true
-fastrand.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-socket2.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 testing.workspace = true

@@ -33,7 +33,6 @@ wildcard_imports = "deny"
 
 [workspace.dependencies]
 api = { path = "crates/control/api" }
-channel = { path = "crates/vm/channel" }
 checkpoint_queue = { path = "crates/primitives/checkpoint_queue" }
 codex = { path = "crates/harness/codex" }
 coordinator = { path = "crates/control/coordinator" }
@@ -41,17 +40,14 @@ disk = { path = "crates/vm/disk" }
 domain = { path = "crates/vm/domain" }
 file_store = { path = "crates/primitives/file_store" }
 firecracker = { path = "crates/vm/firecracker" }
-haas_channel = { path = "crates/guest/channel" }
 haas_guest_tools = { path = "crates/guest/guest_tools" }
 harness = { path = "crates/harness/harness" }
 instance = { path = "crates/control/instance" }
 instance_config = { path = "crates/control/instance_config" }
-link = { path = "crates/primitives/link" }
 machine = { path = "crates/vm/machine" }
 network_relay = { path = "crates/vm/network_relay" }
 open_responses = { path = "crates/harness/open_responses" }
 qemu = { path = "crates/vm/qemu" }
-stream = { path = "crates/primitives/stream" }
 testing = { path = "crates/testing" }
 tunnel = { path = "crates/control/tunnel" }
 
@@ -78,7 +74,6 @@ serde_bytes = "0.11.19"
 serde_json = "1"
 sha2 = "0.10.9"
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-dns", "socket-tcp", "async"] }
-socket2 = { version = "0.6.5", features = ["all"] }
 fastrand = "2.5.0"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json", "derive"] }
 tempfile = "3"

@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use domain::Fault;
-use machine::{CapabilityAddress, Control, MessageTarget};
+use machine::{CapabilityAddress, Control};
 use network_relay::NetworkRelay;
 
 /// TCP port `codex-app-server` listens on in its guest.
@@ -55,8 +55,7 @@ impl Connection {
         let task = tokio::spawn(async move {
             let receive = |received| {
                 let _ = incoming.send(received);
-                let target = MessageTarget::Capability(capability.clone());
-                control.send_message(target, rmpv::Value::Nil);
+                control.send_message(capability.clone(), rmpv::Value::Nil);
             };
 
             let ended = carry(&control, &token, outgoing, &receive).await;

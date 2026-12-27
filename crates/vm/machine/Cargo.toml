@@ -16,11 +16,9 @@ firecracker = []
 testing = []
 
 [dependencies]
-channel.workspace = true
 checkpoint_queue.workspace = true
 domain.workspace = true
 file_store.workspace = true
-stream.workspace = true
 async-trait.workspace = true
 rmpv.workspace = true
 serde.workspace = true

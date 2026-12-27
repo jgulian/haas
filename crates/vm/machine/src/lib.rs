@@ -1,5 +1,4 @@
-//! A VM with capabilities: what its guest offers the host, each over channels
-//! of its own.
+//! A VM with capabilities: what its guest offers the host.
 
 #[cfg(test)]
 mod tests;
@@ -13,8 +12,8 @@ mod testing_capability;
 
 pub use self::capability::{Capability, CapabilityEvent};
 pub use self::control::{
-    CapabilityAddress, CapabilityMessage, CheckpointRequest, Control, DriveGuard, MessageTarget,
-    SessionInstance, VmStateChange,
+    CapabilityAddress, CapabilityMessage, CheckpointRequest, Control, DriveGuard, SessionInstance,
+    VmStateChange,
 };
 pub use self::machine::Machine;
 pub use self::machine_save::MachineSave;

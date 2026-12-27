@@ -39,9 +39,7 @@ pub(crate) trait MachineControl: Send + Sync {
 
     fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange);
 
-    fn send_message(&self, capability: &'static str, target: MessageTarget, value: Value);
-
-    fn open_channel(&self, capability: &'static str, name: &str);
+    fn send_message(&self, capability: &'static str, to: CapabilityAddress, value: Value);
 
     fn open_network(&self, capability: &'static str);
 
@@ -64,7 +62,6 @@ pub(crate) struct MachineStateHandle<D: Domain> {
     pub(crate) instance: SessionInstance,
     pub(crate) state: Arc<Mutex<MachineState<D>>>,
     pub(crate) checkpoint_requests_sender: mpsc::UnboundedSender<CheckpointRequest>,
-    pub(crate) to_guest: StdMutex<CheckpointedSender<(String, Value)>>,
     /// The worker's end of the guest's network card, while the VM runs.
     pub(crate) network: StdMutex<Option<Arc<GuestNetwork>>>,
     pub(crate) outgoing_capability_messages_sender: StdMutex<CheckpointedSender<CapabilityMessage>>,
@@ -83,36 +80,15 @@ impl<D: Domain> MachineControl for MachineStateHandle<D> {
         });
     }
 
-    fn send_message(&self, capability: &'static str, target: MessageTarget, value: Value) {
-        match target {
-            MessageTarget::Channel(name) => {
-                self.to_guest.lock().unwrap().send((name, value));
-            }
-            MessageTarget::Capability(to) => {
-                let from = CapabilityAddress {
-                    machine: self.instance.id,
-                    name: capability.to_owned(),
-                };
-                self.outgoing_capability_messages_sender
-                    .lock()
-                    .unwrap()
-                    .send(CapabilityMessage { from, to, value });
-            }
-        }
-    }
-
-    fn open_channel(&self, capability: &'static str, name: &str) {
-        let mut state = self
-            .state
-            .try_lock()
-            .expect("MachineState is unlocked when opening a channel");
-        let previous = state
-            .channel_owners
-            .insert(name.to_owned(), capability.to_owned());
-        assert!(
-            previous.is_none(),
-            "Channel {name:?} is opened by one capability"
-        );
+    fn send_message(&self, capability: &'static str, to: CapabilityAddress, value: Value) {
+        let from = CapabilityAddress {
+            machine: self.instance.id,
+            name: capability.to_owned(),
+        };
+        self.outgoing_capability_messages_sender
+            .lock()
+            .unwrap()
+            .send(CapabilityMessage { from, to, value });
     }
 
     fn open_network(&self, capability: &'static str) {
@@ -193,13 +169,8 @@ impl Control {
         self.state().request_checkpoint(frozen, state_change);
     }
 
-    pub fn send_message(&self, target: MessageTarget, value: Value) {
-        self.state().send_message(self.capability, target, value);
-    }
-
-    /// Registers this capability to receive guest messages arriving on `name`.
-    pub fn open_channel(&self, name: &str) {
-        self.state().open_channel(self.capability, name);
+    pub fn send_message(&self, to: CapabilityAddress, value: Value) {
+        self.state().send_message(self.capability, to, value);
     }
 
     /// Connects the guest's network card to this capability, which is given
@@ -250,11 +221,6 @@ pub enum VmStateChange {
 pub struct CheckpointRequest {
     pub frozen: bool,
     pub state_change: VmStateChange,
-}
-
-pub enum MessageTarget {
-    Channel(String),
-    Capability(CapabilityAddress),
 }
 
 /// An instance of a session. Its `id` is unique only within its session,

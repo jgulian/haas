@@ -66,8 +66,8 @@ const UNWRITABLE: Fault = Fault::Guest("OCI image: An entry can't be written to 
 /// blob that isn't what its digest says, a layer that isn't a plain or
 /// gzipped tar, an entry that leaves the root, layers unpacking past
 /// [`super::UNPACKED_LIMIT`], or an image that isn't Alpine with its Python
-/// at `/usr/bin/python3` and msgpack for it, or that sets an entrypoint or
-/// exposes ports, which haas doesn't run or open.
+/// at `/usr/bin/python3`, or that sets an entrypoint or exposes ports, which
+/// haas doesn't run or open.
 pub fn build_oci_root(layout: &Path, guest_files: &Path, rootfs: &Path) -> Result<(), Fault> {
     let layout = Layout::read(layout)?;
     let manifest = layout.manifest()?;
@@ -465,26 +465,13 @@ fn choose(layers: &[Part<'_>]) -> Result<BTreeMap<PathBuf, Winner>, Fault> {
 }
 
 /// Whether the root is Alpine, which haas's inittab is for, with Alpine's
-/// Python at `/usr/bin/python3` and msgpack for it, which haas's guest side
-/// runs on.
+/// Python at `/usr/bin/python3`, which haas's guest side runs on.
 fn check_root(winners: &BTreeMap<PathBuf, Winner>) -> Result<(), Fault> {
     if !winners.contains_key(Path::new("etc/alpine-release")) {
         return Err(Fault::Guest("OCI image: It isn't Alpine"));
     }
     if !winners.contains_key(Path::new("usr/bin/python3")) {
         return Err(Fault::Guest("OCI image: It has no /usr/bin/python3"));
-    }
-    let libraries = Path::new("usr/lib");
-    let msgpack = winners
-        .range::<Path, _>((Bound::Included(libraries), Bound::Unbounded))
-        .take_while(|(path, _)| path.starts_with(libraries))
-        .any(|(path, _)| {
-            path.components().count() == 6 && path.ends_with("site-packages/msgpack/__init__.py")
-        });
-    if !msgpack {
-        return Err(Fault::Guest(
-            "OCI image: Its Python has no msgpack in /usr/lib/python3.*/site-packages",
-        ));
     }
 
     Ok(())

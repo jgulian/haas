@@ -3,7 +3,6 @@ mod tests;
 
 mod api;
 mod image;
-mod unix_socket;
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -15,20 +14,16 @@ use serde_json::json;
 use tokio::io::{self, Join};
 use tokio::net::unix::pipe::{self, Receiver, Sender};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 
 use self::api::{Api, VmState};
 use self::image::Image;
-use self::unix_socket::UnixSocketListener;
 use disk::{Drive, SavedImage};
 pub use domain::Resources;
 use domain::network::{GUEST_MAC, GuestNetwork, TAP};
 use domain::shell::{ConsoleShell, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault};
 use file_store::FileStore;
-use stream::Stream;
-
-const GUEST_CID: u32 = 3;
 
 const FIRECRACKER_LOG: &str = "firecracker.log";
 
@@ -42,8 +37,6 @@ const SAVED_DISK: &str = "disk";
 /// The guest memory file of a snapshot in the VM's directory, and the name of
 /// the memory's image in a save ([`SavedImage`]).
 const MEMORY: &str = "memory";
-
-const VSOCK: &str = "vsock.socket";
 
 pub struct FirecrackerVm {
     drive: Drive,
@@ -69,7 +62,6 @@ struct RunningFirecracker {
     /// booted guest's memory starts anew.
     saved_memory: Option<SavedImage>,
     shell: Arc<Mutex<ConsoleShell<Join<Receiver, Sender>>>>,
-    guest_connections: UnixSocketListener,
     network: Arc<GuestNetwork>,
 }
 
@@ -150,7 +142,7 @@ impl Domain for FirecrackerVm {
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
         directory: &Path,
-    ) -> Result<(FirecrackerVm, Option<mpsc::Receiver<Stream>>), Fault> {
+    ) -> Result<FirecrackerVm, Fault> {
         let disk = directory.join(DISK);
         let disk_file = File::create_new(&disk)
             .map_err(|_| Fault::Domain("firecracker: Making the disk file failed"))?;
@@ -175,7 +167,7 @@ impl Domain for FirecrackerVm {
                 state: Mutex::new(FirecrackerState::ShutDown),
             };
 
-            return Ok((vm, None));
+            return Ok(vm);
         };
 
         let snapshot = directory.join("snapshot");
@@ -198,8 +190,6 @@ impl Domain for FirecrackerVm {
 
         drive.set_online(true);
 
-        let (guest_connections, streams) =
-            UnixSocketListener::listen(&directory.join(format!("{VSOCK}_{GUEST_CID}")))?;
         let network = Arc::new(GuestNetwork::create().await);
         let (child, console) = start_firecracker(directory, None, &network)?;
         api::wait_until_started(&directory.join(FIRECRACKER_LOG)).await;
@@ -222,15 +212,14 @@ impl Domain for FirecrackerVm {
                 api,
                 saved_memory: Some(saved_memory),
                 shell: Arc::new(Mutex::new(ConsoleShell::attach(console))),
-                guest_connections,
                 network,
             }))),
         };
 
-        Ok((vm, Some(streams)))
+        Ok(vm)
     }
 
-    async fn boot(&self) -> Result<mpsc::Receiver<Stream>, Fault> {
+    async fn boot(&self) -> Result<(), Fault> {
         let mut state = self.state.lock().await;
         match *state {
             FirecrackerState::ShutDown => {}
@@ -241,10 +230,7 @@ impl Domain for FirecrackerVm {
         let resources = self.specification.resources;
         let directory = &self.directory;
         let config = directory.join("firecracker.json");
-        let (guest_connections, streams) =
-            UnixSocketListener::listen(&directory.join(format!("{VSOCK}_{GUEST_CID}")))?;
         let mut json = image.config(Path::new(DISK));
-        json["vsock"] = json!({ "guest_cid": GUEST_CID, "uds_path": VSOCK });
         json["machine-config"] = json!({
             "vcpu_count": resources.cpus,
             "mem_size_mib": resources.memory_mib,
@@ -267,11 +253,10 @@ impl Domain for FirecrackerVm {
             api: Api::new(&directory.join(API_SOCKET)),
             saved_memory: None,
             shell: Arc::new(Mutex::new(shell)),
-            guest_connections,
             network,
         }));
 
-        Ok(streams)
+        Ok(())
     }
 
     /// Stops Firecracker and leaves the disk to the drive. When `forceful` is
@@ -288,7 +273,7 @@ impl Domain for FirecrackerVm {
                     .expect("Firecracker can be killed");
                 *state = FirecrackerState::ShutDown;
                 self.drive.set_online(false);
-                remove_sockets(&self.directory).await?;
+                remove_api_socket(&self.directory).await?;
             }
 
             return Ok(());
@@ -304,7 +289,7 @@ impl Domain for FirecrackerVm {
 
         *state = FirecrackerState::ShutDown;
         self.drive.set_online(false);
-        remove_sockets(&self.directory).await?;
+        remove_api_socket(&self.directory).await?;
 
         Ok(())
     }
@@ -384,10 +369,7 @@ impl Domain for FirecrackerVm {
 
     async fn resume(&self) -> Result<(), Fault> {
         let mut state = self.state.lock().await;
-        let running = state.running();
-        running.guest_connections.end_connections();
-
-        running.api.set_state(VmState::Resumed).await
+        state.running().api.set_state(VmState::Resumed).await
     }
 
     async fn metadata(&self) -> Result<DomainMetadata, Fault> {
@@ -412,10 +394,11 @@ impl Domain for FirecrackerVm {
         state.running().shell.clone()
     }
 
-    async fn network(&self) -> Arc<GuestNetwork> {
-        let mut state = self.state.lock().await;
-
-        state.running().network.clone()
+    async fn network(&self) -> Option<Arc<GuestNetwork>> {
+        match &*self.state.lock().await {
+            FirecrackerState::Running(running) => Some(running.network.clone()),
+            FirecrackerState::ShutDown => None,
+        }
     }
 
     fn drive(&mut self) -> Option<&mut (dyn DomainDrive + 'static)> {
@@ -427,23 +410,16 @@ impl Domain for FirecrackerVm {
     }
 }
 
-/// Removes stale Firecracker API and vsock socket files left in `directory`
-/// after shutdown.
-async fn remove_sockets(directory: &Path) -> Result<(), Fault> {
-    let vsock_listener = format!("{VSOCK}_{GUEST_CID}");
-    for name in [API_SOCKET, VSOCK, vsock_listener.as_str()] {
-        match tokio::fs::remove_file(directory.join(name)).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(Fault::Domain(
-                    "firecracker: Removing a stale socket file failed",
-                ));
-            }
-        }
+/// Removes the stale Firecracker API socket file left in `directory` after
+/// shutdown.
+async fn remove_api_socket(directory: &Path) -> Result<(), Fault> {
+    match tokio::fs::remove_file(directory.join(API_SOCKET)).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Fault::Domain(
+            "firecracker: Removing a stale socket file failed",
+        )),
     }
-
-    Ok(())
 }
 
 /// Starts Firecracker in `directory`, inside `network`'s namespace, where it

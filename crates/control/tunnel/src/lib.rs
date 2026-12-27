@@ -3,7 +3,9 @@ mod tests;
 
 mod bridge;
 mod database;
+mod link;
 pub mod manager;
+mod splitter;
 
 use std::future::pending;
 
@@ -14,8 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use bridge::{Bridge, BridgeState, Frame};
 use checkpoint_queue::{CheckpointState, CheckpointedReceiver, CheckpointedSender};
-use link::link::Link;
-use link::splitter;
+use link::{Link, ProtocolViolation};
 use manager::{TunnelBytes, TunnelStream};
 
 pub use database::{StreamFull, create_tables};
@@ -109,12 +110,18 @@ fn spawn_layers(
     tokio::spawn(async move {
         let joined = async move {
             let joined = splitter::join(from_link, to_receiver).await;
-            joined.expect("A tunnel's other end is a worker, which splits its messages");
+            joined.unwrap_or_else(|ProtocolViolation(broken)| {
+                panic!("A tunnel's other end is a worker, which splits its messages: {broken}")
+            });
         };
         let linked = async move {
-            let mut link = Link::new(None, from_splitter, to_joiner);
+            let mut link = Link::new(from_splitter, to_joiner);
             let linked = link.run(&mut link_streams).await;
-            linked.expect("A tunnel's other end is a worker, which keeps the link's protocol");
+            linked.unwrap_or_else(|ProtocolViolation(broken)| {
+                panic!(
+                    "A tunnel's other end is a worker, which keeps the link's protocol: {broken}"
+                )
+            });
         };
         let layers = async {
             tokio::join!(

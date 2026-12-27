@@ -12,7 +12,7 @@ use crate::save::NetworkRelaySave;
 use crate::session_network::NextHop;
 use domain::Fault;
 use domain::shell::GuestCommand;
-use machine::{Capability, CapabilityAddress, CapabilityEvent, Control, MessageTarget};
+use machine::{Capability, CapabilityAddress, CapabilityEvent, Control};
 
 /// The guest's network card ([`domain::network`]).
 const INTERFACE: &str = "eth0";
@@ -84,10 +84,8 @@ impl NetworkRelay {
     fn forward_packet(&self, packet: Vec<u8>) {
         match self.config.next_hop(self.control.instance().id, &packet) {
             Some(NextHop::Instance(owner)) => {
-                self.control.send_message(
-                    MessageTarget::Capability(NetworkRelay::address(owner)),
-                    Value::Binary(packet),
-                );
+                self.control
+                    .send_message(NetworkRelay::address(owner), Value::Binary(packet));
             }
             Some(NextHop::Gateway) => self.gateway.receive(packet, &self.control),
             None => {}
@@ -153,10 +151,6 @@ impl Capability for NetworkRelay {
         }
 
         Ok(())
-    }
-
-    async fn on_channel_message(&self, _channel: &str, _message: Value) -> Result<(), Fault> {
-        panic!("NetworkRelay doesn't open guest channels");
     }
 
     async fn on_packet(&self, packet: Vec<u8>) {

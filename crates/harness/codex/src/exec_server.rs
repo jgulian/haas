@@ -87,10 +87,6 @@ impl Capability for ExecServer {
         Ok(())
     }
 
-    async fn on_channel_message(&self, _channel: &str, _message: Value) -> Result<(), Fault> {
-        panic!("ExecServer doesn't open guest channels");
-    }
-
     /// Takes a [`TurnEvent`] from the agent's capability and keeps the VM on only
     /// during the agent's turn: it requests a checkpoint that boots the VM
     /// when the turn starts, and one that shuts it down when the turn ends.

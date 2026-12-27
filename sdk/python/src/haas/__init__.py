@@ -42,9 +42,9 @@ class Client:
           root, keeping their owners and permissions.
         - `{"OciImage": upload}`: a single-image OCI layout tar, like `docker save --platform
           linux/amd64` writes, whose root replaces the image's. The image has to be linux/amd64
-          Alpine with Alpine's Python at `/usr/bin/python3` and msgpack for it (`apk add python3
-          py3-msgpack`), and set no entrypoint and expose no ports. The rest of its config is
-          ignored, and only the image's kernel is used.
+          Alpine with Alpine's Python at `/usr/bin/python3` (`apk add python3`), and set no
+          entrypoint and expose no ports. The rest of its config is ignored, and only the
+          image's kernel is used.
 
         For example, `{"Qemu": {"resources": ..., "upload": {"OciImage": upload}}}`. An upload
         that isn't there is an error here; anything wrong inside one faults the session when it

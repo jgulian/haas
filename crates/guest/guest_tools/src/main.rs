@@ -1,15 +1,12 @@
-//! `haas-guest-tools start --ready-line <start> <program> [<argument>...]` and
-//! `haas-guest-tools start --channel <name> <program> [<argument>...]` start a
-//! long-lived program, as [`start`] says, in a session of its own. They return
-//! once it's ready.
+//! `haas-guest-tools start --ready-line <start> <program> [<argument>...]`
+//! starts a long-lived program, as [`start`] says, in a session of its own. It
+//! returns once it's ready.
 
 mod start;
 
 use std::env;
 use std::io::{self, Read, Write};
 use std::process::{self, Command, Stdio};
-
-use crate::start::Ready;
 
 /// The argument [`launch`] starts this program again with, before its own.
 const DETACHED: &str = "detached";
@@ -23,12 +20,7 @@ fn main() {
 
     rustix::process::setsid().expect("A started program doesn't lead a process group");
     match task {
-        ["start", "--ready-line", line_start, argv @ ..] => {
-            start::start(argv, &Ready::Line(line_start))
-        }
-        ["start", "--channel", channel_name, argv @ ..] => {
-            start::start(argv, &Ready::Channel(channel_name))
-        }
+        ["start", "--ready-line", line_start, argv @ ..] => start::start(argv, line_start),
         _ => panic!("haas starts haas-guest-tools with arguments it takes: {task:?}"),
     }
 }

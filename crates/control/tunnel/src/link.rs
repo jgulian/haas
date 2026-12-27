@@ -9,7 +9,7 @@
 //! has taken from the other end, and an ack-only frame has no `packet`. Each
 //! end starts a stream with an ack-only frame, which this end sends
 //! without waiting for the other's, then sends again every packet after the
-//! other's ack. `link.py` is a guest's end.
+//! other's ack.
 
 use std::collections::VecDeque;
 use std::future::pending;
@@ -26,7 +26,7 @@ use tokio_util::codec::{FramedRead, LengthDelimitedCodec, LengthDelimitedCodecEr
 /// allow. Whoever runs the transport knows who its other end is, and so whether
 /// this is a fault or a bug.
 #[derive(Debug)]
-pub struct ProtocolViolation(pub &'static str);
+pub(super) struct ProtocolViolation(pub(super) &'static str);
 
 /// The most bytes in a packet either end sends or accepts.
 pub(super) const MAX_PACKET: usize = 64 * 1024;
@@ -62,7 +62,7 @@ struct Outgoing<'a> {
 
 /// One end of the link: what it keeps across streams, and what only the current
 /// stream needs. `S` is anything bytes can be read from and written to.
-pub struct Link<S> {
+pub(super) struct Link<S> {
     reader: Option<FrameReader<S>>,
     writer: Option<WriteHalf<S>>,
     /// Bytes waiting to be written on this stream, whole frames only.
@@ -90,51 +90,27 @@ pub struct Link<S> {
     incoming: mpsc::Sender<Vec<u8>>,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct LinkState {
-    acked: u64,
-    unacked: VecDeque<Vec<u8>>,
-    received: u64,
-    undelivered: VecDeque<Vec<u8>>,
-}
-
 impl<S: AsyncRead + AsyncWrite> Link<S> {
     /// A link before its first stream. It sends the other end the packets from
     /// `outgoing`, each at most `MAX_PACKET` bytes, and puts the other
     /// end's on `incoming`.
-    pub fn new(
-        state: Option<LinkState>,
+    pub(super) fn new(
         outgoing: mpsc::Receiver<Vec<u8>>,
         incoming: mpsc::Sender<Vec<u8>>,
     ) -> Link<S> {
-        let state = state.unwrap_or_default();
-
         Link {
             reader: None,
             writer: None,
             outbox: Vec::new(),
             handshaken: false,
-            acked: state.acked,
-            unacked: state.unacked,
-            received: state.received,
+            acked: 0,
+            unacked: VecDeque::new(),
+            received: 0,
             read: 0,
             advertised: 0,
-            undelivered: state.undelivered,
+            undelivered: VecDeque::new(),
             outgoing,
             incoming,
-        }
-    }
-
-    pub fn checkpoint(&mut self) -> LinkState {
-        while let Ok(packet) = self.outgoing.try_recv() {
-            self.number(packet);
-        }
-
-        LinkState {
-            acked: self.acked,
-            unacked: self.unacked.clone(),
-            received: self.received,
-            undelivered: self.undelivered.clone(),
         }
     }
 
@@ -142,7 +118,10 @@ impl<S: AsyncRead + AsyncWrite> Link<S> {
     /// the protocol or nothing takes from `incoming` anymore. It's also
     /// over once its stream ended and `streams` has no more, and by then
     /// `incoming` has every packet it took from the other end.
-    pub async fn run(&mut self, streams: &mut mpsc::Receiver<S>) -> Result<(), ProtocolViolation> {
+    pub(super) async fn run(
+        &mut self,
+        streams: &mut mpsc::Receiver<S>,
+    ) -> Result<(), ProtocolViolation> {
         let mut more_streams = true;
 
         loop {

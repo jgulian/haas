@@ -20,7 +20,7 @@ exec docker run --rm --init --name "$name" \
     --cap-drop=ALL --cap-add=NET_ADMIN --cap-add=NET_RAW --cap-add=SYS_ADMIN \
     --cap-add=SETUID --cap-add=SETGID --cap-add=SETPCAP \
     --security-opt seccomp=unconfined \
-    --device=/dev/kvm --device=/dev/net/tun --device=/dev/vhost-vsock \
+    --device=/dev/kvm --device=/dev/net/tun \
     --volume "$root:$root" --volume "$HOME/.cargo:$HOME/.cargo" --volume "$HOME/.rustup:$HOME/.rustup" \
     --env HOME="$HOME" --env PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     ${HAAS_TEST_POSTGRES_URL:+--env HAAS_TEST_POSTGRES_URL="$HAAS_TEST_POSTGRES_URL"} \

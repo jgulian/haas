@@ -47,7 +47,6 @@ impl QemuCommand {
         spec: &QemuSpecification,
         disk: &Path,
         ram: &GuestRam,
-        cid: u32,
         qmp_end: OwnedFd,
         shell_end: OwnedFd,
         directory: &Path,
@@ -99,8 +98,6 @@ impl QemuCommand {
                 &format!("socket,id=shell,fd={shell}"),
                 "-device",
                 "virtconsole,chardev=shell",
-                "-device",
-                &format!("vhost-vsock-pci,guest-cid={cid}"),
                 "-chardev",
                 &format!("file,id=console,path={}", option_path(&console_log)),
                 "-serial",
@@ -133,12 +130,11 @@ impl QemuCommand {
         spec: &QemuSpecification,
         disk: &Path,
         ram: &GuestRam,
-        cid: u32,
         qmp_end: OwnedFd,
         shell_end: OwnedFd,
         directory: &Path,
     ) -> QemuCommand {
-        let mut command = QemuCommand::boot(spec, disk, ram, cid, qmp_end, shell_end, directory);
+        let mut command = QemuCommand::boot(spec, disk, ram, qmp_end, shell_end, directory);
         command
             .args
             .extend(["-incoming", "defer", "-S"].map(String::from));

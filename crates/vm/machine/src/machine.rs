@@ -12,24 +12,18 @@ use crate::{
     Capability, CapabilityEvent, CapabilityMessage, CheckpointRequest, Control, MachineSave,
     SessionInstance,
 };
-use channel::Channel;
 use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
 use domain::network::GuestNetwork;
 use domain::{Domain, DomainDrive, DriveError, Fault, PROGRAMS};
 use file_store::FileStore;
-use stream::Stream;
 
-/// Shared mutable state of a [`Machine`]: its VM, capabilities, and channel.
+/// Shared mutable state of a [`Machine`]: its VM and capabilities.
 pub(crate) struct MachineState<D: Domain> {
     pub(crate) vm: D,
     pub(crate) capabilities: Vec<(&'static str, Arc<dyn Capability>)>,
     /// Saved state waiting for each capability to be added after
     /// [`Machine::restore`].
     pub(crate) saved_capabilities: Option<BTreeMap<String, Value>>,
-    pub(crate) channel: Option<Channel>,
-    pub(crate) streams: Option<mpsc::Receiver<Stream>>,
-    pub(crate) from_guest: Option<CheckpointedReceiver<(String, Value)>>,
-    pub(crate) channel_owners: BTreeMap<String, String>,
     /// The capability that opened the guest's network.
     pub(crate) network_owner: Option<String>,
     pub(crate) checkpoint_requests_receiver: Option<mpsc::UnboundedReceiver<CheckpointRequest>>,
@@ -37,7 +31,7 @@ pub(crate) struct MachineState<D: Domain> {
         Option<CheckpointedReceiver<CapabilityMessage>>,
 }
 
-/// A VM, its capabilities, and its channel.
+/// A VM and its capabilities.
 pub struct Machine<D: Domain> {
     pub(crate) state: Arc<MachineStateHandle<D>>,
 }
@@ -47,8 +41,7 @@ impl<D: Domain> Machine<D> {
         &self.state.state
     }
 
-    /// A created VM, not yet booted, with its channel set up on the drive,
-    /// that runs as `instance`.
+    /// A created VM, not yet booted, that runs as `instance`.
     pub async fn create(
         instance: SessionInstance,
         specification: D::Specification,
@@ -57,8 +50,6 @@ impl<D: Domain> Machine<D> {
         let mut vm = D::create(specification, directory).await?;
         let drive = vm.drive().expect("A created VM's drive is offline");
         create_programs_directory(drive)?;
-        channel::on_prepare(drive)?;
-        let (channel, to_guest, from_guest) = Channel::new(None);
         let (checkpoint_requests_sender, checkpoint_requests_receiver) = mpsc::unbounded_channel();
         let (outgoing_capability_messages_sender, outgoing_capability_messages_receiver) =
             checkpoint_queue::channel();
@@ -66,10 +57,6 @@ impl<D: Domain> Machine<D> {
             vm,
             capabilities: Vec::new(),
             saved_capabilities: None,
-            channel: Some(channel),
-            streams: None,
-            from_guest: Some(from_guest),
-            channel_owners: BTreeMap::new(),
             network_owner: None,
             checkpoint_requests_receiver: Some(checkpoint_requests_receiver),
             outgoing_capability_messages_receiver: Some(outgoing_capability_messages_receiver),
@@ -80,7 +67,6 @@ impl<D: Domain> Machine<D> {
                 instance,
                 state: Arc::new(Mutex::new(state)),
                 checkpoint_requests_sender,
-                to_guest: StdMutex::new(to_guest),
                 network: StdMutex::new(None),
                 outgoing_capability_messages_sender: StdMutex::new(
                     outgoing_capability_messages_sender,
@@ -89,8 +75,8 @@ impl<D: Domain> Machine<D> {
         })
     }
 
-    /// The VM restored from `save`, as [`Domain::restore`] does, with its
-    /// channel as it was saved, that runs as `instance`.
+    /// The VM restored from `save`, as [`Domain::restore`] does, that runs as
+    /// `instance`.
     pub async fn restore(
         instance: SessionInstance,
         specification: D::Specification,
@@ -99,7 +85,7 @@ impl<D: Domain> Machine<D> {
         file_store: &impl FileStore,
         directory: &Path,
     ) -> Result<Machine<D>, Fault> {
-        let (vm, streams) = D::restore(
+        let vm = D::restore(
             specification,
             &save.domain,
             remote_checkpoint_root,
@@ -107,13 +93,7 @@ impl<D: Domain> Machine<D> {
             directory,
         )
         .await?;
-        // Only a VM restored running, which connects streams, has a card to
-        // connect to.
-        let network = match streams {
-            Some(_) => Some(vm.network().await),
-            None => None,
-        };
-        let (channel, to_guest, from_guest) = Channel::new(Some(save.channels.clone()));
+        let network = vm.network().await;
         let (checkpoint_requests_sender, checkpoint_requests_receiver) = mpsc::unbounded_channel();
         let (outgoing_capability_messages_sender, outgoing_capability_messages_receiver) =
             checkpoint_queue::open(
@@ -124,10 +104,6 @@ impl<D: Domain> Machine<D> {
             vm,
             capabilities: Vec::new(),
             saved_capabilities: Some(save.capabilities.clone()),
-            channel: Some(channel),
-            streams,
-            from_guest: Some(from_guest),
-            channel_owners: save.channel_owners.clone(),
             network_owner: save.network_owner.clone(),
             checkpoint_requests_receiver: Some(checkpoint_requests_receiver),
             outgoing_capability_messages_receiver: Some(outgoing_capability_messages_receiver),
@@ -138,7 +114,6 @@ impl<D: Domain> Machine<D> {
                 instance,
                 state: Arc::new(Mutex::new(state)),
                 checkpoint_requests_sender,
-                to_guest: StdMutex::new(to_guest),
                 network: StdMutex::new(network),
                 outgoing_capability_messages_sender: StdMutex::new(
                     outgoing_capability_messages_sender,
@@ -187,16 +162,12 @@ impl<D: Domain> Machine<D> {
     }
 
     /// Boots the VM, as [`Domain::boot`] does, then starts the guest's side of
-    /// the channel and each registered capability.
+    /// each registered capability.
     pub async fn boot(&self) -> Result<(), Fault> {
         let capabilities = {
-            let mut state = self.state().lock().await;
-            let streams = state.vm.boot().await?;
-            state.streams = Some(streams);
-            *self.state.network.lock().unwrap() = Some(state.vm.network().await);
-            let shell = state.vm.shell().await;
-            let mut shell = shell.lock().await;
-            channel::on_boot(&mut *shell).await?;
+            let state = self.state().lock().await;
+            state.vm.boot().await?;
+            *self.state.network.lock().unwrap() = state.vm.network().await;
 
             state.capabilities.clone()
         };
@@ -208,19 +179,14 @@ impl<D: Domain> Machine<D> {
         Ok(())
     }
 
-    /// Checkpoints the channel and outgoing capability messages, then pauses
-    /// the VM, as [`Domain::checkpoint_and_pause`] does.
+    /// Checkpoints the outgoing capability messages, then pauses the VM, as
+    /// [`Domain::checkpoint_and_pause`] does.
     pub async fn checkpoint_and_pause(
         &self,
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
     ) -> Result<MachineSave<D::State>, Fault> {
         let mut state = self.state().lock().await;
-        let channels = state
-            .channel
-            .as_mut()
-            .expect("Machine is not running during checkpoint")
-            .checkpoint()?;
         let outgoing_capability_messages = (
             self.state
                 .outgoing_capability_messages_sender
@@ -242,14 +208,11 @@ impl<D: Domain> Machine<D> {
             .iter()
             .map(|(name, capability)| ((*name).to_owned(), capability.save()))
             .collect();
-        let channel_owners = state.channel_owners.clone();
 
         Ok(MachineSave {
             domain,
             capabilities,
-            channel_owners,
             network_owner: state.network_owner.clone(),
-            channels,
             outgoing_capability_messages,
         })
     }
@@ -272,10 +235,8 @@ impl<D: Domain> Machine<D> {
     /// after the other. A [`CapabilityEvent::CheckpointPreStateChange`] is only
     /// for a running VM, so they aren't told while it's off.
     pub async fn on_event(&self, event: CapabilityEvent) -> Result<(), Fault> {
-        let (capabilities, vm_on) = {
-            let state = self.state().lock().await;
-            (state.capabilities.clone(), state.streams.is_some())
-        };
+        let capabilities = self.state().lock().await.capabilities.clone();
+        let vm_on = self.state.network.lock().unwrap().is_some();
         let hooks = async {
             for (_, capability) in capabilities {
                 capability.on_event(event).await?;
@@ -286,7 +247,7 @@ impl<D: Domain> Machine<D> {
 
         match event {
             CapabilityEvent::CheckpointPreStateChange if vm_on => {
-                self.drive_channel_during(hooks).await
+                self.dispatch_packets_during(hooks).await
             }
             CapabilityEvent::CheckpointPreStateChange => Ok(()),
             CapabilityEvent::CheckpointPostStateChange | CapabilityEvent::CheckpointComplete(_) => {
@@ -310,9 +271,8 @@ impl<D: Domain> Machine<D> {
         Control::new(&self.state, C::name())
     }
 
-    /// Drives the guest channel and dispatches guest messages, capability
-    /// messages, and checkpoint requests until `stop` fires or a fault
-    /// occurs.
+    /// Dispatches the guest's packets, capability messages, and checkpoint
+    /// requests until `stop` fires or a fault occurs.
     pub async fn run(
         &self,
         mut stop: oneshot::Receiver<()>,
@@ -321,22 +281,9 @@ impl<D: Domain> Machine<D> {
         mut capability_messages_in: CheckpointedReceiver<CapabilityMessage>,
     ) -> Result<(), Fault> {
         let id = self.state.instance.id;
-        let (
-            mut channel,
-            mut streams,
-            mut from_guest,
-            mut checkpoint_requests_receiver,
-            mut outgoing_capability_messages_receiver,
-            network,
-        ) = {
+        let (mut checkpoint_requests_receiver, mut outgoing_capability_messages_receiver, network) = {
             let mut state = self.state().lock().await;
             (
-                state.channel.take().expect("Machine isn't already running"),
-                state.streams.take(),
-                state
-                    .from_guest
-                    .take()
-                    .expect("Machine isn't already running"),
                 state
                     .checkpoint_requests_receiver
                     .take()
@@ -353,167 +300,71 @@ impl<D: Domain> Machine<D> {
             )
         };
 
-        let result = {
-            let mut checkpoint_requests = Some(checkpoint_requests);
-            let mut channel_active = streams.is_some();
-            let (stop_channel, channel_stop) = oneshot::channel();
-            let mut stop_channel = Some(stop_channel);
-            let channel_running = async {
-                if let Some(streams) = streams.as_mut() {
-                    channel.run(streams, channel_stop).await
-                } else {
-                    pending().await
+        let mut checkpoint_requests = Some(checkpoint_requests);
+        let result = loop {
+            tokio::select! {
+                _ = &mut stop => break Ok(()),
+                packets = next_packets(network.as_deref()) => {
+                    for packet in packets {
+                        self.dispatch_packet(packet).await;
+                    }
                 }
-            };
-            tokio::pin!(channel_running);
-
-            loop {
-                tokio::select! {
-                    _ = &mut stop => {
-                        if channel_active {
-                            if let Some(stop_channel) = stop_channel.take() {
-                                let _ = stop_channel.send(());
-                            }
-                            break channel_running.await;
-                        }
-                        break Ok(());
+                Some(request) = checkpoint_requests_receiver.recv() => {
+                    if let Some(sender) = checkpoint_requests.take() {
+                        let _ = sender.send(request);
                     }
-                    result = &mut channel_running, if channel_active => {
-                        channel_active = false;
-                        if let Err(fault) = result {
-                            break Err(fault);
-                        }
-                    }
-                    Some((channel_name, message)) = from_guest.receive() => {
-                        if let Err(fault) = self.dispatch_channel_message(&channel_name, message).await {
-                            break Err(fault);
-                        }
-                    }
-                    packets = next_packets(network.as_deref()) => {
-                        for packet in packets {
-                            self.dispatch_packet(packet).await;
-                        }
-                    }
-                    Some(request) = checkpoint_requests_receiver.recv() => {
-                        if let Some(sender) = checkpoint_requests.take() {
-                            let _ = sender.send(request);
-                        }
-                    }
-                    Some(message) = outgoing_capability_messages_receiver.receive() => {
-                        if message.to.machine == id {
-                            if let Err(fault) = self.dispatch_capability_message(message).await {
-                                break Err(fault);
-                            }
-                        } else {
-                            capability_messages_out.send(message);
-                        }
-                    }
-                    Some(message) = capability_messages_in.receive() => {
+                }
+                Some(message) = outgoing_capability_messages_receiver.receive() => {
+                    if message.to.machine == id {
                         if let Err(fault) = self.dispatch_capability_message(message).await {
                             break Err(fault);
                         }
+                    } else {
+                        capability_messages_out.send(message);
+                    }
+                }
+                Some(message) = capability_messages_in.receive() => {
+                    if let Err(fault) = self.dispatch_capability_message(message).await {
+                        break Err(fault);
                     }
                 }
             }
         };
 
         let mut state = self.state().lock().await;
-        state.channel = Some(channel);
-        state.streams = streams;
-        state.from_guest = Some(from_guest);
         state.checkpoint_requests_receiver = Some(checkpoint_requests_receiver);
         state.outgoing_capability_messages_receiver = Some(outgoing_capability_messages_receiver);
 
         result
     }
 
-    /// Drives the running VM's guest channel, and gives the packets the guest
-    /// sends to the network's owner, until `hooks` are done. What else
-    /// [`Machine::run`] takes, like capability messages and checkpoint
-    /// requests, waits for the next run.
-    async fn drive_channel_during(
+    /// Gives the packets the guest sends to the network's owner until `hooks`
+    /// are done. What else [`Machine::run`] takes, like capability messages and
+    /// checkpoint requests, waits for the next run.
+    async fn dispatch_packets_during(
         &self,
         hooks: impl Future<Output = Result<(), Fault>>,
     ) -> Result<(), Fault> {
-        let (mut channel, mut streams, mut from_guest, network) = {
-            let mut state = self.state().lock().await;
-            (
-                state.channel.take().expect("Machine isn't running"),
-                state.streams.take().expect("The VM is on"),
-                state.from_guest.take().expect("Machine isn't running"),
-                // A card no capability opened is never read.
-                state
-                    .network_owner
-                    .as_ref()
-                    .and_then(|_| self.state.network.lock().unwrap().clone()),
-            )
-        };
+        // A card no capability opened is never read.
+        let network = self
+            .state()
+            .lock()
+            .await
+            .network_owner
+            .as_ref()
+            .and_then(|_| self.state.network.lock().unwrap().clone());
+        tokio::pin!(hooks);
 
-        let result = {
-            let (stop_channel, channel_stop) = oneshot::channel();
-            let channel_running = channel.run(&mut streams, channel_stop);
-            tokio::pin!(hooks, channel_running);
-            let mut channel_active = true;
-
-            let done = loop {
-                tokio::select! {
-                    result = &mut hooks => break result,
-                    packets = next_packets(network.as_deref()) => {
-                        for packet in packets {
-                            self.dispatch_packet(packet).await;
-                        }
-                    }
-                    result = &mut channel_running, if channel_active => {
-                        channel_active = false;
-                        if let Err(fault) = result {
-                            break Err(fault);
-                        }
-                    }
-                    Some((channel_name, message)) = from_guest.receive() => {
-                        if let Err(fault) = self.dispatch_channel_message(&channel_name, message).await {
-                            break Err(fault);
-                        }
+        loop {
+            tokio::select! {
+                result = &mut hooks => return result,
+                packets = next_packets(network.as_deref()) => {
+                    for packet in packets {
+                        self.dispatch_packet(packet).await;
                     }
                 }
-            };
-            if done.is_ok() && channel_active {
-                let _ = stop_channel.send(());
-                channel_running.await
-            } else {
-                done
             }
-        };
-
-        let mut state = self.state().lock().await;
-        state.channel = Some(channel);
-        state.streams = Some(streams);
-        state.from_guest = Some(from_guest);
-
-        result
-    }
-
-    async fn dispatch_channel_message(
-        &self,
-        channel_name: &str,
-        message: Value,
-    ) -> Result<(), Fault> {
-        let capability = {
-            let state = self.state().lock().await;
-            state.channel_owners.get(channel_name).map(|owner| {
-                state
-                    .capabilities
-                    .iter()
-                    .find(|(name, _)| *name == owner)
-                    .expect("Channel owner is a registered capability")
-                    .1
-                    .clone()
-            })
-        };
-        let Some(capability) = capability else {
-            return Err(Fault::Guest("channel: Message for an unknown channel"));
-        };
-
-        capability.on_channel_message(channel_name, message).await
+        }
     }
 
     /// Gives `packet` to the capability that opened the network.
@@ -552,17 +403,11 @@ impl<D: Domain> Machine<D> {
             .await
     }
 
-    /// Stops the VM, as [`Domain::shutdown`] does, and resets its guest channel
-    /// for the next boot.
+    /// Stops the VM, as [`Domain::shutdown`] does.
     pub async fn shutdown(&self, forceful: bool) -> Result<(), Fault> {
-        let mut state = self.state().lock().await;
+        let state = self.state().lock().await;
         state.vm.shutdown(forceful).await?;
-        let (channel, to_guest, from_guest) = Channel::new(None);
-        state.channel = Some(channel);
-        state.streams = None;
-        *self.state.to_guest.lock().unwrap() = to_guest;
         *self.state.network.lock().unwrap() = None;
-        state.from_guest = Some(from_guest);
 
         Ok(())
     }
@@ -581,7 +426,7 @@ fn create_programs_directory(drive: &mut dyn DomainDrive) -> Result<(), Fault> {
     drive
         .create_directory(Path::new(PROGRAMS))
         .map_err(|error| match error {
-            DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for the channels"),
+            DriveError::NoSpace => Fault::Guest("Archive: It leaves no room for haas's files"),
             error => panic!("Creating the programs directory only fails on a full disk: {error:?}"),
         })
 }

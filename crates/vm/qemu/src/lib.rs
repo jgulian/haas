@@ -9,7 +9,6 @@ mod migration;
 mod qmp;
 mod ram;
 mod specification;
-mod vsock;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -19,20 +18,18 @@ use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::net::UnixStream;
 use tokio::process::Child;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 
 use self::command::{CONSOLE_LOG, QEMU_LOG, QemuCommand};
 use self::qmp::{Cont, Qmp, QueryStatus, Quit, Stop};
 use self::ram::GuestRam;
 pub use self::specification::QemuSpecification;
-use self::vsock::VsockListener;
 use ::disk::{Drive, SavedImage};
 pub use domain::Resources;
 use domain::network::GuestNetwork;
 use domain::shell::{ConsoleShell, GuestCommand, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault, IMAGE_ROOTFS};
 use file_store::FileStore;
-use stream::Stream;
 
 /// The live disk file in the VM's directory, and the name of the disk's image
 /// in a save ([`SavedImage`]).
@@ -133,7 +130,7 @@ impl Domain for QemuVm {
         remote_checkpoint_root: &str,
         file_store: &impl FileStore,
         directory: &Path,
-    ) -> Result<(QemuVm, Option<mpsc::Receiver<Stream>>), Fault> {
+    ) -> Result<QemuVm, Fault> {
         let disk = directory.join(DISK);
         let disk_file = File::create_new(&disk)
             .map_err(|_| Fault::Domain("qemu: Making the disk file failed"))?;
@@ -157,7 +154,7 @@ impl Domain for QemuVm {
                 state: Mutex::new(QemuState::ShutDown),
             };
 
-            return Ok((vm, None));
+            return Ok(vm);
         };
 
         let ram = GuestRam::create(specification.ram_bytes())?;
@@ -178,7 +175,6 @@ impl Domain for QemuVm {
 
         drive.set_online(true);
 
-        let (vsock, streams) = VsockListener::listen()?;
         let (qmp, qemus_qmp) = domain::socket_pair();
         let (console, qemus_console) = domain::socket_pair();
         let network = Arc::new(GuestNetwork::create().await);
@@ -186,7 +182,6 @@ impl Domain for QemuVm {
             &specification,
             &disk,
             &ram,
-            vsock.cid,
             qemus_qmp,
             qemus_console,
             directory,
@@ -213,10 +208,10 @@ impl Domain for QemuVm {
             }))),
         };
 
-        Ok((vm, Some(streams)))
+        Ok(vm)
     }
 
-    async fn boot(&self) -> Result<mpsc::Receiver<Stream>, Fault> {
+    async fn boot(&self) -> Result<(), Fault> {
         let mut state = self.state.lock().await;
         match *state {
             QemuState::ShutDown => {}
@@ -224,7 +219,6 @@ impl Domain for QemuVm {
         }
         self.drive.set_online(true);
         let ram = GuestRam::create(self.spec.ram_bytes())?;
-        let (vsock, streams) = VsockListener::listen()?;
         let (qmp, qemus_qmp) = domain::socket_pair();
         let (console, qemus_console) = domain::socket_pair();
         let network = Arc::new(GuestNetwork::create().await);
@@ -232,7 +226,6 @@ impl Domain for QemuVm {
             &self.spec,
             &self.directory.join(DISK),
             &ram,
-            vsock.cid,
             qemus_qmp,
             qemus_console,
             &self.directory,
@@ -250,7 +243,7 @@ impl Domain for QemuVm {
             network,
         }));
 
-        Ok(streams)
+        Ok(())
     }
 
     /// Stops QEMU and leaves the disk to the drive. When `forceful` is false,
@@ -394,10 +387,11 @@ impl Domain for QemuVm {
         state.running().shell.clone()
     }
 
-    async fn network(&self) -> Arc<GuestNetwork> {
-        let mut state = self.state.lock().await;
-
-        state.running().network.clone()
+    async fn network(&self) -> Option<Arc<GuestNetwork>> {
+        match &*self.state.lock().await {
+            QemuState::Running(running) => Some(running.network.clone()),
+            QemuState::ShutDown => None,
+        }
     }
 
     fn drive(&mut self) -> Option<&mut (dyn DomainDrive + 'static)> {

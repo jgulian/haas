@@ -331,10 +331,6 @@ impl Capability for AppServer {
         Ok(())
     }
 
-    async fn on_channel_message(&self, _channel: &str, _message: rmpv::Value) -> Result<(), Fault> {
-        panic!("AppServer doesn't open guest channels");
-    }
-
     /// Takes a [`SendMessageRequest`] from the user message reader, or nil when
     /// there's a message from the app server to take ([`Connection::open`]).
     async fn on_capability_message(

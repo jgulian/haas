@@ -4,7 +4,7 @@ use super::connection::Connection;
 use super::session::Session;
 use crate::exec_server::ExecServer;
 use harness::{TurnEffect, TurnEvent, Turns};
-use machine::{Capability, CapabilityAddress, Control, MessageTarget};
+use machine::{Capability, CapabilityAddress, Control};
 
 /// The agent an [`super::AppServer`] runs: when its VM is on, and its Codex
 /// session there. Both are saved together as plain data, so they match in any
@@ -43,5 +43,5 @@ fn tell_workspace(control: &Control, workspace: usize, event: TurnEvent) {
     };
     let message = rmpv::ext::to_value(event).expect("A TurnEvent serializes to msgpack");
 
-    control.send_message(MessageTarget::Capability(exec_server), message);
+    control.send_message(exec_server, message);
 }
