@@ -96,23 +96,27 @@ impl NetworkRelay {
 #[async_trait]
 impl Capability for NetworkRelay {
     fn load(state: Value, control: Control) -> Self {
-        let NetworkRelaySave { config, exchanges } = NetworkRelaySave::from(state);
+        let NetworkRelaySave {
+            config,
+            connections,
+        } = NetworkRelaySave::from(state);
         if let Some(network) = &config.network {
             assert!(network.is_valid(), "The session has valid IPv4 assignments");
         }
 
         NetworkRelay {
-            gateway: Gateway::start(&control, config.clone(), exchanges),
+            gateway: Gateway::start(&control, config.clone(), connections),
             config,
             control,
         }
     }
 
-    /// Saves the config, and the routed requests the gateway keeps.
+    /// Saves the config, and the guest's connections the gateway keeps
+    /// ([`Gateway::save`]).
     fn save(&self) -> Value {
         Value::from(NetworkRelaySave {
             config: self.config.clone(),
-            exchanges: self.gateway.save(),
+            connections: self.gateway.save(),
         })
     }
 
@@ -146,7 +150,14 @@ impl Capability for NetworkRelay {
     async fn on_event(&self, event: CapabilityEvent) -> Result<(), Fault> {
         match event {
             CapabilityEvent::CheckpointPreStateChange => {}
-            CapabilityEvent::CheckpointPostStateChange => self.gateway.checkpoint_taken(),
+            CapabilityEvent::CheckpointPostStateChange => {
+                // A drive is offline exactly while the VM is off
+                // ([`domain::Domain::drive`]).
+                if self.control.drive().is_some() {
+                    self.gateway.guest_shut_down();
+                }
+                self.gateway.checkpoint_taken();
+            }
             CapabilityEvent::CheckpointComplete(_) => self.gateway.checkpoint_complete(),
         }
 

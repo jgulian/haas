@@ -60,21 +60,22 @@ pub(super) struct ThreadRead<'a> {
     pub(super) include_turns: bool,
 }
 
-/// `thread/read`'s answer.
+/// `thread/read`'s answer, or `thread/resume`'s.
 #[derive(Deserialize)]
 pub(super) struct ThreadReadResponse {
     thread: ThreadTurns,
 }
 
-/// The thread `thread/read` read, with its turns, oldest first.
+/// The thread that was read or resumed, with its turns, oldest first.
 #[derive(Deserialize)]
 struct ThreadTurns {
     turns: Vec<ThreadTurn>,
 }
 
-/// One turn of a thread, as `thread/read` gives it.
+/// One turn of a thread.
 #[derive(Deserialize)]
 struct ThreadTurn {
+    id: String,
     status: Status,
     items: Vec<ThreadItem>,
 }
@@ -92,6 +93,14 @@ impl ThreadTurn {
 }
 
 impl ThreadReadResponse {
+    /// Whether the thread's turn `turn` is running.
+    pub(super) fn runs(&self, turn: &str) -> bool {
+        self.thread
+            .turns
+            .iter()
+            .any(|thread_turn| thread_turn.id == turn && thread_turn.status == Status::InProgress)
+    }
+
     /// The thread's settled items ([`ThreadTurn::settled_items`]), oldest first,
     /// each translated to Open Responses items by
     /// [`ThreadItem::into_open_responses`].

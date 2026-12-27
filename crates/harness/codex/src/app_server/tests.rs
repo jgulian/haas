@@ -1,22 +1,23 @@
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::http::HeaderMap;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, HeaderValue};
 use axum::routing::post;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::{oneshot, watch};
 
 use super::messages::ThreadReadResponse;
 use super::{AppServer, AppServerConfig};
+use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm, Resources};
 use harness::UserMessage;
-use machine::{CapabilityEvent, Machine, SessionInstance, VmStateChange};
+use machine::{CapabilityEvent, CheckpointRequest, Machine, SessionInstance, VmStateChange};
 use network_relay::{NetworkRelay, NetworkRelayConfig, Route, RouteCheckpoint};
 
 const MACHINE_ID: usize = 1;
@@ -37,23 +38,182 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
 )]
 async fn a_checkpoint_writes_the_history_of_a_turn_whose_model_call_goes_through_the_gateway() {
     // Setup
-    let (model_call_tx, mut model_call_rx) = mpsc::unbounded_channel();
+    let (model, mut model_calls, answer) = start_model().await;
+    answer.send(true).unwrap();
+    let database = harness::connect();
+    let _routes = harness::router(database.clone()).await;
+    let instance = new_instance();
+    send_message(&database, instance.session, "Say hello").await;
+    let scratch = testing::scratch();
+    let machine = Machine::<FirecrackerVm>::create(instance, specification(), scratch.path())
+        .await
+        .unwrap();
+    add_capabilities(&machine, model).await;
+
+    // Execution
+    let requested_first = run_until_checkpoint(&machine).await;
+    machine.boot().await.unwrap();
+    machine
+        .on_event(CapabilityEvent::CheckpointComplete(1))
+        .await
+        .unwrap();
+    let requested_second = run_until_checkpoint(&machine).await;
+    machine
+        .on_event(CapabilityEvent::CheckpointPreStateChange)
+        .await
+        .unwrap();
+    machine.shutdown(true).await.unwrap();
+
+    // Checks
+    assert_eq!(
+        (requested_first, requested_second),
+        (VmStateChange::Boot, VmStateChange::Shutdown)
+    );
+    assert_eq!(
+        model_calls.recv().await.unwrap().unwrap(),
+        "Bearer model-secret"
+    );
+    assert_eq!(
+        last_messages(&database, instance.session).await,
+        [
+            ("user".to_owned(), "Say hello".to_owned(), false),
+            ("assistant".to_owned(), "Hello!".to_owned(), false),
+        ]
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
+async fn an_agent_restored_during_a_turn_finishes_it() {
+    // Setup
+    let (model, mut model_calls, answer) = start_model().await;
+    let database = harness::connect();
+    let _routes = harness::router(database.clone()).await;
+    let instance = new_instance();
+    send_message(&database, instance.session, "Say hello").await;
+    let scratch = testing::scratch();
+    let file_store = LocalFileStore::open(scratch.path().join("file-store"));
+    let machine = Machine::<FirecrackerVm>::create(instance, specification(), scratch.path())
+        .await
+        .unwrap();
+    add_capabilities(&machine, model).await;
+
+    // Execution: the checkpoint is taken while the model is being called.
+    run_until_checkpoint(&machine).await;
+    machine.boot().await.unwrap();
+    machine
+        .on_event(CapabilityEvent::CheckpointComplete(1))
+        .await
+        .unwrap();
+    run_until(&machine, async |_| model_calls.recv().await).await;
+    machine
+        .on_event(CapabilityEvent::CheckpointPreStateChange)
+        .await
+        .unwrap();
+    let save = machine
+        .checkpoint_and_pause("machine", &file_store)
+        .await
+        .unwrap();
+    machine.shutdown(true).await.unwrap();
+    drop(machine);
+
+    let restored_scratch = testing::scratch();
+    let restored = Machine::<FirecrackerVm>::restore(
+        instance,
+        specification(),
+        &save,
+        "machine",
+        &file_store,
+        restored_scratch.path(),
+    )
+    .await
+    .unwrap();
+    add_capabilities(&restored, model).await;
+    restored
+        .on_event(CapabilityEvent::CheckpointComplete(2))
+        .await
+        .unwrap();
+    restored.resume().await.unwrap();
+    answer.send(true).unwrap();
+    let requested = run_until_checkpoint(&restored).await;
+    restored
+        .on_event(CapabilityEvent::CheckpointPreStateChange)
+        .await
+        .unwrap();
+    restored.shutdown(true).await.unwrap();
+
+    // Checks
+    assert_eq!(requested, VmStateChange::Shutdown);
+    assert_eq!(
+        last_messages(&database, instance.session).await,
+        [
+            ("user".to_owned(), "Say hello".to_owned(), true),
+            ("assistant".to_owned(), "Hello!".to_owned(), false),
+        ]
+    );
+}
+
+/// Starts a model server, and gives its address, the `Authorization` header of
+/// each call as it gets it, and what has it answer the calls once it's true.
+async fn start_model() -> (
+    SocketAddr,
+    UnboundedReceiver<Option<HeaderValue>>,
+    watch::Sender<bool>,
+) {
+    let (call, calls) = mpsc::unbounded_channel();
+    let (answer, answering) = watch::channel(false);
     let app = Router::new().route(
         "/v1/responses",
-        post(move |headers: HeaderMap| async move {
-            let _ = model_call_tx.send(headers.get(AUTHORIZATION).cloned());
+        post(move |headers: HeaderMap| {
+            let _ = call.send(headers.get(AUTHORIZATION).cloned());
+            let mut answering = answering.clone();
+            async move {
+                let _ = answering.wait_for(|answer| *answer).await;
 
-            ([(CONTENT_TYPE, "text/event-stream")], MODEL_ANSWER)
+                ([(CONTENT_TYPE, "text/event-stream")], MODEL_ANSWER)
+            }
         }),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let model_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+    (address, calls, answer)
+}
+
+/// An instance of a session no other run of the tests had, since they share a
+/// database.
+fn new_instance() -> SessionInstance {
+    let session = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+
+    SessionInstance {
+        session,
+        id: MACHINE_ID,
+    }
+}
+
+fn specification() -> FirecrackerSpecification {
+    let resources = Resources {
+        cpus: NonZeroU16::MIN,
+        memory_mib: NonZeroU32::new(1024).unwrap(),
+        disk_gib: NonZeroU32::MIN,
+    };
+
+    FirecrackerSpecification::new(testing::alpine(), resources)
+}
+
+/// Adds an app server whose agent calls the model server at `model`.
+async fn add_capabilities(machine: &Machine<FirecrackerVm>, model: SocketAddr) {
     let network_relay_config = NetworkRelayConfig {
         routes: vec![Route {
             path_prefix: AppServerConfig::MODEL_PATH.into(),
-            url: format!("http://{address}/v1/responses"),
+            url: format!("http://{model}/v1/responses"),
             credentials: Some("model-secret".into()),
             checkpoint: RouteCheckpoint::Never,
         }],
@@ -69,33 +229,6 @@ async fn a_checkpoint_writes_the_history_of_a_turn_whose_model_call_goes_through
         exec_server: Ipv4Addr::LOCALHOST,
     };
 
-    // A session no other run of the test had, since they share a database.
-    let session = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as i64;
-    let database = harness::connect();
-    let _routes = harness::router(database.clone()).await;
-    send_message(&database, session, "Say hello").await;
-
-    let scratch = testing::scratch();
-    let resources = Resources {
-        cpus: NonZeroU16::MIN,
-        memory_mib: NonZeroU32::new(1024).unwrap(),
-        disk_gib: NonZeroU32::MIN,
-    };
-    let machine = Arc::new(
-        Machine::<FirecrackerVm>::create(
-            SessionInstance {
-                session,
-                id: MACHINE_ID,
-            },
-            FirecrackerSpecification::new(testing::alpine(), resources),
-            scratch.path(),
-        )
-        .await
-        .unwrap(),
-    );
     machine
         .add_capability::<NetworkRelay>(network_relay_config.into())
         .await
@@ -104,32 +237,12 @@ async fn a_checkpoint_writes_the_history_of_a_turn_whose_model_call_goes_through
         .add_capability::<AppServer>(app_server_config.into())
         .await
         .unwrap();
+}
 
-    // Execution
-    let requested_first = run_until_checkpoint(&machine).await;
-    machine.boot().await.unwrap();
-    machine
-        .on_event(CapabilityEvent::CheckpointComplete(1))
-        .await
-        .unwrap();
-    let requested_second = run_until_checkpoint(&machine).await;
-    machine
-        .on_event(CapabilityEvent::CheckpointPreStateChange)
-        .await
-        .unwrap();
-    machine.shutdown(true).await.unwrap();
-    model_server.abort();
-
-    // Checks
-    assert_eq!(
-        (requested_first, requested_second),
-        (VmStateChange::Boot, VmStateChange::Shutdown)
-    );
-    assert_eq!(
-        model_call_rx.recv().await.unwrap().unwrap(),
-        "Bearer model-secret"
-    );
-    let texts: Vec<(String, String, bool)> = sqlx::query_as(
+/// The last two entries of `session`'s history, oldest first: each one's role
+/// and text, and whether it's committed.
+async fn last_messages(database: &PgPool, session: i64) -> Vec<(String, String, bool)> {
+    sqlx::query_as(
         "SELECT entry -> 'item' ->> 'role', entry -> 'item' -> 'content' -> 0 ->> 'text',
                 (entry -> 'committed')::BOOLEAN
          FROM history_entries
@@ -140,16 +253,9 @@ async fn a_checkpoint_writes_the_history_of_a_turn_whose_model_call_goes_through
          ORDER BY id",
     )
     .bind(session)
-    .fetch_all(&database)
+    .fetch_all(database)
     .await
-    .unwrap();
-    assert_eq!(
-        texts,
-        [
-            ("user".to_owned(), "Say hello".to_owned(), false),
-            ("assistant".to_owned(), "Hello!".to_owned(), false),
-        ]
-    );
+    .unwrap()
 }
 
 /// Records a steer with `text` for `session`'s agent, as the API does.
@@ -166,25 +272,38 @@ async fn send_message(database: &PgPool, session: i64, text: &str) {
 /// Runs `machine` until a capability requests a checkpoint, and gives the
 /// change to the VM it's to make.
 async fn run_until_checkpoint(machine: &Machine<FirecrackerVm>) -> VmStateChange {
+    run_until(machine, async |checkpoint_request| {
+        checkpoint_request
+            .await
+            .expect("The machine runs until a checkpoint is requested")
+            .state_change
+    })
+    .await
+}
+
+/// Runs `machine` until `event` is done, which is given what receives the first
+/// checkpoint request, and gives what it gave.
+async fn run_until<T>(
+    machine: &Machine<FirecrackerVm>,
+    event: impl AsyncFnOnce(oneshot::Receiver<CheckpointRequest>) -> T,
+) -> T {
     let (messages_out, _messages_out_receiver) = checkpoint_queue::channel();
     let (_messages_in_sender, messages_in) = checkpoint_queue::channel();
     let (stop, stopped) = oneshot::channel();
     let (checkpoint_requests, checkpoint_request) = oneshot::channel();
 
-    let (ran, state_change) = tokio::join!(
+    let (ran, given) = tokio::join!(
         machine.run(stopped, checkpoint_requests, messages_out, messages_in),
         async {
-            let request = checkpoint_request
-                .await
-                .expect("The machine runs until a checkpoint is requested");
+            let given = event(checkpoint_request).await;
             stop.send(()).unwrap();
 
-            request.state_change
+            given
         },
     );
     ran.unwrap();
 
-    state_change
+    given
 }
 
 #[test]

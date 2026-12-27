@@ -1,7 +1,6 @@
 use std::io;
-use std::mem;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use smoltcp::iface::SocketHandle;
@@ -12,14 +11,11 @@ use crate::gateway::Shared;
 
 /// A connection between the guest and a socket of the gateway's, as a byte
 /// stream. Dropping it closes the connection, once the guest has been sent what
-/// was written. When exchanges' replies were written, a flush is done once the
-/// guest has acknowledged every byte, and those exchanges are then forgotten.
+/// was written. When the response to a request the gateway serves was written, a
+/// flush is done once the guest has all of it ([`Shared::poll_delivered`]).
 pub struct GuestStream {
     pub(crate) shared: Arc<Shared>,
     pub(crate) socket: SocketHandle,
-    /// The IDs of the exchanges whose replies are being written, which whoever
-    /// writes a reply adds before writing it.
-    pub(crate) delivering: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Drop for GuestStream {
@@ -59,19 +55,13 @@ impl AsyncWrite for GuestStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context) -> Poll<io::Result<()>> {
-        let mut delivering = self.delivering.lock().unwrap();
-        if delivering.is_empty() {
-            return Poll::Ready(Ok(()));
-        }
-        let acknowledged = ready!(self.shared.poll_acknowledged(self.socket, context));
-        if !acknowledged {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        for id in mem::take(&mut *delivering) {
-            self.shared.exchanges.remove(id);
-        }
+        let delivered = ready!(self.shared.poll_delivered(self.socket, context));
 
-        Poll::Ready(Ok(()))
+        Poll::Ready(if delivered {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::BrokenPipe.into())
+        })
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context) -> Poll<io::Result<()>> {

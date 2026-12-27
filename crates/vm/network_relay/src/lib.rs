@@ -14,6 +14,7 @@ mod guest_stream;
 mod requested_host;
 mod route;
 mod save;
+mod served_connection;
 mod session_network;
 
 pub use self::capability::NetworkRelay;

@@ -25,8 +25,9 @@ use open_responses::Item;
 
 const HOME: &str = "/opt/haas/codex";
 
-/// How long Codex has to answer with the agent's history. A checkpoint waits for
-/// the answer, and a guest that never gives it would hold the checkpoint up.
+/// How long Codex has to answer everything it was asked, last the agent's
+/// history. A checkpoint waits for the answers, and a guest that never gives
+/// them would hold the checkpoint up.
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const APP_SERVER_BINARY_NAME: &str = "codex-app-server";
@@ -81,25 +82,19 @@ impl AppServer {
         }
     }
 
-    /// Connects to the app server a boot launched, and has the agent open its
-    /// thread there.
-    fn connect(&self) -> Result<(), Fault> {
-        let mut agent = self.agent.lock().unwrap();
-        // TODO: Follow the turn a restored app server is in, which the answer
-        // to `thread/resume` gives.
-        if !agent.session.opening() {
-            return Err(Fault::Unsupported(
-                "codex app server: A restore during a turn",
-            ));
-        }
+    /// Connects to the app server a boot launched or a restore brought back, and
+    /// has the agent open its thread there ([`super::session::Session::on_connect`]).
+    fn connect(&self) {
         self.connection.open(
             self.control.clone(),
             AppServer::address(&self.control),
             self.token.clone(),
         );
-        agent.session.on_connect(&self.connection);
-
-        Ok(())
+        self.agent
+            .lock()
+            .unwrap()
+            .session
+            .on_connect(&self.connection);
     }
 
     /// Hands the agent `message` from the app server, and gives what it meant,
@@ -119,51 +114,67 @@ impl AppServer {
         Ok(event)
     }
 
-    /// Takes messages from the app server up to the agent's history, which it
-    /// was asked for ([`SessionEvent::HistoryRead`]).
-    async fn receive_history(&self) -> Result<Option<Vec<Item>>, Fault> {
-        loop {
+    /// Takes messages from the app server until the agent's session is settled
+    /// ([`super::session::Session::settled`]), and gives the agent's history if one of them had
+    /// it ([`SessionEvent::HistoryRead`]).
+    async fn settle(&self) -> Result<Option<Vec<Item>>, Fault> {
+        let mut history = None;
+        while !self.agent.lock().unwrap().session.settled() {
             let message = self.connection.receive().await?;
-            if let Some(SessionEvent::HistoryRead(history)) = self.on_app_server_message(message)? {
-                return Ok(history);
+            if let Some(SessionEvent::HistoryRead(read)) = self.on_app_server_message(message)? {
+                history = read;
             }
         }
+
+        Ok(history)
     }
 
-    /// Reads the agent's history from Codex, and adds what's new to the
-    /// database, not committed ([`History::add`]), so the checkpoint holds
-    /// where the history ends. It's the guest's fault when Codex doesn't answer
-    /// in [`HISTORY_TIMEOUT`], or refuses after the turn ended. During a turn
-    /// it can refuse, since the thread's first message may not be on its record
-    /// yet, and the next checkpoint reads the history again.
-    async fn add_history(&self) -> Result<(), Fault> {
+    /// Settles the agent's session and reads its history from Codex, and gives
+    /// it if there is one yet. It's the guest's fault when Codex refuses after
+    /// the turn ended. During a turn it can refuse, since the thread's first
+    /// message may not be on its record yet, and the next checkpoint reads the
+    /// history again.
+    async fn read_history(&self) -> Result<Option<Vec<Item>>, Fault> {
+        self.settle().await?;
         let in_turn = {
             let mut agent = self.agent.lock().unwrap();
-            if !self.connection.is_open() || !agent.session.read_history(&self.connection) {
-                return Ok(());
+            if !agent.session.read_history(&self.connection) {
+                return Ok(None);
             }
 
             agent.session.in_turn()
         };
 
-        let history = time::timeout(HISTORY_TIMEOUT, self.receive_history())
+        let history = self.settle().await?;
+        if history.is_none() && !in_turn {
+            return Err(Fault::Guest(
+                "codex app server: It refused to give the history",
+            ));
+        }
+
+        Ok(history)
+    }
+
+    /// Adds what's new of the agent's history ([`Self::read_history`]) to the
+    /// database, not committed ([`History::add`]), so the checkpoint holds
+    /// where the history ends, and an agent whose session is settled. There's
+    /// neither to do while the thread is opening after a boot. It's the guest's
+    /// fault when Codex takes longer than [`HISTORY_TIMEOUT`].
+    async fn add_history(&self) -> Result<(), Fault> {
+        if !self.connection.is_open() || self.agent.lock().unwrap().session.opening() {
+            return Ok(());
+        }
+
+        let history = time::timeout(HISTORY_TIMEOUT, self.read_history())
             .await
             .map_err(|_| Fault::Guest("codex app server: No history within 5 seconds"))??;
-        match history {
-            Some(history) => {
-                let session = self.control.instance().session;
-                self.history
-                    .lock()
-                    .await
-                    .add(&self.database, session, history)
-                    .await;
-            }
-            None if in_turn => {}
-            None => {
-                return Err(Fault::Guest(
-                    "codex app server: It refused to give the history",
-                ));
-            }
+        if let Some(history) = history {
+            let session = self.control.instance().session;
+            self.history
+                .lock()
+                .await
+                .add(&self.database, session, history)
+                .await;
         }
 
         Ok(())
@@ -369,7 +380,7 @@ impl Capability for AppServer {
                 if vm_shut_down {
                     self.connection.close();
                 } else if !self.connection.is_open() {
-                    self.connect()?;
+                    self.connect();
                 }
             }
         }

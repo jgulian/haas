@@ -1,7 +1,8 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::future::poll_fn;
 use std::iter;
+use std::mem;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -33,6 +34,7 @@ use crate::exchange::{self, Exchange, Exchanges, Reply, Request};
 use crate::guest_stream::GuestStream;
 use crate::requested_host::RequestedHost;
 use crate::route::RouteCheckpoint;
+use crate::served_connection::{self, SavedConnection, ServedConnection};
 use crate::{NetworkRelayConfig, dns};
 use machine::{Control, VmStateChange};
 
@@ -65,9 +67,9 @@ const MOST_FIRST_BYTES: usize = 5 + 16 * 1024;
 /// ([`dns::answer`]), and connections to HaaS Control's port 80 it serves
 /// itself ([`Shared::serve`]). Everything else is dropped.
 ///
-/// Its connections aren't saved, so one open at a checkpoint is reset after a
-/// restore. Only its routed requests are ([`Gateway::save`]). Its tasks stop
-/// when it's dropped.
+/// The guest's connections to HaaS Control's HTTP port go on after a restore
+/// ([`Gateway::save`]). Any other connection open at the checkpoint is reset, as
+/// its other end is gone. Its tasks stop when it's dropped.
 pub(crate) struct Gateway {
     shared: Arc<Shared>,
     /// The task that polls the stack whenever it changes or its next deadline
@@ -93,6 +95,9 @@ struct Stack {
     interface: Interface,
     device: Queues,
     sockets: SocketSet<'static>,
+    /// The connections [`Shared::serve`] serves, by their sockets, until smoltcp
+    /// is done with those.
+    served: HashMap<SocketHandle, ServedConnection>,
     /// Sockets whose connections [`Shared::carry`] is done with, which are
     /// removed once smoltcp is too.
     ended: Vec<SocketHandle>,
@@ -124,12 +129,12 @@ impl Drop for Gateway {
 
 impl Gateway {
     /// Starts a gateway for the guest of `control`'s machine, which `config`
-    /// configures, with the `saved` exchanges, and sends on again each of
-    /// their requests that has no reply.
+    /// configures. It goes on serving the `saved` connections, and sends on
+    /// again each of their requests that has no reply.
     pub(crate) fn start(
         control: &Control,
         config: NetworkRelayConfig,
-        saved: Vec<Exchange>,
+        saved: Vec<SavedConnection>,
     ) -> Gateway {
         let client = Client::builder()
             .redirect(redirect::Policy::none())
@@ -138,10 +143,16 @@ impl Gateway {
         let shared = Arc::new(Shared {
             stack: Mutex::new(Stack::new(config.haas_control())),
             config,
-            exchanges: Exchanges::restore(saved),
+            exchanges: Exchanges::default(),
             client,
             changed: Notify::new(),
         });
+        for connection in saved {
+            let mut stack = shared.stack.lock().unwrap();
+            let socket = stack.restore(connection, &shared.exchanges);
+            let serving = Arc::clone(&shared).serve(socket, control.clone());
+            stack.tasks.spawn(serving);
+        }
         for id in shared.exchanges.unreplied() {
             shared.start_sending(id, control, false);
         }
@@ -150,10 +161,34 @@ impl Gateway {
         Gateway { shared, driver }
     }
 
-    /// The routed requests to save, each with its reply if it has one
-    /// ([`Exchanges::save`]).
-    pub(crate) fn save(&self) -> Vec<Exchange> {
-        self.shared.exchanges.save()
+    /// The guest's connections to HaaS Control's HTTP port to save, each with the
+    /// exchange of its request in progress ([`ServedConnection::save`]).
+    pub(crate) fn save(&self) -> Vec<SavedConnection> {
+        let mut stack = self.shared.stack.lock().unwrap();
+        let Stack {
+            sockets, served, ..
+        } = &mut *stack;
+
+        served
+            .iter()
+            .filter_map(|(socket, connection)| {
+                connection.save(sockets.get_mut(*socket), &self.shared.exchanges)
+            })
+            .collect()
+    }
+
+    /// Resets the guest's connections to HaaS Control's HTTP port, which the
+    /// guest left open when it shut down, so they aren't saved.
+    pub(crate) fn guest_shut_down(&self) {
+        let mut stack = self.shared.stack.lock().unwrap();
+        let Stack {
+            sockets, served, ..
+        } = &mut *stack;
+        for socket in served.keys() {
+            sockets.get_mut::<tcp::Socket>(*socket).abort();
+        }
+        drop(stack);
+        self.shared.changed.notify_one();
     }
 
     /// Notes what the checkpoint being taken holds ([`Exchanges::mark_saved`]).
@@ -181,7 +216,6 @@ impl Gateway {
         let stream = GuestStream {
             shared: Arc::clone(&self.shared),
             socket,
-            delivering: Arc::default(),
         };
 
         poll_fn(|context| self.shared.poll_accepted(socket, context))
@@ -228,24 +262,32 @@ impl Gateway {
     /// is answered with a reset.
     fn receive_tcp(
         &self,
-        packet: Vec<u8>,
+        mut packet: Vec<u8>,
         opening: bool,
         guest: SocketAddrV4,
         destination: SocketAddrV4,
         control: &Control,
     ) {
+        let serves = destination == SocketAddrV4::new(self.shared.config.haas_control(), HTTP_PORT);
         let mut stack = self.shared.stack.lock().unwrap();
         let socket = if opening && !stack.connects(guest, destination) {
             stack.listen(destination)
         } else {
             None
         };
+        if let Some(socket) = socket
+            && serves
+        {
+            let connection = ServedConnection::open(packet.clone());
+            stack.served.insert(socket, connection);
+        } else if let Some(connection) = stack.served_between(guest, destination) {
+            connection.on_packet_from_guest(&mut packet);
+        }
         stack.device.received.push_back(packet);
         stack.poll(control);
         if let Some(socket) = socket {
             let shared = Arc::clone(&self.shared);
-            let address = self.shared.config.haas_control();
-            if destination == SocketAddrV4::new(address, HTTP_PORT) {
+            if serves {
                 stack.tasks.spawn(shared.serve(socket, control.clone()));
             } else {
                 stack.tasks.spawn(shared.carry(socket, destination.port()));
@@ -293,38 +335,41 @@ impl Shared {
         }
     }
 
-    /// Serves HTTP/1.1 on the guest's connection that `socket` ends, answering
-    /// each request as [`Self::answer`] does.
+    /// Serves HTTP/1.1 on the guest's connection that `socket` ends, which is a
+    /// [`ServedConnection`], answering each request as [`Self::answer`] does.
     async fn serve(self: Arc<Self>, socket: SocketHandle, control: Control) {
-        let delivering = Arc::new(Mutex::new(Vec::new()));
         let stream = GuestStream {
             shared: Arc::clone(&self),
             socket,
-            delivering: Arc::clone(&delivering),
         };
         let service = service_fn(|request| {
             let shared = Arc::clone(&self);
             let control = control.clone();
-            let delivering = Arc::clone(&delivering);
-            async move { Ok::<_, Infallible>(shared.answer(request, &control, &delivering).await) }
+            async move {
+                let response = shared.answer(request, socket, &control).await;
+                shared.change_served(socket, ServedConnection::on_responding);
+
+                Ok::<_, Infallible>(response)
+            }
         });
         // It fails when the guest breaks the connection or HTTP, which only
-        // ends the connection.
+        // ends the connection. A response made again after a restore has to be
+        // the same, so it has no date but its reply's.
         let _ = http1::Builder::new()
+            .auto_date_header(false)
             .serve_connection(TokioIo::new(stream), service)
             .await;
     }
 
-    /// Answers `request`, which the guest sent: 404 without a route for it
-    /// ([`NetworkRelayConfig::route`]), and otherwise the reply of the
-    /// exchange a save holds for the same request ([`Exchanges::claim`]), or of
-    /// a new one whose request is sent on. The reply's exchange is added to
-    /// `delivering`. It's 502 when there's no reply to give.
+    /// Answers `request`, which the guest sent on `socket`: 404 without a route
+    /// for it ([`NetworkRelayConfig::route`]), and otherwise the reply of its
+    /// exchange, which is the one its connection was restored with, or a new one
+    /// whose request is sent on. It's 502 when there's no reply to give.
     async fn answer(
-        self: Arc<Self>,
+        self: &Arc<Self>,
         request: hyper::Request<Incoming>,
+        socket: SocketHandle,
         control: &Control,
-        delivering: &Mutex<Vec<u64>>,
     ) -> Response<Full<Bytes>> {
         let (head, body) = request.into_parts();
         let path_and_query = head
@@ -348,20 +393,26 @@ impl Shared {
             headers: exchange::end_to_end(&head.headers),
             body: body.to_bytes().into(),
         };
-        let id = self.exchanges.claim(&request).unwrap_or_else(|| {
-            let id = self.exchanges.add(request);
-            self.start_sending(id, control, true);
+        let mut new = false;
+        let id = self.change_served(socket, |connection| {
+            connection.exchange_or_add(|| {
+                new = true;
 
-            id
+                self.exchanges.add(request)
+            })
         });
+        if new {
+            self.start_sending(id, control, true);
+        }
 
         let Some(reply) = self.exchanges.reply(id, route.checkpoint).await else {
+            self.change_served(socket, ServedConnection::on_no_reply);
+
             return status_response(StatusCode::BAD_GATEWAY);
         };
         let mut response = Response::new(Full::new(reply.body));
         *response.status_mut() = StatusCode::from_u16(reply.status).expect("A reply has a status");
         *response.headers_mut() = exchange::header_map(&reply.headers);
-        delivering.lock().unwrap().push(id);
 
         response
     }
@@ -383,7 +434,10 @@ impl Shared {
             request,
             idempotency_key,
             ..
-        } = self.exchanges.get(id);
+        } = self
+            .exchanges
+            .get(id)
+            .expect("An exchange is kept until it has a reply");
         let path = request.path_and_query.split('?').next().unwrap_or_default();
         let route = self.config.route(path).expect("A kept request has a route");
         if route.checkpoint == RouteCheckpoint::OnRequestAndReply {
@@ -534,6 +588,22 @@ impl Shared {
         self.changed.notify_one();
     }
 
+    /// Changes the connection that `socket` ends, which [`Self::serve`] serves,
+    /// with `change`.
+    fn change_served<T>(
+        &self,
+        socket: SocketHandle,
+        change: impl FnOnce(&mut ServedConnection) -> T,
+    ) -> T {
+        let mut stack = self.stack.lock().unwrap();
+        let connection = stack
+            .served
+            .get_mut(&socket)
+            .expect("A connection being served is kept");
+
+        change(connection)
+    }
+
     /// Is ready with whether the guest accepted the connection `socket` opens
     /// once it has answered.
     fn poll_accepted(&self, socket: SocketHandle, context: &mut Context) -> Poll<bool> {
@@ -551,7 +621,8 @@ impl Shared {
     }
 
     /// Takes up to `most` of the bytes the guest has sent on `socket`, or gives
-    /// `None` once it sends no more.
+    /// `None` once it sends no more. On a [`ServedConnection`], it waits past
+    /// the end of a request until the guest has the response.
     pub(crate) fn poll_receive(
         &self,
         socket: SocketHandle,
@@ -559,8 +630,21 @@ impl Shared {
         context: &mut Context,
     ) -> Poll<Option<Vec<u8>>> {
         let mut stack = self.stack.lock().unwrap();
-        let socket = stack.sockets.get_mut::<tcp::Socket>(socket);
-        if socket.can_recv() {
+        let Stack {
+            sockets, served, ..
+        } = &mut *stack;
+        let mut served = served.get_mut(&socket);
+        let socket = sockets.get_mut::<tcp::Socket>(socket);
+        if let Some(bytes) = served
+            .as_mut()
+            .and_then(|connection| connection.read_received(most))
+        {
+            return Poll::Ready(Some(bytes));
+        }
+        let waits = served
+            .as_ref()
+            .is_some_and(|connection| connection.request_is_whole());
+        if socket.can_recv() && !waits {
             let bytes = socket
                 .recv(|buffer| {
                     let length = buffer.len().min(most);
@@ -568,6 +652,9 @@ impl Shared {
                     (length, buffer[..length].to_vec())
                 })
                 .expect("A socket that can receive receives");
+            if let Some(connection) = served {
+                connection.on_received(&bytes);
+            }
             drop(stack);
             self.changed.notify_one();
 
@@ -583,7 +670,9 @@ impl Shared {
     }
 
     /// Puts as many of `bytes` as `socket` has room for into it for the guest,
-    /// and gives how many, or `None` once the guest takes no more.
+    /// and gives how many, or `None` once the guest takes no more. Those the
+    /// guest has from before a restore count as put into it
+    /// ([`ServedConnection::skip_sent`]).
     pub(crate) fn poll_send(
         &self,
         socket: SocketHandle,
@@ -591,11 +680,24 @@ impl Shared {
         context: &mut Context,
     ) -> Poll<Option<usize>> {
         let mut stack = self.stack.lock().unwrap();
-        let socket = stack.sockets.get_mut::<tcp::Socket>(socket);
+        let Stack {
+            sockets, served, ..
+        } = &mut *stack;
+        let mut served = served.get_mut(&socket);
+        let socket = sockets.get_mut::<tcp::Socket>(socket);
+        let skipped = served
+            .as_mut()
+            .map_or(0, |connection| connection.skip_sent(bytes.len()));
+        if skipped > 0 {
+            return Poll::Ready(Some(skipped));
+        }
         if socket.can_send() {
             let sent = socket
                 .send_slice(bytes)
                 .expect("A socket that can send sends");
+            if let Some(connection) = served {
+                connection.on_sent(sent);
+            }
             drop(stack);
             self.changed.notify_one();
 
@@ -610,25 +712,39 @@ impl Shared {
         Poll::Ready(None)
     }
 
-    /// Is ready with `true` once the guest has acknowledged every byte sent on
-    /// `socket`, or with `false` once it can't any more.
-    pub(crate) fn poll_acknowledged(
-        &self,
-        socket: SocketHandle,
-        context: &mut Context,
-    ) -> Poll<bool> {
+    /// Is ready with `true` once the guest has acknowledged every byte of the
+    /// response being written on `socket`, whose exchange is then forgotten, or
+    /// with `false` once it can't any more. Without such a response, it's ready
+    /// at once.
+    pub(crate) fn poll_delivered(&self, socket: SocketHandle, context: &mut Context) -> Poll<bool> {
         let mut stack = self.stack.lock().unwrap();
-        let socket = stack.sockets.get_mut::<tcp::Socket>(socket);
+        let Stack {
+            sockets, served, ..
+        } = &mut *stack;
+        let Some(connection) = served
+            .get_mut(&socket)
+            .filter(|connection| connection.responding())
+        else {
+            return Poll::Ready(true);
+        };
+        let socket = sockets.get_mut::<tcp::Socket>(socket);
         // A reset closes the socket without its bytes having arrived.
         if socket.state() == tcp::State::Closed {
             return Poll::Ready(false);
         }
-        if socket.send_queue() == 0 {
-            return Poll::Ready(true);
-        }
-        socket.register_send_waker(context.waker());
+        if socket.send_queue() > 0 {
+            socket.register_send_waker(context.waker());
 
-        Poll::Pending
+            return Poll::Pending;
+        }
+        if let Some(exchange) = connection.on_response_delivered() {
+            self.exchanges.remove(exchange);
+        }
+        // A read that waited for this has the next request to read, and is by the
+        // same task, since hyper reads and writes in one.
+        context.waker().wake_by_ref();
+
+        Poll::Ready(true)
     }
 
     /// Is ready once the guest takes no more on `socket`.
@@ -722,6 +838,7 @@ impl Stack {
             interface,
             device,
             sockets: SocketSet::new(Vec::new()),
+            served: HashMap::new(),
             ended: Vec::new(),
             tasks: JoinSet::new(),
         }
@@ -736,6 +853,52 @@ impl Stack {
                 socket.local_endpoint() == Some(destination.into())
                     && socket.remote_endpoint() == Some(guest.into())
             })
+    }
+
+    /// The connection from `guest` to `destination`, if it's one
+    /// [`Shared::serve`] serves.
+    fn served_between(
+        &mut self,
+        guest: SocketAddrV4,
+        destination: SocketAddrV4,
+    ) -> Option<&mut ServedConnection> {
+        self.served
+            .values_mut()
+            .find(|connection| connection.connects(guest, destination))
+    }
+
+    /// Adds a socket that ends the `saved` connection from where it was, and
+    /// restores its exchange to `exchanges`. It's for a gateway that is starting:
+    /// the socket is opened with packets that don't reach the guest, so no other
+    /// socket may have any to send yet.
+    fn restore(&mut self, mut saved: SavedConnection, exchanges: &Exchanges) -> SocketHandle {
+        let exchange = saved
+            .exchange
+            .take()
+            .map(|exchange| exchanges.restore(exchange));
+        let mut connection = ServedConnection::restore(saved, exchange);
+        let socket = self
+            .listen(connection.destination())
+            .expect("A saved connection's port isn't 0");
+
+        let mut hand_over = |packet| {
+            self.device.received.push_back(packet);
+            self.interface
+                .poll(Instant::now(), &mut self.device, &mut self.sockets);
+
+            self.device.sent.pop()
+        };
+        let answer = hand_over(connection.opening_again())
+            .expect("A listening socket answers an opening packet");
+        hand_over(connection.accepting_again(&answer));
+        assert_eq!(
+            self.sockets.get::<tcp::Socket>(socket).state(),
+            tcp::State::Established,
+            "A restored connection's socket is open"
+        );
+        self.served.insert(socket, connection);
+
+        socket
     }
 
     /// Adds a socket that ends the guest's connection to `destination`. A
@@ -775,11 +938,17 @@ impl Stack {
     fn poll(&mut self, control: &Control) {
         self.interface
             .poll(Instant::now(), &mut self.device, &mut self.sockets);
-        for packet in self.device.sent.drain(..) {
+        for mut packet in mem::take(&mut self.device.sent) {
+            if let Some((from, guest)) = served_connection::endpoints(&packet)
+                && let Some(connection) = self.served_between(guest, from)
+            {
+                connection.on_packet_to_guest(&mut packet);
+            }
             control.send_packet(&packet);
         }
 
         let sockets = &mut self.sockets;
+        let served = &mut self.served;
         self.ended.retain(|socket| {
             let state = sockets.get::<tcp::Socket>(*socket).state();
             let done = matches!(
@@ -788,6 +957,7 @@ impl Stack {
             );
             if done {
                 sockets.remove(*socket);
+                served.remove(socket);
             }
 
             !done

@@ -33,7 +33,7 @@ pub(super) enum Request {
     Initialize,
     /// `thread/start`, answered with a [`super::messages::ThreadStarted`].
     StartThread,
-    /// `thread/resume`.
+    /// `thread/resume`, answered with a [`super::messages::ThreadReadResponse`].
     ResumeThread,
     /// `turn/start`.
     StartTurn,
@@ -144,6 +144,22 @@ impl Client {
             include_turns: true,
         };
         self.request(connection, Request::ReadTurns, "thread/read", read);
+    }
+
+    /// Whether every request is answered.
+    pub(super) fn answered(&self) -> bool {
+        self.unanswered.is_empty()
+    }
+
+    /// Whether the app server is still being initialized, or its thread opened,
+    /// on the connection.
+    pub(super) fn opening_thread(&self) -> bool {
+        self.unanswered.values().any(|request| {
+            matches!(
+                request,
+                Request::Initialize | Request::StartThread | Request::ResumeThread
+            )
+        })
     }
 
     /// Whether a `turn/steer` is unanswered.

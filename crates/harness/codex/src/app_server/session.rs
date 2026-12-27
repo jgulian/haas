@@ -77,9 +77,10 @@ impl Session {
         matches!(self.phase, Phase::Opening)
     }
 
-    /// Starts over on `connection`, a new one to an app server whose thread
-    /// isn't open: the client initializes it, and the thread is opened when
-    /// it's initialized.
+    /// Starts over on `connection`, a new one to the app server: the client
+    /// initializes it, and the thread is opened on it when it's initialized.
+    /// After a restore, the agent goes on in the turn it was in once the thread
+    /// is open, given that the session was saved [settled](Self::settled).
     pub(super) fn on_connect(&mut self, connection: &Connection) {
         self.client = Client::default();
         self.client.initialize(connection);
@@ -99,6 +100,13 @@ impl Session {
         self.client.read_turns(connection, thread);
 
         true
+    }
+
+    /// Whether nothing the host knows of the agent would be lost with the
+    /// connection: every request is answered, and no turn is starting, which
+    /// only `turn/started` gives the ID of.
+    pub(super) fn settled(&self) -> bool {
+        self.client.answered() && !matches!(self.phase, Phase::Starting)
     }
 
     /// Whether a turn is running, or starting or ending.
@@ -132,7 +140,8 @@ impl Session {
     }
 
     /// Moves on when the app server answers `request`. An opened thread makes
-    /// the agent ready, and a steer the turn refused waits for the next turn.
+    /// the agent ready after a boot, and a steer the turn refused waits for the
+    /// next turn.
     fn on_answer(
         &mut self,
         connection: &Connection,
@@ -157,9 +166,12 @@ impl Session {
                 Ok(Some(self.become_ready(connection)))
             }
             Request::ResumeThread => {
-                result?;
+                let resumed: ThreadReadResponse = read_result(result?)?;
+                if self.opening() {
+                    return Ok(Some(self.become_ready(connection)));
+                }
 
-                Ok(Some(self.become_ready(connection)))
+                Ok(self.rejoin_turn(connection, &resumed))
             }
             Request::StartTurn => {
                 result?;
@@ -222,6 +234,26 @@ impl Session {
         }
     }
 
+    /// Goes on after a restore, whose app server `resumed` the thread. A turn
+    /// that ended while nothing was connected to hear of it ends now, and
+    /// otherwise the messages that waited for the thread are handed over.
+    fn rejoin_turn(
+        &mut self,
+        connection: &Connection,
+        resumed: &ThreadReadResponse,
+    ) -> Option<SessionEvent> {
+        if let Phase::Running { turn } | Phase::Stopping { turn } = &self.phase
+            && !resumed.runs(turn)
+        {
+            self.phase = Phase::Ending;
+
+            return self.end_turn_once_steers_answered(connection);
+        }
+        self.hand_over_waiting(connection);
+
+        None
+    }
+
     /// Makes the agent, whose thread is open, ready, and hands over the messages
     /// that waited for the thread.
     fn become_ready(&mut self, connection: &Connection) -> SessionEvent {
@@ -232,12 +264,13 @@ impl Session {
     }
 
     /// Hands the waiting messages, oldest first, to the turn for as long as it
-    /// takes them. An idle agent starts a turn with a steer and drops an
+    /// takes them, once the thread is open on the connection. An idle agent starts a turn with a steer and drops an
     /// interrupt. A running turn is steered or interrupted. Interrupting
     /// waits for `turn/started`, before which Codex has no turn to
     /// interrupt.
     fn hand_over_waiting(&mut self, connection: &Connection) {
-        while matches!(self.phase, Phase::Idle | Phase::Running { .. })
+        while !self.client.opening_thread()
+            && matches!(self.phase, Phase::Idle | Phase::Running { .. })
             && let Some(message) = self.waiting.pop_front()
         {
             let thread = self

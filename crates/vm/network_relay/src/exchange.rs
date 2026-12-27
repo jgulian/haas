@@ -14,9 +14,8 @@ use crate::route::RouteCheckpoint;
 /// Headers as they're saved and compared: each name and value, in order.
 pub(crate) type Headers = Vec<(String, Vec<u8>)>;
 
-/// A request the guest sent a route. Two are the same request when all of this
-/// is the same.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A request the guest sent a route.
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Request {
     pub(crate) method: String,
     /// Its path, with its query.
@@ -60,9 +59,6 @@ struct Kept {
     saved: Held,
     /// What a committed checkpoint holds.
     committed: Held,
-    /// Whether it came from a save and no request of the guest's has taken it
-    /// yet.
-    claimable: bool,
 }
 
 #[derive(Default)]
@@ -80,46 +76,19 @@ pub(crate) struct Exchanges {
 }
 
 impl Exchanges {
-    /// The exchanges a save holds, each of which [`Exchanges::claim`] gives
-    /// once. None is committed until [`Exchanges::commit`].
-    pub(crate) fn restore(saved: Vec<Exchange>) -> Exchanges {
-        let kept: BTreeMap<u64, Kept> = (0..)
-            .zip(saved)
-            .map(|(id, exchange)| {
-                let kept = Kept {
-                    saved: exchange.held(),
-                    committed: Held::Nothing,
-                    claimable: true,
-                    exchange,
-                };
-
-                (id, kept)
-            })
-            .collect();
-        let table = Table {
-            next_id: kept.len() as u64,
-            kept,
-        };
-
-        Exchanges {
-            table: watch::Sender::new(table),
-        }
-    }
-
-    /// The exchanges to save.
-    pub(crate) fn save(&self) -> Vec<Exchange> {
-        self.table
-            .borrow()
-            .kept
-            .values()
-            .map(|kept| kept.exchange.clone())
-            .collect()
+    /// Keeps `exchange`, which a save holds, and gives its ID. It isn't
+    /// committed until [`Exchanges::commit`].
+    pub(crate) fn restore(&self, exchange: Exchange) -> u64 {
+        self.keep(Kept {
+            saved: exchange.held(),
+            committed: Held::Nothing,
+            exchange,
+        })
     }
 
     /// Notes what of each exchange the checkpoint being taken holds, for
-    /// [`Exchanges::commit`]. What arrives between this and the
-    /// [`Exchanges::save`] that follows is saved, but counts as not in the
-    /// checkpoint.
+    /// [`Exchanges::commit`]. What arrives between this and the save that
+    /// follows is saved, but counts as not in the checkpoint.
     pub(crate) fn mark_saved(&self) {
         self.table.send_modify(|table| {
             for kept in table.kept.values_mut() {
@@ -141,47 +110,26 @@ impl Exchanges {
     /// Keeps `request`, which the guest just sent for the first time, and gives
     /// its ID.
     pub(crate) fn add(&self, request: Request) -> u64 {
-        let exchange = Exchange {
-            request,
-            idempotency_key: Uuid::new_v4().to_string(),
-            reply: None,
-        };
+        self.keep(Kept {
+            exchange: Exchange {
+                request,
+                idempotency_key: Uuid::new_v4().to_string(),
+                reply: None,
+            },
+            saved: Held::Nothing,
+            committed: Held::Nothing,
+        })
+    }
+
+    fn keep(&self, kept: Kept) -> u64 {
         let mut id = 0;
         self.table.send_modify(|table| {
             id = table.next_id;
             table.next_id += 1;
-            table.kept.insert(
-                id,
-                Kept {
-                    exchange,
-                    saved: Held::Nothing,
-                    committed: Held::Nothing,
-                    claimable: false,
-                },
-            );
+            table.kept.insert(id, kept);
         });
 
         id
-    }
-
-    /// Takes the oldest claimable exchange whose request is `request`, and
-    /// gives its ID.
-    pub(crate) fn claim(&self, request: &Request) -> Option<u64> {
-        let mut claimed = None;
-        self.table.send_if_modified(|table| {
-            let found = table
-                .kept
-                .iter_mut()
-                .find(|(_, kept)| kept.claimable && kept.exchange.request == *request);
-            if let Some((&id, kept)) = found {
-                kept.claimable = false;
-                claimed = Some(id);
-            }
-
-            false
-        });
-
-        claimed
     }
 
     /// The IDs of the exchanges with no reply.
@@ -195,9 +143,11 @@ impl Exchanges {
             .collect()
     }
 
-    /// The exchange `id`, which is kept.
-    pub(crate) fn get(&self, id: u64) -> Exchange {
-        self.table.borrow().kept[&id].exchange.clone()
+    /// The exchange `id`, if it's kept.
+    pub(crate) fn get(&self, id: u64) -> Option<Exchange> {
+        let table = self.table.borrow();
+
+        Some(table.kept.get(&id)?.exchange.clone())
     }
 
     pub(crate) fn set_reply(&self, id: u64, reply: Reply) {
