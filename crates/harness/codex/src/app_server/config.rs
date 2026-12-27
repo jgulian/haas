@@ -2,6 +2,7 @@ use std::net::Ipv4Addr;
 
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::agent::Agent;
 use super::save::AppServerSave;
@@ -40,6 +41,7 @@ impl From<AppServerConfig> for Value {
     fn from(config: AppServerConfig) -> Value {
         Value::from(AppServerSave {
             config,
+            token: Uuid::new_v4().to_string(),
             agent: Agent::default(),
             history: History::default(),
         })

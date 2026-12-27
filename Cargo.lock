@@ -967,6 +967,7 @@ dependencies = [
  "domain",
  "file_store",
  "firecracker",
+ "futures-util",
  "haas_guest_tools",
  "harness",
  "machine",
@@ -979,6 +980,8 @@ dependencies = [
  "sqlx",
  "testing",
  "tokio",
+ "tokio-tungstenite",
+ "uuid",
 ]
 
 [[package]]

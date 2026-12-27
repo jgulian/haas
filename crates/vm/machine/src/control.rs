@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
@@ -6,6 +7,7 @@ use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
 
+use crate::Capability;
 use crate::machine::MachineState;
 use checkpoint_queue::CheckpointedSender;
 use domain::network::GuestNetwork;
@@ -44,6 +46,10 @@ pub(crate) trait MachineControl: Send + Sync {
     fn open_network(&self, capability: &'static str);
 
     fn send_packet(&self, packet: &[u8]);
+
+    // TODO: Delete this, with `Control::get_capability`, when we refactor
+    // capabilities.
+    async fn capabilities(&self) -> Vec<(&'static str, Arc<dyn Capability>)>;
 
     async fn shell(&self) -> Option<OwnedMutexGuard<dyn GuestShell>>;
 
@@ -127,6 +133,10 @@ impl<D: Domain> MachineControl for MachineStateHandle<D> {
         }
     }
 
+    async fn capabilities(&self) -> Vec<(&'static str, Arc<dyn Capability>)> {
+        self.state.lock().await.capabilities.clone()
+    }
+
     async fn shell(&self) -> Option<OwnedMutexGuard<dyn GuestShell>> {
         let shell = self.state.lock().await.vm.shell().await;
 
@@ -205,6 +215,16 @@ impl Control {
     /// drops it.
     pub fn send_packet(&self, packet: &[u8]) {
         self.state().send_packet(packet);
+    }
+
+    /// The machine's capability `C`, if it was added.
+    pub async fn get_capability<C: Capability>(&self) -> Option<Arc<C>> {
+        let capabilities = self.state().capabilities().await;
+
+        capabilities.into_iter().find_map(|(_, capability)| {
+            let capability: Arc<dyn Any + Send + Sync> = capability;
+            capability.downcast().ok()
+        })
     }
 
     /// Gives a locked handle to the guest's shell when the machine is on.

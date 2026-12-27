@@ -5,6 +5,7 @@ mod agent;
 mod app_server;
 mod client;
 mod config;
+mod connection;
 mod messages;
 mod save;
 mod session;

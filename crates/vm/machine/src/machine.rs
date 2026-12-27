@@ -427,19 +427,25 @@ impl<D: Domain> Machine<D> {
         result
     }
 
-    /// Drives the running VM's guest channel until `hooks` are done. What else
+    /// Drives the running VM's guest channel, and gives the packets the guest
+    /// sends to the network's owner, until `hooks` are done. What else
     /// [`Machine::run`] takes, like capability messages and checkpoint
     /// requests, waits for the next run.
     async fn drive_channel_during(
         &self,
         hooks: impl Future<Output = Result<(), Fault>>,
     ) -> Result<(), Fault> {
-        let (mut channel, mut streams, mut from_guest) = {
+        let (mut channel, mut streams, mut from_guest, network) = {
             let mut state = self.state().lock().await;
             (
                 state.channel.take().expect("Machine isn't running"),
                 state.streams.take().expect("The VM is on"),
                 state.from_guest.take().expect("Machine isn't running"),
+                // A card no capability opened is never read.
+                state
+                    .network_owner
+                    .as_ref()
+                    .and_then(|_| self.state.network.lock().unwrap().clone()),
             )
         };
 
@@ -452,6 +458,11 @@ impl<D: Domain> Machine<D> {
             let done = loop {
                 tokio::select! {
                     result = &mut hooks => break result,
+                    packets = next_packets(network.as_deref()) => {
+                        for packet in packets {
+                            self.dispatch_packet(packet).await;
+                        }
+                    }
                     result = &mut channel_running, if channel_active => {
                         channel_active = false;
                         if let Err(fault) = result {

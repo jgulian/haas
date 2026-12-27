@@ -10,6 +10,8 @@ use harness::History;
 pub(super) struct AppServerSave {
     /// What the app server was configured with.
     pub(super) config: AppServerConfig,
+    /// What the host proves itself to the app server with.
+    pub(super) token: String,
     /// The agent the app server runs.
     pub(super) agent: Agent,
     /// How much of the agent's history is in the database.

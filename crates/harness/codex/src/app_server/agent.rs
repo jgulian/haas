@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use super::connection::Connection;
 use super::session::Session;
 use crate::exec_server::ExecServer;
 use harness::{TurnEffect, TurnEvent, Turns};
@@ -17,12 +18,18 @@ pub(super) struct Agent {
 impl Agent {
     /// Makes `effects`, which `turns` gave, in order. The agent's `workspace`
     /// is the instance whose exec server is told about its turns.
-    pub(super) fn make(&mut self, control: &Control, workspace: usize, effects: Vec<TurnEffect>) {
+    pub(super) fn make(
+        &mut self,
+        control: &Control,
+        connection: &Connection,
+        workspace: usize,
+        effects: Vec<TurnEffect>,
+    ) {
         for effect in effects {
             match effect {
                 TurnEffect::RequestCheckpoint(change) => control.request_checkpoint(false, change),
                 TurnEffect::TellWorkspace(event) => tell_workspace(control, workspace, event),
-                TurnEffect::GiveAgent(message) => self.session.on_user_message(control, message),
+                TurnEffect::GiveAgent(message) => self.session.on_user_message(connection, message),
             }
         }
     }

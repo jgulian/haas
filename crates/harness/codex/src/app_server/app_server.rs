@@ -4,13 +4,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time;
 
 use super::agent::Agent;
-use super::client::CHANNEL_NAME;
 use super::config::AppServerConfig;
+use super::connection::{Connection, PORT};
 use super::save::AppServerSave;
 use super::session::SessionEvent;
 use crate::binary;
@@ -43,6 +44,10 @@ pub struct AppServer {
     /// A `-c` override that gives Codex each MCP server's address.
     mcp_servers: String,
     control: Control,
+    /// What the host proves itself to the app server with, since the session's
+    /// other guests reach it too.
+    token: String,
+    connection: Connection,
     /// Where the session's user messages are, and its agent's history.
     database: PgPool,
     user_messages: UserMessageReader,
@@ -51,8 +56,6 @@ pub struct AppServer {
     agent: Mutex<Agent>,
     /// How much of the agent's history is in the database.
     history: AsyncMutex<History>,
-    /// Where [`AppServer::add_history`] waits for the agent's history.
-    history_read: Mutex<Option<oneshot::Sender<Option<Vec<Item>>>>>,
 }
 
 impl AppServer {
@@ -61,8 +64,70 @@ impl AppServer {
     fn change_agent(&self, event: impl FnOnce(&mut Agent) -> Vec<TurnEffect>) {
         let mut agent = self.agent.lock().unwrap();
         let effects = event(&mut agent);
-        agent.make(&self.control, self.config.workspace, effects);
+        agent.make(
+            &self.control,
+            &self.connection,
+            self.config.workspace,
+            effects,
+        );
         self.user_messages.read_after(agent.turns.reading_after());
+    }
+
+    /// The address capability messages to this app server go to.
+    fn address(control: &Control) -> CapabilityAddress {
+        CapabilityAddress {
+            machine: control.instance().id,
+            name: AppServer::name().to_owned(),
+        }
+    }
+
+    /// Connects to the app server a boot launched, and has the agent open its
+    /// thread there.
+    fn connect(&self) -> Result<(), Fault> {
+        let mut agent = self.agent.lock().unwrap();
+        // TODO: Follow the turn a restored app server is in, which the answer
+        // to `thread/resume` gives.
+        if !agent.session.opening() {
+            return Err(Fault::Unsupported(
+                "codex app server: A restore during a turn",
+            ));
+        }
+        self.connection.open(
+            self.control.clone(),
+            AppServer::address(&self.control),
+            self.token.clone(),
+        );
+        agent.session.on_connect(&self.connection);
+
+        Ok(())
+    }
+
+    /// Hands the agent `message` from the app server, and gives what it meant,
+    /// which the agent's turns were told.
+    fn on_app_server_message(&self, message: Value) -> Result<Option<SessionEvent>, Fault> {
+        let event = self.agent.lock().unwrap().session.on_app_server_message(
+            &self.connection,
+            &self.config.model,
+            message,
+        )?;
+        match event {
+            Some(SessionEvent::Ready) => self.change_agent(|agent| agent.turns.on_agent_ready()),
+            Some(SessionEvent::TurnEnded) => self.change_agent(|agent| agent.turns.on_turn_ended()),
+            Some(SessionEvent::HistoryRead(_)) | None => {}
+        }
+
+        Ok(event)
+    }
+
+    /// Takes messages from the app server up to the agent's history, which it
+    /// was asked for ([`SessionEvent::HistoryRead`]).
+    async fn receive_history(&self) -> Result<Option<Vec<Item>>, Fault> {
+        loop {
+            let message = self.connection.receive().await?;
+            if let Some(SessionEvent::HistoryRead(history)) = self.on_app_server_message(message)? {
+                return Ok(history);
+            }
+        }
     }
 
     /// Reads the agent's history from Codex, and adds what's new to the
@@ -72,21 +137,18 @@ impl AppServer {
     /// it can refuse, since the thread's first message may not be on its record
     /// yet, and the next checkpoint reads the history again.
     async fn add_history(&self) -> Result<(), Fault> {
-        let (reading, read) = oneshot::channel();
         let in_turn = {
             let mut agent = self.agent.lock().unwrap();
-            if !agent.session.read_history(&self.control) {
+            if !self.connection.is_open() || !agent.session.read_history(&self.connection) {
                 return Ok(());
             }
-            *self.history_read.lock().unwrap() = Some(reading);
 
             agent.session.in_turn()
         };
 
-        let history = time::timeout(HISTORY_TIMEOUT, read)
+        let history = time::timeout(HISTORY_TIMEOUT, self.receive_history())
             .await
-            .map_err(|_| Fault::Guest("codex app server: No history within 5 seconds"))?
-            .expect("The app server outlives its hook");
+            .map_err(|_| Fault::Guest("codex app server: No history within 5 seconds"))??;
         match history {
             Some(history) => {
                 let session = self.control.instance().session;
@@ -108,11 +170,8 @@ impl AppServer {
     }
 
     /// Commits the history the checkpoint holds ([`History::commit`]), and tells
-    /// the agent's turns whether it holds the VM shut down. It's called before
-    /// the machine runs on from `checkpoint`, so the VM is as `checkpoint` holds
-    /// it, and its drive is offline exactly while it's shut down
-    /// ([`domain::Domain::drive`]).
-    async fn commit_history(&self, checkpoint: i64) {
+    /// the agent's turns whether it holds the VM shut down.
+    async fn commit_history(&self, checkpoint: i64, vm_shut_down: bool) {
         let session = self.control.instance().session;
         self.history
             .lock()
@@ -120,7 +179,6 @@ impl AppServer {
             .commit(&self.database, session, checkpoint)
             .await;
 
-        let vm_shut_down = self.control.drive().is_some();
         self.change_agent(|agent| agent.turns.on_checkpoint_complete(vm_shut_down));
     }
 }
@@ -130,6 +188,7 @@ impl Capability for AppServer {
     fn load(state: rmpv::Value, control: Control) -> Self {
         let AppServerSave {
             config,
+            token,
             agent,
             history,
         } = AppServerSave::from(state);
@@ -159,10 +218,7 @@ impl Capability for AppServer {
         let user_messages = UserMessageReader::start(
             database.clone(),
             control.clone(),
-            CapabilityAddress {
-                machine: control.instance().id,
-                name: Self::name().to_owned(),
-            },
+            AppServer::address(&control),
             agent.turns.reading_after(),
         );
 
@@ -171,11 +227,12 @@ impl Capability for AppServer {
             model_catalog: json!({"models": [model]}),
             mcp_servers: format!("mcp_servers={{ {} }}", mcp_servers.join(", ")),
             control,
+            token,
+            connection: Connection::default(),
             database,
             user_messages,
             agent: Mutex::new(agent),
             history: AsyncMutex::new(history),
-            history_read: Mutex::new(None),
         }
     }
 
@@ -187,6 +244,7 @@ impl Capability for AppServer {
 
         rmpv::Value::from(AppServerSave {
             config: self.config.clone(),
+            token: self.token.clone(),
             agent: self.agent.lock().unwrap().clone(),
             history: history.clone(),
         })
@@ -214,13 +272,10 @@ impl Capability for AppServer {
             error => {
                 panic!("Putting codex app server on the drive only fails on a full disk: {error:?}")
             }
-        })?;
-        drop(drive);
-        self.control.open_channel(CHANNEL_NAME);
-
-        Ok(())
+        })
     }
 
+    /// Launches Codex's app server, and returns once it's listening.
     async fn on_boot(&self) -> Result<(), Fault> {
         let mut shell = self
             .control
@@ -233,9 +288,15 @@ impl Capability for AppServer {
             r#""$0" "$@" </dev/null >/dev/null 2>&1"#,
             GUEST_TOOLS_PATH,
             "start",
-            "--channel",
-            CHANNEL_NAME,
+            // Codex says it's listening on its stderr. Its logs, which come
+            // there too, are off, so that's the first line.
+            "--ready-line",
+            "codex app-server",
+            "sh",
+            "-c",
+            r#"exec "$0" "$@" 2>&1"#,
             "env",
+            "RUST_LOG=off",
             &format!("CODEX_HOME={HOME}"),
             &format!(
                 "CODEX_EXEC_SERVER_URL=ws://{}:{EXEC_SERVER_PORT}",
@@ -243,7 +304,11 @@ impl Capability for AppServer {
             ),
             "/usr/local/bin/codex-app-server",
             "--listen",
-            "stdio://",
+            &format!("ws://0.0.0.0:{PORT}"),
+            "--ws-auth",
+            "capability-token",
+            "--ws-token-sha256",
+            &format!("{:x}", Sha256::digest(&self.token)),
             "-c",
             r#"web_search="disabled""#,
             "-c",
@@ -261,48 +326,29 @@ impl Capability for AppServer {
             ),
         ]);
         shell.run(&launch).await?.succeeded()?;
-        self.agent.lock().unwrap().session.on_boot(&self.control);
+        self.agent.lock().unwrap().session.on_boot();
 
         Ok(())
     }
 
-    async fn on_channel_message(&self, channel: &str, message: rmpv::Value) -> Result<(), Fault> {
-        assert_eq!(
-            channel, CHANNEL_NAME,
-            "AppServer only receives messages from its own channel"
-        );
-        let json = message
-            .as_str()
-            .ok_or(Fault::Guest("codex app server: A message that isn't text"))?;
-        let value: Value = serde_json::from_str(json)
-            .map_err(|_| Fault::Guest("codex app server: A message that isn't JSON"))?;
-
-        let event = self.agent.lock().unwrap().session.on_app_server_message(
-            &self.control,
-            &self.config.model,
-            value,
-        )?;
-        match event {
-            Some(SessionEvent::Ready) => self.change_agent(|agent| agent.turns.on_agent_ready()),
-            Some(SessionEvent::TurnEnded) => self.change_agent(|agent| agent.turns.on_turn_ended()),
-            Some(SessionEvent::HistoryRead(history)) => {
-                let reading = self.history_read.lock().unwrap().take();
-                let reading = reading.expect("Only a checkpoint reads the history");
-                // It fails when the checkpoint stopped waiting, which faulted.
-                let _ = reading.send(history);
-            }
-            None => {}
-        }
-
-        Ok(())
+    async fn on_channel_message(&self, _channel: &str, _message: rmpv::Value) -> Result<(), Fault> {
+        panic!("AppServer doesn't open guest channels");
     }
 
-    /// Takes a [`SendMessageRequest`] from the user message reader.
+    /// Takes a [`SendMessageRequest`] from the user message reader, or nil when
+    /// there's a message from the app server to take ([`Connection::open`]).
     async fn on_capability_message(
         &self,
         _sender: CapabilityAddress,
         message: rmpv::Value,
     ) -> Result<(), Fault> {
+        if message.is_nil() {
+            if let Some(received) = self.connection.take_received() {
+                self.on_app_server_message(received?)?;
+            }
+
+            return Ok(());
+        }
         let request: SendMessageRequest = rmpv::ext::from_value(message)
             .expect("The user message reader sends the agent its requests");
         self.change_agent(|agent| agent.turns.on_request(request));
@@ -310,12 +356,25 @@ impl Capability for AppServer {
         Ok(())
     }
 
+    /// A completed checkpoint is where the connection is made, since a VM only
+    /// boots in one: before the first run with the VM on, after a boot or a
+    /// restore. A run after that keeps the connection, until a checkpoint shuts
+    /// the VM down.
     async fn on_event(&self, event: CapabilityEvent) -> Result<(), Fault> {
         match event {
             CapabilityEvent::CheckpointPreStateChange => self.add_history().await?,
             CapabilityEvent::CheckpointPostStateChange => {}
             CapabilityEvent::CheckpointComplete(checkpoint) => {
-                self.commit_history(checkpoint).await;
+                // The VM is as the checkpoint holds it, and its drive is offline
+                // exactly while it's shut down ([`domain::Domain::drive`]).
+                let vm_shut_down = self.control.drive().is_some();
+                self.commit_history(checkpoint, vm_shut_down).await;
+
+                if vm_shut_down {
+                    self.connection.close();
+                } else if !self.connection.is_open() {
+                    self.connect()?;
+                }
             }
         }
 
