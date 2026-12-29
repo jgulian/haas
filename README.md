@@ -39,7 +39,7 @@ Use a model that supports tool calls. The SDK sends the model configuration, inc
 
 | Variable | Value |
 | --- | --- |
-| `MODEL_URL` | Full Open Responses endpoint reachable from the worker, such as `https://model.example/v1/responses`. It must accept non-streaming requests. |
+| `MODEL_URL` | Full Responses API endpoint reachable from the worker, such as `https://model.example/v1/responses`. Codex calls it with its own requests, so it must accept streaming requests and `namespace` tools. |
 | `MODEL_API_KEY` | Bearer token for that endpoint, without the `Bearer` prefix |
 | `MODEL_NAME` | Model ID |
 | `MODEL_CONTEXT_WINDOW` | Context window in tokens |

@@ -62,13 +62,13 @@ def message_number(text: str) -> int | None:
 
 
 class Model:
-    """An Open Responses server that answers each session's calls from `plan`. It serves while it's
-    entered.
+    """A Responses API server that answers each session's calls from `plan`, streaming its answers,
+    as Codex asks for them. It serves while it's entered.
 
     A fork's agent is a copy of its parent's, calling the model the same way, so a call's session is
     told by what the call holds (`_last_message`). A fork is restored with the parent's call it's
-    forked at waiting for its answer, and its harness makes that call again, the same as the parent
-    made it. So a call that was answered already is a fork's first call (`Model._claim`)."""
+    forked at waiting for its answer, and haas makes that call again, the same as the parent made
+    it. So a call that was answered already is a fork's first call (`Model._claim`)."""
 
     def __init__(self, plan: Plan):
         self._plan = plan
@@ -156,9 +156,9 @@ class Model:
                     self.rfile.read(int(self.headers["Content-Length"]))
                 )
                 answer = model._answer(request)
-                body = json.dumps(answer).encode()
+                body = _event_stream(answer).encode()
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -167,6 +167,20 @@ class Model:
                 pass
 
         return Handler
+
+
+def _event_stream(response: dict) -> str:
+    """`response` as the server-sent events of a streamed one: each item of its output as a whole,
+    then the response."""
+    events = [
+        {"type": "response.output_item.done", "output_index": index, "item": item}
+        for index, item in enumerate(response["output"])
+    ]
+    events.append({"type": "response.completed", "response": response})
+
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    )
 
 
 def _last_message(request: dict) -> tuple[int, int, int]:

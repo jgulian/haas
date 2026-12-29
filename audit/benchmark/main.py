@@ -271,12 +271,12 @@ def _wait_for_answer(
     number: int,
 ) -> None:
     """Waits on `history_changes`, which listens on `agent_history_changed`, until
-    `haas_session`'s history is all committed and holds the message numbered `number`, which a fork
-    may have from the session it's forked from. The harness adds a turn's entries, its message
-    among them, when the turn ends and commits them at the next checkpoint
-    (`crates/harness/harness/SPEC.md`), so that is once the agent answered the message. The channel
-    is also notified for every checkpoint that completes, so a notification for `haas_session` is
-    only a reason to read its history again."""
+    `haas_session`'s history holds the message numbered `number`, which a fork may have from the
+    session it's forked from, ends in the agent's message, and is all committed. A checkpoint during
+    a turn commits what the agent has done so far (`crates/harness/harness/SPEC.md`), and `Model`
+    ends each turn with the agent's only message in it, so that is once the agent answered the
+    message. `agent_history_changed` is also notified for every checkpoint that completes, so a
+    notification for `haas_session` is only a reason to read its history again."""
     for change in history_changes.notifies(timeout=ANSWER_TIMEOUT):
         if change.payload != str(haas_session):
             continue
@@ -287,7 +287,11 @@ def _wait_for_answer(
             if entry["item"]["type"] == "message" and entry["item"]["role"] == "user"
             for content in entry["item"]["content"]
         ]
-        if all(entry["committed"] for entry in history) and number in sent:
+        if (
+            number in sent
+            and history[-1]["item"].get("role") == "assistant"
+            and all(entry["committed"] for entry in history)
+        ):
             return
 
     raise TimeoutError(f"Session {haas_session} didn't answer message {number}")

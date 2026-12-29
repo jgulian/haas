@@ -1,5 +1,5 @@
-"""Runs a minimal LLM chat web UI backed by the haas server at `HAAS_URL`, calling an Open
-Responses model endpoint with `MODEL_API_KEY`. A new chat's workspace can boot from one of the OCI
+"""Runs a minimal LLM chat web UI backed by the haas server at `HAAS_URL`, calling a Responses
+API model endpoint with `MODEL_API_KEY`. A new chat's workspace can boot from one of the OCI
 image tars in `--images`, like those `images/build.sh` saves."""
 
 import argparse

@@ -1,5 +1,5 @@
-# The programs the tests that boot a VM run, for scripts/test-in-container.sh. It holds no haas
-# binary and no guest images: the script mounts the worktree, which has the built tests and images.
+# The programs haas and its tests run, for scripts/run-in-container.sh. It holds no haas binary and
+# no guest images: the script mounts the worktree, which has the built ones.
 FROM ubuntu:26.04
 # mke2fs makes a root disk from an OCI image's tar through libarchive.
 RUN apt-get update \

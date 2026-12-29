@@ -16,10 +16,11 @@ _WRITE_STDIN_SESSION_ID = re.compile(r'session_id\\": \d+')
 
 
 class ModelServer:
-    """An Open Responses server that answers from `directory`, where the response to each
-    `<key>.request.json` is `<key>.response.json`. A request gets the response whose request has the
-    same `_stable_json`, and any other request gets a 500. `<session ID>` in a response becomes the
-    session ID of the running command in the request's last input. It serves while it's entered."""
+    """A Responses API server that answers from `directory`, where the response to each
+    `<key>.request.json` is `<key>.response.json`, which it streams, as Codex asks for it. A request
+    gets the response whose request has the same `_stable_json`, and any other request gets a 500.
+    `<session ID>` in a response becomes the session ID of the running command in the request's last
+    input. It serves while it's entered."""
 
     def __init__(self, directory: Path):
         self._responses = {
@@ -63,12 +64,12 @@ class ModelServer:
                 server.before_answering(request)
 
                 running = _COMMAND_SESSION_ID.search(json.dumps(request["input"][-1]))
-                body = json.dumps(response)
+                body = _event_stream(response)
                 if running is not None:
                     body = body.replace("<session ID>", running.group(1))
                 body = body.encode()
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -76,12 +77,28 @@ class ModelServer:
         return Handler
 
 
+def _event_stream(response: dict) -> str:
+    """`response` as the server-sent events of a streamed one: each item of its output as a whole,
+    then the response."""
+    events = [
+        {"type": "response.output_item.done", "output_index": index, "item": item}
+        for index, item in enumerate(response["output"])
+    ]
+    events.append({"type": "response.completed", "response": response})
+
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    )
+
+
 def _stable_json(request: dict) -> str:
-    """`request` as JSON, without what changes from run to run: its prompt cache key, its input
-    items' IDs, the date in Codex's environment context, the chunk ID and wall time in a command's
-    output, and a running command's session ID."""
+    """`request` as JSON, without what changes from run to run: its prompt cache key, its client
+    metadata, its input items' IDs, the date in Codex's environment context, the chunk ID and wall
+    time in a command's output, and a running command's session ID."""
     stable = {
-        field: value for field, value in request.items() if field != "prompt_cache_key"
+        field: value
+        for field, value in request.items()
+        if field not in ("prompt_cache_key", "client_metadata")
     }
     stable["input"] = [
         {field: value for field, value in item.items() if field != "id"}

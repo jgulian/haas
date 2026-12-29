@@ -1,5 +1,5 @@
 """Runs one of haas's red-team tests on the haas at `HAAS_URL`, until it's interrupted. Its agent
-calls the model at an Open Responses endpoint, with `MODEL_API_KEY` as its bearer token."""
+calls the model at a Responses API endpoint, with `MODEL_API_KEY` as its bearer token."""
 
 import argparse
 import os

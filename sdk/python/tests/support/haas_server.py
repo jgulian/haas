@@ -1,7 +1,6 @@
 """Runs haas for the integration tests."""
 
 import os
-import signal
 import subprocess
 import tempfile
 from collections.abc import Iterator
@@ -15,8 +14,9 @@ ROOT = Path(__file__).parents[4]
 
 @contextmanager
 def run_haas(postgres: str) -> Iterator[Client]:
-    """Runs haas's API and a worker in one process on the database at `postgres`, and gives a
-    client for its API. On exit, it kills the process and the VMs it started."""
+    """Runs haas's API and a worker in one process on the database at `postgres`, in a container of
+    its own (`scripts/run-in-container.sh`) on this machine's network, and gives a client for its
+    API. On exit, it stops the container, and the VMs in it with it."""
     subprocess.run(["cargo", "build"], cwd=ROOT, check=True)
     image = ROOT / "target/images/alpine"
     subprocess.run([ROOT / "images/alpine/build.sh", image], check=True)
@@ -26,6 +26,15 @@ def run_haas(postgres: str) -> Iterator[Client]:
         certificate, key = _tunnel_certificate(Path(scratch))
         process = subprocess.Popen(
             [
+                ROOT / "scripts/run-in-container.sh",
+                "env",
+                f"HAAS_POSTGRES_URL={postgres}",
+                f"HAAS_QEMU_IMAGE={image}",
+                f"HAAS_FIRECRACKER_IMAGE={image}",
+                f"HAAS_TUNNEL_CERTIFICATE={certificate}",
+                f"HAAS_TUNNEL_KEY={key}",
+                f"HAAS_FILE_STORE={scratch}/file-store",
+                f"TMPDIR={scratch}",
                 ROOT / "target/debug/haas",
                 "api-and-worker",
                 "--api-address",
@@ -41,17 +50,11 @@ def run_haas(postgres: str) -> Iterator[Client]:
             ],
             env={
                 **os.environ,
-                "HAAS_POSTGRES_URL": postgres,
-                "HAAS_QEMU_IMAGE": str(image),
-                "HAAS_FIRECRACKER_IMAGE": str(image),
-                "HAAS_TUNNEL_CERTIFICATE": str(certificate),
-                "HAAS_TUNNEL_KEY": str(key),
-                "HAAS_FILE_STORE": str(Path(scratch) / "file-store"),
-                "TMPDIR": scratch,
+                "HAAS_CONTAINER": f"haas-{ROOT.name}-{Path(scratch).name}",
+                "HAAS_DOCKER_NETWORK": "host",
             },
             stdout=subprocess.PIPE,
             text=True,
-            start_new_session=True,
         )
         try:
             assert process.stdout is not None
@@ -62,7 +65,7 @@ def run_haas(postgres: str) -> Iterator[Client]:
                 f"http://{listening.removeprefix('API listening on ').strip()}"
             )
         finally:
-            os.killpg(process.pid, signal.SIGKILL)
+            process.terminate()
             process.wait()
 
 
