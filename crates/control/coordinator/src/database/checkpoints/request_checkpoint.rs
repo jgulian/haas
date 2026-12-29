@@ -1,8 +1,8 @@
-use machine::SessionInstance;
 use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
 use crate::database::barriers;
 use crate::database::leases::SessionError;
+use crate::lease::Lease;
 
 /// Gives the user a checkpoint of `session`, which is the user's from then on,
 /// so the user never gets an internal one. An unfrozen session's is the
@@ -48,11 +48,11 @@ pub(crate) async fn request_checkpoint(
 
 pub(crate) async fn request_checkpoint_for_lease(
     pool: &PgPool,
-    instance: SessionInstance,
-    fence: i64,
+    lease: Lease,
     frozen: bool,
     fault: Option<&str>,
 ) -> Option<i64> {
+    let Lease { instance, fence } = lease;
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
     let row: Option<(bool, i64, bool)> = query_as(

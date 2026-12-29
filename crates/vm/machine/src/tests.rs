@@ -1,11 +1,17 @@
+use std::future::pending;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::Path;
+use std::time::Duration;
 
 use domain::shell::{CommandOutput, GuestCommand};
 use domain::{Domain, DomainMetadata, DomainState, DriveError};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use qemu::{QemuSpecification, QemuVm};
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+
+use crate::{Control, Machine, SessionInstance, TestingCapability};
 
 macro_rules! define_vm_tests {
     ($($test:ident),* $(,)?) => {
@@ -45,6 +51,7 @@ define_vm_tests!(
     a_file_put_on_the_drive_before_boot_is_in_the_guest,
     a_file_the_guest_writes_is_on_the_drive_after_shutdown,
     reading_a_file_the_drive_doesnt_have_is_not_found,
+    a_cancelled_background_task_has_its_machine_until_it_ends,
 );
 
 fn qemu_specification() -> QemuSpecification {
@@ -191,4 +198,44 @@ async fn reading_a_file_the_drive_doesnt_have_is_not_found<D: Domain>(
     vm.shutdown(true).await.unwrap();
 
     assert!(matches!(read, Err(DriveError::NotFound)), "{read:?}");
+}
+
+/// Gives the instance its machine runs as when it's dropped.
+struct UsesItsMachineLast {
+    control: Control,
+    instance: Option<oneshot::Sender<SessionInstance>>,
+}
+
+impl Drop for UsesItsMachineLast {
+    fn drop(&mut self) {
+        let instance = self.control.instance();
+        let _ = self.instance.take().unwrap().send(instance);
+    }
+}
+
+async fn a_cancelled_background_task_has_its_machine_until_it_ends<D: Domain>(
+    specification: D::Specification,
+) {
+    let scratch = testing::scratch();
+    let instance = SessionInstance { session: 1, id: 1 };
+    let machine = Machine::<D>::create(instance, specification, scratch.path())
+        .await
+        .unwrap();
+    let (sender, used_last) = oneshot::channel();
+    machine.control::<TestingCapability>().spawn(|control| {
+        let held = UsesItsMachineLast {
+            control,
+            instance: Some(sender),
+        };
+
+        async move {
+            let _held = held;
+            pending().await
+        }
+    });
+
+    drop(machine);
+    let used_last = timeout(Duration::from_secs(5), used_last).await;
+
+    assert_eq!(used_last, Ok(Ok(instance)));
 }

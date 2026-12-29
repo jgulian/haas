@@ -22,13 +22,14 @@
   - `barrier_failed(reason)` (reply after `Start` or `PauseAndSave`)
 
 ### Coming OUT of `coordinator`
-- **Coordinator -> Instance (`InstanceCommand`):**
-  - `Start { instance, config, checkpoint_root, handle, barrier }`
-  - `Run { instance, checkpoint }` (`checkpoint` is the checkpoint the session runs on from, or
+- **Coordinator -> Instance (`InstanceCommand`):** (`lease` is the instance and its lease's fence, so a
+  command names one run of the instance)
+  - `Start { lease, config, checkpoint_root, handle, barrier }`
+  - `Run { lease, checkpoint }` (`checkpoint` is the checkpoint the session runs on from, or
     `None` if it has none; the instance tells its capabilities about it through
     `Capability::checkpoint_complete` before it runs)
-  - `PauseAndSave { instance, checkpoint_root, barrier }`
-  - `Stop { instance }`
+  - `PauseAndSave { lease, checkpoint_root, barrier }`
+  - `Stop { lease }`
 - **Coordinator -> Instance (`InstanceHandle::receive`):**
   - Incoming `CapabilityMessage` (from the tunnels to the session's other instances)
 
@@ -135,6 +136,7 @@ stateDiagram-v2
 - A `restore` changes no checkpoint, so a `Committed` checkpoint stays restorable.
 - A checkpoint only commits once all live instances have saved and exchanged tunnel marks.
 - Old or revoked leases never share a tunnel with new leases.
+- A command never reaches a lease taken after what it's about: each notification to the workers carries its session's barrier, and is only for the leases taken at that barrier or an earlier one.
 
 ### Liveness (Forward Progress)
 - Every `Taking` checkpoint eventually becomes `Committed` or `Abandoned`.

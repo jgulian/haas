@@ -86,7 +86,7 @@ impl AppServer {
     /// has the agent open its thread there ([`super::session::Session::on_connect`]).
     fn connect(&self) {
         self.connection.open(
-            self.control.clone(),
+            &self.control,
             AppServer::address(&self.control),
             self.token.clone(),
         );
@@ -232,7 +232,7 @@ impl Capability for AppServer {
         let database = harness::connect();
         let user_messages = UserMessageReader::start(
             database.clone(),
-            control.clone(),
+            &control,
             AppServer::address(&control),
             agent.turns.reading_after(),
         );

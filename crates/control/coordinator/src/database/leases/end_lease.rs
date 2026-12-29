@@ -1,17 +1,13 @@
-use machine::SessionInstance;
 use sqlx::{PgPool, query};
 
 use super::{EndReason, NOTIFY_FREE_LEASE};
+use crate::lease::Lease;
 
-/// Ends `instance`'s lease if `fence` is still its fence. An instance that ends
+/// Ends `lease` if it's still its instance's last. An instance that ends
 /// with an error also abandons its session's taking checkpoint, since its part
 /// of it will never come.
-pub(crate) async fn end_lease(
-    pool: &PgPool,
-    instance: SessionInstance,
-    fence: i64,
-    reason: &EndReason,
-) {
+pub(crate) async fn end_lease(pool: &PgPool, lease: Lease, reason: &EndReason) {
+    let Lease { instance, fence } = lease;
     let ended_reason = match reason {
         EndReason::CouldNotStart(error) | EndReason::Faulted(error) => Some(error.as_str()),
         EndReason::Frozen | EndReason::Restored | EndReason::Lost => None,
@@ -115,13 +111,13 @@ mod tests {
         let taken = leases::take_lease(&pool, worker).await.unwrap();
 
         // Execution
-        super::end_lease(&pool, taken.instance, taken.fence, &EndReason::Frozen).await;
+        super::end_lease(&pool, taken.lease, &EndReason::Frozen).await;
 
         // Checks
         let instance_worker: Option<i64> =
             query_scalar("SELECT worker FROM instances WHERE session = $1 AND id = $2")
-                .bind(taken.instance.session)
-                .bind(taken.instance.id as i64)
+                .bind(taken.lease.instance.session)
+                .bind(taken.lease.instance.id as i64)
                 .fetch_one(&pool)
                 .await
                 .unwrap();

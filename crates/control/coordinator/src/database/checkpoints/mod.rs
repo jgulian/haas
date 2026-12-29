@@ -15,6 +15,9 @@ pub(crate) use request_checkpoint::{request_checkpoint, request_checkpoint_for_l
 /// ([`delete_unused_checkpoints`]).
 pub(crate) const NOTIFY_UNUSED_CHECKPOINT: &str = "SELECT pg_notify('unused_checkpoint', '')";
 
+/// What a worker is told about a session's instances. Each event carries the
+/// session's barrier when it was sent, so it's for the leases taken at that
+/// barrier or an earlier one.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) enum CheckpointEvent {
     Requested {
@@ -27,9 +30,12 @@ pub(crate) enum CheckpointEvent {
     },
     Revoked {
         session: i64,
+        barrier: i64,
     },
     BarrierRelease {
         session: i64,
+        /// The barrier every instance of the session reached.
+        barrier: i64,
         frozen: bool,
         /// The checkpoint an unfrozen session runs on from, the last one it
         /// committed or was restored to. `None` if the session has none, and
@@ -42,8 +48,16 @@ impl CheckpointEvent {
     pub(crate) fn session(&self) -> i64 {
         match self {
             CheckpointEvent::Requested { session, .. }
-            | CheckpointEvent::Revoked { session }
+            | CheckpointEvent::Revoked { session, .. }
             | CheckpointEvent::BarrierRelease { session, .. } => *session,
+        }
+    }
+
+    pub(crate) fn barrier(&self) -> i64 {
+        match self {
+            CheckpointEvent::Requested { barrier, .. }
+            | CheckpointEvent::Revoked { barrier, .. }
+            | CheckpointEvent::BarrierRelease { barrier, .. } => *barrier,
         }
     }
 }

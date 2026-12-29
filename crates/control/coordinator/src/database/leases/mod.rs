@@ -12,7 +12,6 @@ mod unfreeze_session;
 use std::time::Duration;
 
 use instance_config::{InstanceConfig, VmConfig};
-use machine::SessionInstance;
 use sqlx::Type;
 
 pub(crate) use add_instance::add_instance;
@@ -26,6 +25,8 @@ pub(crate) use reconfigure_instances::reconfigure_instances;
 pub(crate) use renew_lease::renew_lease;
 pub(crate) use take_lease::take_lease;
 pub(crate) use unfreeze_session::unfreeze_session;
+
+use crate::lease::Lease;
 
 const NOTIFY_FREE_LEASE: &str = "SELECT pg_notify('free_lease', '')";
 
@@ -69,9 +70,8 @@ impl InstanceKind {
 }
 
 pub(crate) struct TakenLease {
-    pub(crate) instance: SessionInstance,
+    pub(crate) lease: Lease,
     pub(crate) kind: InstanceKind,
-    pub(crate) fence: i64,
     /// The session's barrier when the lease was taken, which the instance
     /// reaches by starting.
     pub(crate) barrier: i64,

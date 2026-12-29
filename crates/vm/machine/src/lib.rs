@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+mod background_tasks;
 mod capability;
 mod checkpoint_requests;
 mod control;

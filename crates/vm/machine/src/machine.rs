@@ -31,9 +31,16 @@ pub(crate) struct MachineState<D: Domain> {
         Option<CheckpointedReceiver<CapabilityMessage>>,
 }
 
-/// A VM and its capabilities.
+/// A VM and its capabilities. Dropping it cancels the capabilities' background
+/// tasks ([`Control::spawn`]).
 pub struct Machine<D: Domain> {
     pub(crate) state: Arc<MachineStateHandle<D>>,
+}
+
+impl<D: Domain> Drop for Machine<D> {
+    fn drop(&mut self) {
+        self.state.background_tasks.lock().unwrap().cancel();
+    }
 }
 
 impl<D: Domain> Machine<D> {
@@ -69,6 +76,7 @@ impl<D: Domain> Machine<D> {
                 outgoing_capability_messages_sender: StdMutex::new(
                     outgoing_capability_messages_sender,
                 ),
+                background_tasks: StdMutex::default(),
             }),
         })
     }
@@ -114,13 +122,15 @@ impl<D: Domain> Machine<D> {
                 outgoing_capability_messages_sender: StdMutex::new(
                     outgoing_capability_messages_sender,
                 ),
+                background_tasks: StdMutex::default(),
             }),
         })
     }
 
     /// Registers capability `C` on this machine, loading it from `state` and
     /// preparing it on a created VM or loading its saved state on a
-    /// restored VM. Each capability name may be added once.
+    /// restored VM. Each capability name may be added once. One that can't be
+    /// prepared is kept too, as its background tasks may be using it.
     pub async fn add_capability<C: Capability>(&self, state: Value) -> Result<(), Fault> {
         let name = C::name();
         let saved = {
@@ -140,12 +150,12 @@ impl<D: Domain> Machine<D> {
         };
 
         let control = Control::new(&self.state, name);
-        let capability = if let Some(saved) = saved {
-            C::load(saved, control)
+        let (capability, prepared) = if let Some(saved) = saved {
+            (C::load(saved, control), Ok(()))
         } else {
             let mut capability = C::load(state, control);
-            capability.on_prepare()?;
-            capability
+            let prepared = capability.on_prepare();
+            (capability, prepared)
         };
 
         self.state()
@@ -154,7 +164,7 @@ impl<D: Domain> Machine<D> {
             .capabilities
             .push((name, Arc::new(capability)));
 
-        Ok(())
+        prepared
     }
 
     /// Boots the VM, as [`Domain::boot`] does, then starts the guest's side of

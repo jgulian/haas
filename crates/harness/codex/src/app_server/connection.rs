@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::task::JoinHandle;
+use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -34,7 +34,7 @@ struct OpenConnection {
     /// connection ended with.
     from_app_server: UnboundedReceiver<Result<Value, Fault>>,
     /// The task that connects, and carries the messages both ways ([`carry`]).
-    task: JoinHandle<()>,
+    task: AbortHandle,
 }
 
 impl Drop for OpenConnection {
@@ -49,10 +49,10 @@ impl Connection {
     /// the app server, and once if the connection ends, `capability` is sent a
     /// nil capability message, which it takes the message for
     /// ([`Self::take_received`]).
-    pub(super) fn open(&self, control: Control, capability: CapabilityAddress, token: String) {
+    pub(super) fn open(&self, control: &Control, capability: CapabilityAddress, token: String) {
         let (to_app_server, outgoing) = mpsc::unbounded_channel();
         let (incoming, from_app_server) = mpsc::unbounded_channel();
-        let task = tokio::spawn(async move {
+        let task = control.spawn(|control| async move {
             let receive = |received| {
                 let _ = incoming.send(received);
                 control.send_message(capability.clone(), rmpv::Value::Nil);

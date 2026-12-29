@@ -27,7 +27,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Notify;
-use tokio::task::{JoinHandle, JoinSet};
 use tracing::warn;
 
 use crate::exchange::{self, Exchange, Exchanges, Reply, Request};
@@ -69,12 +68,9 @@ const MOST_FIRST_BYTES: usize = 5 + 16 * 1024;
 ///
 /// The guest's connections to HaaS Control's HTTP port go on after a restore
 /// ([`Gateway::save`]). Any other connection open at the checkpoint is reset, as
-/// its other end is gone. Its tasks stop when it's dropped.
+/// its other end is gone.
 pub(crate) struct Gateway {
     shared: Arc<Shared>,
-    /// The task that polls the stack whenever it changes or its next deadline
-    /// passes ([`Shared::drive`]).
-    driver: JoinHandle<()>,
 }
 
 /// What the gateway shares with its tasks.
@@ -90,7 +86,7 @@ pub(crate) struct Shared {
     changed: Notify,
 }
 
-/// smoltcp's interface and sockets, with the tasks that use them.
+/// smoltcp's interface and sockets.
 struct Stack {
     interface: Interface,
     device: Queues,
@@ -101,8 +97,6 @@ struct Stack {
     /// Sockets whose connections [`Shared::carry`] is done with, which are
     /// removed once smoltcp is too.
     ended: Vec<SocketHandle>,
-    /// The connections being carried and the DNS queries being answered.
-    tasks: JoinSet<()>,
 }
 
 /// The device smoltcp's interface reads and writes packets on.
@@ -119,13 +113,6 @@ struct ReceivedToken(Vec<u8>);
 
 /// Where the interface makes a packet for the guest, onto [`Queues::sent`].
 struct SentToken<'a>(&'a mut Vec<Vec<u8>>);
-
-impl Drop for Gateway {
-    fn drop(&mut self) {
-        self.driver.abort();
-        self.shared.stack.lock().unwrap().tasks.abort_all();
-    }
-}
 
 impl Gateway {
     /// Starts a gateway for the guest of `control`'s machine, which `config`
@@ -148,17 +135,21 @@ impl Gateway {
             changed: Notify::new(),
         });
         for connection in saved {
-            let mut stack = shared.stack.lock().unwrap();
-            let socket = stack.restore(connection, &shared.exchanges);
-            let serving = Arc::clone(&shared).serve(socket, control.clone());
-            stack.tasks.spawn(serving);
+            let socket = shared
+                .stack
+                .lock()
+                .unwrap()
+                .restore(connection, &shared.exchanges);
+            let serving = Arc::clone(&shared);
+            control.spawn(|control| serving.serve(socket, control));
         }
         for id in shared.exchanges.unreplied() {
             shared.start_sending(id, control, false);
         }
-        let driver = tokio::spawn(Arc::clone(&shared).drive(control.clone()));
+        let driving = Arc::clone(&shared);
+        control.spawn(|control| driving.drive(control));
 
-        Gateway { shared, driver }
+        Gateway { shared }
     }
 
     /// The guest's connections to HaaS Control's HTTP port to save, each with the
@@ -288,9 +279,9 @@ impl Gateway {
         if let Some(socket) = socket {
             let shared = Arc::clone(&self.shared);
             if serves {
-                stack.tasks.spawn(shared.serve(socket, control.clone()));
+                control.spawn(|control| shared.serve(socket, control));
             } else {
-                stack.tasks.spawn(shared.carry(socket, destination.port()));
+                control.spawn(|_| shared.carry(socket, destination.port()));
             }
         }
         drop(stack);
@@ -300,9 +291,8 @@ impl Gateway {
     /// Answers `query`, a DNS query `guest` sent to HaaS Control, once the
     /// worker's resolver has.
     fn answer_dns(&self, query: Vec<u8>, guest: SocketAddrV4, control: &Control) {
-        let control = control.clone();
         let shared = Arc::clone(&self.shared);
-        self.shared.stack.lock().unwrap().tasks.spawn(async move {
+        control.spawn(|control| async move {
             if let Some(answer) = dns::answer(&query, &shared.config).await {
                 let gateway = SocketAddrV4::new(shared.config.haas_control(), DNS_PORT);
                 control.send_packet(&udp_packet(gateway, guest, &answer));
@@ -342,11 +332,11 @@ impl Shared {
             shared: Arc::clone(&self),
             socket,
         };
+        let control = &control;
         let service = service_fn(|request| {
             let shared = Arc::clone(&self);
-            let control = control.clone();
             async move {
-                let response = shared.answer(request, socket, &control).await;
+                let response = shared.answer(request, socket, control).await;
                 shared.change_served(socket, ServedConnection::on_responding);
 
                 Ok::<_, Infallible>(response)
@@ -420,8 +410,8 @@ impl Shared {
     /// Sends on the request of exchange `id` in a task of its own, as
     /// [`Self::send_on`] does, so it goes on if the guest's connection doesn't.
     fn start_sending(self: &Arc<Self>, id: u64, control: &Control, new: bool) {
-        let sending = Arc::clone(self).send_on(id, control.clone(), new);
-        self.stack.lock().unwrap().tasks.spawn(sending);
+        let shared = Arc::clone(self);
+        control.spawn(|control| shared.send_on(id, control, new));
     }
 
     /// Sends the request of exchange `id` to its route's server and keeps the
@@ -840,7 +830,6 @@ impl Stack {
             sockets: SocketSet::new(Vec::new()),
             served: HashMap::new(),
             ended: Vec::new(),
-            tasks: JoinSet::new(),
         }
     }
 
@@ -962,9 +951,6 @@ impl Stack {
 
             !done
         });
-        while let Some(finished) = self.tasks.try_join_next() {
-            finished.expect("A gateway task doesn't panic");
-        }
     }
 }
 

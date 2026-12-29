@@ -23,6 +23,15 @@ use crate::database::leases::EndReason;
 use crate::database::{barriers, checkpoints, leases, reads, workers};
 use crate::instance_handle::{self, InstanceEvent, InstanceHandle};
 
+/// A lease on `instance`. Its fence is raised each time the instance is leased
+/// and each time a lease is revoked, so it tells apart the runs of one
+/// instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Lease {
+    pub instance: SessionInstance,
+    pub fence: i64,
+}
+
 /// What a worker offers: the instances it runs at once, and how its tunnels to
 /// other workers listen and prove who they are. Its fields are also a worker's
 /// command-line options.
@@ -136,8 +145,9 @@ async fn run_worker(
     let mut unused_checkpoints = checkpoints::listen_for_unused_checkpoints(&pool).await;
     let (events_sender, mut events) = checkpoint_queue::channel();
     let events_sender = Arc::new(StdMutex::new(events_sender));
-    // The fence of the lease the worker holds on each instance.
-    let mut instances = HashMap::new();
+    // The leases the worker holds, each with its session's barrier when it was
+    // taken.
+    let mut held_leases = HashMap::new();
     let mut lease_renewals = time::interval(LEASE_RENEWAL_PERIOD);
 
     if !take_free_leases(
@@ -147,7 +157,7 @@ async fn run_worker(
         &tunnels,
         &commands,
         &events_sender,
-        &mut instances,
+        &mut held_leases,
     )
     .await
     {
@@ -165,7 +175,7 @@ async fn run_worker(
             &tunnels,
             &commands,
             &events_sender,
-            &mut instances,
+            &mut held_leases,
         )
         .await {
                         return;
@@ -178,7 +188,7 @@ async fn run_worker(
                 Some(checkpoint_event) = checkpoint_events.next() => {
                     if !handle_checkpoint_event(
                         checkpoint_event,
-                        &mut instances,
+                        &mut held_leases,
                         &commands,
                     ).await {
                         return;
@@ -188,14 +198,14 @@ async fn run_worker(
                     if !handle_instance_event(
                         event,
                         &pool,
-                        &mut instances,
+                        &mut held_leases,
                         &commands,
                     ).await {
                         return;
                     }
                 }
                 _ = lease_renewals.tick() => {
-                    if !renew_leases(&pool, &mut instances, &commands).await {
+                    if !renew_leases(&pool, &mut held_leases, &commands).await {
                         return;
                     }
                 }
@@ -204,16 +214,21 @@ async fn run_worker(
     }
 }
 
+/// Gives the instances of `event`'s session their command for it. An instance
+/// whose lease was taken at a later barrier than `event`'s gets none: `event`
+/// is about an earlier run, and comes late, since the worker hears of free
+/// leases apart from checkpoint events.
 async fn handle_checkpoint_event(
     event: CheckpointEvent,
-    instances: &mut HashMap<SessionInstance, i64>,
+    held_leases: &mut HashMap<Lease, i64>,
     commands: &mpsc::Sender<InstanceCommand>,
 ) -> bool {
     let session = event.session();
-    let session_instances: Vec<SessionInstance> = instances
-        .keys()
-        .filter(|instance| instance.session == session)
-        .copied()
+    let barrier = event.barrier();
+    let session_leases: Vec<Lease> = held_leases
+        .iter()
+        .filter(|&(lease, &taken_at)| lease.instance.session == session && taken_at <= barrier)
+        .map(|(&lease, _)| lease)
         .collect();
 
     match event {
@@ -222,13 +237,13 @@ async fn handle_checkpoint_event(
             file_store_base_location,
             ..
         } => {
-            for instance in session_instances {
+            for lease in session_leases {
                 let checkpoint_root = checkpoints::instance_checkpoint_root(
                     &file_store_base_location,
-                    instance.id as i64,
+                    lease.instance.id as i64,
                 );
                 let command = InstanceCommand::PauseAndSave {
-                    instance,
+                    lease,
                     checkpoint_root,
                     barrier,
                 };
@@ -238,15 +253,15 @@ async fn handle_checkpoint_event(
             }
         }
         CheckpointEvent::Revoked { .. } => {
-            for instance in session_instances {
-                if !relinquish_instance(instance, instances, commands).await {
+            for lease in session_leases {
+                if !relinquish_instance(lease, held_leases, commands).await {
                     return false;
                 }
             }
         }
         CheckpointEvent::BarrierRelease { frozen: true, .. } => {
-            for instance in session_instances {
-                if !relinquish_instance(instance, instances, commands).await {
+            for lease in session_leases {
+                if !relinquish_instance(lease, held_leases, commands).await {
                     return false;
                 }
             }
@@ -256,11 +271,8 @@ async fn handle_checkpoint_event(
             checkpoint,
             ..
         } => {
-            for instance in session_instances {
-                let command = InstanceCommand::Run {
-                    instance,
-                    checkpoint,
-                };
+            for lease in session_leases {
+                let command = InstanceCommand::Run { lease, checkpoint };
                 if commands.send(command).await.is_err() {
                     return false;
                 }
@@ -272,60 +284,49 @@ async fn handle_checkpoint_event(
 }
 
 /// Handles `event` from the instance of a lease the worker holds. An event of a
-/// lease it no longer holds, which an instance that is stopping can still send
-/// after the instance was leased again, is dropped.
+/// lease it no longer holds, which an instance that is stopping can still send,
+/// is dropped.
 async fn handle_instance_event(
     event: InstanceEvent,
     pool: &PgPool,
-    instances: &mut HashMap<SessionInstance, i64>,
+    held_leases: &mut HashMap<Lease, i64>,
     commands: &mpsc::Sender<InstanceCommand>,
 ) -> bool {
     match event {
         InstanceEvent::RequestCheckpoint {
-            instance,
-            fence,
+            lease,
             frozen,
             fault,
         } => {
-            if !holds_lease(instances, instance, fence) {
+            if !held_leases.contains_key(&lease) {
                 return true;
             }
-            let requested = checkpoints::request_checkpoint_for_lease(
-                pool,
-                instance,
-                fence,
-                frozen,
-                fault.as_deref(),
-            )
-            .await;
+            let requested =
+                checkpoints::request_checkpoint_for_lease(pool, lease, frozen, fault.as_deref())
+                    .await;
             if requested.is_none() {
-                return relinquish_instance(instance, instances, commands).await;
+                return relinquish_instance(lease, held_leases, commands).await;
             }
         }
         InstanceEvent::BarrierReached {
-            instance,
-            fence,
+            lease,
             barrier,
             kind,
         } => {
-            if !holds_lease(instances, instance, fence) {
+            if !held_leases.contains_key(&lease) {
                 return true;
             }
-            if !barriers::reach_barrier(pool, instance, fence, barrier, kind).await {
-                leases::end_lease(pool, instance, fence, &EndReason::Lost).await;
-                return relinquish_instance(instance, instances, commands).await;
+            if !barriers::reach_barrier(pool, lease, barrier, kind).await {
+                leases::end_lease(pool, lease, &EndReason::Lost).await;
+                return relinquish_instance(lease, held_leases, commands).await;
             }
         }
-        InstanceEvent::BarrierFailed {
-            instance,
-            fence,
-            reason,
-        } => {
-            if !holds_lease(instances, instance, fence) {
+        InstanceEvent::BarrierFailed { lease, reason } => {
+            if !held_leases.contains_key(&lease) {
                 return true;
             }
-            if !barriers::fail_barrier(pool, instance, fence, &reason).await {
-                return relinquish_instance(instance, instances, commands).await;
+            if !barriers::fail_barrier(pool, lease, &reason).await {
+                return relinquish_instance(lease, held_leases, commands).await;
             }
         }
     }
@@ -333,22 +334,19 @@ async fn handle_instance_event(
     true
 }
 
-/// Renews the lease on each of `instances`, as [`leases::renew_lease`] does,
-/// and relinquishes each instance whose lease is no longer active. Returns
+/// Renews each of `held_leases`, as [`leases::renew_lease`] does, and
+/// relinquishes the instance of each lease that is no longer active. Returns
 /// false once the instances' commands can't be sent.
 async fn renew_leases(
     pool: &PgPool,
-    instances: &mut HashMap<SessionInstance, i64>,
+    held_leases: &mut HashMap<Lease, i64>,
     commands: &mpsc::Sender<InstanceCommand>,
 ) -> bool {
-    let held: Vec<(SessionInstance, i64)> = instances
-        .iter()
-        .map(|(&instance, &fence)| (instance, fence))
-        .collect();
+    let leases_to_renew: Vec<Lease> = held_leases.keys().copied().collect();
 
-    for (instance, fence) in held {
-        let renewed = leases::renew_lease(pool, instance, fence).await;
-        if !renewed && !relinquish_instance(instance, instances, commands).await {
+    for lease in leases_to_renew {
+        let renewed = leases::renew_lease(pool, lease).await;
+        if !renewed && !relinquish_instance(lease, held_leases, commands).await {
             return false;
         }
     }
@@ -356,26 +354,14 @@ async fn renew_leases(
     true
 }
 
-/// Whether `instances` holds the lease on `instance` whose fence is `fence`.
-fn holds_lease(
-    instances: &HashMap<SessionInstance, i64>,
-    instance: SessionInstance,
-    fence: i64,
-) -> bool {
-    instances.get(&instance) == Some(&fence)
-}
-
 async fn relinquish_instance(
-    instance: SessionInstance,
-    instances: &mut HashMap<SessionInstance, i64>,
+    lease: Lease,
+    held_leases: &mut HashMap<Lease, i64>,
     commands: &mpsc::Sender<InstanceCommand>,
 ) -> bool {
-    instances.remove(&instance);
+    held_leases.remove(&lease);
 
-    commands
-        .send(InstanceCommand::Stop { instance })
-        .await
-        .is_ok()
+    commands.send(InstanceCommand::Stop { lease }).await.is_ok()
 }
 
 /// The name of the tunnel between the instances `a` and `b` of `session`, for
@@ -398,10 +384,10 @@ async fn take_free_leases(
     tunnels: &TunnelManager,
     commands: &mpsc::Sender<InstanceCommand>,
     events: &Arc<StdMutex<CheckpointedSender<InstanceEvent>>>,
-    instances: &mut HashMap<SessionInstance, i64>,
+    held_leases: &mut HashMap<Lease, i64>,
 ) -> bool {
     while let Some(taken) = leases::take_lease(pool, worker).await {
-        let instance = taken.instance;
+        let instance = taken.lease.instance;
         let config = reads::instance_config(pool, instance).await;
         let checkpoint_root = reads::recovery_line(pool, instance.session)
             .await
@@ -416,8 +402,7 @@ async fn take_free_leases(
                 match instance_handle::fetch_saved_tunnels(checkpoint_root, file_store).await {
                     Ok(saved_tunnels) => saved_tunnels,
                     Err(fault) => {
-                        barriers::fail_barrier(pool, instance, taken.fence, &format!("{fault:?}"))
-                            .await;
+                        barriers::fail_barrier(pool, taken.lease, &format!("{fault:?}")).await;
                         continue;
                     }
                 }
@@ -441,17 +426,12 @@ async fn take_free_leases(
                 .expect("Each pair of instances opens one tunnel");
             instance_tunnels.insert(other_instance, tunnel);
         }
-        instances.insert(instance, taken.fence);
+        held_leases.insert(taken.lease, taken.barrier);
         let command = InstanceCommand::Start {
-            instance,
+            lease: taken.lease,
             config,
             checkpoint_root,
-            handle: InstanceHandle::new(
-                instance,
-                taken.fence,
-                Arc::clone(events),
-                instance_tunnels,
-            ),
+            handle: InstanceHandle::new(taken.lease, Arc::clone(events), instance_tunnels),
             barrier: taken.barrier,
         };
         if commands.send(command).await.is_err() {
@@ -462,9 +442,10 @@ async fn take_free_leases(
     true
 }
 
+/// What a worker is to do with the instance of one of its leases.
 pub enum InstanceCommand {
     Start {
-        instance: SessionInstance,
+        lease: Lease,
         config: InstanceConfig,
         checkpoint_root: Option<String>,
         handle: InstanceHandle,
@@ -473,27 +454,27 @@ pub enum InstanceCommand {
         barrier: i64,
     },
     Run {
-        instance: SessionInstance,
+        lease: Lease,
         /// The checkpoint the session runs on from: the one the instance just
         /// saved into, or the one it was started from. `None` if the session
         /// has none.
         checkpoint: Option<i64>,
     },
     PauseAndSave {
-        instance: SessionInstance,
+        lease: Lease,
         checkpoint_root: String,
         /// The barrier the instance reaches once it is saved, to pass to
         /// [`InstanceHandle::barrier_reached`].
         barrier: i64,
     },
     Stop {
-        instance: SessionInstance,
+        lease: Lease,
     },
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::num::{NonZeroU16, NonZeroU32};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -502,13 +483,14 @@ mod tests {
     use file_store::local::LocalFileStore;
     use futures_util::future::join_all;
     use instance_config::VmConfig;
-    use machine::{CapabilityAddress, CapabilityMessage, Coordinator};
+    use machine::{CapabilityAddress, CapabilityMessage, Coordinator, SessionInstance};
     use rmpv::Value;
     use sqlx::PgPool;
     use tokio::sync::mpsc;
     use tokio::time::timeout;
 
-    use super::{InstanceCommand, WorkerConfig};
+    use super::{InstanceCommand, Lease, WorkerConfig};
+    use crate::database::checkpoints::CheckpointEvent;
     use crate::{BarrierKind, CoordinatorClient, InstanceHandle};
     use testing::TestDatabase;
 
@@ -548,14 +530,14 @@ mod tests {
         let mut saves = BTreeMap::new();
         for _ in 0..2 {
             let Some(InstanceCommand::PauseAndSave {
-                instance,
+                lease,
                 checkpoint_root,
                 barrier,
             }) = commands.recv().await
             else {
                 panic!("Both instances are told to save");
             };
-            saves.insert(instance.id, (checkpoint_root, barrier));
+            saves.insert(lease.instance.id, (checkpoint_root, barrier));
         }
 
         let saving = saves.values().zip([first, second]);
@@ -630,5 +612,27 @@ mod tests {
 
         // Checks
         assert_eq!(received, Ok(message));
+    }
+
+    #[tokio::test]
+    async fn a_revocation_that_comes_late_stops_only_the_run_it_revoked() {
+        // Setup
+        let instance = SessionInstance { session: 1, id: 1 };
+        let revoked = Lease { instance, fence: 1 };
+        let taken_since = Lease { instance, fence: 3 };
+        let mut held_leases = HashMap::from([(revoked, 1), (taken_since, 2)]);
+        let (commands_sender, mut commands) = mpsc::channel(2);
+        let revocation = CheckpointEvent::Revoked {
+            session: 1,
+            barrier: 1,
+        };
+
+        // Execution
+        super::handle_checkpoint_event(revocation, &mut held_leases, &commands_sender).await;
+
+        // Checks
+        let command = commands.try_recv();
+        assert!(matches!(command, Ok(InstanceCommand::Stop { lease }) if lease == revoked));
+        assert_eq!(held_leases, HashMap::from([(taken_since, 2)]));
     }
 }

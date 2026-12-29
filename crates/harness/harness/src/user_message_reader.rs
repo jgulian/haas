@@ -1,6 +1,5 @@
 use sqlx::PgPool;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 use crate::database::{self, SendMessageListener};
 use machine::{CapabilityAddress, Control};
@@ -15,11 +14,10 @@ use machine::{CapabilityAddress, Control};
 ///
 /// It passes on one message at a time: the first after the one it was told to
 /// read after ([`UserMessageReader::read_after`]). A message the capability
-/// didn't take is passed on again. The task stops when this is dropped.
+/// didn't take is passed on again.
 pub struct UserMessageReader {
     /// The request to read the next one after, or `None` to read none.
     reading_after: watch::Sender<Option<i64>>,
-    task: JoinHandle<()>,
 }
 
 impl UserMessageReader {
@@ -27,22 +25,14 @@ impl UserMessageReader {
     /// instance of, after request `after`, for `capability`.
     pub fn start(
         pool: PgPool,
-        control: Control,
+        control: &Control,
         capability: CapabilityAddress,
         after: Option<i64>,
     ) -> UserMessageReader {
         let (reading_after, reader_waits_on) = watch::channel(after);
-        let task = tokio::spawn(read_user_messages(
-            pool,
-            control,
-            capability,
-            reader_waits_on,
-        ));
+        control.spawn(|control| read_user_messages(pool, control, capability, reader_waits_on));
 
-        UserMessageReader {
-            reading_after,
-            task,
-        }
+        UserMessageReader { reading_after }
     }
 
     /// Reads the next message after request `after`, or none while it's `None`.
@@ -53,12 +43,6 @@ impl UserMessageReader {
 
             changed
         });
-    }
-}
-
-impl Drop for UserMessageReader {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 

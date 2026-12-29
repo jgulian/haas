@@ -10,8 +10,12 @@ use file_store::FileStore;
 use futures_util::StreamExt;
 use futures_util::future::try_join_all;
 use futures_util::stream::FuturesUnordered;
-use machine::{CapabilityMessage, Coordinator, SessionInstance};
+#[cfg(feature = "testing")]
+use machine::SessionInstance;
+use machine::{CapabilityMessage, Coordinator};
 use tunnel::{Tunnel, TunnelClosed, TunnelState};
+
+use crate::lease::Lease;
 
 /// Which command the instance completed to reach its barrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,27 +25,24 @@ pub enum BarrierKind {
 }
 
 /// Event sent from an [`InstanceHandle`] to the coordinator worker. Each
-/// carries the `fence` of the lease its handle was made for, so the worker can
-/// tell an event of the lease it holds from one of an earlier lease on the same
-/// instance, which a stopping instance can still send.
+/// carries the lease its handle was made for, so the worker can tell an event
+/// of a lease it holds from one of an earlier lease, which a stopping instance
+/// can still send.
 #[cfg_attr(not(feature = "testing"), allow(unreachable_pub))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum InstanceEvent {
     RequestCheckpoint {
-        instance: SessionInstance,
-        fence: i64,
+        lease: Lease,
         frozen: bool,
         fault: Option<String>,
     },
     BarrierReached {
-        instance: SessionInstance,
-        fence: i64,
+        lease: Lease,
         barrier: i64,
         kind: BarrierKind,
     },
     BarrierFailed {
-        instance: SessionInstance,
-        fence: i64,
+        lease: Lease,
         reason: String,
     },
 }
@@ -49,10 +50,8 @@ pub enum InstanceEvent {
 /// An instance's end of the coordinator, which its machine runs for
 /// ([`Coordinator`]).
 pub struct InstanceHandle {
-    instance: SessionInstance,
-    /// The fence of the lease this handle was made for, which every event it
-    /// sends carries.
-    fence: i64,
+    /// The lease this handle was made for, which every event it sends carries.
+    lease: Lease,
     events: Arc<StdMutex<CheckpointedSender<InstanceEvent>>>,
     /// The instance's end of its tunnel to each other instance of its session,
     /// by the other's ID.
@@ -61,14 +60,12 @@ pub struct InstanceHandle {
 
 impl InstanceHandle {
     pub(crate) fn new(
-        instance: SessionInstance,
-        fence: i64,
+        lease: Lease,
         events: Arc<StdMutex<CheckpointedSender<InstanceEvent>>>,
         tunnels: HashMap<usize, Tunnel>,
     ) -> InstanceHandle {
         InstanceHandle {
-            instance,
-            fence,
+            lease,
             events,
             tunnels,
         }
@@ -83,7 +80,8 @@ impl InstanceHandle {
     ) -> (InstanceHandle, CheckpointedReceiver<InstanceEvent>) {
         let (events_sender, events) = checkpoint_queue::channel();
         let events_sender = Arc::new(StdMutex::new(events_sender));
-        let handle = InstanceHandle::new(instance, 0, events_sender, HashMap::new());
+        let handle =
+            InstanceHandle::new(Lease { instance, fence: 0 }, events_sender, HashMap::new());
 
         (handle, events)
     }
@@ -93,8 +91,7 @@ impl InstanceHandle {
             .lock()
             .unwrap()
             .send(InstanceEvent::RequestCheckpoint {
-                instance: self.instance,
-                fence: self.fence,
+                lease: self.lease,
                 frozen,
                 fault,
             });
@@ -107,8 +104,7 @@ impl InstanceHandle {
             .lock()
             .unwrap()
             .send(InstanceEvent::BarrierReached {
-                instance: self.instance,
-                fence: self.fence,
+                lease: self.lease,
                 barrier,
                 kind,
             });
@@ -122,8 +118,7 @@ impl InstanceHandle {
             .lock()
             .unwrap()
             .send(InstanceEvent::BarrierFailed {
-                instance: self.instance,
-                fence: self.fence,
+                lease: self.lease,
                 reason,
             });
     }

@@ -38,6 +38,7 @@ pub(crate) async fn revoke_session(
              UPDATE sessions
              SET frozen = TRUE, barrier_active = FALSE, fault = COALESCE(fault, $2)
              WHERE id = $1
+             RETURNING barrier
          ),
          revoked_instances AS (
              UPDATE instances
@@ -58,9 +59,10 @@ pub(crate) async fn revoke_session(
                  'checkpoint',
                  json_build_object(
                      'Revoked',
-                     json_build_object('session', $1::BIGINT)
+                     json_build_object('session', $1::BIGINT, 'barrier', barrier)
                  )::TEXT
-             )",
+             )
+         FROM frozen_session",
     )
     .bind(session)
     .bind(fault)

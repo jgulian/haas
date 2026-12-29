@@ -2,6 +2,7 @@ use machine::SessionInstance;
 use sqlx::{PgPool, query, query_as, query_scalar};
 
 use super::{InstanceKind, LEASE_DURATION, TakenLease};
+use crate::lease::Lease;
 
 /// The first instance, by session and ID, that the worker `$1` can take. An
 /// instance fits on the worker when the memory and CPUs its VM's resources
@@ -72,13 +73,14 @@ pub(crate) async fn take_lease(pool: &PgPool, worker: i64) -> Option<TakenLease>
 
     transaction.commit().await.expect("Postgres is reachable");
 
+    let instance = SessionInstance {
+        session,
+        id: id as usize,
+    };
+
     Some(TakenLease {
-        instance: SessionInstance {
-            session,
-            id: id as usize,
-        },
+        lease: Lease { instance, fence },
         kind,
-        fence,
         barrier,
     })
 }
@@ -146,10 +148,10 @@ mod tests {
         // Checks
         assert_eq!(
             (
-                taken.instance.session,
-                taken.instance.id as i64,
+                taken.lease.instance.session,
+                taken.lease.instance.id as i64,
                 taken.kind,
-                taken.fence
+                taken.lease.fence
             ),
             (session, instance, InstanceKind::Qemu, 1)
         );
@@ -202,8 +204,8 @@ mod tests {
         // Checks
         assert_eq!(
             (
-                first_taken.map(|taken| taken.instance.id as i64),
-                second_taken.map(|taken| taken.instance.id as i64)
+                first_taken.map(|taken| taken.lease.instance.id as i64),
+                second_taken.map(|taken| taken.lease.instance.id as i64)
             ),
             (Some(first), None)
         );

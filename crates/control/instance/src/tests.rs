@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use checkpoint_queue::CheckpointedReceiver;
 use coordinator::{
-    CoordinatorClient, InstanceCommand, InstanceEvent, InstanceHandle, WorkerConfig,
+    CoordinatorClient, InstanceCommand, InstanceEvent, InstanceHandle, Lease, WorkerConfig,
     register_worker,
 };
 use file_store::local::LocalFileStore;
@@ -112,7 +112,7 @@ async fn an_instance_can_be_created(vm: VmConfig) {
     client.unfreeze_session(session).await.unwrap();
 
     let InstanceCommand::Start {
-        instance: session_instance,
+        lease,
         config,
         checkpoint_root,
         ..
@@ -121,7 +121,7 @@ async fn an_instance_can_be_created(vm: VmConfig) {
         panic!("Expected Start command for newly added instance");
     };
     assert_eq!(
-        session_instance,
+        lease.instance,
         SessionInstance {
             session: session as i64,
             id: id as usize
@@ -131,7 +131,7 @@ async fn an_instance_can_be_created(vm: VmConfig) {
 
     let scratch = testing::scratch();
     let file_store = LocalFileStore::open(scratch.path().join("file-store"));
-    let instance = Instance::create(session_instance, config, &file_store)
+    let instance = Instance::create(lease.instance, config, &file_store)
         .await
         .unwrap();
     drop(instance);
@@ -186,8 +186,10 @@ async fn run_until_checkpoint(
     assert_eq!(
         event,
         Some(InstanceEvent::RequestCheckpoint {
-            instance: session_instance,
-            fence: 0,
+            lease: Lease {
+                instance: session_instance,
+                fence: 0,
+            },
             frozen: false,
             fault: None,
         })

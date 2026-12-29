@@ -1,13 +1,17 @@
 use std::any::Any;
+use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use async_trait::async_trait;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+use tokio::task::AbortHandle;
 
 use crate::Capability;
+use crate::background_tasks::BackgroundTasks;
 use crate::checkpoint_requests::{CheckpointRequest, CheckpointRequests};
 use crate::machine::MachineState;
 use checkpoint_queue::CheckpointedSender;
@@ -46,6 +50,8 @@ pub(crate) trait MachineControl: Send + Sync {
 
     fn send_packet(&self, packet: &[u8]);
 
+    fn spawn(&self, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> AbortHandle;
+
     // TODO: Delete this, with `Control::get_capability`, when we refactor
     // capabilities.
     async fn capabilities(&self) -> Vec<(&'static str, Arc<dyn Capability>)>;
@@ -66,6 +72,7 @@ pub(crate) struct MachineStateHandle<D: Domain> {
     /// The worker's end of the guest's network card, while the VM runs.
     pub(crate) network: StdMutex<Option<Arc<GuestNetwork>>>,
     pub(crate) outgoing_capability_messages_sender: StdMutex<CheckpointedSender<CapabilityMessage>>,
+    pub(crate) background_tasks: StdMutex<BackgroundTasks>,
 }
 
 #[async_trait]
@@ -112,6 +119,10 @@ impl<D: Domain> MachineControl for MachineStateHandle<D> {
         }
     }
 
+    fn spawn(&self, task: Pin<Box<dyn Future<Output = ()> + Send>>) -> AbortHandle {
+        self.background_tasks.lock().unwrap().spawn(task)
+    }
+
     async fn capabilities(&self) -> Vec<(&'static str, Arc<dyn Capability>)> {
         self.state.lock().await.capabilities.clone()
     }
@@ -136,8 +147,9 @@ impl<D: Domain> MachineControl for MachineStateHandle<D> {
 /// Handle a [`crate::Capability`] uses to interact with its [`crate::Machine`].
 ///
 /// Holds a [`Weak`] reference to the machine's state so capabilities can store
-/// it without forming a reference cycle.
-#[derive(Clone)]
+/// it without forming a reference cycle. It can't be cloned, so a background
+/// task only gets one from [`Control::spawn`], which keeps the machine alive for
+/// it.
 pub struct Control {
     state: Weak<dyn MachineControl>,
     capability: &'static str,
@@ -193,6 +205,27 @@ impl Control {
     /// drops it.
     pub fn send_packet(&self, packet: &[u8]) {
         self.state().send_packet(packet);
+    }
+
+    /// Starts `task`, given a [`Control`] of its own, in the background. It runs
+    /// between hooks and during saves too, until it ends, it's cancelled with the
+    /// handle this gives, or the [`crate::Machine`] is dropped, which cancels it.
+    /// The machine's VM and capabilities are only dropped once it has ended.
+    pub fn spawn<F>(&self, task: impl FnOnce(Control) -> F) -> AbortHandle
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let machine = self.state();
+        let task = task(Control {
+            state: Weak::clone(&self.state),
+            capability: self.capability,
+        });
+        let kept_alive = Arc::clone(&machine);
+
+        machine.spawn(Box::pin(async move {
+            task.await;
+            drop(kept_alive);
+        }))
     }
 
     /// The machine's capability `C`, if it was added.

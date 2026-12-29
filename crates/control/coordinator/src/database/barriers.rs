@@ -1,8 +1,8 @@
-use machine::SessionInstance;
 use sqlx::{PgConnection, PgPool, query, query_as, query_scalar};
 
 use crate::BarrierKind;
 use crate::database::{checkpoints, leases, reads};
+use crate::lease::Lease;
 
 /// Raises a new barrier on `session` and returns its number, which is one more
 /// than the session's last barrier.
@@ -21,11 +21,11 @@ pub(crate) async fn raise_barrier(connection: &mut PgConnection, session: i64) -
 
 pub(crate) async fn reach_barrier(
     pool: &PgPool,
-    instance: SessionInstance,
-    fence: i64,
+    lease: Lease,
     reached: i64,
     kind: BarrierKind,
 ) -> bool {
+    let Lease { instance, fence } = lease;
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
     let row: Option<(i64, bool, i64, bool, Option<i64>)> = query_as(
@@ -175,6 +175,7 @@ pub(crate) async fn reach_barrier(
                                  'BarrierRelease',
                                  json_build_object(
                                      'session', $1::BIGINT,
+                                     'barrier', $2::BIGINT,
                                      'frozen', TRUE,
                                      'checkpoint', NULL
                                  )
@@ -182,19 +183,20 @@ pub(crate) async fn reach_barrier(
                          )",
                 )
                 .bind(session)
+                .bind(barrier)
                 .execute(&mut *transaction)
                 .await
                 .expect("Postgres is reachable");
             }
             Some((checkpoint, _, _)) => {
-                notify_barrier_run(&mut transaction, session, Some(checkpoint)).await;
+                notify_barrier_run(&mut transaction, session, barrier, Some(checkpoint)).await;
             }
             None => {
                 let checkpoint = reads::recovery_line(&mut *transaction, session)
                     .await
                     .map(|line| line.id);
 
-                notify_barrier_run(&mut transaction, session, checkpoint).await;
+                notify_barrier_run(&mut transaction, session, barrier, checkpoint).await;
             }
         }
     }
@@ -204,15 +206,11 @@ pub(crate) async fn reach_barrier(
     true
 }
 
-/// Faults the session of `instance`, which can't reach its session's barrier,
-/// with `reason`, as [`leases::revoke_session`] does, if `fence` is still its
-/// active lease's. Returns false if it isn't.
-pub(crate) async fn fail_barrier(
-    pool: &PgPool,
-    instance: SessionInstance,
-    fence: i64,
-    reason: &str,
-) -> bool {
+/// Faults the session of `lease`'s instance, which can't reach its session's
+/// barrier, with `reason`, as [`leases::revoke_session`] does, if `lease` is
+/// still active. Returns false if it isn't.
+pub(crate) async fn fail_barrier(pool: &PgPool, lease: Lease, reason: &str) -> bool {
+    let Lease { instance, fence } = lease;
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
     let row: Option<(i64, bool)> = query_as(
@@ -244,10 +242,15 @@ pub(crate) async fn fail_barrier(
     true
 }
 
-/// Releases `session`'s instances to run on from `checkpoint`, the checkpoint
-/// it runs on from, through
+/// Releases `session`'s instances, which all reached `barrier`, to run on from
+/// `checkpoint`, the checkpoint it runs on from, through
 /// [`super::checkpoints::CheckpointEvent::BarrierRelease`].
-async fn notify_barrier_run(connection: &mut PgConnection, session: i64, checkpoint: Option<i64>) {
+async fn notify_barrier_run(
+    connection: &mut PgConnection,
+    session: i64,
+    barrier: i64,
+    checkpoint: Option<i64>,
+) {
     query(
         "SELECT pg_notify(
              'checkpoint',
@@ -255,13 +258,15 @@ async fn notify_barrier_run(connection: &mut PgConnection, session: i64, checkpo
                  'BarrierRelease',
                  json_build_object(
                      'session', $1::BIGINT,
+                     'barrier', $2::BIGINT,
                      'frozen', FALSE,
-                     'checkpoint', $2::BIGINT
+                     'checkpoint', $3::BIGINT
                  )
              )::TEXT
          )",
     )
     .bind(session)
+    .bind(barrier)
     .bind(checkpoint)
     .execute(connection)
     .await
@@ -276,6 +281,7 @@ mod tests {
 
     use crate::BarrierKind;
     use crate::database::checkpoints::{self, CheckpointEvent};
+    use crate::lease::Lease;
     use testing::TestDatabase;
 
     #[tokio::test]
@@ -323,8 +329,9 @@ mod tests {
 
         // Execution
         let instance = SessionInstance { session, id: 1 };
-        assert!(!super::reach_barrier(&pool, instance, 0, 1, BarrierKind::Start).await);
-        assert!(super::reach_barrier(&pool, instance, 0, 1, BarrierKind::PauseAndSave).await);
+        let lease = Lease { instance, fence: 0 };
+        assert!(!super::reach_barrier(&pool, lease, 1, BarrierKind::Start).await);
+        assert!(super::reach_barrier(&pool, lease, 1, BarrierKind::PauseAndSave).await);
         let released = events.next().await;
 
         // Checks
@@ -332,6 +339,7 @@ mod tests {
             released,
             Some(CheckpointEvent::BarrierRelease {
                 session,
+                barrier: 1,
                 frozen: false,
                 checkpoint: Some(checkpoint),
             })
