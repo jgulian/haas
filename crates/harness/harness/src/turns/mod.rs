@@ -15,18 +15,13 @@ use machine::VmStateChange;
 /// booted for a steer, and shut down when the turn ends.
 ///
 /// It's plain data that the capability running the agent saves. The capability
-/// tells it each event through one of its methods, which gives the effects the
-/// capability then makes, in order.
+/// tells it each event through one of its methods, which gives the effects, if
+/// it has any, that the capability then makes, in order.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Turns {
     phase: TurnPhase,
     /// The last of the session's requests read, or 0 before the first.
     cursor: i64,
-    /// Whether a checkpoint requested here is outstanding: from the request
-    /// until the next checkpoint completes. One request is made at a time,
-    /// since [`machine::Machine::run`] forwards only the first request of a
-    /// run.
-    checkpoint_requested: bool,
 }
 
 /// Where the agent's turn is, and so its VM.
@@ -40,10 +35,10 @@ enum TurnPhase {
     Booting { steer: String },
     /// The VM is on, and the agent is in a turn.
     Running,
-    /// The agent's turn ended, and the VM is on until a completed checkpoint
-    /// holds it shut down. `requested` once the checkpoint that shuts it
-    /// down was requested, which waits for an outstanding checkpoint first.
-    ShuttingDown { requested: bool },
+    /// The agent's turn ended and the checkpoint that shuts the VM down was
+    /// requested. The VM is on until a completed checkpoint holds it shut
+    /// down.
+    ShuttingDown,
 }
 
 /// What the capability running the agent does for an event.
@@ -64,7 +59,7 @@ impl Turns {
     pub fn reading_after(&self) -> Option<i64> {
         match self.phase {
             TurnPhase::Shutdown | TurnPhase::Running => Some(self.cursor),
-            TurnPhase::Booting { .. } | TurnPhase::ShuttingDown { .. } => None,
+            TurnPhase::Booting { .. } | TurnPhase::ShuttingDown => None,
         }
     }
 
@@ -85,14 +80,10 @@ impl Turns {
 
         match (&self.phase, request.message) {
             (TurnPhase::Shutdown, UserMessage::Steer { text }) => {
-                assert!(
-                    !self.checkpoint_requested,
-                    "A shut down agent has no checkpoint request outstanding"
-                );
                 self.phase = TurnPhase::Booting { steer: text };
 
                 vec![
-                    self.request_checkpoint(VmStateChange::Boot),
+                    TurnEffect::RequestCheckpoint(VmStateChange::Boot),
                     TurnEffect::TellWorkspace(TurnEvent::Started),
                 ]
             }
@@ -100,8 +91,8 @@ impl Turns {
             (TurnPhase::Running, message) => {
                 let steer = matches!(message, UserMessage::Steer { .. });
                 let mut effects = vec![TurnEffect::GiveAgent(message)];
-                if steer && !self.checkpoint_requested {
-                    effects.push(self.request_checkpoint(VmStateChange::None));
+                if steer {
+                    effects.push(TurnEffect::RequestCheckpoint(VmStateChange::None));
                 }
 
                 effects
@@ -131,62 +122,29 @@ impl Turns {
     }
 
     /// The agent has no turn running any more, whether it finished or was
-    /// interrupted. The VM is shut down: the checkpoint is requested now, or
-    /// once an outstanding one completes.
+    /// interrupted. The VM is shut down in a checkpoint, and the workspace is
+    /// told.
     pub fn on_turn_ended(&mut self) -> Vec<TurnEffect> {
         assert!(
             matches!(self.phase, TurnPhase::Running),
             "A turn ends only while running, not while {:?}",
             self.phase
         );
-        if self.checkpoint_requested {
-            self.phase = TurnPhase::ShuttingDown { requested: false };
+        self.phase = TurnPhase::ShuttingDown;
 
-            return Vec::new();
-        }
-
-        self.request_shutdown(false)
+        vec![
+            TurnEffect::RequestCheckpoint(VmStateChange::Shutdown),
+            TurnEffect::TellWorkspace(TurnEvent::Ended),
+        ]
     }
 
     /// Any checkpoint committed, not only one requested here, and it holds the
-    /// VM shut down if `vm_shut_down`. A shutting down agent is shut down once
-    /// a checkpoint holds the VM shut down. Otherwise a boot or shutdown it
-    /// waits for that the checkpoint didn't make is requested again, since its
-    /// request may be gone: a restored agent's went with the machine it was
-    /// made on, and the machine forwards only the first request of a run.
-    pub fn on_checkpoint_complete(&mut self, vm_shut_down: bool) -> Vec<TurnEffect> {
-        self.checkpoint_requested = false;
-        match self.phase {
-            TurnPhase::Booting { .. } if vm_shut_down => {
-                vec![self.request_checkpoint(VmStateChange::Boot)]
-            }
-            TurnPhase::ShuttingDown { .. } if vm_shut_down => {
-                self.phase = TurnPhase::Shutdown;
-
-                Vec::new()
-            }
-            TurnPhase::ShuttingDown { requested } => self.request_shutdown(requested),
-            TurnPhase::Shutdown | TurnPhase::Booting { .. } | TurnPhase::Running => Vec::new(),
+    /// VM shut down if `vm_shut_down`. That's when a shutting down agent is
+    /// shut down. The boot or shutdown an agent waits for isn't requested
+    /// again, since [`machine::Control::request_checkpoint`] loses none.
+    pub fn on_checkpoint_complete(&mut self, vm_shut_down: bool) {
+        if matches!(self.phase, TurnPhase::ShuttingDown) && vm_shut_down {
+            self.phase = TurnPhase::Shutdown;
         }
-    }
-
-    /// Requests the checkpoint that shuts the VM down, and tells the workspace
-    /// the turn ended unless it was `requested` before.
-    fn request_shutdown(&mut self, requested: bool) -> Vec<TurnEffect> {
-        self.phase = TurnPhase::ShuttingDown { requested: true };
-        let mut effects = vec![self.request_checkpoint(VmStateChange::Shutdown)];
-        if !requested {
-            effects.push(TurnEffect::TellWorkspace(TurnEvent::Ended));
-        }
-
-        effects
-    }
-
-    /// Requests a checkpoint that makes `change`, which is outstanding until
-    /// the next checkpoint completes.
-    fn request_checkpoint(&mut self, change: VmStateChange) -> TurnEffect {
-        self.checkpoint_requested = true;
-
-        TurnEffect::RequestCheckpoint(change)
     }
 }

@@ -46,8 +46,8 @@ stateDiagram-v2
 - **Running:** the VM is on and the agent is in a turn.
 - **ShuttingDown:** the turn ended, and no completed checkpoint holds the VM shut down yet.
 
-`Turns` makes one checkpoint request at a time, since `Machine::run` forwards only the first
-request of a run: a request is outstanding until the next checkpoint completes.
+`Turns` makes each request once. `Control::request_checkpoint` loses none, also across a restore,
+and makes the changes it's asked for in order, one to a checkpoint.
 
 ## Action Table
 
@@ -58,14 +58,14 @@ request of a run: a request is outstanding until the next checkpoint completes.
 | `Shutdown` | Agent ready | X | X | Something else booted the VM, as a test does. |
 | `Shutdown` | Checkpoint complete | X | X | |
 | `Booting` | Any request | X | X | Not read. It waits in the database. |
-| `Booting` | Checkpoint complete | X | If the VM is off, request a checkpoint with `Boot` again | The request is gone after a restore, or was dropped by the machine. |
+| `Booting` | Checkpoint complete | X | X | |
 | `Booting` | Agent ready | Become `Running` | Give the agent the steer | |
-| `Running` | Read `Steer` | Move the cursor | Give the agent the steer, then request a checkpoint unless one is outstanding | The steer joins the running turn. An outstanding checkpoint records it too. |
+| `Running` | Read `Steer` | Move the cursor | Give the agent the steer, then request a checkpoint | The steer joins the running turn. |
 | `Running` | Read `Interrupt` | Move the cursor | Give the agent the interrupt | The state changes only when the turn ends. |
 | `Running` | Checkpoint complete | X | X | |
-| `Running` | Turn ended | Become `ShuttingDown` | Request a checkpoint with `Shutdown` and tell the workspace `Ended`, now or once the outstanding checkpoint completes | Same path for a turn that finished and a turn that was interrupted. |
+| `Running` | Turn ended | Become `ShuttingDown` | Request a checkpoint with `Shutdown` and tell the workspace `Ended` | Same path for a turn that finished and a turn that was interrupted. |
 | `ShuttingDown` | Any request | X | X | Not read. It waits in the database. |
-| `ShuttingDown` | Checkpoint complete | Become `Shutdown` if the VM is off | If the VM is on, request a checkpoint with `Shutdown`, telling the workspace `Ended` if that is the first request | Any completed checkpoint comes here, so only one that holds the VM shut down ends the shutdown. |
+| `ShuttingDown` | Checkpoint complete | Become `Shutdown` if the VM is off | X | Any completed checkpoint comes here, so only one that holds the VM shut down ends the shutdown. |
 
 The workspace is the exec server on another instance, which boots and shuts down its own VM with
 these messages.
@@ -105,17 +105,10 @@ entries of a checkpoint that was started and never committed.
 
 ## Open Questions
 
-1. **Which state change a checkpoint applied.** A capability cannot see whether its request was
-   applied, still waits in the machine's queue, or was dropped (the machine discards a run's later
-   requests, and the instance drops a forwarded one when a pause wins). `Turns` is told the VM's
-   state when a checkpoint completes instead, and requests again a boot or shutdown the checkpoint
-   did not make. If the first request was still waiting, the next run forwards it and discards the
-   second, unless that run is paused before it takes the second too: then the second is applied a
-   checkpoint later, after the state moved on.
-2. **A frozen checkpoint's history.** A capability hears of a completed checkpoint at its next
+1. **A frozen checkpoint's history.** A capability hears of a completed checkpoint at its next
    `Run`. A frozen checkpoint has no next `Run`, so its history is not committed until the session
    is unfrozen. Likewise, a restored session shows its old history, or none, until it is unfrozen.
-3. **Requests after a restore.** Every request after the restored cursor is read again, including
+2. **Requests after a restore.** Every request after the restored cursor is read again, including
    one a later checkpoint of the session already answered. That is right for a lost lease. For a
    restore, they could be skipped, using the `checkpoint` column `send_message_requests` already
    has.

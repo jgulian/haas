@@ -30,7 +30,6 @@ tokio-tungstenite.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-checkpoint_queue.workspace = true
 firecracker.workspace = true
 file_store.workspace = true
 machine = { workspace = true, features = ["testing"] }

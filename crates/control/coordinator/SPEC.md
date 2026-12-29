@@ -16,7 +16,8 @@
   - `register_worker(pool, file_store, WorkerConfig)`
 - **Instance -> Coordinator (`InstanceHandle` + command replies):**
   - `request_checkpoint(frozen, fault)`
-  - `send(CapabilityMessage)`
+  - `send(CapabilityMessage)` (to the tunnel to the instance it's to)
+  - `checkpoint_tunnels(checkpoint_root, file_store)` (before the reply to `PauseAndSave`)
   - `barrier_reached(barrier, kind: BarrierKind)` (reply after `Start` or `PauseAndSave`)
   - `barrier_failed(reason)` (reply after `Start` or `PauseAndSave`)
 
@@ -29,7 +30,7 @@
   - `PauseAndSave { instance, checkpoint_root, barrier }`
   - `Stop { instance }`
 - **Coordinator -> Instance (`InstanceHandle::receive`):**
-  - Incoming `CapabilityMessage` (forwarded from peer tunnels)
+  - Incoming `CapabilityMessage` (from the tunnels to the session's other instances)
 
 Everything else — Postgres `NOTIFY`s, lease expiry/renewal timers, barriers, and worker-to-worker QUIC tunnels — stays internal to `coordinator`.
 
@@ -110,7 +111,8 @@ stateDiagram-v2
 | `delete_instance(session, instance)` | Session is Frozen | API request fails | Delete instance from session | X | |
 | `register_worker(config)` | Address is not used by another worker | Panic | Add worker to workers table | Spawn the worker's lease renewal task (see `renew_lease`) | |
 | `request_checkpoint(frozen, fault)` | Instance holds an active lease; session's start barrier is complete | No active lease: relinquish instance. Start barrier incomplete: the request is dropped (**Draft, open:** the instance gets no reply, so its guest may wait forever) | Mark a checkpoint requested in the database; if one is already requested / in progress, overwrite `frozen` | Send checkpoint signal | `fault` is only set if it is a fault. |
-| `send(CapabilityMessage)` | Instance holds an active lease | Relinquish instance | Open/cache peer tunnel if not already open | Send message over peer tunnel to target's `receive` | |
+| `send(CapabilityMessage)` | The session has the target instance | The message is dropped | X | Send message over peer tunnel to target's `receive` | A lease's tunnels are opened when it's taken, from the checkpoint the session runs on from if it has one. The lease isn't checked, since a tunnel only joins leases of one start. |
+| `checkpoint_tunnels(checkpoint_root, file_store)` | Every other instance of the session does it too | Fault: `barrier_failed` | X | Put the instance's ends of its tunnels in the file store | Waits for the other end's mark on each tunnel, so a message on its way is in one end's save. |
 | `barrier_reached(barrier, kind)` | Instance holds an active lease and requested barrier number and kind match the active barrier | Relinquish instance | Bump barrier reached count; if final reached, mark barrier complete (commit checkpoint if checkpoint barrier; mark session `Frozen` if frozen) | If barrier is complete: if frozen, stop/end leases; otherwise send `Run` to each lease holder with `checkpoint`: the checkpoint just committed, or for a `Start` barrier the checkpoint the session runs on from, which the instances started from (`None` if the session has none) | `kind` identifies the completed command, `Start` or `PauseAndSave`. `barrier` is the number the command carried; a lease holder's reply always names the session's current barrier (debug assert), since only one barrier is alive at a time. A frozen checkpoint has no `Run`; its capabilities hear about it from the first `Run` after the session is unfrozen, whose `Start` barrier names it. |
 | `barrier_failed(reason)` (reply after `Start` or `PauseAndSave`) | Instance holds an active lease | Relinquish instance | Abandon the `Taking` checkpoint if there is one; barrier becomes inactive; session becomes Faulted (`Frozen` with `reason`) | Revoke every lease of the session (`Stop`) | Lets an instance that cannot start or cannot save say so, so a fault never waits on the faulted instance reaching the barrier. The session freezes at its previous committed checkpoint. |
 

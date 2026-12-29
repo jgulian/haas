@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -7,10 +6,9 @@ use std::time::Duration;
 use checkpoint_queue::CheckpointedSender;
 use clap::Args;
 use file_store::FileStore;
-use futures_util::stream::FuturesUnordered;
 use futures_util::{Stream, StreamExt};
 use instance_config::InstanceConfig;
-use machine::{CapabilityMessage, SessionInstance};
+use machine::SessionInstance;
 use quinn::rustls::pki_types::pem::{self, PemObject};
 use quinn::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sqlx::PgPool;
@@ -18,13 +16,12 @@ use sqlx::postgres::PgListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time;
-use tunnel::Tunnel;
 use tunnel::manager::TunnelManager;
 
 use crate::database::checkpoints::CheckpointEvent;
 use crate::database::leases::EndReason;
 use crate::database::{barriers, checkpoints, leases, reads, workers};
-use crate::instance_handle::{InstanceEvent, InstanceHandle};
+use crate::instance_handle::{self, InstanceEvent, InstanceHandle};
 
 /// What a worker offers: the instances it runs at once, and how its tunnels to
 /// other workers listen and prove who they are. Its fields are also a worker's
@@ -124,11 +121,6 @@ pub async fn register_worker<F: FileStore + 'static>(
 /// cleared before it stays.
 const LEASE_RENEWAL_PERIOD: Duration = Duration::from_secs(60);
 
-struct LeasedInstance {
-    fence: i64,
-    to_instance: CheckpointedSender<CapabilityMessage>,
-}
-
 async fn run_worker(
     pool: PgPool,
     file_store: Arc<impl FileStore>,
@@ -144,15 +136,15 @@ async fn run_worker(
     let mut unused_checkpoints = checkpoints::listen_for_unused_checkpoints(&pool).await;
     let (events_sender, mut events) = checkpoint_queue::channel();
     let events_sender = Arc::new(StdMutex::new(events_sender));
+    // The fence of the lease the worker holds on each instance.
     let mut instances = HashMap::new();
-    let mut tunnel_cache = HashMap::new();
     let mut lease_renewals = time::interval(LEASE_RENEWAL_PERIOD);
 
     if !take_free_leases(
         &pool,
+        &*file_store,
         worker,
         &tunnels,
-        &mut tunnel_cache,
         &commands,
         &events_sender,
         &mut instances,
@@ -168,9 +160,9 @@ async fn run_worker(
                     free_lease.expect("Postgres is reachable");
                     if !take_free_leases(
             &pool,
+            &*file_store,
             worker,
             &tunnels,
-            &mut tunnel_cache,
             &commands,
             &events_sender,
             &mut instances,
@@ -187,7 +179,6 @@ async fn run_worker(
                     if !handle_checkpoint_event(
                         checkpoint_event,
                         &mut instances,
-                        &mut tunnel_cache,
                         &commands,
                     ).await {
                         return;
@@ -197,21 +188,14 @@ async fn run_worker(
                     if !handle_instance_event(
                         event,
                         &pool,
-                        &tunnels,
                         &mut instances,
-                        &mut tunnel_cache,
                         &commands,
                     ).await {
                         return;
                     }
                 }
-                (instance, message) = receive(&mut tunnel_cache) => {
-                    if let Some(leased) = instances.get_mut(&instance) {
-                        leased.to_instance.send(message);
-                    }
-                }
                 _ = lease_renewals.tick() => {
-                    if !renew_leases(&pool, &mut instances, &mut tunnel_cache, &commands).await {
+                    if !renew_leases(&pool, &mut instances, &commands).await {
                         return;
                     }
                 }
@@ -222,8 +206,7 @@ async fn run_worker(
 
 async fn handle_checkpoint_event(
     event: CheckpointEvent,
-    instances: &mut HashMap<SessionInstance, LeasedInstance>,
-    tunnel_cache: &mut HashMap<(SessionInstance, usize), Tunnel>,
+    instances: &mut HashMap<SessionInstance, i64>,
     commands: &mpsc::Sender<InstanceCommand>,
 ) -> bool {
     let session = event.session();
@@ -256,14 +239,14 @@ async fn handle_checkpoint_event(
         }
         CheckpointEvent::Revoked { .. } => {
             for instance in session_instances {
-                if !relinquish_instance(instance, instances, tunnel_cache, commands).await {
+                if !relinquish_instance(instance, instances, commands).await {
                     return false;
                 }
             }
         }
         CheckpointEvent::BarrierRelease { frozen: true, .. } => {
             for instance in session_instances {
-                if !relinquish_instance(instance, instances, tunnel_cache, commands).await {
+                if !relinquish_instance(instance, instances, commands).await {
                     return false;
                 }
             }
@@ -294,9 +277,7 @@ async fn handle_checkpoint_event(
 async fn handle_instance_event(
     event: InstanceEvent,
     pool: &PgPool,
-    tunnels: &TunnelManager,
-    instances: &mut HashMap<SessionInstance, LeasedInstance>,
-    tunnel_cache: &mut HashMap<(SessionInstance, usize), Tunnel>,
+    instances: &mut HashMap<SessionInstance, i64>,
     commands: &mpsc::Sender<InstanceCommand>,
 ) -> bool {
     match event {
@@ -318,21 +299,8 @@ async fn handle_instance_event(
             )
             .await;
             if requested.is_none() {
-                return relinquish_instance(instance, instances, tunnel_cache, commands).await;
+                return relinquish_instance(instance, instances, commands).await;
             }
-        }
-        InstanceEvent::Send {
-            instance,
-            fence,
-            message,
-        } => {
-            if !holds_lease(instances, instance, fence) {
-                return true;
-            }
-            if !leases::has_active_lease(pool, instance, fence).await {
-                return relinquish_instance(instance, instances, tunnel_cache, commands).await;
-            }
-            send(pool, tunnels, tunnel_cache, instance, message).await;
         }
         InstanceEvent::BarrierReached {
             instance,
@@ -345,7 +313,7 @@ async fn handle_instance_event(
             }
             if !barriers::reach_barrier(pool, instance, fence, barrier, kind).await {
                 leases::end_lease(pool, instance, fence, &EndReason::Lost).await;
-                return relinquish_instance(instance, instances, tunnel_cache, commands).await;
+                return relinquish_instance(instance, instances, commands).await;
             }
         }
         InstanceEvent::BarrierFailed {
@@ -357,7 +325,7 @@ async fn handle_instance_event(
                 return true;
             }
             if !barriers::fail_barrier(pool, instance, fence, &reason).await {
-                return relinquish_instance(instance, instances, tunnel_cache, commands).await;
+                return relinquish_instance(instance, instances, commands).await;
             }
         }
     }
@@ -370,18 +338,17 @@ async fn handle_instance_event(
 /// false once the instances' commands can't be sent.
 async fn renew_leases(
     pool: &PgPool,
-    instances: &mut HashMap<SessionInstance, LeasedInstance>,
-    tunnel_cache: &mut HashMap<(SessionInstance, usize), Tunnel>,
+    instances: &mut HashMap<SessionInstance, i64>,
     commands: &mpsc::Sender<InstanceCommand>,
 ) -> bool {
     let held: Vec<(SessionInstance, i64)> = instances
         .iter()
-        .map(|(&instance, leased)| (instance, leased.fence))
+        .map(|(&instance, &fence)| (instance, fence))
         .collect();
 
     for (instance, fence) in held {
         let renewed = leases::renew_lease(pool, instance, fence).await;
-        if !renewed && !relinquish_instance(instance, instances, tunnel_cache, commands).await {
+        if !renewed && !relinquish_instance(instance, instances, commands).await {
             return false;
         }
     }
@@ -391,23 +358,19 @@ async fn renew_leases(
 
 /// Whether `instances` holds the lease on `instance` whose fence is `fence`.
 fn holds_lease(
-    instances: &HashMap<SessionInstance, LeasedInstance>,
+    instances: &HashMap<SessionInstance, i64>,
     instance: SessionInstance,
     fence: i64,
 ) -> bool {
-    instances
-        .get(&instance)
-        .is_some_and(|leased| leased.fence == fence)
+    instances.get(&instance) == Some(&fence)
 }
 
 async fn relinquish_instance(
     instance: SessionInstance,
-    instances: &mut HashMap<SessionInstance, LeasedInstance>,
-    tunnel_cache: &mut HashMap<(SessionInstance, usize), Tunnel>,
+    instances: &mut HashMap<SessionInstance, i64>,
     commands: &mpsc::Sender<InstanceCommand>,
 ) -> bool {
     instances.remove(&instance);
-    tunnel_cache.retain(|&(local, _), _| local != instance);
 
     commands
         .send(InstanceCommand::Stop { instance })
@@ -415,87 +378,27 @@ async fn relinquish_instance(
         .is_ok()
 }
 
-fn tunnel_name(session: i64, a: usize, b: usize) -> String {
+/// The name of the tunnel between the instances `a` and `b` of `session`, for
+/// the leases taken at `barrier`. Leases of a later start open their own, so an
+/// instance that's still stopping never shares one with them.
+fn tunnel_name(session: i64, barrier: i64, a: usize, b: usize) -> String {
     let (first, second) = if a <= b { (a, b) } else { (b, a) };
 
-    format!("{session}/{first}-{second}")
-}
-
-/// `instance`'s end of its tunnel to the instance `other_instance` names in
-/// its session, opened unless `tunnel_cache` holds it.
-async fn get_or_open_tunnel<'a>(
-    pool: &PgPool,
-    tunnels: &TunnelManager,
-    tunnel_cache: &'a mut HashMap<(SessionInstance, usize), Tunnel>,
-    instance: SessionInstance,
-    other_instance: usize,
-) -> &'a mut Tunnel {
-    let key = (instance, other_instance);
-    if !tunnel_cache.contains_key(&key) {
-        let name = tunnel_name(instance.session, instance.id, other_instance);
-        let tunnel = tunnels
-            .open_tunnel(pool, instance.id as i64, &name, None)
-            .await
-            .expect("Each pair of instances opens one tunnel");
-        tunnel_cache.insert(key, tunnel);
-    }
-
-    tunnel_cache
-        .get_mut(&key)
-        .expect("Tunnel was just inserted")
-}
-
-async fn send(
-    pool: &PgPool,
-    tunnels: &TunnelManager,
-    tunnel_cache: &mut HashMap<(SessionInstance, usize), Tunnel>,
-    instance: SessionInstance,
-    message: CapabilityMessage,
-) {
-    let other_instance = message.to.machine;
-    let tunnel = get_or_open_tunnel(pool, tunnels, tunnel_cache, instance, other_instance).await;
-    let value = rmpv::ext::to_value(message).expect("CapabilityMessage serializes to msgpack");
-    tunnel.to_other_end.send(value);
-}
-
-async fn receive(
-    tunnel_cache: &mut HashMap<(SessionInstance, usize), Tunnel>,
-) -> (SessionInstance, CapabilityMessage) {
-    if tunnel_cache.is_empty() {
-        return pending().await;
-    }
-
-    let mut receives: FuturesUnordered<_> = tunnel_cache
-        .iter_mut()
-        .map(|(&(instance, _), tunnel)| async move {
-            let value = tunnel.from_other_end.receive().await?;
-            let message =
-                rmpv::ext::from_value(value).expect("A tunnel carries CapabilityMessage values");
-
-            Some((instance, message))
-        })
-        .collect();
-
-    while let Some(received) = receives.next().await {
-        if let Some(received) = received {
-            return received;
-        }
-    }
-
-    pending().await
+    format!("{session}/{barrier}/{first}-{second}")
 }
 
 /// Takes every free lease for `worker` and starts its instance. Each instance's
-/// end of its tunnel to every other instance of its session is opened here, so
-/// an instance that never sends first still receives what the others send it.
+/// end of its tunnel to every other instance of its session is opened here,
+/// from the checkpoint in `file_store` its session runs on from, if it has one.
+/// An instance whose saved tunnels can't be fetched faults its session.
 async fn take_free_leases(
     pool: &PgPool,
+    file_store: &impl FileStore,
     worker: i64,
     tunnels: &TunnelManager,
-    tunnel_cache: &mut HashMap<(SessionInstance, usize), Tunnel>,
     commands: &mpsc::Sender<InstanceCommand>,
     events: &Arc<StdMutex<CheckpointedSender<InstanceEvent>>>,
-    instances: &mut HashMap<SessionInstance, LeasedInstance>,
+    instances: &mut HashMap<SessionInstance, i64>,
 ) -> bool {
     while let Some(taken) = leases::take_lease(pool, worker).await {
         let instance = taken.instance;
@@ -508,31 +411,47 @@ async fn take_free_leases(
                     instance.id as i64,
                 )
             });
+        let mut saved_tunnels = match &checkpoint_root {
+            Some(checkpoint_root) => {
+                match instance_handle::fetch_saved_tunnels(checkpoint_root, file_store).await {
+                    Ok(saved_tunnels) => saved_tunnels,
+                    Err(fault) => {
+                        barriers::fail_barrier(pool, instance, taken.fence, &format!("{fault:?}"))
+                            .await;
+                        continue;
+                    }
+                }
+            }
+            None => HashMap::new(),
+        };
+        let mut instance_tunnels = HashMap::new();
         for other_instance in
             reads::other_instances(pool, instance.session, instance.id as i64).await
         {
-            get_or_open_tunnel(
-                pool,
-                tunnels,
-                tunnel_cache,
-                instance,
-                other_instance as usize,
-            )
-            .await;
+            let other_instance = other_instance as usize;
+            let name = tunnel_name(instance.session, taken.barrier, instance.id, other_instance);
+            let tunnel = tunnels
+                .open_tunnel(
+                    pool,
+                    instance.id as i64,
+                    &name,
+                    saved_tunnels.remove(&other_instance),
+                )
+                .await
+                .expect("Each pair of instances opens one tunnel");
+            instance_tunnels.insert(other_instance, tunnel);
         }
-        let (to_instance, incoming) = checkpoint_queue::channel();
-        instances.insert(
-            instance,
-            LeasedInstance {
-                fence: taken.fence,
-                to_instance,
-            },
-        );
+        instances.insert(instance, taken.fence);
         let command = InstanceCommand::Start {
             instance,
             config,
             checkpoint_root,
-            handle: InstanceHandle::new(instance, taken.fence, Arc::clone(events), incoming),
+            handle: InstanceHandle::new(
+                instance,
+                taken.fence,
+                Arc::clone(events),
+                instance_tunnels,
+            ),
             barrier: taken.barrier,
         };
         if commands.send(command).await.is_err() {
@@ -570,4 +489,146 @@ pub enum InstanceCommand {
     Stop {
         instance: SessionInstance,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::num::{NonZeroU16, NonZeroU32};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use file_store::local::LocalFileStore;
+    use futures_util::future::join_all;
+    use instance_config::VmConfig;
+    use machine::{CapabilityAddress, CapabilityMessage, Coordinator};
+    use rmpv::Value;
+    use sqlx::PgPool;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    use super::{InstanceCommand, WorkerConfig};
+    use crate::{BarrierKind, CoordinatorClient, InstanceHandle};
+    use testing::TestDatabase;
+
+    /// Starts both instances of the session just unfrozen, and gives their
+    /// handles in the order of their IDs once they're to run.
+    async fn start_both(
+        commands: &mut mpsc::Receiver<InstanceCommand>,
+    ) -> (InstanceHandle, InstanceHandle) {
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let Some(InstanceCommand::Start {
+                handle, barrier, ..
+            }) = commands.recv().await
+            else {
+                panic!("Both instances are started first");
+            };
+            handle.barrier_reached(barrier, BarrierKind::Start);
+            handles.push(handle);
+        }
+        for _ in 0..2 {
+            let command = commands.recv().await;
+            assert!(matches!(command, Some(InstanceCommand::Run { .. })));
+        }
+        let second = handles.pop().unwrap();
+
+        (handles.pop().unwrap(), second)
+    }
+
+    /// Saves the tunnels of both instances, given in the order of their IDs, into
+    /// the checkpoint they're told to save into, and has them reach its barrier.
+    async fn save_both(
+        commands: &mut mpsc::Receiver<InstanceCommand>,
+        first: &mut InstanceHandle,
+        second: &mut InstanceHandle,
+        file_store: &LocalFileStore,
+    ) {
+        let mut saves = BTreeMap::new();
+        for _ in 0..2 {
+            let Some(InstanceCommand::PauseAndSave {
+                instance,
+                checkpoint_root,
+                barrier,
+            }) = commands.recv().await
+            else {
+                panic!("Both instances are told to save");
+            };
+            saves.insert(instance.id, (checkpoint_root, barrier));
+        }
+
+        let saving = saves.values().zip([first, second]);
+        join_all(saving.map(async |((checkpoint_root, barrier), handle)| {
+            handle
+                .checkpoint_tunnels(checkpoint_root, file_store)
+                .await
+                .unwrap();
+            handle.barrier_reached(*barrier, BarrierKind::PauseAndSave);
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_message_on_its_way_at_a_checkpoint_is_received_after_a_restore() {
+        // Setup
+        let test_database = TestDatabase::create().await;
+        let pool = PgPool::connect_with(test_database.connect_options.clone())
+            .await
+            .unwrap();
+        let (certificate, key) = testing::tunnel_certificate();
+        let scratch = testing::scratch();
+        let file_store = Arc::new(LocalFileStore::open(scratch.path().join("file-store")));
+        let config = WorkerConfig {
+            firecracker_memory_gb: 0,
+            firecracker_cpus: 0,
+            qemu_memory_gb: 2,
+            qemu_cpus: 2,
+            address: None,
+            certificate,
+            key: key.into(),
+        };
+        let (mut commands, _worker) =
+            super::register_worker(&pool, Arc::clone(&file_store), config).await;
+        let client = CoordinatorClient::new(pool).await;
+        let session = client.create_session().await;
+        let vm = VmConfig::Qemu {
+            image: PathBuf::from("/images/alpine"),
+            resources: qemu::Resources {
+                cpus: NonZeroU16::MIN,
+                memory_mib: NonZeroU32::new(1024).unwrap(),
+                disk_gib: NonZeroU32::MIN,
+            },
+            upload: None,
+        };
+        let sender = client.add_instance(session, vm.clone()).await.unwrap();
+        let receiver = client.add_instance(session, vm).await.unwrap();
+        let address = |machine| CapabilityAddress {
+            machine,
+            name: "test".to_owned(),
+        };
+        let message = CapabilityMessage {
+            from: address(sender as usize),
+            to: address(receiver as usize),
+            value: Value::from("hello"),
+        };
+
+        // Execution
+        client.unfreeze_session(session).await.unwrap();
+        let (mut first, mut second) = start_both(&mut commands).await;
+        first.send(message.clone());
+        client.checkpoint_session(session, true).await.unwrap();
+        save_both(&mut commands, &mut first, &mut second, &file_store).await;
+        for _ in 0..2 {
+            let command = commands.recv().await;
+            assert!(matches!(command, Some(InstanceCommand::Stop { .. })));
+        }
+
+        client.unfreeze_session(session).await.unwrap();
+        let (_first, mut second) = start_both(&mut commands).await;
+        let received = timeout(Duration::from_secs(5), second.receive()).await;
+
+        // Checks
+        assert_eq!(received, Ok(message));
+    }
 }

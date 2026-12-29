@@ -91,7 +91,7 @@ async fn run_instance<F: FileStore>(
     session_instance: SessionInstance,
     config: InstanceConfig,
     checkpoint_root: Option<String>,
-    handle: InstanceHandle,
+    mut handle: InstanceHandle,
     barrier: i64,
     file_store: Arc<F>,
     mut commands: mpsc::UnboundedReceiver<InstanceMessage>,
@@ -116,7 +116,7 @@ async fn run_instance<F: FileStore>(
         match command {
             InstanceCommand::Run { checkpoint, .. } => {
                 let stop = stop.expect("Run command carries a stop receiver");
-                if let Err(fault) = instance.run(&handle, checkpoint, stop).await {
+                if let Err(fault) = instance.run(&mut handle, checkpoint, stop).await {
                     warn!("Instance {session_instance:?} faulted while running: {fault:?}");
                     handle.request_checkpoint(true, Some(format!("{fault:?}")));
                 }
@@ -126,10 +126,19 @@ async fn run_instance<F: FileStore>(
                 barrier,
                 ..
             } => {
-                match instance
+                let saved = match instance
                     .checkpoint_and_pause(&checkpoint_root, &*file_store)
                     .await
                 {
+                    Ok(()) => tokio::select! {
+                        saved = handle.checkpoint_tunnels(&checkpoint_root, &*file_store) => saved,
+                        // No command comes before the barrier is reached, so the
+                        // instance is stopped, and the others may never save.
+                        None = commands.recv() => return,
+                    },
+                    Err(fault) => Err(fault),
+                };
+                match saved {
                     Ok(()) => handle.barrier_reached(barrier, BarrierKind::PauseAndSave),
                     Err(fault) => {
                         warn!("Instance {session_instance:?} can't be saved: {fault:?}");

@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use async_trait::async_trait;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, OwnedMutexGuard, mpsc};
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
 use crate::Capability;
+use crate::checkpoint_requests::{CheckpointRequest, CheckpointRequests};
 use crate::machine::MachineState;
 use checkpoint_queue::CheckpointedSender;
 use domain::network::GuestNetwork;
@@ -54,14 +55,14 @@ pub(crate) trait MachineControl: Send + Sync {
     fn drive(&self) -> Option<DriveGuard>;
 }
 
-/// Owns a [`MachineState`] mutex alongside the synchronous senders used by
+/// Owns a [`MachineState`] mutex alongside the synchronous state used by
 /// [`Control`] so [`Control`] can hold a [`Weak`] reference without mentioning
 /// `D`, creating a reference cycle, or contending with async VM calls on
 /// [`MachineState`].
 pub(crate) struct MachineStateHandle<D: Domain> {
     pub(crate) instance: SessionInstance,
     pub(crate) state: Arc<Mutex<MachineState<D>>>,
-    pub(crate) checkpoint_requests_sender: mpsc::UnboundedSender<CheckpointRequest>,
+    pub(crate) checkpoint_requests: watch::Sender<CheckpointRequests>,
     /// The worker's end of the guest's network card, while the VM runs.
     pub(crate) network: StdMutex<Option<Arc<GuestNetwork>>>,
     pub(crate) outgoing_capability_messages_sender: StdMutex<CheckpointedSender<CapabilityMessage>>,
@@ -74,10 +75,12 @@ impl<D: Domain> MachineControl for MachineStateHandle<D> {
     }
 
     fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange) {
-        let _ = self.checkpoint_requests_sender.send(CheckpointRequest {
+        let request = CheckpointRequest {
             frozen,
             state_change,
-        });
+        };
+        self.checkpoint_requests
+            .send_modify(|requests| requests.add(request));
     }
 
     fn send_message(&self, capability: &'static str, to: CapabilityAddress, value: Value) {
@@ -165,6 +168,10 @@ impl Control {
         self.state().instance()
     }
 
+    /// Requests a checkpoint, frozen or not, that makes `state_change` to the
+    /// VM. The changes requested are all made, in order, one to a checkpoint,
+    /// whoever requested the checkpoint. A request that's still waiting at a
+    /// checkpoint is in its save.
     pub fn request_checkpoint(&self, frozen: bool, state_change: VmStateChange) {
         self.state().request_checkpoint(frozen, state_change);
     }
@@ -215,12 +222,6 @@ pub enum VmStateChange {
     Boot,
     Shutdown,
     ForceShutdown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckpointRequest {
-    pub frozen: bool,
-    pub state_change: VmStateChange,
 }
 
 /// An instance of a session. Its `id` is unique only within its session,

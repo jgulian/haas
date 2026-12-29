@@ -33,7 +33,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-checkpoint_queue.workspace = true
 file_store.workspace = true
 firecracker.workspace = true
 machine = { workspace = true, features = ["testing"] }

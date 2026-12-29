@@ -1,5 +1,6 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -10,14 +11,14 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 use super::messages::ThreadReadResponse;
 use super::{AppServer, AppServerConfig};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm, Resources};
 use harness::UserMessage;
-use machine::{CapabilityEvent, CheckpointRequest, Machine, SessionInstance, VmStateChange};
+use machine::{CapabilityEvent, Machine, SessionInstance, TestingCoordinator, VmStateChange};
 use network_relay::{NetworkRelay, NetworkRelayConfig, Route, RouteCheckpoint};
 
 const MACHINE_ID: usize = 1;
@@ -272,35 +273,30 @@ async fn send_message(database: &PgPool, session: i64, text: &str) {
 /// Runs `machine` until a capability requests a checkpoint, and gives the
 /// change to the VM it's to make.
 async fn run_until_checkpoint(machine: &Machine<FirecrackerVm>) -> VmStateChange {
-    run_until(machine, async |checkpoint_request| {
-        checkpoint_request
-            .await
-            .expect("The machine runs until a checkpoint is requested")
-            .state_change
+    run_until(machine, async |checkpoint_requested| {
+        checkpoint_requested.notified().await;
     })
-    .await
+    .await;
+
+    machine.answer_checkpoint_requests()
 }
 
-/// Runs `machine` until `event` is done, which is given what receives the first
-/// checkpoint request, and gives what it gave.
+/// Runs `machine` until `event` is done, which is given what's notified when a
+/// checkpoint is requested, and gives what it gave.
 async fn run_until<T>(
     machine: &Machine<FirecrackerVm>,
-    event: impl AsyncFnOnce(oneshot::Receiver<CheckpointRequest>) -> T,
+    event: impl AsyncFnOnce(Arc<Notify>) -> T,
 ) -> T {
-    let (messages_out, _messages_out_receiver) = checkpoint_queue::channel();
-    let (_messages_in_sender, messages_in) = checkpoint_queue::channel();
+    let (mut coordinator, _peer) = TestingCoordinator::pair();
+    let checkpoint_requested = Arc::clone(&coordinator.checkpoint_requested);
     let (stop, stopped) = oneshot::channel();
-    let (checkpoint_requests, checkpoint_request) = oneshot::channel();
 
-    let (ran, given) = tokio::join!(
-        machine.run(stopped, checkpoint_requests, messages_out, messages_in),
-        async {
-            let given = event(checkpoint_request).await;
-            stop.send(()).unwrap();
+    let (ran, given) = tokio::join!(machine.run(stopped, &mut coordinator), async {
+        let given = event(checkpoint_requested).await;
+        stop.send(()).unwrap();
 
-            given
-        },
-    );
+        given
+    });
     ran.unwrap();
 
     given

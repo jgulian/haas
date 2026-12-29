@@ -16,7 +16,6 @@ firecracker = []
 testing = ["coordinator/testing", "instance_config/testing", "machine/testing"]
 
 [dependencies]
-checkpoint_queue.workspace = true
 codex.workspace = true
 coordinator.workspace = true
 disk.workspace = true
@@ -36,5 +35,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+checkpoint_queue.workspace = true
 instance = { workspace = true, features = ["testing"] }
 testing.workspace = true

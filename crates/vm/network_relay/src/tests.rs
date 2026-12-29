@@ -15,7 +15,9 @@ use crate::{NetworkRelay, NetworkRelayConfig, Route, RouteCheckpoint};
 use domain::{Domain, Fault};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
-use machine::{Machine, SessionInstance, TestingCapability, TestingCapabilityConfig};
+use machine::{
+    Machine, SessionInstance, TestingCapability, TestingCapabilityConfig, TestingCoordinator,
+};
 use qemu::{QemuSpecification, QemuVm};
 
 const CLIENT_MACHINE: usize = 1;
@@ -184,33 +186,20 @@ fn start_pair<D: Domain>(
     JoinHandle<Result<(), Fault>>,
     JoinHandle<Result<(), Fault>>,
 ) {
-    let (client_to_server_tx, client_to_server_rx) = checkpoint_queue::channel();
-    let (server_to_client_tx, server_to_client_rx) = checkpoint_queue::channel();
+    let (mut client_coordinator, mut server_coordinator) = TestingCoordinator::pair();
     let (stop_client, stop_client_rx) = oneshot::channel();
     let (stop_server, stop_server_rx) = oneshot::channel();
-    let (client_cp_tx, _client_cp_rx) = oneshot::channel();
-    let (server_cp_tx, _server_cp_rx) = oneshot::channel();
 
     let running_client = client.clone();
     let client_task = tokio::spawn(async move {
         running_client
-            .run(
-                stop_client_rx,
-                client_cp_tx,
-                client_to_server_tx,
-                server_to_client_rx,
-            )
+            .run(stop_client_rx, &mut client_coordinator)
             .await
     });
     let running_server = server.clone();
     let server_task = tokio::spawn(async move {
         running_server
-            .run(
-                stop_server_rx,
-                server_cp_tx,
-                server_to_client_tx,
-                client_to_server_rx,
-            )
+            .run(stop_server_rx, &mut server_coordinator)
             .await
     });
 
@@ -392,16 +381,10 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
 fn start_alone<D: Domain>(
     machine: &Arc<Machine<D>>,
 ) -> (oneshot::Sender<()>, JoinHandle<Result<(), Fault>>) {
-    let (to_peers, _from_machine) = checkpoint_queue::channel();
-    let (_to_machine, from_peers) = checkpoint_queue::channel();
+    let (mut coordinator, _peer) = TestingCoordinator::pair();
     let (stop, stopped) = oneshot::channel();
-    let (checkpoint_requests, _) = oneshot::channel();
     let running = Arc::clone(machine);
-    let run = tokio::spawn(async move {
-        running
-            .run(stopped, checkpoint_requests, to_peers, from_peers)
-            .await
-    });
+    let run = tokio::spawn(async move { running.run(stopped, &mut coordinator).await });
 
     (stop, run)
 }

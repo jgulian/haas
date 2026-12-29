@@ -17,31 +17,27 @@ fn a_steer_after_a_turn_ends_is_read_once_a_checkpoint_holds_the_vm_shut_down() 
     };
 
     // Execution
-    let effects = [
-        turns.on_turn_ended(),
-        turns.on_request(steer()),
-        turns.on_checkpoint_complete(false),
-        turns.on_request(steer()),
-        turns.on_checkpoint_complete(true),
-        turns.on_request(steer()),
-    ];
+    let at_the_turn_s_end = turns.on_turn_ended();
+    let before_a_checkpoint = turns.on_request(steer());
+    turns.on_checkpoint_complete(false);
+    let with_the_vm_on = turns.on_request(steer());
+    turns.on_checkpoint_complete(true);
+    let with_the_vm_shut_down = turns.on_request(steer());
 
     // Checks
     assert_eq!(
-        effects,
+        at_the_turn_s_end,
         [
-            vec![
-                TurnEffect::RequestCheckpoint(VmStateChange::Shutdown),
-                TurnEffect::TellWorkspace(TurnEvent::Ended),
-            ],
-            Vec::new(),
-            vec![TurnEffect::RequestCheckpoint(VmStateChange::Shutdown)],
-            Vec::new(),
-            Vec::new(),
-            vec![
-                TurnEffect::RequestCheckpoint(VmStateChange::Boot),
-                TurnEffect::TellWorkspace(TurnEvent::Started),
-            ],
+            TurnEffect::RequestCheckpoint(VmStateChange::Shutdown),
+            TurnEffect::TellWorkspace(TurnEvent::Ended),
+        ]
+    );
+    assert_eq!((before_a_checkpoint, with_the_vm_on), (vec![], vec![]));
+    assert_eq!(
+        with_the_vm_shut_down,
+        [
+            TurnEffect::RequestCheckpoint(VmStateChange::Boot),
+            TurnEffect::TellWorkspace(TurnEvent::Started),
         ]
     );
 }

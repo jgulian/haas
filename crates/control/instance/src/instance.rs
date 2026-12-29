@@ -1,5 +1,4 @@
 use std::fs;
-use std::mem;
 use std::os::unix;
 use std::path::{self, Path, PathBuf};
 #[cfg(feature = "testing")]
@@ -146,44 +145,27 @@ impl Instance {
         })
     }
 
-    /// Resumes the machine and drives [`Machine::run`] alongside the
-    /// coordinator's `handle` until `stop` fires or a fault occurs.
-    /// `checkpoint` is the committed checkpoint the run follows, if there
-    /// is one.
+    /// Resumes the machine and runs it ([`Machine::run`]) for the coordinator's
+    /// `handle` until `stop` fires or a fault occurs. `checkpoint` is the
+    /// committed checkpoint the run follows, if there is one.
     pub async fn run(
-        &mut self,
-        handle: &InstanceHandle,
+        &self,
+        handle: &mut InstanceHandle,
         checkpoint: Option<i64>,
         stop: oneshot::Receiver<()>,
     ) -> Result<(), Fault> {
+        let lifecycle = self.state.lifecycle;
         match &self.machine {
             InstanceMachine::Qemu(machine) => {
-                run_machine(
-                    machine,
-                    handle,
-                    self.state.lifecycle,
-                    &mut self.state.requested_lifecycle,
-                    checkpoint,
-                    stop,
-                )
-                .await
+                run_machine(machine, handle, lifecycle, checkpoint, stop).await
             }
             InstanceMachine::Firecracker(machine) => {
-                run_machine(
-                    machine,
-                    handle,
-                    self.state.lifecycle,
-                    &mut self.state.requested_lifecycle,
-                    checkpoint,
-                    stop,
-                )
-                .await
+                run_machine(machine, handle, lifecycle, checkpoint, stop).await
             }
         }
     }
 
-    /// Applies any pending [`InstanceState::requested_lifecycle`] transition,
-    /// checkpoints and pauses the machine ([`checkpoint_machine`]), then saves
+    /// Checkpoints and pauses the machine ([`checkpoint_machine`]), then saves
     /// [`InstanceSave`] to `file_store`.
     pub async fn checkpoint_and_pause(
         &mut self,
@@ -276,9 +258,9 @@ async fn image_directory(
     Ok((built, Some(rootfs)))
 }
 
-/// Makes the state change `state` has requested to `machine`, telling its
-/// capabilities before and after it, then checkpoints and pauses `machine`
-/// ([`Machine::checkpoint_and_pause`]).
+/// Makes the state change `machine`'s capabilities have requested
+/// ([`Machine::answer_checkpoint_requests`]), telling them before and after it,
+/// then checkpoints and pauses `machine` ([`Machine::checkpoint_and_pause`]).
 async fn checkpoint_machine<D: Domain>(
     machine: &Machine<D>,
     state: &mut InstanceState,
@@ -289,7 +271,7 @@ async fn checkpoint_machine<D: Domain>(
         .on_event(CapabilityEvent::CheckpointPreStateChange)
         .await?;
 
-    let requested = mem::replace(&mut state.requested_lifecycle, VmStateChange::None);
+    let requested = machine.answer_checkpoint_requests();
     apply_state_change(machine, &mut state.lifecycle, requested).await?;
     machine
         .on_event(CapabilityEvent::CheckpointPostStateChange)
@@ -327,15 +309,14 @@ async fn apply_state_change<D: Domain>(
 
 /// Tells `machine`'s capabilities that `checkpoint` is complete
 /// ([`CapabilityEvent::CheckpointComplete`]), when the run follows one. Then
-/// resumes `machine` when `lifecycle` is [`LifecycleState::Booted`] and bridges
-/// [`Machine::run`] with `handle` until `stop` fires.
+/// resumes `machine` when `lifecycle` is [`LifecycleState::Booted`] and runs it
+/// for `handle` until `stop` fires.
 async fn run_machine<D: Domain>(
     machine: &Machine<D>,
-    handle: &InstanceHandle,
+    handle: &mut InstanceHandle,
     lifecycle: LifecycleState,
-    requested_lifecycle: &mut VmStateChange,
     checkpoint: Option<i64>,
-    mut stop: oneshot::Receiver<()>,
+    stop: oneshot::Receiver<()>,
 ) -> Result<(), Fault> {
     if let Some(checkpoint) = checkpoint {
         machine
@@ -347,52 +328,7 @@ async fn run_machine<D: Domain>(
         machine.resume().await?;
     }
 
-    let (capability_out_sender, mut capability_out_receiver) = checkpoint_queue::channel();
-    let (mut capability_in_sender, capability_in_receiver) = checkpoint_queue::channel();
-    let (stop_machine, stop_machine_receiver) = oneshot::channel();
-    let (stop_receive, mut stop_receive_receiver) = oneshot::channel();
-    let (machine_checkpoint_requests, mut machine_checkpoint_requests_receiver) =
-        oneshot::channel();
-    let mut listening_for_checkpoint = true;
-    let mut receiving = true;
-
-    let machine_running = machine.run(
-        stop_machine_receiver,
-        machine_checkpoint_requests,
-        capability_out_sender,
-        capability_in_receiver,
-    );
-    tokio::pin!(machine_running);
-
-    loop {
-        tokio::select! {
-            _ = &mut stop => {
-                let _ = stop_receive.send(());
-                let _ = stop_machine.send(());
-                break machine_running.await;
-            }
-            result = &mut machine_running => {
-                let _ = stop_receive.send(());
-                break result;
-            }
-            request = &mut machine_checkpoint_requests_receiver, if listening_for_checkpoint => {
-                if let Ok(request) = request {
-                    *requested_lifecycle = request.state_change;
-                    handle.request_checkpoint(request.frozen, None);
-                }
-                listening_for_checkpoint = false;
-            }
-            Some(message) = capability_out_receiver.receive() => {
-                handle.send(message);
-            }
-            message = handle.receive(&mut stop_receive_receiver), if receiving => {
-                match message {
-                    Some(message) => capability_in_sender.send(message),
-                    None => receiving = false,
-                }
-            }
-        }
-    }
+    machine.run(stop, handle).await
 }
 
 /// Loads and registers the network relay, which every instance has, so every

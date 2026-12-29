@@ -190,7 +190,11 @@ impl AppServer {
             .commit(&self.database, session, checkpoint)
             .await;
 
-        self.change_agent(|agent| agent.turns.on_checkpoint_complete(vm_shut_down));
+        self.change_agent(|agent| {
+            agent.turns.on_checkpoint_complete(vm_shut_down);
+
+            Vec::new()
+        });
     }
 }
 

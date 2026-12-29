@@ -4,7 +4,7 @@ use domain::Fault;
 use file_store::FileStore;
 use firecracker::FirecrackerCheckpointState;
 use instance_config::InstanceConfig;
-use machine::{MachineSave, VmStateChange};
+use machine::MachineSave;
 use qemu::QemuCheckpointState;
 
 const INSTANCE_CHECKPOINT: &str = "instance";
@@ -23,7 +23,6 @@ pub enum LifecycleState {
 pub struct InstanceState {
     pub config: InstanceConfig,
     pub lifecycle: LifecycleState,
-    pub requested_lifecycle: VmStateChange,
 }
 
 impl InstanceState {
@@ -32,7 +31,6 @@ impl InstanceState {
         InstanceState {
             config,
             lifecycle: LifecycleState::Shutdown,
-            requested_lifecycle: VmStateChange::None,
         }
     }
 }

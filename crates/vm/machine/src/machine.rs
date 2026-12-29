@@ -5,14 +5,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use rmpv::Value;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 
+use crate::checkpoint_requests::CheckpointRequests;
 use crate::control::MachineStateHandle;
 use crate::{
-    Capability, CapabilityEvent, CapabilityMessage, CheckpointRequest, Control, MachineSave,
-    SessionInstance,
+    Capability, CapabilityEvent, CapabilityMessage, Control, Coordinator, MachineSave,
+    SessionInstance, VmStateChange,
 };
-use checkpoint_queue::{CheckpointedReceiver, CheckpointedSender};
+use checkpoint_queue::CheckpointedReceiver;
 use domain::network::GuestNetwork;
 use domain::{Domain, DomainDrive, DriveError, Fault, PROGRAMS};
 use file_store::FileStore;
@@ -26,7 +27,6 @@ pub(crate) struct MachineState<D: Domain> {
     pub(crate) saved_capabilities: Option<BTreeMap<String, Value>>,
     /// The capability that opened the guest's network.
     pub(crate) network_owner: Option<String>,
-    pub(crate) checkpoint_requests_receiver: Option<mpsc::UnboundedReceiver<CheckpointRequest>>,
     pub(crate) outgoing_capability_messages_receiver:
         Option<CheckpointedReceiver<CapabilityMessage>>,
 }
@@ -50,7 +50,6 @@ impl<D: Domain> Machine<D> {
         let mut vm = D::create(specification, directory).await?;
         let drive = vm.drive().expect("A created VM's drive is offline");
         create_programs_directory(drive)?;
-        let (checkpoint_requests_sender, checkpoint_requests_receiver) = mpsc::unbounded_channel();
         let (outgoing_capability_messages_sender, outgoing_capability_messages_receiver) =
             checkpoint_queue::channel();
         let state = MachineState {
@@ -58,7 +57,6 @@ impl<D: Domain> Machine<D> {
             capabilities: Vec::new(),
             saved_capabilities: None,
             network_owner: None,
-            checkpoint_requests_receiver: Some(checkpoint_requests_receiver),
             outgoing_capability_messages_receiver: Some(outgoing_capability_messages_receiver),
         };
 
@@ -66,7 +64,7 @@ impl<D: Domain> Machine<D> {
             state: Arc::new(MachineStateHandle {
                 instance,
                 state: Arc::new(Mutex::new(state)),
-                checkpoint_requests_sender,
+                checkpoint_requests: watch::Sender::new(CheckpointRequests::default()),
                 network: StdMutex::new(None),
                 outgoing_capability_messages_sender: StdMutex::new(
                     outgoing_capability_messages_sender,
@@ -94,7 +92,6 @@ impl<D: Domain> Machine<D> {
         )
         .await?;
         let network = vm.network().await;
-        let (checkpoint_requests_sender, checkpoint_requests_receiver) = mpsc::unbounded_channel();
         let (outgoing_capability_messages_sender, outgoing_capability_messages_receiver) =
             checkpoint_queue::open(
                 save.outgoing_capability_messages.0.clone(),
@@ -105,7 +102,6 @@ impl<D: Domain> Machine<D> {
             capabilities: Vec::new(),
             saved_capabilities: Some(save.capabilities.clone()),
             network_owner: save.network_owner.clone(),
-            checkpoint_requests_receiver: Some(checkpoint_requests_receiver),
             outgoing_capability_messages_receiver: Some(outgoing_capability_messages_receiver),
         };
 
@@ -113,7 +109,7 @@ impl<D: Domain> Machine<D> {
             state: Arc::new(MachineStateHandle {
                 instance,
                 state: Arc::new(Mutex::new(state)),
-                checkpoint_requests_sender,
+                checkpoint_requests: watch::Sender::new(save.checkpoint_requests.clone()),
                 network: StdMutex::new(network),
                 outgoing_capability_messages_sender: StdMutex::new(
                     outgoing_capability_messages_sender,
@@ -179,6 +175,18 @@ impl<D: Domain> Machine<D> {
         Ok(())
     }
 
+    /// Takes out the checkpoint requests that the checkpoint being taken answers
+    /// ([`CheckpointRequests::answer`]), and gives the change it's to make to
+    /// the VM for them.
+    pub fn answer_checkpoint_requests(&self) -> VmStateChange {
+        let mut change = VmStateChange::None;
+        self.state
+            .checkpoint_requests
+            .send_modify(|requests| change = requests.answer());
+
+        change
+    }
+
     /// Checkpoints the outgoing capability messages, then pauses the VM, as
     /// [`Domain::checkpoint_and_pause`] does.
     pub async fn checkpoint_and_pause(
@@ -214,6 +222,7 @@ impl<D: Domain> Machine<D> {
             capabilities,
             network_owner: state.network_owner.clone(),
             outgoing_capability_messages,
+            checkpoint_requests: self.state.checkpoint_requests.borrow().clone(),
         })
     }
 
@@ -271,23 +280,19 @@ impl<D: Domain> Machine<D> {
         Control::new(&self.state, C::name())
     }
 
-    /// Dispatches the guest's packets, capability messages, and checkpoint
-    /// requests until `stop` fires or a fault occurs.
+    /// Dispatches the guest's packets and capability messages, and tells
+    /// `coordinator` of the first checkpoint request that's waiting, until
+    /// `stop` fires or a fault occurs. A message is taken only to be
+    /// dispatched, so one it hasn't got to when it stops isn't lost.
     pub async fn run(
         &self,
         mut stop: oneshot::Receiver<()>,
-        checkpoint_requests: oneshot::Sender<CheckpointRequest>,
-        mut capability_messages_out: CheckpointedSender<CapabilityMessage>,
-        mut capability_messages_in: CheckpointedReceiver<CapabilityMessage>,
+        coordinator: &mut impl Coordinator,
     ) -> Result<(), Fault> {
         let id = self.state.instance.id;
-        let (mut checkpoint_requests_receiver, mut outgoing_capability_messages_receiver, network) = {
+        let (mut outgoing_capability_messages_receiver, network) = {
             let mut state = self.state().lock().await;
             (
-                state
-                    .checkpoint_requests_receiver
-                    .take()
-                    .expect("Machine isn't already running"),
                 state
                     .outgoing_capability_messages_receiver
                     .take()
@@ -300,7 +305,6 @@ impl<D: Domain> Machine<D> {
             )
         };
 
-        let mut checkpoint_requests = Some(checkpoint_requests);
         let result = loop {
             tokio::select! {
                 _ = &mut stop => break Ok(()),
@@ -309,10 +313,11 @@ impl<D: Domain> Machine<D> {
                         self.dispatch_packet(packet).await;
                     }
                 }
-                Some(request) = checkpoint_requests_receiver.recv() => {
-                    if let Some(sender) = checkpoint_requests.take() {
-                        let _ = sender.send(request);
-                    }
+                frozen = self.untold_checkpoint_request() => {
+                    coordinator.request_checkpoint(frozen);
+                    self.state
+                        .checkpoint_requests
+                        .send_modify(CheckpointRequests::mark_told);
                 }
                 Some(message) = outgoing_capability_messages_receiver.receive() => {
                     if message.to.machine == id {
@@ -320,10 +325,10 @@ impl<D: Domain> Machine<D> {
                             break Err(fault);
                         }
                     } else {
-                        capability_messages_out.send(message);
+                        coordinator.send(message);
                     }
                 }
-                Some(message) = capability_messages_in.receive() => {
+                message = coordinator.receive() => {
                     if let Err(fault) = self.dispatch_capability_message(message).await {
                         break Err(fault);
                     }
@@ -331,11 +336,26 @@ impl<D: Domain> Machine<D> {
             }
         };
 
-        let mut state = self.state().lock().await;
-        state.checkpoint_requests_receiver = Some(checkpoint_requests_receiver);
-        state.outgoing_capability_messages_receiver = Some(outgoing_capability_messages_receiver);
+        self.state()
+            .lock()
+            .await
+            .outgoing_capability_messages_receiver = Some(outgoing_capability_messages_receiver);
 
         result
+    }
+
+    /// Waits for a checkpoint request the coordinator wasn't told of, and gives
+    /// whether it's to be frozen.
+    async fn untold_checkpoint_request(&self) -> bool {
+        self.state
+            .checkpoint_requests
+            .subscribe()
+            .wait_for(|requests| requests.untold().is_some())
+            .await
+            .expect("The machine outlives its run")
+            .untold()
+            .expect("The wait is for one")
+            .frozen
     }
 
     /// Gives the packets the guest sends to the network's owner until `hooks`

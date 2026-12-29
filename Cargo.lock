@@ -950,7 +950,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "checkpoint_queue",
  "domain",
  "file_store",
  "firecracker",
@@ -1029,6 +1028,7 @@ dependencies = [
  "checkpoint_queue",
  "clap",
  "coordinator",
+ "domain",
  "file_store",
  "firecracker",
  "futures-util",
@@ -2409,7 +2409,6 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
- "checkpoint_queue",
  "domain",
  "fastrand",
  "file_store",
