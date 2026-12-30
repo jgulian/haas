@@ -12,7 +12,11 @@ use super::messages::{
 use domain::Fault;
 use harness::WORKSPACE;
 
+/// Codex's name for the exec server it was given.
 const EXEC_SERVER_ENVIRONMENT: &str = "remote";
+
+/// Codex's name for its own VM, when it was given no exec server.
+const LOCAL_ENVIRONMENT: &str = "local";
 
 /// JSON-RPC client for `codex-app-server` over one [`Connection`]. It sends a
 /// request without waiting for its answer and remembers the request until
@@ -23,6 +27,8 @@ pub(super) struct Client {
     next_request: u64,
     /// The requests that haven't been answered, by ID.
     unanswered: BTreeMap<u64, Request>,
+    /// Whether commands run in a workspace's exec server, not in the agent's VM.
+    has_workspace: bool,
 }
 
 /// A request to the app server, as the [`Client`] remembers it until it's
@@ -58,6 +64,15 @@ pub(super) enum Incoming {
 }
 
 impl Client {
+    /// A client of an app server that was given a workspace's exec server when
+    /// `has_workspace`, which has sent no request yet.
+    pub(super) fn new(has_workspace: bool) -> Client {
+        Client {
+            has_workspace,
+            ..Client::default()
+        }
+    }
+
     /// Starts Codex's `initialize` / `initialized` JSON-RPC handshake, which
     /// [`Client::on_message`] finishes when it reads the answer.
     pub(super) fn initialize(&mut self, connection: &Connection) {
@@ -90,14 +105,18 @@ impl Client {
         self.request(connection, Request::ResumeThread, "thread/resume", resume);
     }
 
-    /// Starts a turn on `thread` with `text`, running its commands in the exec
-    /// server.
+    /// Starts a turn on `thread` with `text`, running its commands in the
+    /// workspace's exec server, or in the agent's VM without one.
     pub(super) fn start_turn(&mut self, connection: &Connection, thread: &str, text: &str) {
         let turn = TurnStart {
             thread_id: thread,
             input: vec![UserInput::Text { text }],
             environments: vec![TurnEnvironment {
-                environment_id: EXEC_SERVER_ENVIRONMENT,
+                environment_id: if self.has_workspace {
+                    EXEC_SERVER_ENVIRONMENT
+                } else {
+                    LOCAL_ENVIRONMENT
+                },
                 cwd: WORKSPACE,
             }],
         };

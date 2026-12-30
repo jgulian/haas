@@ -12,6 +12,7 @@ use file_store::uploads::UploadId;
 use machine::TestingCapabilityConfig;
 use network_relay::{NetworkRelayConfig, SessionNetwork};
 
+pub use codex::app_server::Workspace;
 pub use codex_harness::{CodexHarness, McpServer, ModelRequestHandler};
 
 /// Full configuration for an instance: its VM backend and enabled capabilities.
@@ -97,7 +98,9 @@ impl CapabilitiesConfig {
     pub fn set_network(&mut self, instance: usize, network: &SessionNetwork) -> Option<()> {
         if let Some(server) = &mut self.codex_app_server {
             network.addresses.get(&instance)?;
-            server.exec_server = *network.addresses.get(&server.workspace)?;
+            if let Some(workspace) = &mut server.workspace {
+                workspace.exec_server = *network.addresses.get(&workspace.instance)?;
+            }
             server.gateway = network.haas_control;
         }
         self.network_relay.network = Some(network.clone());

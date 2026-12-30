@@ -81,8 +81,8 @@ impl Session {
     /// initializes it, and the thread is opened on it when it's initialized.
     /// After a restore, the agent goes on in the turn it was in once the thread
     /// is open, given that the session was saved [settled](Self::settled).
-    pub(super) fn on_connect(&mut self, connection: &Connection) {
-        self.client = Client::default();
+    pub(super) fn on_connect(&mut self, connection: &Connection, has_workspace: bool) {
+        self.client = Client::new(has_workspace);
         self.client.initialize(connection);
     }
 

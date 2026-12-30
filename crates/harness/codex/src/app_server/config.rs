@@ -18,10 +18,17 @@ pub struct AppServerConfig {
     /// The gateway's address, where Codex is told its model and its MCP servers
     /// are: the model at `/v1`, and each server at [`AppServerConfig::mcp_path`].
     pub gateway: Ipv4Addr,
-    /// The instance the agent's commands run in, whose exec server is told when
-    /// the agent's turns start and end.
-    pub workspace: usize,
-    /// The address of `workspace`, whose exec server listens at
+    /// Where the agent's commands run, or `None` for in the agent's own VM.
+    pub workspace: Option<Workspace>,
+}
+
+/// The instance an agent's commands run in, when it isn't the agent's own.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Workspace {
+    /// The instance, whose exec server is told when the agent's turns start and
+    /// end.
+    pub instance: usize,
+    /// The instance's address, where its exec server listens at
     /// [`crate::exec_server::PORT`].
     pub exec_server: Ipv4Addr,
 }

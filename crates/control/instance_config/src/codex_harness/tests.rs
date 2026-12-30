@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use network_relay::NetworkRelayConfig;
 
-use crate::{CapabilitiesConfig, CodexHarness, McpServer, ModelRequestHandler};
+use crate::{CapabilitiesConfig, CodexHarness, McpServer, ModelRequestHandler, Workspace};
 
 #[test]
 fn configuring_a_codex_harness_again_changes_nothing() {
@@ -30,12 +30,14 @@ fn configuring_a_codex_harness_again_changes_nothing() {
         },
         ..CapabilitiesConfig::default()
     };
-    let workspace = 2;
-    let address = network_relay::address(workspace).unwrap();
+    let workspace = Some(Workspace {
+        instance: 2,
+        exec_server: network_relay::address(2).unwrap(),
+    });
 
     // Execution
-    let agent = harness.agent_capabilities(capabilities.clone(), workspace, address);
-    let agent_again = harness.agent_capabilities(agent.clone(), workspace, address);
+    let agent = harness.agent_capabilities(capabilities.clone(), workspace);
+    let agent_again = harness.agent_capabilities(agent.clone(), workspace);
     let workspace_capabilities = harness.workspace_capabilities(capabilities);
     let workspace_again = harness.workspace_capabilities(workspace_capabilities.clone());
 

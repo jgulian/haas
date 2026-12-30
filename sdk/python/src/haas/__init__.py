@@ -90,11 +90,15 @@ class Client:
         response.raise_for_status()
 
     def configure_codex_harness(
-        self, session: int, agent: int, workspace: int, harness: dict[str, Any]
+        self,
+        session: int,
+        agent: int,
+        workspace: int | None,
+        harness: dict[str, Any],
     ) -> None:
         """Gives the frozen `session` a Codex harness: its instance `agent` runs the agent and its
-        instance `workspace` runs its commands. `harness` is the API's `CodexHarness` JSON. Sending
-        it again changes nothing."""
+        instance `workspace` runs its commands, or `agent` does when there's no `workspace`.
+        `harness` is the API's `CodexHarness` JSON. Sending it again changes nothing."""
         response = self._http.put(
             f"/coordinator/sessions/{session}/instances/{agent}/codex_harness",
             json={"workspace": workspace, "harness": harness},

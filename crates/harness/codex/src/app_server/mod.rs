@@ -12,4 +12,4 @@ mod session;
 mod thread_item;
 
 pub use self::app_server::AppServer;
-pub use self::config::AppServerConfig;
+pub use self::config::{AppServerConfig, Workspace};

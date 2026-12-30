@@ -49,9 +49,10 @@ def main() -> None:
     )
     parser.add_argument(
         "--workspace-vm",
-        choices=VM_KINDS,
+        choices=(*VM_KINDS, "none"),
         default="qemu",
-        help="the kind of VM each session's workspace, where the agent's commands run, is",
+        help="the kind of VM each session's workspace, where the agent's commands run, is, or none"
+        " to run them in the agent's VM",
     )
     options = parser.add_argument_group(
         "plan options",
@@ -140,7 +141,11 @@ def run(plan: Plan, harness_vm: str, workspace_vm: str) -> None:
         def tenant(session: int) -> list[float]:
             started_at = time.monotonic()
             haas_session = create_session(session)
-            workspace = haas.add_instance(haas_session, vm_config(workspace_vm))
+            workspace = (
+                None
+                if workspace_vm == "none"
+                else haas.add_instance(haas_session, vm_config(workspace_vm))
+            )
             agent = haas.add_instance(haas_session, vm_config(harness_vm))
             haas.configure_codex_harness(
                 haas_session,

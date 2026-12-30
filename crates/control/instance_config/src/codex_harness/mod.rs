@@ -3,9 +3,8 @@ mod tests;
 
 use std::collections::HashMap;
 use std::iter;
-use std::net::Ipv4Addr;
 
-use codex::app_server::AppServerConfig;
+use codex::app_server::{AppServerConfig, Workspace};
 use network_relay::{NetworkRelayConfig, Route, RouteCheckpoint};
 use open_responses::ReasoningEffort;
 use serde::{Deserialize, Serialize};
@@ -55,8 +54,7 @@ impl CodexHarness {
     pub fn agent_capabilities(
         &self,
         capabilities: CapabilitiesConfig,
-        workspace: usize,
-        exec_server: Ipv4Addr,
+        workspace: Option<Workspace>,
     ) -> CapabilitiesConfig {
         let mut mcp_server_names: Vec<String> = self.mcp_servers.keys().cloned().collect();
         mcp_server_names.sort();
@@ -68,7 +66,6 @@ impl CodexHarness {
                 context_window: self.context_window,
                 gateway: capabilities.network_relay.haas_control(),
                 workspace,
-                exec_server,
                 mcp_servers: mcp_server_names.clone(),
             }),
             network_relay: NetworkRelayConfig {

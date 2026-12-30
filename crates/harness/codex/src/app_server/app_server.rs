@@ -19,7 +19,7 @@ use crate::exec_server::PORT as EXEC_SERVER_PORT;
 use domain::shell::GuestCommand;
 use domain::{DriveError, Fault};
 use haas_guest_tools::PATH as GUEST_TOOLS_PATH;
-use harness::{History, SendMessageRequest, TurnEffect, UserMessageReader};
+use harness::{History, SendMessageRequest, TurnEffect, UserMessageReader, WORKSPACE};
 use machine::{Capability, CapabilityAddress, CapabilityEvent, Control};
 use open_responses::Item;
 
@@ -94,7 +94,7 @@ impl AppServer {
             .lock()
             .unwrap()
             .session
-            .on_connect(&self.connection);
+            .on_connect(&self.connection, self.config.workspace.is_some());
     }
 
     /// Hands the agent `message` from the app server, and gives what it meant,
@@ -297,6 +297,16 @@ impl Capability for AppServer {
             .shell()
             .await
             .expect("A machine's shell is available on boot");
+        let exec_server = match self.config.workspace {
+            Some(workspace) => format!("ws://{}:{EXEC_SERVER_PORT}", workspace.exec_server),
+            None => {
+                let make_workspace = GuestCommand::new(&["mkdir", "-p", WORKSPACE]);
+                shell.run(&make_workspace).await?.succeeded()?;
+
+                // Codex runs commands itself when the URL is empty.
+                String::new()
+            }
+        };
         let launch = GuestCommand::new(&[
             "sh",
             "-c",
@@ -313,10 +323,7 @@ impl Capability for AppServer {
             "env",
             "RUST_LOG=off",
             &format!("CODEX_HOME={HOME}"),
-            &format!(
-                "CODEX_EXEC_SERVER_URL=ws://{}:{EXEC_SERVER_PORT}",
-                self.config.exec_server
-            ),
+            &format!("CODEX_EXEC_SERVER_URL={exec_server}"),
             "/usr/local/bin/codex-app-server",
             "--listen",
             &format!("ws://0.0.0.0:{PORT}"),

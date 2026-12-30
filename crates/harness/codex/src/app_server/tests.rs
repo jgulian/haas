@@ -14,7 +14,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::{Notify, oneshot, watch};
 
 use super::messages::ThreadReadResponse;
-use super::{AppServer, AppServerConfig};
+use super::{AppServer, AppServerConfig, Workspace};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm, Resources};
 use harness::UserMessage;
@@ -22,6 +22,12 @@ use machine::{CapabilityEvent, Machine, SessionInstance, TestingCoordinator, VmS
 use network_relay::{NetworkRelay, NetworkRelayConfig, Route, RouteCheckpoint};
 
 const MACHINE_ID: usize = 1;
+
+/// A workspace the agent is told of, whose exec server isn't there.
+const WORKSPACE: Workspace = Workspace {
+    instance: 2,
+    exec_server: Ipv4Addr::LOCALHOST,
+};
 
 /// The model's answer to every call, as the events Codex reads.
 const MODEL_ANSWER: &str = r#"event: response.output_item.done
@@ -39,7 +45,7 @@ data: {"type":"response.completed","response":{"id":"resp_1","status":"completed
 )]
 async fn a_checkpoint_writes_the_history_of_a_turn_whose_model_call_goes_through_the_gateway() {
     // Setup
-    let (model, mut model_calls, answer) = start_model().await;
+    let (model, mut model_calls, answer) = start_model(None).await;
     answer.send(true).unwrap();
     let database = harness::connect();
     let _routes = harness::router(database.clone()).await;
@@ -49,7 +55,7 @@ async fn a_checkpoint_writes_the_history_of_a_turn_whose_model_call_goes_through
     let machine = Machine::<FirecrackerVm>::create(instance, specification(), scratch.path())
         .await
         .unwrap();
-    add_capabilities(&machine, model).await;
+    add_capabilities(&machine, model, Some(WORKSPACE)).await;
 
     // Execution
     let requested_first = run_until_checkpoint(&machine).await;
@@ -90,7 +96,7 @@ async fn a_checkpoint_writes_the_history_of_a_turn_whose_model_call_goes_through
 )]
 async fn an_agent_restored_during_a_turn_finishes_it() {
     // Setup
-    let (model, mut model_calls, answer) = start_model().await;
+    let (model, mut model_calls, answer) = start_model(None).await;
     let database = harness::connect();
     let _routes = harness::router(database.clone()).await;
     let instance = new_instance();
@@ -100,7 +106,7 @@ async fn an_agent_restored_during_a_turn_finishes_it() {
     let machine = Machine::<FirecrackerVm>::create(instance, specification(), scratch.path())
         .await
         .unwrap();
-    add_capabilities(&machine, model).await;
+    add_capabilities(&machine, model, Some(WORKSPACE)).await;
 
     // Execution: the checkpoint is taken while the model is being called.
     run_until_checkpoint(&machine).await;
@@ -132,7 +138,7 @@ async fn an_agent_restored_during_a_turn_finishes_it() {
     )
     .await
     .unwrap();
-    add_capabilities(&restored, model).await;
+    add_capabilities(&restored, model, Some(WORKSPACE)).await;
     restored
         .on_event(CapabilityEvent::CheckpointComplete(2))
         .await
@@ -157,9 +163,61 @@ async fn an_agent_restored_during_a_turn_finishes_it() {
     );
 }
 
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
+async fn an_agent_without_a_workspace_runs_its_commands_in_its_own_vm() {
+    // Setup
+    let app_server_path = "/usr/local/bin/codex-app-server";
+    let (model, _model_calls, answer) =
+        start_model(Some(format!("pwd; ls {app_server_path}"))).await;
+    answer.send(true).unwrap();
+    let database = harness::connect();
+    let _routes = harness::router(database.clone()).await;
+    let instance = new_instance();
+    send_message(&database, instance.session, "Look around").await;
+    let scratch = testing::scratch();
+    let machine = Machine::<FirecrackerVm>::create(instance, specification(), scratch.path())
+        .await
+        .unwrap();
+    add_capabilities(&machine, model, None).await;
+
+    // Execution
+    run_until_checkpoint(&machine).await;
+    machine.boot().await.unwrap();
+    machine
+        .on_event(CapabilityEvent::CheckpointComplete(1))
+        .await
+        .unwrap();
+    run_until_checkpoint(&machine).await;
+    machine
+        .on_event(CapabilityEvent::CheckpointPreStateChange)
+        .await
+        .unwrap();
+    machine.shutdown(true).await.unwrap();
+
+    // Checks: the entry before the model's last answer is the command's output.
+    let output: String = sqlx::query_scalar(
+        "SELECT entry -> 'item' ->> 'output' FROM history_entries
+         WHERE id = (SELECT parent FROM history_entries
+                     JOIN history_ends ON history_ends.entry = history_entries.id
+                     WHERE session = $1)",
+    )
+    .bind(instance.session)
+    .fetch_one(&database)
+    .await
+    .unwrap();
+    assert_eq!(output, format!("/workspace\n{app_server_path}\n"));
+}
+
 /// Starts a model server, and gives its address, the `Authorization` header of
 /// each call as it gets it, and what has it answer the calls once it's true.
-async fn start_model() -> (
+/// Given a `command`, it has the agent run that before it gives its answer.
+async fn start_model(
+    command: Option<String>,
+) -> (
     SocketAddr,
     UnboundedReceiver<Option<HeaderValue>>,
     watch::Sender<bool>,
@@ -168,13 +226,17 @@ async fn start_model() -> (
     let (answer, answering) = watch::channel(false);
     let app = Router::new().route(
         "/v1/responses",
-        post(move |headers: HeaderMap| {
+        post(move |headers: HeaderMap, request: String| {
             let _ = call.send(headers.get(AUTHORIZATION).cloned());
             let mut answering = answering.clone();
+            let answer = match &command {
+                Some(command) if !request.contains("function_call_output") => run_command(command),
+                _ => MODEL_ANSWER.to_owned(),
+            };
             async move {
                 let _ = answering.wait_for(|answer| *answer).await;
 
-                ([(CONTENT_TYPE, "text/event-stream")], MODEL_ANSWER)
+                ([(CONTENT_TYPE, "text/event-stream")], answer)
             }
         }),
     );
@@ -183,6 +245,22 @@ async fn start_model() -> (
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     (address, calls, answer)
+}
+
+/// A model's answer that has the agent run `command`, as the events Codex reads.
+fn run_command(command: &str) -> String {
+    let call = json!({"type": "response.output_item.done", "output_index": 0, "item": {
+        "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "exec_command",
+        "arguments": json!({"cmd": command}).to_string(), "status": "completed",
+    }});
+    let completed = json!({"type": "response.completed", "response": {
+        "id": "resp_0", "status": "completed", "output": [],
+    }});
+
+    format!(
+        "event: response.output_item.done\ndata: {call}\n\n\
+         event: response.completed\ndata: {completed}\n\n"
+    )
 }
 
 /// An instance of a session no other run of the tests had, since they share a
@@ -209,8 +287,13 @@ fn specification() -> FirecrackerSpecification {
     FirecrackerSpecification::new(testing::alpine(), resources)
 }
 
-/// Adds an app server whose agent calls the model server at `model`.
-async fn add_capabilities(machine: &Machine<FirecrackerVm>, model: SocketAddr) {
+/// Adds an app server whose agent calls the model server at `model` and runs its
+/// commands in `workspace`.
+async fn add_capabilities(
+    machine: &Machine<FirecrackerVm>,
+    model: SocketAddr,
+    workspace: Option<Workspace>,
+) {
     let network_relay_config = NetworkRelayConfig {
         routes: vec![Route {
             path_prefix: AppServerConfig::MODEL_PATH.into(),
@@ -226,8 +309,7 @@ async fn add_capabilities(machine: &Machine<FirecrackerVm>, model: SocketAddr) {
         context_window: 100_000,
         mcp_servers: Vec::new(),
         gateway: network_relay_config.haas_control(),
-        workspace: 2,
-        exec_server: Ipv4Addr::LOCALHOST,
+        workspace,
     };
 
     machine
