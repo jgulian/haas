@@ -37,7 +37,7 @@ pub(super) const LARGEST_FRAME: usize = VNET_HEADER + ETHERNET_HEADER + 65535;
 /// The MAC address a guest is given for every address it asks about.
 const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x02, 0, 0, 0, 0, 0x02]);
 /// [`super::GUEST_MAC`] as bytes.
-const GUEST_MAC: EthernetAddress = EthernetAddress([0x02, 0, 0, 0, 0, 0x01]);
+pub(super) const GUEST_MAC: EthernetAddress = EthernetAddress([0x02, 0, 0, 0, 0, 0x01]);
 
 /// What a frame from the guest asks of the worker.
 pub(super) enum Frame {

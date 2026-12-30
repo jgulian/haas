@@ -19,6 +19,7 @@ use machine::{
     Machine, SessionInstance, TestingCapability, TestingCapabilityConfig, TestingCoordinator,
 };
 use qemu::{QemuSpecification, QemuVm};
+use sandbox::{SandboxSpecification, SandboxVm};
 
 const CLIENT_MACHINE: usize = 1;
 const SERVER_MACHINE: usize = 2;
@@ -156,6 +157,26 @@ define_vm_tests!(
     a_guest_without_allowed_hosts_reaches_only_the_gateway,
     the_host_connects_to_a_service_in_the_guest,
 );
+
+/// This needs root, cgroup v2, loop mounts and CRIU, so run it only on a
+/// disposable worker.
+mod sandbox_vm {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs a disposable CRIU worker"]
+    async fn a_connection_to_another_guest_s_address_survives_a_restore() {
+        let specification = SandboxSpecification {
+            image: testing::alpine(),
+            disk_gib: NonZeroU32::MIN,
+        };
+
+        super::a_connection_to_another_guest_s_address_survives_a_restore::<SandboxVm>(
+            specification,
+        )
+        .await;
+    }
+}
 
 fn qemu_specification() -> QemuSpecification {
     let resources = qemu::Resources {
@@ -308,11 +329,8 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
         .checkpoint_and_pause("server", &file_store)
         .await
         .unwrap();
-    client.shutdown(true).await.unwrap();
-    server.shutdown(true).await.unwrap();
+    let resumed = finish_response(client, server, "resumed").await;
 
-    // The restored server finishes the response, which reaches the restored
-    // client over the connection it had open.
     let restored_client_scratch = testing::scratch();
     let restored_server_scratch = testing::scratch();
     let restored_client = Machine::<D>::restore(
@@ -352,29 +370,45 @@ async fn a_connection_to_another_guest_s_address_survives_a_restore<D: Domain>(
             .unwrap();
     }
 
-    let (restored_client, restored_server) = (Arc::new(restored_client), Arc::new(restored_server));
-    restored_client.resume().await.unwrap();
-    restored_server.resume().await.unwrap();
-    let (stop_client, stop_server, client_task, server_task) =
-        start_pair(&restored_client, &restored_server);
+    let restored = finish_response(
+        Arc::new(restored_client),
+        Arc::new(restored_server),
+        "restored",
+    )
+    .await;
+
+    assert_eq!(resumed, (0, "started\nresumed\n".to_owned()));
+    assert_eq!(restored, (0, "started\nrestored\n".to_owned()));
+}
+
+/// Resumes both machines, has the server finish the response on the connection
+/// that was open at the checkpoint, and gives what the client got.
+async fn finish_response<D: Domain>(
+    client: Arc<Machine<D>>,
+    server: Arc<Machine<D>>,
+    suffix: &str,
+) -> (i32, String) {
+    client.resume().await.unwrap();
+    server.resume().await.unwrap();
+    let (stop_client, stop_server, client_task, server_task) = start_pair(&client, &server);
     assert_eq!(
         run_in_guest(
-            &restored_server,
-            &["sh", "-c", "printf 'finished\\n' > /tmp/finish"],
+            &server,
+            &["sh", "-c", r#"printf '%s\n' "$0" > /tmp/finish"#, suffix],
         )
         .await,
         (0, String::new())
     );
-    let body = run_in_guest(&restored_client, &["cat", "/tmp/done"]).await;
+    let body = run_in_guest(&client, &["cat", "/tmp/done"]).await;
 
     let _ = stop_client.send(());
     let _ = stop_server.send(());
     client_task.await.unwrap().unwrap();
     server_task.await.unwrap().unwrap();
-    restored_client.shutdown(true).await.unwrap();
-    restored_server.shutdown(true).await.unwrap();
+    client.shutdown(true).await.unwrap();
+    server.shutdown(true).await.unwrap();
 
-    assert_eq!(body, (0, "started\nfinished\n".to_owned()));
+    body
 }
 
 /// Runs `machine`, which has no peers, until the sender it gives is used.

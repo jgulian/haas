@@ -8,6 +8,7 @@ use domain::{Domain, DomainMetadata, DomainState, DriveError};
 use file_store::local::LocalFileStore;
 use firecracker::{FirecrackerSpecification, FirecrackerVm};
 use qemu::{QemuSpecification, QemuVm};
+use sandbox::{SandboxSpecification, SandboxVm};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -45,9 +46,28 @@ macro_rules! define_vm_tests {
     };
 }
 
-define_vm_tests!(
+macro_rules! define_domain_tests {
+    ($($test:ident),* $(,)?) => {
+        // Only full VMs can drop the guest kernel's page cache.
+        define_vm_tests!($($test,)* a_restored_guest_finds_its_files_where_it_left_them);
+
+        /// These need root, cgroup v2, loop mounts and CRIU, so run them only
+        /// on a disposable worker.
+        mod sandbox_vm {
+            use super::*;
+            $(
+                #[tokio::test]
+                #[ignore = "needs a disposable CRIU worker"]
+                async fn $test() {
+                    super::$test::<SandboxVm>(sandbox_specification()).await;
+                }
+            )*
+        }
+    };
+}
+
+define_domain_tests!(
     a_checkpoint_pauses_the_domain_until_it_resumes,
-    a_restored_guest_finds_its_files_where_it_left_them,
     a_file_put_on_the_drive_before_boot_is_in_the_guest,
     a_file_the_guest_writes_is_on_the_drive_after_shutdown,
     a_guest_without_a_nameserver_can_look_its_own_name_up,
@@ -73,6 +93,13 @@ fn firecracker_specification() -> FirecrackerSpecification {
     };
 
     FirecrackerSpecification::new(testing::alpine(), resources)
+}
+
+fn sandbox_specification() -> SandboxSpecification {
+    SandboxSpecification {
+        image: testing::alpine(),
+        disk_gib: NonZeroU32::MIN,
+    }
 }
 
 async fn run_shell<D: Domain>(vm: &D, argv: &[&str]) -> CommandOutput {

@@ -1,0 +1,25 @@
+[package]
+name = "sandbox"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Tests need a delegated cgroup and bubblewrap.
+sandbox = []
+
+[dependencies]
+disk.workspace = true
+domain.workspace = true
+fastrand.workspace = true
+file_store.workspace = true
+rustix = { workspace = true, features = ["event", "process"] }
+serde.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+testing.workspace = true

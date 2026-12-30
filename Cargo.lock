@@ -2305,6 +2305,7 @@ dependencies = [
  "machine",
  "qemu",
  "rmpv",
+ "sandbox",
  "serde",
  "testing",
  "tokio",
@@ -2421,6 +2422,7 @@ dependencies = [
  "qemu",
  "reqwest",
  "rmpv",
+ "sandbox",
  "serde",
  "serde_bytes",
  "smoltcp",
@@ -3281,6 +3283,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "sandbox"
+version = "0.1.0"
+dependencies = [
+ "disk",
+ "domain",
+ "fastrand",
+ "file_store",
+ "rustix",
+ "serde",
+ "tempfile",
+ "testing",
+ "tokio",
 ]
 
 [[package]]

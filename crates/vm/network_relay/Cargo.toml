@@ -37,4 +37,5 @@ file_store.workspace = true
 firecracker.workspace = true
 machine = { workspace = true, features = ["testing"] }
 qemu.workspace = true
+sandbox = { path = "../sandbox" }
 testing.workspace = true

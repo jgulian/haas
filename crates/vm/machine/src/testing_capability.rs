@@ -89,8 +89,8 @@ impl TestingCapability {
 
     /// Runs `argv` on the guest's shell ([`Control::shell`]) while the machine
     /// is on, and gives its exit status and what it printed, its errors
-    /// included. The kernel's messages go to the same console, so it stops the
-    /// kernel printing them there first.
+    /// included. A VM's kernel prints its messages on the same console, so it's
+    /// asked to stop first. A sandbox has no kernel of its own, and refuses.
     pub async fn run_in_guest(&self, argv: &[&str]) -> (i32, String) {
         let mut shell = self
             .control
@@ -100,9 +100,7 @@ impl TestingCapability {
         shell
             .run(&GuestCommand::new(&["dmesg", "-n", "1"]))
             .await
-            .expect("The guest's shell answers")
-            .succeeded()
-            .expect("The kernel's console log level can be set");
+            .expect("The guest's shell answers");
         let ran = shell
             .run(&GuestCommand::new(argv))
             .await
