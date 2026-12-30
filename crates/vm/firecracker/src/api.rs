@@ -39,15 +39,20 @@ impl Api {
         Ok(())
     }
 
+    /// Writes the paused VM's state to the file `snapshot`, and the pages of
+    /// its memory that changed since the last snapshot, or since it was booted
+    /// or loaded, into the file `memory`, which holds the rest from then, or is
+    /// empty the first time after a boot. Neither is synced to disk.
     pub(super) async fn create_snapshot(
         &self,
         snapshot: &Path,
         memory: &Path,
     ) -> Result<(), Fault> {
         let body = json!({
-            "snapshot_type": "Full",
+            "snapshot_type": "Diff",
             "snapshot_path": snapshot,
             "mem_file_path": memory,
+            "sync_snapshot_files": false,
         });
         self.send(Method::PUT, "/snapshot/create", Some(body))
             .await?;
@@ -59,6 +64,7 @@ impl Api {
         let body = json!({
             "snapshot_path": snapshot,
             "mem_backend": { "backend_type": "File", "backend_path": memory },
+            "track_dirty_pages": true,
         });
         self.send(Method::PUT, "/snapshot/load", Some(body)).await?;
 

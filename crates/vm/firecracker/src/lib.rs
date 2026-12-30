@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tempfile::NamedTempFile;
 use tokio::io::{self, Join};
 use tokio::net::unix::pipe::{self, Receiver, Sender};
 use tokio::process::{Child, Command};
@@ -34,8 +35,7 @@ const DISK: &str = "rootfs.ext4";
 /// The name of the disk's image in a save ([`SavedImage`]).
 const SAVED_DISK: &str = "disk";
 
-/// The guest memory file of a snapshot in the VM's directory, and the name of
-/// the memory's image in a save ([`SavedImage`]).
+/// The name of the memory's image in a save ([`SavedImage`]).
 const MEMORY: &str = "memory";
 
 pub struct FirecrackerVm {
@@ -57,6 +57,12 @@ enum FirecrackerState {
 struct RunningFirecracker {
     child: Child,
     api: Api,
+    /// The guest's memory as the last save or restore since Firecracker
+    /// started had it, or an empty file before the first. A snapshot only
+    /// writes the pages that changed since into it ([`Api::create_snapshot`]).
+    /// A restored guest's memory is mapped from it, but privately, so the guest
+    /// has its own copies of the pages that changed already.
+    memory: NamedTempFile,
     /// Where the last save or restore since Firecracker started holds the
     /// memory, which the next save builds on, or `None` before the first: a
     /// booted guest's memory starts anew.
@@ -175,16 +181,14 @@ impl Domain for FirecrackerVm {
             .fetch(&format!("{remote_checkpoint_root}/snapshot"), &snapshot)
             .await
             .map_err(|_| Fault::Domain("File store: Fetching a save's file failed"))?;
-        let memory = directory.join(MEMORY);
-        let memory_file = File::create_new(&memory)
-            .map_err(|_| Fault::Domain("firecracker: Making the memory file failed"))?;
+        let memory = new_memory_file(directory)?;
         let saved_memory = SavedImage::restore(
             MEMORY,
             memory_layers,
             remote_checkpoint_root,
             directory,
             file_store,
-            &memory_file,
+            memory.as_file(),
         )
         .await?;
 
@@ -194,12 +198,10 @@ impl Domain for FirecrackerVm {
         let (child, console) = start_firecracker(directory, None, &network)?;
         api::wait_until_started(&directory.join(FIRECRACKER_LOG)).await;
         let api = Api::new(&directory.join(API_SOCKET));
-        api.load_snapshot(&snapshot, &memory).await?;
-        for path in [snapshot, memory] {
-            tokio::fs::remove_file(&path)
-                .await
-                .map_err(|_| Fault::Domain("firecracker: Removing a snapshot file failed"))?;
-        }
+        api.load_snapshot(&snapshot, memory.path()).await?;
+        tokio::fs::remove_file(&snapshot)
+            .await
+            .map_err(|_| Fault::Domain("firecracker: Removing a snapshot file failed"))?;
 
         let vm = FirecrackerVm {
             drive,
@@ -210,6 +212,7 @@ impl Domain for FirecrackerVm {
             state: Mutex::new(FirecrackerState::Running(Box::new(RunningFirecracker {
                 child,
                 api,
+                memory,
                 saved_memory: Some(saved_memory),
                 shell: Arc::new(Mutex::new(ConsoleShell::attach(console))),
                 network,
@@ -234,6 +237,7 @@ impl Domain for FirecrackerVm {
         json["machine-config"] = json!({
             "vcpu_count": resources.cpus,
             "mem_size_mib": resources.memory_mib,
+            "track_dirty_pages": true,
         });
         json["network-interfaces"] = json!([{
             "iface_id": "eth0",
@@ -244,6 +248,7 @@ impl Domain for FirecrackerVm {
         tokio::fs::write(&config, json)
             .await
             .map_err(|_| Fault::Domain("firecracker: Writing the config failed"))?;
+        let memory = new_memory_file(directory)?;
         let network = Arc::new(GuestNetwork::create().await);
         let (child, console) = start_firecracker(directory, Some(&config), &network)?;
         let shell = ConsoleShell::start(console).await?;
@@ -251,6 +256,7 @@ impl Domain for FirecrackerVm {
         *state = FirecrackerState::Running(Box::new(RunningFirecracker {
             child,
             api: Api::new(&directory.join(API_SOCKET)),
+            memory,
             saved_memory: None,
             shell: Arc::new(Mutex::new(shell)),
             network,
@@ -303,9 +309,8 @@ impl Domain for FirecrackerVm {
 
     /// Saves the VM under `remote_checkpoint_root` in `file_store`. A running
     /// VM stays paused until [`Domain::resume`].
-    /// The disk, and the memory of a running VM's full
-    /// snapshot, are saved on the chains of the last save or restore
-    /// ([`SavedImage::save`]).
+    /// The disk, and a running VM's memory, are saved on the chains of the last
+    /// save or restore ([`SavedImage::save`]).
     async fn checkpoint_and_pause(
         &self,
         remote_checkpoint_root: &str,
@@ -337,14 +342,14 @@ impl Domain for FirecrackerVm {
         };
 
         let snapshot = self.directory.join("snapshot");
-        let memory = self.directory.join(MEMORY);
-        running.api.create_snapshot(&snapshot, &memory).await?;
-        let memory_file = File::open(&memory)
-            .map_err(|_| Fault::Domain("firecracker: Opening the memory file failed"))?;
+        running
+            .api
+            .create_snapshot(&snapshot, running.memory.path())
+            .await?;
         let saved_memory = SavedImage::save(
             running.saved_memory.as_ref(),
             MEMORY,
-            &memory_file,
+            running.memory.as_file(),
             remote_checkpoint_root,
             &self.directory,
             file_store,
@@ -361,11 +366,9 @@ impl Domain for FirecrackerVm {
                 .await
                 .map_err(|_| Fault::Domain("File store: Putting a save's file failed"))?;
         }
-        for path in [snapshot, memory] {
-            tokio::fs::remove_file(&path)
-                .await
-                .map_err(|_| Fault::Domain("firecracker: Removing a snapshot file failed"))?;
-        }
+        tokio::fs::remove_file(&snapshot)
+            .await
+            .map_err(|_| Fault::Domain("firecracker: Removing a snapshot file failed"))?;
         running.saved_memory = Some(saved_memory);
 
         Ok(FirecrackerCheckpointState {
@@ -415,6 +418,13 @@ impl Domain for FirecrackerVm {
 
         Some(&mut self.drive)
     }
+}
+
+/// An empty file in `directory` for a Firecracker that's about to start to keep
+/// the guest's memory in ([`RunningFirecracker::memory`]).
+fn new_memory_file(directory: &Path) -> Result<NamedTempFile, Fault> {
+    NamedTempFile::new_in(directory)
+        .map_err(|_| Fault::Domain("firecracker: Making the memory file failed"))
 }
 
 /// Removes the stale Firecracker API socket file left in `directory` after

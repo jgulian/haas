@@ -1,4 +1,5 @@
 use std::num::{NonZeroU16, NonZeroU32};
+use std::os::unix::fs::MetadataExt;
 
 use super::{FirecrackerSpecification, FirecrackerVm, Resources};
 use ::domain::Domain;
@@ -78,4 +79,40 @@ async fn a_second_checkpoint_saves_the_memory_as_a_layer_on_the_first() {
             "second/memory.1.hashes"
         ]
     );
+}
+
+#[tokio::test]
+#[cfg_attr(
+    not(feature = "firecracker"),
+    ignore = "needs Firecracker, run with --features firecracker"
+)]
+async fn a_checkpoint_leaves_the_memory_the_guest_never_used_unwritten() {
+    let scratch = testing::scratch();
+    let file_store = LocalFileStore::open(scratch.path().join("store"));
+    let resources = Resources {
+        cpus: NonZeroU16::MIN,
+        memory_mib: NonZeroU32::new(1024).unwrap(),
+        disk_gib: NonZeroU32::MIN,
+    };
+    let specification = FirecrackerSpecification::new(testing::alpine(), resources);
+    let vm = FirecrackerVm::create(specification, scratch.path())
+        .await
+        .unwrap();
+    vm.boot().await.unwrap();
+
+    vm.checkpoint_and_pause("save", &file_store).await.unwrap();
+    let memory = vm
+        .state
+        .lock()
+        .await
+        .running()
+        .memory
+        .as_file()
+        .metadata()
+        .unwrap();
+    vm.shutdown(true).await.unwrap();
+
+    let written = memory.blocks() * 512;
+    assert_eq!(memory.len(), 1024 * 1024 * 1024);
+    assert!(written < memory.len() / 2, "{written} bytes were written");
 }
