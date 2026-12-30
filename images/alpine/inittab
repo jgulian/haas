@@ -3,9 +3,12 @@
 ::sysinit:/bin/mkdir -p /dev/pts
 ::sysinit:/bin/mount -t devpts devpts /dev/pts
 ::sysinit:/sbin/ip link set lo up
+# The name /etc/hosts has, so a guest looks itself up without a nameserver.
+::sysinit:/bin/hostname localhost
 # haas's shell is on the kernel's console, the last console= of its command line: Firecracker's
 # serial port, and QEMU's virtio console.
 console::respawn:/bin/sh -c 'echo haas-shell-ready; exec sh'
-::ctrlaltdel:/sbin/reboot
 ::shutdown:/usr/bin/python3 -B /usr/local/bin/stop_processes.py
 ::shutdown:/bin/mount -o remount,ro /dev/root /
+# There's nothing left to wait for, and init would sleep before it reboots.
+::shutdown:/sbin/reboot -f

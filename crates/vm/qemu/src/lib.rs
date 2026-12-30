@@ -247,8 +247,8 @@ impl Domain for QemuVm {
     }
 
     /// Stops QEMU and leaves the disk to the drive. When `forceful` is false,
-    /// powers the guest off and waits for QEMU to exit; when true, kills
-    /// the QEMU process directly.
+    /// reboots the guest, which stops it, and waits for QEMU to exit; when
+    /// true, kills the QEMU process directly.
     async fn shutdown(&self, forceful: bool) -> Result<(), Fault> {
         let mut state = self.state.lock().await;
         if forceful {
@@ -263,12 +263,12 @@ impl Domain for QemuVm {
 
         let running = state.running();
         let mut events = running.qmp.subscribe();
-        let poweroff = GuestCommand::new(&["poweroff"]);
+        let reboot = GuestCommand::new(&["reboot"]);
         running
             .shell
             .lock()
             .await
-            .run(&poweroff)
+            .run(&reboot)
             .await
             .and_then(|output| output.succeeded())?;
         events.until(|event| event.event == "SHUTDOWN").await?;

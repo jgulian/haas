@@ -50,6 +50,7 @@ define_vm_tests!(
     a_restored_guest_finds_its_files_where_it_left_them,
     a_file_put_on_the_drive_before_boot_is_in_the_guest,
     a_file_the_guest_writes_is_on_the_drive_after_shutdown,
+    a_guest_without_a_nameserver_can_look_its_own_name_up,
     reading_a_file_the_drive_doesnt_have_is_not_found,
     a_cancelled_background_task_has_its_machine_until_it_ends,
 );
@@ -186,6 +187,23 @@ async fn a_file_the_guest_writes_is_on_the_drive_after_shutdown<D: Domain>(
 
     assert_eq!((wrote.output.as_str(), wrote.exit_code), ("", 0));
     assert_eq!(read, b"from the guest\n");
+}
+
+async fn a_guest_without_a_nameserver_can_look_its_own_name_up<D: Domain>(
+    specification: D::Specification,
+) {
+    let scratch = testing::scratch();
+    let vm = D::create(specification, scratch.path()).await.unwrap();
+    vm.boot().await.unwrap();
+
+    let lookup = "import socket; print(socket.gethostbyname(socket.gethostname()))";
+    let looked_up = run_shell(&vm, &["python3", "-c", lookup]).await;
+    vm.shutdown(true).await.unwrap();
+
+    assert_eq!(
+        (looked_up.output.as_str(), looked_up.exit_code),
+        ("127.0.0.1\n", 0)
+    );
 }
 
 async fn reading_a_file_the_drive_doesnt_have_is_not_found<D: Domain>(

@@ -21,7 +21,7 @@ use self::image::Image;
 use disk::{Drive, SavedImage};
 pub use domain::Resources;
 use domain::network::{GUEST_MAC, GuestNetwork, TAP};
-use domain::shell::{ConsoleShell, GuestShell};
+use domain::shell::{ConsoleShell, GuestCommand, GuestShell};
 use domain::{Domain, DomainDrive, DomainMetadata, DomainState, Fault};
 use file_store::FileStore;
 
@@ -280,7 +280,14 @@ impl Domain for FirecrackerVm {
         }
 
         let running = state.running();
-        running.api.send_ctrl_alt_del().await?;
+        let reboot = GuestCommand::new(&["reboot"]);
+        running
+            .shell
+            .lock()
+            .await
+            .run(&reboot)
+            .await
+            .and_then(|output| output.succeeded())?;
         running
             .child
             .wait()

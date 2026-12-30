@@ -33,7 +33,8 @@ const BOOT_ARGS: &str = "console=ttyS0 console=hvc0 root=/dev/vda rw";
 
 /// The QEMU command line, and the fds the child inherits.
 ///
-/// Note: It adds `-no-shutdown`, so a guest power-off is an event, not an exit.
+/// Note: It adds `-no-reboot` and `-no-shutdown`, so a guest that reboots or
+/// powers off stops, which is an event, not an exit.
 pub(super) struct QemuCommand {
     args: Vec<String>,
     fds: FdTable,
@@ -113,6 +114,7 @@ impl QemuCommand {
                 // With no ROM, the guest doesn't boot from the card.
                 "-device",
                 &format!("virtio-net-pci,netdev=network,mac={GUEST_MAC},romfile="),
+                "-no-reboot",
                 "-no-shutdown",
             ]
             .map(String::from),
