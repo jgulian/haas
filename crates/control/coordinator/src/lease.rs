@@ -19,7 +19,6 @@ use tokio::time;
 use tunnel::manager::TunnelManager;
 
 use crate::database::checkpoints::CheckpointEvent;
-use crate::database::leases::EndReason;
 use crate::database::{barriers, checkpoints, leases, reads, workers};
 use crate::instance_handle::{self, InstanceEvent, InstanceHandle};
 
@@ -317,7 +316,7 @@ async fn handle_instance_event(
                 return true;
             }
             if !barriers::reach_barrier(pool, lease, barrier, kind).await {
-                leases::end_lease(pool, lease, &EndReason::Lost).await;
+                leases::end_lease(pool, lease).await;
                 return relinquish_instance(lease, held_leases, commands).await;
             }
         }

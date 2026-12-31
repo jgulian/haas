@@ -1,7 +1,7 @@
 use machine::SessionInstance;
 use sqlx::{PgPool, query, query_as, query_scalar};
 
-use super::{InstanceKind, LEASE_DURATION, TakenLease};
+use super::{LEASE_DURATION, TakenLease};
 use crate::lease::Lease;
 
 /// The first instance, by session and ID, that the worker `$1` can take. An
@@ -12,7 +12,6 @@ const TAKEABLE_INSTANCE: &str = "
     SELECT
         instance.session,
         instance.id,
-        instance.kind,
         session.barrier
     FROM instances AS instance
     JOIN sessions AS session ON session.id = instance.session
@@ -51,7 +50,7 @@ pub(crate) async fn take_lease(pool: &PgPool, worker: i64) -> Option<TakenLease>
         .await
         .expect("Postgres is reachable");
 
-    let (session, id, kind, barrier): (i64, i64, InstanceKind, i64) = query_as(TAKEABLE_INSTANCE)
+    let (session, id, barrier): (i64, i64, i64) = query_as(TAKEABLE_INSTANCE)
         .bind(worker)
         .fetch_optional(&mut *transaction)
         .await
@@ -80,7 +79,6 @@ pub(crate) async fn take_lease(pool: &PgPool, worker: i64) -> Option<TakenLease>
 
     Some(TakenLease {
         lease: Lease { instance, fence },
-        kind,
         barrier,
     })
 }
@@ -93,7 +91,7 @@ mod tests {
     use instance_config::{CapabilitiesConfig, InstanceConfig, VmConfig};
     use sqlx::PgPool;
 
-    use crate::database::leases::{self, InstanceKind};
+    use crate::database::leases;
     use crate::database::workers;
     use crate::lease::WorkerConfig;
     use testing::TestDatabase;
@@ -150,10 +148,9 @@ mod tests {
             (
                 taken.lease.instance.session,
                 taken.lease.instance.id as i64,
-                taken.kind,
                 taken.lease.fence
             ),
-            (session, instance, InstanceKind::Qemu, 1)
+            (session, instance, 1)
         );
     }
 

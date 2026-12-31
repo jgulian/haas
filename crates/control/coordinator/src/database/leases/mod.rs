@@ -44,15 +44,6 @@ pub enum SessionError {
     SavedNetwork,
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) enum EndReason {
-    Frozen,
-    Restored,
-    CouldNotStart(String),
-    Faulted(String),
-    Lost,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Type)]
 #[sqlx(type_name = "instance_kind", rename_all = "lowercase")]
 pub(crate) enum InstanceKind {
@@ -71,7 +62,6 @@ impl InstanceKind {
 
 pub(crate) struct TakenLease {
     pub(crate) lease: Lease,
-    pub(crate) kind: InstanceKind,
     /// The session's barrier when the lease was taken, which the instance
     /// reaches by starting.
     pub(crate) barrier: i64,

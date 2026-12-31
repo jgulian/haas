@@ -7,6 +7,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# Its tests depend on it for its `testing` feature, not in code.
+[package.metadata.cargo-shear]
+ignored = ["coordinator"]
+
 [features]
 # Exposes [`InstanceHandle::testing`] and [`InstanceEvent`] for tests.
 testing = []

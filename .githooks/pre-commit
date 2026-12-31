@@ -1,0 +1,29 @@
+#!/bin/sh
+# Stops a commit that adds a secret, or while the code isn't formatted, breaks a lint, or has unused
+# code or an unused dependency. The secret check reads what's staged. The others read the whole
+# worktree, with what isn't staged.
+#
+# It needs Docker, uv, Rust's stable and nightly toolchains, and cargo-shear. Turn it on once per
+# clone:
+#   cargo install cargo-shear --locked
+#   git config core.hooksPath .githooks
+#
+# git commit --no-verify skips it.
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+# gitleaks gets the added lines from here, since it finds nothing, and succeeds, when it can't read
+# the repository itself.
+git diff --cached --unified=0 | sed -n 's/^+//p' \
+    | docker run --rm --interactive --network none --env GITLEAKS_CONFIG_TOML="$(cat .gitleaks.toml)" \
+        ghcr.io/gitleaks/gitleaks:v8.30.1 stdin --redact --verbose --no-banner --log-level warn
+
+cargo +nightly fmt --all --check
+git ls-files -z '*.py' | xargs -0 uv run --frozen ruff format --quiet --check
+git ls-files -z '*.py' | xargs -0 uv run --frozen ruff check --quiet
+
+# Unused code and what Cargo.toml denies fail here. Other warnings only show in other builds.
+CARGO_BUILD_WARNINGS=allow cargo clippy --quiet --workspace --all-targets --all-features --locked -- \
+    --deny unused
+cargo shear --locked

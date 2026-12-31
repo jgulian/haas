@@ -1,0 +1,8 @@
+# What gitleaks looks for in a commit: its own rules, minus what isn't a secret here.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The thread IDs in the model requests the SDK's tests recorded"
+regexTarget = "match"
+regexes = ["prompt_cache_key"]

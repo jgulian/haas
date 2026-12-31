@@ -1,6 +1,6 @@
 # Haas
 
-Haas (Harness as a Service) runs a coding agent and its workspace in separate VMs so you can checkpoint both together and resume the session or fork it into a new one.
+Haas (Harness as a Service) runs a coding agent and its workspace in VMs, usually one each, so you can checkpoint both together and resume the session or fork it into a new one.
 
 ## Getting started
 
@@ -32,6 +32,14 @@ resources = {"cpus": 1, "memory_mib": 1024, "disk_gib": 1}
 workspace = client.add_instance(session, {"Qemu": {"resources": resources}})
 agent = client.add_instance(session, {"Firecracker": {"resources": resources}})
 ```
+
+VMs have no internet access by default. Before the session first starts, name the hosts each VM can reach over HTTP and HTTPS:
+
+```python
+client.configure_allowed_hosts(session, workspace, ["dl-cdn.alpinelinux.org"])
+```
+
+The workspace is optional. Without one, pass `None` as the `workspace` below, and the agent's commands run in its own VM. They can then also call your model and MCP servers.
 
 ### Run a task with Codex
 

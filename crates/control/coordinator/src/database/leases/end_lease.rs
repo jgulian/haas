@@ -1,46 +1,29 @@
 use sqlx::{PgPool, query};
 
-use super::{EndReason, NOTIFY_FREE_LEASE};
+use super::NOTIFY_FREE_LEASE;
 use crate::lease::Lease;
 
-/// Ends `lease` if it's still its instance's last. An instance that ends
-/// with an error also abandons its session's taking checkpoint, since its part
-/// of it will never come.
-pub(crate) async fn end_lease(pool: &PgPool, lease: Lease, reason: &EndReason) {
+/// Ends `lease` if it's still its instance's last, so the instance can be
+/// leased again.
+pub(crate) async fn end_lease(pool: &PgPool, lease: Lease) {
     let Lease { instance, fence } = lease;
-    let ended_reason = match reason {
-        EndReason::CouldNotStart(error) | EndReason::Faulted(error) => Some(error.as_str()),
-        EndReason::Frozen | EndReason::Restored | EndReason::Lost => None,
-    };
 
     let mut transaction = pool.begin().await.expect("Postgres is reachable");
 
     let ended = query(
         "UPDATE instances
-         SET worker = NULL, lease_expires_at = NULL, ended_reason = $4
+         SET worker = NULL, lease_expires_at = NULL
          WHERE session = $1 AND id = $2 AND fence = $3",
     )
     .bind(instance.session)
     .bind(instance.id as i64)
     .bind(fence)
-    .bind(ended_reason)
     .execute(&mut *transaction)
     .await
     .expect("Postgres is reachable");
 
     if ended.rows_affected() == 0 {
         return;
-    }
-
-    if ended_reason.is_some() {
-        query(
-            "UPDATE checkpoints SET status = 'abandoned'
-             WHERE session = $1 AND status = 'taking'",
-        )
-        .bind(instance.session)
-        .execute(&mut *transaction)
-        .await
-        .expect("Postgres is reachable");
     }
 
     query(NOTIFY_FREE_LEASE)
@@ -60,13 +43,13 @@ mod tests {
     use qemu::Resources;
     use sqlx::{PgPool, query_scalar};
 
-    use crate::database::leases::{self, EndReason};
+    use crate::database::leases;
     use crate::database::workers;
     use crate::lease::WorkerConfig;
     use testing::TestDatabase;
 
     #[tokio::test]
-    async fn ending_a_frozen_lease_frees_its_instance() {
+    async fn ending_a_lease_frees_its_instance() {
         // Setup
         let test_database = TestDatabase::create().await;
         let pool = PgPool::connect_with(test_database.connect_options.clone())
@@ -111,7 +94,7 @@ mod tests {
         let taken = leases::take_lease(&pool, worker).await.unwrap();
 
         // Execution
-        super::end_lease(&pool, taken.lease, &EndReason::Frozen).await;
+        super::end_lease(&pool, taken.lease).await;
 
         // Checks
         let instance_worker: Option<i64> =
